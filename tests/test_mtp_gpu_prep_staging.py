@@ -7,7 +7,9 @@ import torch
 
 from gllm.layers.ops.state_snapshot import copy_slot_snapshots
 from gllm.speculative.async_state import MtpAsyncBatchState
-from gllm.speculative.gpu_prep import META_CTX, META_X1, MtpGpuPrep
+from gllm.runtime.device_page_table import DevicePageTables
+from gllm.runtime.input_kernels import RowField
+from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.staging import MtpStagingBuffers
 from gllm.speculative.mtp import MtpMixin
 from gllm.runtime.sequence import GenerationSequence
@@ -21,8 +23,8 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
     seq = GenerationSequence(1, [10] * 239996, [], output_len=64)
     seq.raw_prompt_len = 239990
     prep = MtpGpuPrep(
-        max_bs=1, max_blocks=15000, bt_width=0, page_size=16,
-        uses_mrope=False, device=torch.device("cuda"),
+        max_bs=1, page_tables=DevicePageTables(4, 15000, torch.device("cuda")),
+        bt_width=0, page_size=16, uses_mrope=False, device=torch.device("cuda"),
     )
     assert runner.mtp_context_compatible([seq])
     reserved_length = len(seq) + 1 + runner.speculative_num_draft_tokens
@@ -32,7 +34,8 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
     )
     torch.cuda.synchronize()
     assert prep.pt_cols == 15000
-    assert prep._d_pt[0, -1].item() == 14999
+    row = prep._d_rows[0, RowField.TABLE].item()
+    assert prep.page_tables.table[row, -1].item() == 14999
     seq.append(10)
     # This would reserve 15001 pages and crash the fixed-width copy. The
     # planner must now leave MTP before touching page or GPU metadata buffers.
@@ -45,21 +48,22 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
 def test_overlapping_staging_keeps_first_host_payload(second_epoch):
     prep = MtpGpuPrep(
         max_bs=2,
-        max_blocks=8,
+        page_tables=DevicePageTables(4, 8, torch.device("cuda")),
         bt_width=4,
         page_size=16,
         uses_mrope=False,
         device=torch.device("cuda"),
     )
     seq = SimpleNamespace(
+        seq_id=7,
         page_table=[2, 3],
         ssm_block_table=[1, 2, 3, 4],
         ssm_num_accepted=1,
     )
-    first_meta = torch.empty_like(prep._d_meta)
-    first_pages = torch.empty_like(prep._d_pt)
+    first_meta = torch.empty_like(prep._d_rows)
+    first_pages = torch.empty_like(prep.page_tables.table[0])
     first_states = torch.empty_like(prep._d_bt)
-    second_meta = torch.empty_like(prep._d_meta)
+    second_meta = torch.empty_like(prep._d_rows)
     stream = torch.cuda.Stream()
     # Warm copy machinery before delaying the stream; lazy initialization
     # would otherwise synchronize and hide premature host-buffer reuse.
@@ -68,8 +72,8 @@ def test_overlapping_staging_keeps_first_host_payload(second_epoch):
     with torch.cuda.stream(stream):
         torch.cuda._sleep(200_000_000)
         prep.push_meta([seq], 2, epoch=1, ctx_lens=[20], x1=[123], dummy_page=0)
-        first_meta.copy_(prep._d_meta)
-        first_pages.copy_(prep._d_pt)
+        first_meta.copy_(prep._d_rows)
+        first_pages.copy_(prep.page_tables.table[prep._d_rows[0, RowField.TABLE]])
         first_states.copy_(prep._d_bt)
         seq.page_table = [5, 6]
         seq.ssm_block_table = [5, 6, 7, 8]
@@ -82,13 +86,13 @@ def test_overlapping_staging_keeps_first_host_payload(second_epoch):
             x1=[456],
             dummy_page=0,
         )
-        second_meta.copy_(prep._d_meta)
+        second_meta.copy_(prep._d_rows)
     stream.synchronize()
-    assert first_meta[:, META_CTX].tolist() == [20, 1]
-    assert first_meta[:, META_X1].tolist() == [123, 1]
-    assert first_pages[0, :2].tolist() == [2, 3]
+    assert first_meta[:, RowField.CTX].tolist() == [20, 1]
+    assert first_meta[:, RowField.X1].tolist() == [123, 1]
+    assert first_pages[:2].tolist() == [2, 3]
     assert first_states[0].tolist() == [1, 2, 3, 4]
-    assert second_meta[:, META_CTX].tolist() == [30, 1]
+    assert second_meta[:, RowField.CTX].tolist() == [30, 1]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -237,3 +241,38 @@ def test_prefill_snapshot_matches_gather_scatter(dtype, width):
     Qwen3_5GatedDeltaNet._maybe_snapshot_state(None, data, conv, temporal, row_start=2)
     torch.testing.assert_close(backing, expected, atol=0, rtol=0)
     assert publications == [True]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_staged_rows_feed_the_per_row_block_table():
+    """DSpark reads ``x1`` / context / block table from the staged rows."""
+    prep = MtpGpuPrep(
+        max_bs=4,
+        page_tables=DevicePageTables(8, 6, torch.device("cuda")),
+        bt_width=0,
+        page_size=16,
+        uses_mrope=False,
+        device=torch.device("cuda"),
+    )
+    block_table = prep.enable_block_table()
+    seqs = [
+        SimpleNamespace(seq_id=1, page_table=[5, 6, 7], ssm_num_accepted=1,
+                        ssm_block_table=None, recurrent_state_slot=None),
+        SimpleNamespace(seq_id=2, page_table=[9], ssm_num_accepted=1,
+                        ssm_block_table=None, recurrent_state_slot=None),
+    ]
+    prep.push_meta(seqs, 4, epoch=1, ctx_lens=[40, 3], x1=[11, 12], dummy_page=99)
+    torch.cuda.synchronize()
+    assert prep.x1_gpu(4).tolist() == [11, 12, 1, 1]
+    assert prep.ctx_gpu(4).tolist() == [40, 3, 1, 1]
+    assert block_table[:4].tolist() == [
+        [5, 6, 7, 0, 0, 0],
+        [9, 0, 0, 0, 0, 0],
+        [99, 0, 0, 0, 0, 0],
+        [99, 0, 0, 0, 0, 0],
+    ]
+    # Growth reaches the table on the next step.
+    seqs[1].page_table.append(4)
+    prep.push_meta(seqs, 2, epoch=2, ctx_lens=[41, 17], x1=[13, 14], dummy_page=99)
+    torch.cuda.synchronize()
+    assert block_table[1].tolist() == [9, 4, 0, 0, 0, 0]

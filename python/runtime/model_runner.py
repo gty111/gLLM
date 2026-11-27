@@ -944,7 +944,7 @@ class ModelRunner(
         if self._mtp_gpu_prep_on:
             self._mtp_gpu_prep = MtpGpuPrep(
                 max_bs=max(self.max_running_seqs, 1),
-                max_blocks=self.input_data.max_num_block,
+                page_tables=self.input_data.page_tables,
                 bt_width=(1 + self.speculative_num_draft_tokens if self.memory_manager.use_ssm_cache else 0),
                 page_size=self.page_size,
                 uses_mrope=self.uses_mrope,
