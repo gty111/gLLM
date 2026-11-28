@@ -372,11 +372,11 @@ def test_decode_passes_batch_temperature_gate_to_all_target_chunks(monkeypatch, 
     runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT * 8 * 4
     expected = Sampler()._get_sampling_flags(SimpleNamespace(
         seqs=seqs, needs_repetition_penalty=False))["need_temperature"]
-    transform, seen = runner._mtp_target_probs_static, []
+    transform, seen = runner._mtp_compact_target_probs_static, []
     def observe(logits, *args, **kwargs):
         seen.append(kwargs["need_temperature"])
         return transform(logits, *args, **kwargs)
-    monkeypatch.setattr(runner, "_mtp_target_probs_static", observe)
+    monkeypatch.setattr(runner, "_mtp_compact_target_probs_static", observe)
     runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
     assert seen == [expected] * 3
 
@@ -429,13 +429,13 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
         base.repeat_interleave(4, dim=0), hidden, None, [])
     runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT * 8 * 4
-    transform, seen = runner._mtp_target_probs_static, []
-    def inspect(logits, temps, ks, ps, **kwargs):
+    transform, seen = runner._mtp_compact_target_probs_static, []
+    def inspect(logits, temps, ks, ps, capacity, **kwargs):
         assert temps.dtype == ps.dtype == data.temperature.dtype == torch.bfloat16
-        result = transform(logits, temps, ks, ps, **kwargs)
-        seen.append((temps.clone(), ks.clone(), ps.clone(), result.clone()))
+        result = transform(logits, temps, ks, ps, capacity, **kwargs)
+        seen.append((temps.clone(), ks.clone(), ps.clone(), result[0].clone()))
         return result
-    runner._mtp_target_probs_static = inspect
+    runner._mtp_compact_target_probs_static = inspect
     draft_original = runner._draft_chain_graph
     proposals = []
     def draft(*args, **kwargs):
@@ -467,3 +467,101 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
                                              for s in seqs], device="cuda"))
     torch.testing.assert_close(runner._sp_dev_f[1, :3],
                                torch.tensor([s.top_p for s in seqs], device="cuda"))
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("sparse_q", [False, True])
+def test_compact_target_shared_accept_replays_without_scalar_reads(dtype, sparse_q):
+    runner = MtpMixin()
+    n, k, vocab, cap = 3, 3, 129, 84
+    dev = "cuda"
+    runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT*vocab*(k+1)
+    logits = torch.linspace(2, -10, vocab, dtype=dtype, device=dev).repeat(n*(k+1), 1)
+    temps = torch.full((n*(k+1), 1), .6, dtype=dtype, device=dev)
+    ks = torch.full((n*(k+1),), 20, device=dev)
+    ps = torch.full((n*(k+1),), .9, dtype=dtype, device=dev)
+    drafts = torch.tensor([[0, 1, 2], [2, 1, 0], [1, 0, 3]], device=dev)
+    q = torch.zeros(n, k, vocab, device=dev)
+    q[:, :, :4] = .25
+    if sparse_q:
+        vals, idx = q.topk(4, dim=-1)
+        dist = MtpQDist(vals=vals, idx=idx, drawn=q.gather(2, drafts[:, :, None]).squeeze(-1))
+    else:
+        dist = MtpQDist(dense=q)
+    q_d = runner._mtp_q_drawn(dist, drafts)
+    u = torch.tensor([[.99, .1, .1], [.1, .99, .1], [.01, .01, .01]], device=dev)
+    def execute():
+        na, p, ids, spill = runner._mtp_target_accept(
+            logits, temps, ks, ps, drafts, q_d, u, capacity=cap)
+        q_row = runner._mtp_q_row(dist, na.clamp(max=k-1), vocab)
+        weights = runner._mtp_target_residual(p, q_row, na == k, ids, spill)
+        slots = torch.multinomial(weights, 1).squeeze(1)
+        return na, weights, ids, runner._mtp_target_token_ids(slots, ids)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(2):
+            execute()
+    stream.synchronize()
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                           torch.profiler.ProfilerActivity.CUDA]) as eager_prof:
+        execute()
+        torch.cuda.synchronize()
+    assert not [e.name for e in eager_prof.events() if e.name in
+                ("aten::item", "aten::_local_scalar_dense", "aten::is_nonzero", "aten::sort")]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = execute()
+    for kind in ("safe", "spill", "mixed", "safe_again"):
+        logits.copy_(torch.linspace(2, -10, vocab, dtype=dtype, device=dev).repeat(n*(k+1), 1))
+        ks.fill_(20)
+        if kind == "spill":
+            logits.zero_()
+        elif kind == "mixed":
+            logits[:k+1].zero_()
+            ks[-(k+1):].fill_(1)
+            logits[-(k+1):].fill_(-1000.)
+            logits[-(k+1):, 0] = 1.21875
+            logits[-(k+1):, 1] = 1.2265625
+        expected_na, expected_p = runner._mtp_dense_accept(logits, temps, ks, ps, drafts, q_d, u)
+        q_row = runner._mtp_q_row(dist, expected_na.clamp(max=k-1), vocab)
+        expected = runner._mtp_target_residual(expected_p, q_row, expected_na == k)
+        torch.cuda.synchronize()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                               torch.profiler.ProfilerActivity.CUDA]) as prof:
+            graph.replay()
+            torch.cuda.synchronize()
+        scalar = [e.name for e in prof.events() if e.name in
+                  ("aten::item", "aten::_local_scalar_dense", "aten::is_nonzero", "aten::sort")]
+        assert not scalar, scalar
+        na, weights, ids, tokens = captured
+        actual = weights[:, cap:].clone().scatter_add(1, ids, weights[:, :cap])
+        assert torch.equal(na, expected_na)
+        assert torch.equal(actual > 0, expected > 0)
+        torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-6)
+        assert actual.gather(1, tokens[:, None]).gt(0).all()
+    graph.reset()
+
+
+@cuda
+def test_target_profile_exercises_dense_and_compact_sampling_layouts(monkeypatch):
+    runner = MtpMixin()
+    runner.mtp_enabled = runner._mtp_can_sample = True
+    runner.speculative_num_draft_tokens = 3
+    runner.max_running_seqs, runner.max_num_batched_tokens = 3, 12
+    runner._mtp_max_batch = 0
+    runner.memory_manager = SimpleNamespace(vocab_size=129, dtype=torch.bfloat16,
+        gpu_memory_util=.9, max_recurrent_requests=lambda budget: None)
+    runner.model_loader = SimpleNamespace(dtype=torch.bfloat16)
+    monkeypatch.setattr(mtp_module, "is_last_pp_rank", lambda: True)
+    original = runner._mtp_target_residual
+    seen = []
+    def observe(*args):
+        result = original(*args)
+        seen.append(tuple(result.shape))
+        return result
+    runner._mtp_target_residual = observe
+    with runner.mtp_profile_step():
+        assert seen == []
+    assert seen == [(3, 129), (3, 257)]

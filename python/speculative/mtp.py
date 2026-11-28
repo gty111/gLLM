@@ -566,19 +566,22 @@ class MtpMixin:
             drafts = torch.zeros((nd, k), dtype=torch.int64, device=dev)
             u = torch.zeros((nd, k), device=dev)
             q_drawn = q.gather(2, drafts.unsqueeze(-1)).squeeze(-1)
-            na, p_row = self._mtp_dense_accept(
-                v_logits, *params(rows, param_dtype=self.memory_manager.dtype),
-                drafts, q_drawn, u
-            )
             q_dist = MtpQDist(dense=q)
-            q_row = self._mtp_q_row(q_dist, na.clamp(max=k - 1), vocab)
-            resid = torch.where(
-                (na < k).unsqueeze(1), (p_row - q_row).clamp_min(0), p_row
-            )
-            resid = torch.where(
-                resid.sum(dim=1, keepdim=True) > 1e-12, resid, p_row
-            )
-            del na, p_row, q_row, resid, q_dist, q_drawn
+            # Warm both physical layouts before allocating the arena. A tie
+            # spill still allocates C+V sample weights; no device flag is read.
+            capacity = min(self._TARGET_TOP_K_LIMIT + self._SPARSE_TIE_MARGIN, vocab)
+            for cap in (None, capacity):
+                target_params = params(rows, param_dtype=self.memory_manager.dtype)
+                if cap is not None:
+                    target_params[1].fill_(min(self._TARGET_TOP_K_LIMIT, vocab))
+                na, p_row, ids, spill = self._mtp_target_accept(
+                    v_logits, *target_params, drafts, q_drawn, u, capacity=cap,
+                )
+                q_row = self._mtp_q_row(q_dist, na.clamp(max=k-1), vocab)
+                resid = self._mtp_target_residual(p_row, q_row, na == k, ids, spill)
+                sampled = torch.multinomial(resid, 1)
+                del na, p_row, q_row, resid, sampled, ids, spill, target_params
+            del q_dist, q_drawn, drafts, u
         torch.cuda.synchronize()
         del q, v_logits
 
@@ -684,6 +687,135 @@ class MtpMixin:
             p_row[a:b] = p[torch.arange(b - a, device=p.device), na[a:b]]
             del p
         return na, p_row
+
+    _TARGET_TOP_K_LIMIT = 64
+
+    def _mtp_target_capacity(self, seqs):
+        """Host-only routing; a GPU spill flag never chooses a Python path."""
+        largest = 1
+        for seq in seqs:
+            k = 1 if seq.temperature <= 1e-5 else seq.top_k
+            if k is None or k <= 0 or k > self._TARGET_TOP_K_LIMIT:
+                return None
+            largest = max(largest, k)
+        return min(largest + self._SPARSE_TIE_MARGIN, self.memory_manager.vocab_size)
+
+    @staticmethod
+    def _mtp_compact_target_probs_static(
+        logits, temps, top_ks, top_ps, capacity, *, need_temperature=True,
+    ):
+        """Small-k Target transform without sorting the full vocabulary.
+
+        C>=effective k is a host routing precondition. Original softmax mass
+        determines the joint cutoff, including every positive cutoff tie.
+        V-length scans and sorted-weight reconstruction preserve the dense
+        helper's FP32 reduction shape. Returns full p, global candidate IDs,
+        and a device-only spill mask; full p still costs O(V) workspace.
+        """
+        scaled = logits.clone()
+        if need_temperature:
+            scaled.div_(temps)
+        probs = scaled.softmax(-1).float()
+        n, vocab = probs.shape
+        width = min(capacity, vocab)
+        values, ids = probs.topk(width, dim=-1, sorted=True)
+        prefix = torch.cat((values, probs.new_zeros(n, vocab - width)), dim=1)
+        ranks = torch.arange(width, device=probs.device).expand_as(ids)
+        starts = torch.cat((torch.ones_like(values[:, :1], dtype=torch.bool),
+                            values[:, 1:] != values[:, :-1]), dim=1)
+        groups = torch.where(starts, ranks, 0).cummax(1).values
+        exclusive = torch.cat((torch.zeros_like(prefix[:, :1]),
+                               prefix.cumsum(1)[:, :-1]), dim=1)
+        above = exclusive.gather(1, groups)
+        keep = (groups < top_ks[:, None]) & (values > 0)
+        keep &= ((top_ps[:, None] <= 0) | (top_ps[:, None] >= 1)
+                 | (above < top_ps[:, None]))
+        tau = torch.where(keep, values, torch.inf).amin(1, keepdim=True)
+        support = (probs >= tau) & (probs > 0)
+        count = support.sum(1, keepdim=True)
+        head = torch.where(keep, values, 0.)
+        tail_ranks = torch.arange(width, vocab, device=probs.device)[None, :]
+        tail = torch.where(tail_ranks < count, tau, 0.)
+        mass = torch.cat((head, tail), dim=1).sum(1, keepdim=True)
+        p = torch.where(support, probs / mass, 0.)
+        greedy = top_ks == 1
+        best = scaled.argmax(-1)
+        one_hot = torch.zeros_like(p).scatter_(1, best[:, None], 1.)
+        p = torch.where(greedy[:, None], one_hot, p)
+        # Keep candidate IDs unique, even if topk omitted the lowest argmax
+        # in a large probability tie. Duplicate slots would duplicate mass.
+        greedy_ids = (best[:, None] + ranks) % vocab
+        ids = torch.where(greedy[:, None], greedy_ids, ids)
+        overflow = (count[:, 0] > width) & ~greedy
+        return p, ids, overflow
+
+    def _mtp_target_accept(
+        self, logits, temps, top_ks, top_ps, drafts, q_d, u, *,
+        capacity=None, need_temperature=True,
+    ):
+        """Accept with the same p(d)/q(d), retaining only selected p and IDs."""
+        if capacity is None:
+            accepted, p_row = self._mtp_dense_accept(
+                logits, temps, top_ks, top_ps, drafts, q_d, u,
+                need_temperature=need_temperature,
+            )
+            return accepted, p_row, None, None
+        nd, k = drafts.shape
+        width, vocab = k + 1, logits.shape[-1]
+        cap = min(capacity, vocab)
+        per = max(self._DENSE_P_CHUNK_BYTES //
+                  (self._TARGET_P_WORK_BYTES_PER_ELEMENT * vocab * width), 1)
+        accepted = torch.empty(nd, dtype=torch.int64, device=logits.device)
+        p_row = torch.empty((nd, vocab), dtype=torch.float32, device=logits.device)
+        ids = torch.empty((nd, cap), dtype=torch.int64, device=logits.device)
+        overflow = torch.empty(nd, dtype=torch.bool, device=logits.device)
+        for a in range(0, nd, per):
+            b = min(a + per, nd)
+            rows = slice(a * width, b * width)
+            p, candidate_ids, spill = self._mtp_compact_target_probs_static(
+                logits[rows], temps[rows], top_ks[rows], top_ps[rows], cap,
+                need_temperature=need_temperature,
+            )
+            p = p.view(b-a, width, vocab)
+            p_d = p[:, :k].gather(2, drafts[a:b, :, None]).squeeze(-1)
+            na = self._mtp_accepted_prefix(p_d, q_d[a:b], u[a:b])
+            index = torch.arange(b-a, device=p.device) * width + na
+            accepted[a:b] = na
+            p_row[a:b] = p[torch.arange(b-a, device=p.device), na]
+            ids[a:b] = candidate_ids[index]
+            overflow[a:b] = spill[index]
+            del p, candidate_ids, spill
+        return accepted, p_row, ids, overflow
+
+    @staticmethod
+    def _mtp_target_residual(p_row, q_row, all_accepted, token_ids=None, overflow=None):
+        """Return dense or mutually exclusive [C IDs | V IDs] sample weights.
+
+        The degenerate-residual decision retains the original V/global-ID
+        reduction order; summing V+C slots can flip the 1e-12 boundary.
+        No slot in the inactive region carries mass, including cutoff ties.
+        """
+        if q_row is None:
+            residual = p_row
+        else:
+            residual = torch.where(all_accepted[:, None], p_row,
+                                   (p_row - q_row).clamp_min(0))
+            residual = torch.where(residual.sum(1, keepdim=True) > 1e-12,
+                                   residual, p_row)
+        if token_ids is None:
+            return residual
+        compact = torch.where(overflow[:, None], 0., residual.gather(1, token_ids))
+        wide = torch.where(overflow[:, None], residual, 0.)
+        return torch.cat((compact, wide), dim=1)
+
+    @staticmethod
+    def _mtp_target_token_ids(slots, token_ids):
+        """Map physical sample columns to global vocabulary IDs."""
+        if token_ids is None:
+            return slots
+        capacity = token_ids.shape[1]
+        compact = token_ids.gather(1, slots.clamp(max=capacity-1)[:, None]).squeeze(1)
+        return torch.where(slots < capacity, compact, slots-capacity)
 
     # Headroom over the largest per-request ``top_k`` when building the sparse
     # (top-k) distribution: the reference kernel is TIE-INCLUSIVE (it keeps every
@@ -2450,9 +2582,12 @@ class MtpMixin:
 
         # Target p follows ordinary sampling; proposal q records the actual
         # draft distribution and may have a smaller or different support.
-        # Build p in bounded blocks during acceptance, never in a sparse window.
+        # Small-k p uses original masses and full tie support. Large/unbounded
+        # k retains the dense transform; route from host request parameters.
         p_dense = None
+        target_capacity = None
         if _use_rej:
+            target_capacity = self._mtp_target_capacity(decode_seqs)
             num_v = nd * (1 + kk)
             # Match Sampler._get_sampling_flags for this logical verify batch.
             # Resolve on host once: chunking must not change a row's transform.
@@ -2515,36 +2650,26 @@ class MtpMixin:
                 q_d = self._mtp_q_drawn(q_dists, d_gpu)
                 # Constructing p consumes no RNG; preserve acceptance draw order.
                 u = torch.rand((nd, kk), generator=gen, device=dev)
-                na_gpu, p_row = self._mtp_dense_accept(
+                na_gpu, p_row, target_ids, target_spill = self._mtp_target_accept(
                     *p_dense, d_gpu, q_d, u,
-                    need_temperature=target_need_temperature,
+                    need_temperature=target_need_temperature, capacity=target_capacity,
                 )
             else:
                 d_gpu = None
                 empty = torch.empty((nd, 0), device=dev)
-                na_gpu, p_row = self._mtp_dense_accept(
+                na_gpu, p_row, target_ids, target_spill = self._mtp_target_accept(
                     *p_dense, empty.long(), empty, empty,
-                    need_temperature=target_need_temperature,
+                    need_temperature=target_need_temperature, capacity=target_capacity,
                 )
             na_l = na_gpu.to(torch.long)
-            # At the first rejection, expand only that actual q row. The
-            # full target residual may assign mass outside the draft window.
-            if kk > 0:
-                sel = na_l.clamp(max=kk - 1)
-                q_at_p = self._mtp_q_row(q_dists, sel, p_row.shape[-1])
-                resid = torch.where(
-                    (na_gpu < kk).unsqueeze(1),
-                    (p_row - q_at_p).clamp_min(0),
-                    p_row,
-                )
-                # Degenerate rows (p == q over the whole support) carry no mass;
-                # fall back to sampling p, as the scalar path did.
-                resid = torch.where(
-                    resid.sum(dim=1, keepdim=True) > 1e-12, resid, p_row
-                )
-            else:
-                resid = p_row
-            bonus_gpu = torch.multinomial(resid, 1, generator=gen).squeeze(1)
+            # q stays the actual proposal distribution, aligned by global ID.
+            q_at_p = (self._mtp_q_row(q_dists, na_l.clamp(max=kk-1), p_row.shape[-1])
+                      if kk > 0 else None)
+            resid = self._mtp_target_residual(
+                p_row, q_at_p, na_gpu == kk, target_ids, target_spill,
+            )
+            slots = torch.multinomial(resid, 1, generator=gen).squeeze(1)
+            bonus_gpu = self._mtp_target_token_ids(slots, target_ids)
             # Rank zero's acceptance must win BEFORE gathering hidden state,
             # committing penalties or publishing the next GPU relay. Use the
             # model TP communicator so collectives retain forward-stream order.
