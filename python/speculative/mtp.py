@@ -257,8 +257,7 @@ class MtpMixin:
         state = self._mtp_async_state
         n = len(seqs)
         sampled = self._mtp_can_sample and any(
-            (s.temperature > 1e-5 and abs(s.temperature - 1.0) > 1e-5)
-            or s.top_k != 1 for s in seqs
+            s.temperature != 0 and s.top_k != 1 for s in seqs
         )
         if getattr(self, "_dspark_drafter", None) is not None:
             if not sampled:
@@ -694,7 +693,9 @@ class MtpMixin:
         """Host-only routing; a GPU spill flag never chooses a Python path."""
         largest = 1
         for seq in seqs:
-            k = 1 if seq.temperature <= 1e-5 else seq.top_k
+            # Match Target staging: only exact zero forces greedy top-k.
+            # Small positive temperatures skip scaling, not support filtering.
+            k = 1 if seq.temperature == 0 else seq.top_k
             if k is None or k <= 0 or k > self._TARGET_TOP_K_LIMIT:
                 return None
             largest = max(largest, k)
@@ -2375,12 +2376,11 @@ class MtpMixin:
         # x1 is already TP-synchronized by ``step_once`` (it broadcasts the
         # sampled x1 from TP-rank-0 before calling this method whenever sampling
         # is active), so no broadcast here. Runtime dispatch: if ANY seq in the
-        # batch samples (temperature != 1 or top_k != 1) take the lossless
-        # rejection path; an all-greedy batch takes the argmax fast path. No env
-        # flag -- purely data-driven.
+        # batch samples take the lossless rejection path. Match ordinary
+        # sampling's all-greedy predicate before temperature scaling: BF16
+        # scaling can round distinct logits to a tie. No env flag.
         _rej_active = self._mtp_can_sample and any(
-            (s.temperature > 1e-5 and abs(s.temperature - 1.0) > 1e-5) or s.top_k != 1
-            for s in decode_seqs
+            s.temperature != 0 and s.top_k != 1 for s in decode_seqs
         )
         self._mtp_sampling_seen |= _rej_active
         # Greedy and sampled batches share the same GPU completion contract.  The

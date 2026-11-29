@@ -295,13 +295,16 @@ def test_compact_target_matches_dense_and_independent_groups(device, dtype, top_
 
 
 @pytest.mark.parametrize("k", [None, -1, 0, 1, 20, 64, 65])
-def test_target_capacity_routes_from_host_effective_parameters(k):
+@pytest.mark.parametrize("temperature", [0., 1e-6, 1e-5, 1.00001e-5, .6])
+def test_target_capacity_routes_from_host_effective_parameters(k, temperature):
     from types import SimpleNamespace
     from gllm.speculative.mtp import MtpMixin
     runner = MtpMixin()
     runner.memory_manager = SimpleNamespace(vocab_size=129)
-    seqs = [SimpleNamespace(temperature=.6, top_k=k)]
-    expected = min(k+64, 129) if k is not None and 1 <= k <= 64 else None
+    seqs = [SimpleNamespace(temperature=temperature, top_k=k)]
+    effective_k = 1 if temperature == 0 else k
+    expected = (min(effective_k+64, 129)
+                if effective_k is not None and 1 <= effective_k <= 64 else None)
     assert runner._mtp_target_capacity(seqs) == expected
     # Temperature zero stages effective k=1 without changing Draft's routing.
     seqs[0].temperature = 0.

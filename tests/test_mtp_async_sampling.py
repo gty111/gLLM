@@ -129,6 +129,172 @@ def test_sampled_acceptance_matches_sync_without_reading_gpu_on_host(monkeypatch
     assert seqs[1].ssm_block_table == [10, 11, 12, 13]
 
 
+@pytest.mark.parametrize("dspark", [False, True])
+@pytest.mark.parametrize("sampled_peer", [False, True])
+@pytest.mark.parametrize("temperature,top_k", [
+    (.6, 1), (0., 20), (1e-6, -1), (1e-5, 20),
+])
+def test_chain_graph_selection_matches_ordinary_greedy_predicate(
+    dspark, sampled_peer, temperature, top_k,
+):
+    from gllm.layers.sampler import Sampler
+
+    runner = MtpMixin()
+    seqs = [SimpleNamespace(seq_id=1, temperature=temperature, top_k=top_k)]
+    if sampled_peer:
+        seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2))
+    runner._mtp_can_sample = True
+    runner._mtp_async_state = SimpleNamespace(can_remap=lambda ids: True)
+    runner._mtp_gpu_prep_on = runner._mtp_draft_graph = runner._mtp_verify_graph = True
+    # Only greedy graphs are available. Sampled rows must not chain through them.
+    runner._draft_size_to_graph = {4: object()}
+    runner._draft_size_to_graph_sampled_sparse = {}
+    runner._draft_size_to_graph_sampled = {}
+    runner._verify_size_to_graph = {4: object()}
+    if dspark:
+        runner._dspark_drafter = object()
+        runner._dspark_draft_graphs = {4: object()}
+        runner._dspark_sampled_graphs = {}
+    flags = Sampler._get_sampling_flags(SimpleNamespace(seqs=seqs))
+    assert runner.mtp_async_can_chain(seqs) == flags["is_all_greedy"]
+
+
+@cuda
+@pytest.mark.parametrize("backend", ["mtp_graph", "mtp_eager", "dspark"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("temperature,top_k", [(.6, 1), (1., 1), (0., 20), (0., -1)])
+def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
+    monkeypatch, backend, asynchronous, temperature, top_k,
+):
+    from gllm.layers.sampler import Sampler
+    from gllm.runtime.input_data import InputData
+
+    runner, seqs, hidden = _runner(monkeypatch, asynchronous=asynchronous, sparse=False)
+    runner.memory_manager.dtype = torch.bfloat16
+    runner.memory_manager.build_repetition_penalty_mask = lambda seqs: None
+    runner.capture_sizes = [3]
+    runner._mtp_draft_graph = backend != "mtp_eager"
+    for seq in seqs:
+        seq.temperature, seq.top_k, seq.top_p = temperature, top_k, .9
+        seq.repetition_penalty = 1.
+    data = InputData.__new__(InputData)
+    data.seqs, data.memory_manager = seqs, runner.memory_manager
+    data.prepare_sample()
+    logits = torch.full((3, 8), -float("inf"), dtype=torch.bfloat16, device="cuda")
+    logits[:, :2] = torch.tensor([1.21875, 1.2265625], device="cuda")
+    expected = Sampler().forward_gpu(logits.clone(), data)
+    assert expected.tolist() == [1, 1, 1]
+    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
+        logits.repeat_interleave(4, dim=0), hidden, None, [])
+    drafts = expected[:, None].expand(3, 3).clone()
+
+    def propose(*args, **kwargs):
+        assert not kwargs.get("sampled", False)
+        runner._drafts_gpu = drafts
+        return drafts if backend == "dspark" else None
+
+    runner._draft_chain_graph = runner._draft_chain_eager = propose
+    if backend == "dspark":
+        runner._dspark_drafter = object()
+        runner._dspark_propose = propose
+
+    def sampled_path(*args, **kwargs):
+        pytest.fail("An ordinary all-greedy batch entered rejection sampling")
+
+    runner._mtp_sample_params = runner._mtp_rng_step = sampled_path
+    result = runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
+    if asynchronous:
+        valid, result = result.collect()
+        assert valid == [4, 4, 4]
+    assert result == [[1, 1, 1, 1]] * 3
+    assert not runner._mtp_sampling_seen
+    torch.testing.assert_close(runner.penalty_commits[0][1],
+                               torch.full((3,), 3, device="cuda", dtype=torch.int64))
+
+
+@cuda
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("temperature", [1e-6, 1e-5])
+@pytest.mark.parametrize("top_k", [-1, 20, 65])
+def test_decode_small_positive_temperature_preserves_staged_target_support(
+    monkeypatch, asynchronous, temperature, top_k,
+):
+    from gllm.layers import sampler as sampler_module
+    from gllm.runtime.input_data import InputData
+
+    runner, seqs, hidden = _runner(
+        monkeypatch, asynchronous=asynchronous, sparse=top_k == 20)
+    vocab = 129  # Larger than the erroneous 65-slot route.
+    runner.memory_manager.vocab_size = vocab
+    runner.memory_manager.dtype = torch.bfloat16
+    runner.memory_manager.build_repetition_penalty_mask = lambda seqs: None
+    for seq in seqs:
+        seq.temperature, seq.top_k, seq.top_p = temperature, top_k, 1.
+        seq.repetition_penalty = 1.
+    data = InputData.__new__(InputData)
+    data.seqs, data.memory_manager = seqs, runner.memory_manager
+    data.prepare_sample()
+    runner._sp_host_f = runner._sp_host_k = None
+    runner._sp_dev_f = runner._sp_dev_k = None
+    runner._mtp_sample_params = MtpMixin._mtp_sample_params.__get__(runner)
+    logits = torch.linspace(0., -2., vocab, device="cuda",
+                            dtype=torch.bfloat16).repeat(3, 1)
+    ordinary_probs = []
+
+    def sample(probs, ks, ps):
+        weights = sampler_module._joint_top_k_top_p_probs(probs, ks, ps)
+        ordinary_probs.append(weights.clone())
+        return weights.argmax(-1)
+
+    monkeypatch.setattr(sampler_module, "_fused_top_k_top_p_sample", sample)
+    sampler_module.Sampler().forward_gpu(logits.clone(), data)
+    expected = ordinary_probs[0]
+    assert torch.equal(data.temperature, torch.ones_like(data.temperature))
+    if top_k == -1:
+        assert bool((expected[:, 65:] > 0).all())
+    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
+        logits.repeat_interleave(4, dim=0), hidden, None, [])
+    drafts = torch.ones((3, 3), device="cuda", dtype=torch.int64)
+    dense_q = torch.zeros((3, 3, vocab), device="cuda")
+    dense_q[:, :, 1] = 1.
+    if top_k == 20:
+        vals, idx = dense_q.topk(2, dim=-1)
+        q = MtpQDist(vals=vals, idx=idx, drawn=dense_q[:, :, 1])
+    else:
+        q = MtpQDist(dense=dense_q)
+    saved_q = {name: getattr(q, name).clone()
+               for name in ("dense", "vals", "idx", "drawn")
+               if getattr(q, name) is not None}
+
+    def propose(*args, **kwargs):
+        runner._drafts_gpu = drafts
+        return None, q
+
+    runner._draft_chain_graph = propose
+    accept, seen = runner._mtp_target_accept, []
+
+    def inspect(values, temps, ks, ps, *args, capacity, **kwargs):
+        expected_capacity = top_k + 64 if top_k == 20 else None
+        assert capacity == expected_capacity
+        torch.testing.assert_close(temps, data.temperature[:, None].repeat_interleave(4, 0),
+                                   atol=0, rtol=0)
+        torch.testing.assert_close(ks, data.top_k.repeat_interleave(4), atol=0, rtol=0)
+        torch.testing.assert_close(ps, data.top_p.repeat_interleave(4), atol=0, rtol=0)
+        result = accept(values, temps, ks, ps, *args, capacity=capacity, **kwargs)
+        torch.testing.assert_close(result[1], expected, atol=0, rtol=0)
+        seen.append(capacity)
+        return result
+
+    runner._mtp_target_accept = inspect
+    result = runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
+    if asynchronous:
+        valid, result = result.collect()
+        assert all(1 <= n <= 4 for n in valid)
+    assert seen and len(result) == 3
+    for name, value in saved_q.items():
+        assert torch.equal(getattr(q, name), value)
+
+
 @cuda
 @pytest.mark.parametrize("chunk_seqs", [1, 2])
 def test_dense_acceptance_is_unchanged_when_p_is_chunked(monkeypatch, chunk_seqs):
