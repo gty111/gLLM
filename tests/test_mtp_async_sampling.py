@@ -535,14 +535,14 @@ def test_decode_passes_batch_temperature_gate_to_all_target_chunks(monkeypatch, 
     runner, seqs, _ = _runner(monkeypatch, asynchronous=False, sparse=True)
     seqs[0].temperature = 1.+5e-6
     seqs[1].temperature = peer_temperature
-    runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT * 8 * 4
+    runner._DENSE_P_CHUNK_BYTES = runner._COMPACT_P_WORK_BYTES_PER_ELEMENT * 8 * 4
     expected = Sampler()._get_sampling_flags(SimpleNamespace(
         seqs=seqs, needs_repetition_penalty=False))["need_temperature"]
-    transform, seen = runner._mtp_compact_target_probs_static, []
+    transform, seen = runner._mtp_compact_target_stats, []
     def observe(logits, *args, **kwargs):
         seen.append(kwargs["need_temperature"])
         return transform(logits, *args, **kwargs)
-    monkeypatch.setattr(runner, "_mtp_compact_target_probs_static", observe)
+    monkeypatch.setattr(runner, "_mtp_compact_target_stats", observe)
     runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
     assert seen == [expected] * 3
 
@@ -594,14 +594,18 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
     # request-aligned chunks so the upload/cast is checked for every chunk.
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
         base.repeat_interleave(4, dim=0), hidden, None, [])
-    runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT * 8 * 4
-    transform, seen = runner._mtp_compact_target_probs_static, []
+    runner._DENSE_P_CHUNK_BYTES = runner._COMPACT_P_WORK_BYTES_PER_ELEMENT * 8 * 4
+    transform, accept, seen, selected = runner._mtp_compact_target_stats, runner._mtp_target_accept, [], []
     def inspect(logits, temps, ks, ps, capacity, **kwargs):
         assert temps.dtype == ps.dtype == data.temperature.dtype == torch.bfloat16
-        result = transform(logits, temps, ks, ps, capacity, **kwargs)
-        seen.append((temps.clone(), ks.clone(), ps.clone(), result[0].clone()))
+        seen.append((temps.clone(), ks.clone(), ps.clone()))
+        return transform(logits, temps, ks, ps, capacity, **kwargs)
+    def inspect_accept(*args, **kwargs):
+        result = accept(*args, **kwargs)
+        selected.append(result[1])
         return result
-    runner._mtp_compact_target_probs_static = inspect
+    runner._mtp_compact_target_stats = inspect
+    runner._mtp_target_accept = inspect_accept
     draft_original = runner._draft_chain_graph
     proposals = []
     def draft(*args, **kwargs):
@@ -620,8 +624,8 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
                                atol=0, rtol=0)
     torch.testing.assert_close(torch.cat([x[2] for x in seen]), data.top_p.repeat_interleave(4),
                                atol=0, rtol=0)
-    torch.testing.assert_close(torch.cat([x[3] for x in seen]), expected.repeat_interleave(4, 0),
-                               atol=0, rtol=0)
+    assert len(selected) == 1
+    torch.testing.assert_close(selected[0], expected, atol=0, rtol=0)
     assert proposals
     for q, saved in proposals:
         for name, value in saved.items():
@@ -642,7 +646,7 @@ def test_compact_target_shared_accept_replays_without_scalar_reads(dtype, sparse
     runner = MtpMixin()
     n, k, vocab, cap = 3, 3, 129, 84
     dev = "cuda"
-    runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT*vocab*(k+1)
+    runner._DENSE_P_CHUNK_BYTES = runner._COMPACT_P_WORK_BYTES_PER_ELEMENT*vocab*(k+1)
     logits = torch.linspace(2, -10, vocab, dtype=dtype, device=dev).repeat(n*(k+1), 1)
     temps = torch.full((n*(k+1), 1), .6, dtype=dtype, device=dev)
     ks = torch.full((n*(k+1),), 20, device=dev)
@@ -658,12 +662,12 @@ def test_compact_target_shared_accept_replays_without_scalar_reads(dtype, sparse
     q_d = runner._mtp_q_drawn(dist, drafts)
     u = torch.tensor([[.99, .1, .1], [.1, .99, .1], [.01, .01, .01]], device=dev)
     def execute():
-        na, p, ids, spill = runner._mtp_target_accept(
+        na, p = runner._mtp_target_accept(
             logits, temps, ks, ps, drafts, q_d, u, capacity=cap)
         q_row = runner._mtp_q_row(dist, na.clamp(max=k-1), vocab)
-        weights = runner._mtp_target_residual(p, q_row, na == k, ids, spill)
-        slots = torch.multinomial(weights, 1).squeeze(1)
-        return na, weights, ids, runner._mtp_target_token_ids(slots, ids)
+        weights = runner._mtp_target_residual(p, q_row, na == k)
+        tokens = torch.multinomial(weights, 1).squeeze(1)
+        return na, weights, tokens
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -701,8 +705,7 @@ def test_compact_target_shared_accept_replays_without_scalar_reads(dtype, sparse
         scalar = [e.name for e in prof.events() if e.name in
                   ("aten::item", "aten::_local_scalar_dense", "aten::is_nonzero", "aten::sort")]
         assert not scalar, scalar
-        na, weights, ids, tokens = captured
-        actual = weights[:, cap:].clone().scatter_add(1, ids, weights[:, :cap])
+        na, actual, tokens = captured
         assert torch.equal(na, expected_na)
         assert torch.equal(actual > 0, expected > 0)
         torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-6)
@@ -711,7 +714,7 @@ def test_compact_target_shared_accept_replays_without_scalar_reads(dtype, sparse
 
 
 @cuda
-def test_target_profile_exercises_dense_and_compact_sampling_layouts(monkeypatch):
+def test_target_profile_exercises_dense_and_compact_transforms(monkeypatch):
     runner = MtpMixin()
     runner.mtp_enabled = runner._mtp_can_sample = True
     runner.speculative_num_draft_tokens = 3
@@ -721,13 +724,13 @@ def test_target_profile_exercises_dense_and_compact_sampling_layouts(monkeypatch
         gpu_memory_util=.9, max_recurrent_requests=lambda budget: None)
     runner.model_loader = SimpleNamespace(dtype=torch.bfloat16)
     monkeypatch.setattr(mtp_module, "is_last_pp_rank", lambda: True)
-    original = runner._mtp_target_residual
+    original = runner._mtp_target_accept
     seen = []
-    def observe(*args):
-        result = original(*args)
-        seen.append(tuple(result.shape))
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        seen.append((kwargs["capacity"], tuple(result[1].shape)))
         return result
-    runner._mtp_target_residual = observe
+    runner._mtp_target_accept = observe
     with runner.mtp_profile_step():
         assert seen == []
-    assert seen == [(3, 129), (3, 257)]
+    assert seen == [(None, (3, 129)), (128, (3, 129))]

@@ -281,17 +281,32 @@ def test_compact_target_matches_dense_and_independent_groups(device, dtype, top_
     ks = torch.full((2,), top_k, dtype=torch.int32, device=device)
     ps = torch.full((2,), top_p, dtype=dtype, device=device)
     original = logits.clone()
-    p, ids, spill = MtpMixin._mtp_compact_target_probs_static(logits, temps, ks, ps, 84)
+    empty = logits.new_empty((2, 0))
+    _, p = MtpMixin()._mtp_target_accept(
+        logits, temps, ks, ps, empty.long(), empty, empty, capacity=84
+    )
     expected = MtpMixin._mtp_target_probs_static(logits, temps, ks, ps)
     assert torch.equal(p > 0, expected > 0)
     torch.testing.assert_close(p, expected, atol=1e-7, rtol=1e-6)
     assert torch.equal(logits, original)
     if top_k != 1:
-        assert spill[1]
+        assert p[1].gt(0).all()
     else:
-        assert not spill.any()
-        assert ids[1].unique().numel() == ids.shape[1]
-        assert ids[1, 0] == 0
+        assert p[1, 0] == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("rows,width,vocab", [(1, 84, 4099), (4, 84, 248320),
+                                             (32, 128, 248320), (129, 96, 4099)])
+def test_candidate_cumsum_matches_dense_cuda_rounding(rows, width, vocab):
+    from gllm.speculative.mtp import MtpMixin
+
+    generator = torch.Generator(device="cuda").manual_seed(358)
+    values = torch.exp2(-24 * torch.rand(rows, width, device="cuda", generator=generator))
+    values = values.sort(dim=1, descending=True).values
+    dense = torch.nn.functional.pad(values, (0, vocab - width)).cumsum(1)
+    actual = MtpMixin._mtp_candidate_cumsum(values, vocab)
+    torch.testing.assert_close(actual[:, :width], dense[:, :width], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("k", [None, -1, 0, 1, 20, 64, 65])
@@ -327,17 +342,17 @@ def test_target_accept_residual_preserves_selected_global_ids(capacity, k, chunk
     drafts = torch.zeros(n, k, dtype=torch.long)
     q_d = torch.ones(n, k)
     uniforms = torch.full((n, k), .99)
-    runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT*vocab*width*chunk_requests
+    bytes_per_element = (runner._TARGET_P_WORK_BYTES_PER_ELEMENT if capacity is None
+                         else runner._COMPACT_P_WORK_BYTES_PER_ELEMENT)
+    runner._DENSE_P_CHUNK_BYTES = bytes_per_element * vocab * width * chunk_requests
     expected_na, expected_p = runner._mtp_dense_accept(logits, temps, ks, ps, drafts, q_d, uniforms)
-    accepted, p, ids, spill = runner._mtp_target_accept(
+    accepted, p = runner._mtp_target_accept(
         logits, temps, ks, ps, drafts, q_d, uniforms, capacity=capacity)
     assert torch.equal(accepted, expected_na)
     torch.testing.assert_close(p, expected_p, atol=0, rtol=0)
     q = torch.tensor([[.8, .2, 0., 0.]]*n) if k else None
     expected = runner._mtp_target_residual(expected_p, q, accepted == k)
-    actual = runner._mtp_target_residual(p, q, accepted == k, ids, spill)
-    if ids is not None:
-        actual = actual[:, capacity:].clone().scatter_add(1, ids, actual[:, :capacity])
+    actual = runner._mtp_target_residual(p, q, accepted == k)
     assert torch.equal(actual > 0, expected > 0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -352,16 +367,18 @@ def test_compact_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direct
     if direction:
         ps = torch.nextafter(ps, torch.full_like(ps, 0. if direction < 0 else float("inf")))
     ks = torch.tensor([2, 1])
-    actual, ids, spill = MtpMixin._mtp_compact_target_probs_static(logits, temps, ks, ps, 3)
+    empty = logits.new_empty((2, 0))
+    _, actual = MtpMixin()._mtp_target_accept(
+        logits, temps, ks, ps, empty.long(), empty, empty, capacity=3
+    )
     expected = MtpMixin._mtp_target_probs_static(logits, temps, ks, ps)
     assert torch.equal(actual > 0, expected > 0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    weights = MtpMixin._mtp_target_residual(actual, None, torch.ones(2, dtype=torch.bool), ids, spill)
-    restored = weights[:, 3:].clone().scatter_add(1, ids, weights[:, :3])
-    assert torch.equal(restored, expected)
+    weights = MtpMixin._mtp_target_residual(actual, None, torch.ones(2, dtype=torch.bool))
+    assert torch.equal(weights, expected)
 
 
-def test_compact_residual_threshold_keeps_original_vocab_reduction():
+def test_residual_threshold_keeps_original_vocab_reduction():
     from gllm.speculative.mtp import MtpMixin
     generator = torch.Generator().manual_seed(918)
     for _ in range(12):
@@ -370,10 +387,7 @@ def test_compact_residual_threshold_keeps_original_vocab_reduction():
         raw = torch.cat((torch.ones(1), tail, torch.zeros(109)))
         p = raw[torch.randperm(129, generator=generator)][None]
         q = torch.where(p > .5, p, 0.)
-        ids = p.topk(84).indices
-        overflow = torch.tensor([False])
         expected = (p-q).clamp_min(0)
         expected = torch.where(expected.sum(1, keepdim=True) > 1e-12, expected, p)
-        actual = MtpMixin._mtp_target_residual(p, q, torch.tensor([False]), ids, overflow)
-        restored = actual[:, 84:].clone().scatter_add(1, ids, actual[:, :84])
-        assert torch.equal(restored, expected)
+        actual = MtpMixin._mtp_target_residual(p, q, torch.tensor([False]))
+        assert torch.equal(actual, expected)
