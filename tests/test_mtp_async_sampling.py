@@ -23,7 +23,7 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
     runner.input_data = SimpleNamespace(num_decodes=n, seqs=seqs)
     runner.model = SimpleNamespace(mtp=object())
     runner.memory_manager = SimpleNamespace(
-        vocab_size=vocab, ssm_segment=object(),
+        vocab_size=vocab, dtype=torch.float32, ssm_segment=object(),
         pre_allocate_page_for_lengths=lambda *args: None,
     )
     host = torch.empty(n, dtype=torch.int64, pin_memory=True)
@@ -68,7 +68,7 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
 
     runner._draft_chain_graph = draft
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden, None, [])
-    runner._mtp_sample_params = lambda *args: (
+    runner._mtp_sample_params = lambda *args, **kwargs: (
         torch.ones(n, 1, device="cuda"), torch.full((n,), 2, device="cuda"),
         torch.ones(n, device="cuda"),
     )
@@ -127,6 +127,172 @@ def test_sampled_acceptance_matches_sync_without_reading_gpu_on_host(monkeypatch
     torch.testing.assert_close(runner.penalty_commits[0][1], counts-1)
     # CPU GDN tables stay unchanged until drain; GPU resume columns carry the decision.
     assert seqs[1].ssm_block_table == [10, 11, 12, 13]
+
+
+@pytest.mark.parametrize("dspark", [False, True])
+@pytest.mark.parametrize("sampled_peer", [False, True])
+@pytest.mark.parametrize("temperature,top_k", [
+    (.6, 1), (0., 20), (1e-6, -1), (1e-5, 20),
+])
+def test_chain_graph_selection_matches_ordinary_greedy_predicate(
+    dspark, sampled_peer, temperature, top_k,
+):
+    from gllm.layers.sampler import Sampler
+
+    runner = MtpMixin()
+    seqs = [SimpleNamespace(seq_id=1, temperature=temperature, top_k=top_k)]
+    if sampled_peer:
+        seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2))
+    runner._mtp_can_sample = True
+    runner._mtp_async_state = SimpleNamespace(can_remap=lambda ids: True)
+    runner._mtp_gpu_prep_on = runner._mtp_draft_graph = runner._mtp_verify_graph = True
+    # Only greedy graphs are available. Sampled rows must not chain through them.
+    runner._draft_size_to_graph = {4: object()}
+    runner._draft_size_to_graph_sampled_sparse = {}
+    runner._draft_size_to_graph_sampled = {}
+    runner._verify_size_to_graph = {4: object()}
+    if dspark:
+        runner._dspark_drafter = object()
+        runner._dspark_draft_graphs = {4: object()}
+        runner._dspark_sampled_graphs = {}
+    flags = Sampler._get_sampling_flags(SimpleNamespace(seqs=seqs))
+    assert runner.mtp_async_can_chain(seqs) == flags["is_all_greedy"]
+
+
+@cuda
+@pytest.mark.parametrize("backend", ["mtp_graph", "mtp_eager", "dspark"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("temperature,top_k", [(.6, 1), (1., 1), (0., 20), (0., -1)])
+def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
+    monkeypatch, backend, asynchronous, temperature, top_k,
+):
+    from gllm.layers.sampler import Sampler
+    from gllm.runtime.input_data import InputData
+
+    runner, seqs, hidden = _runner(monkeypatch, asynchronous=asynchronous, sparse=False)
+    runner.memory_manager.dtype = torch.bfloat16
+    runner.memory_manager.build_repetition_penalty_mask = lambda seqs: None
+    runner.capture_sizes = [3]
+    runner._mtp_draft_graph = backend != "mtp_eager"
+    for seq in seqs:
+        seq.temperature, seq.top_k, seq.top_p = temperature, top_k, .9
+        seq.repetition_penalty = 1.
+    data = InputData.__new__(InputData)
+    data.seqs, data.memory_manager = seqs, runner.memory_manager
+    data.prepare_sample()
+    logits = torch.full((3, 8), -float("inf"), dtype=torch.bfloat16, device="cuda")
+    logits[:, :2] = torch.tensor([1.21875, 1.2265625], device="cuda")
+    expected = Sampler().forward_gpu(logits.clone(), data)
+    assert expected.tolist() == [1, 1, 1]
+    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
+        logits.repeat_interleave(4, dim=0), hidden, None, [])
+    drafts = expected[:, None].expand(3, 3).clone()
+
+    def propose(*args, **kwargs):
+        assert not kwargs.get("sampled", False)
+        runner._drafts_gpu = drafts
+        return drafts if backend == "dspark" else None
+
+    runner._draft_chain_graph = runner._draft_chain_eager = propose
+    if backend == "dspark":
+        runner._dspark_drafter = object()
+        runner._dspark_propose = propose
+
+    def sampled_path(*args, **kwargs):
+        pytest.fail("An ordinary all-greedy batch entered rejection sampling")
+
+    runner._mtp_sample_params = runner._mtp_rng_step = sampled_path
+    result = runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
+    if asynchronous:
+        valid, result = result.collect()
+        assert valid == [4, 4, 4]
+    assert result == [[1, 1, 1, 1]] * 3
+    assert not runner._mtp_sampling_seen
+    torch.testing.assert_close(runner.penalty_commits[0][1],
+                               torch.full((3,), 3, device="cuda", dtype=torch.int64))
+
+
+@cuda
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("temperature", [1e-6, 1e-5])
+@pytest.mark.parametrize("top_k", [-1, 20, 65])
+def test_decode_small_positive_temperature_preserves_staged_target_support(
+    monkeypatch, asynchronous, temperature, top_k,
+):
+    from gllm.layers import sampler as sampler_module
+    from gllm.runtime.input_data import InputData
+
+    runner, seqs, hidden = _runner(
+        monkeypatch, asynchronous=asynchronous, sparse=top_k == 20)
+    vocab = 129  # Larger than the erroneous 65-slot route.
+    runner.memory_manager.vocab_size = vocab
+    runner.memory_manager.dtype = torch.bfloat16
+    runner.memory_manager.build_repetition_penalty_mask = lambda seqs: None
+    for seq in seqs:
+        seq.temperature, seq.top_k, seq.top_p = temperature, top_k, 1.
+        seq.repetition_penalty = 1.
+    data = InputData.__new__(InputData)
+    data.seqs, data.memory_manager = seqs, runner.memory_manager
+    data.prepare_sample()
+    runner._sp_host_f = runner._sp_host_k = None
+    runner._sp_dev_f = runner._sp_dev_k = None
+    runner._mtp_sample_params = MtpMixin._mtp_sample_params.__get__(runner)
+    logits = torch.linspace(0., -2., vocab, device="cuda",
+                            dtype=torch.bfloat16).repeat(3, 1)
+    ordinary_probs = []
+
+    def sample(probs, ks, ps):
+        weights = sampler_module._joint_top_k_top_p_probs(probs, ks, ps)
+        ordinary_probs.append(weights.clone())
+        return weights.argmax(-1)
+
+    monkeypatch.setattr(sampler_module, "_fused_top_k_top_p_sample", sample)
+    sampler_module.Sampler().forward_gpu(logits.clone(), data)
+    expected = ordinary_probs[0]
+    assert torch.equal(data.temperature, torch.ones_like(data.temperature))
+    if top_k == -1:
+        assert bool((expected[:, 65:] > 0).all())
+    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
+        logits.repeat_interleave(4, dim=0), hidden, None, [])
+    drafts = torch.ones((3, 3), device="cuda", dtype=torch.int64)
+    dense_q = torch.zeros((3, 3, vocab), device="cuda")
+    dense_q[:, :, 1] = 1.
+    if top_k == 20:
+        vals, idx = dense_q.topk(2, dim=-1)
+        q = MtpQDist(vals=vals, idx=idx, drawn=dense_q[:, :, 1])
+    else:
+        q = MtpQDist(dense=dense_q)
+    saved_q = {name: getattr(q, name).clone()
+               for name in ("dense", "vals", "idx", "drawn")
+               if getattr(q, name) is not None}
+
+    def propose(*args, **kwargs):
+        runner._drafts_gpu = drafts
+        return None, q
+
+    runner._draft_chain_graph = propose
+    accept, seen = runner._mtp_target_accept, []
+
+    def inspect(values, temps, ks, ps, *args, capacity, **kwargs):
+        expected_capacity = top_k + 64 if top_k == 20 else None
+        assert capacity == expected_capacity
+        torch.testing.assert_close(temps, data.temperature[:, None].repeat_interleave(4, 0),
+                                   atol=0, rtol=0)
+        torch.testing.assert_close(ks, data.top_k.repeat_interleave(4), atol=0, rtol=0)
+        torch.testing.assert_close(ps, data.top_p.repeat_interleave(4), atol=0, rtol=0)
+        result = accept(values, temps, ks, ps, *args, capacity=capacity, **kwargs)
+        torch.testing.assert_close(result[1], expected, atol=0, rtol=0)
+        seen.append(capacity)
+        return result
+
+    runner._mtp_target_accept = inspect
+    result = runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
+    if asynchronous:
+        valid, result = result.collect()
+        assert all(1 <= n <= 4 for n in valid)
+    assert seen and len(result) == 3
+    for name, value in saved_q.items():
+        assert torch.equal(getattr(q, name), value)
 
 
 @cuda
@@ -369,16 +535,205 @@ def test_decode_passes_batch_temperature_gate_to_all_target_chunks(monkeypatch, 
     runner, seqs, _ = _runner(monkeypatch, asynchronous=False, sparse=True)
     seqs[0].temperature = 1.+5e-6
     seqs[1].temperature = peer_temperature
-    runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT * 8 * 4
+    runner._DENSE_P_CHUNK_BYTES = runner._COMPACT_P_WORK_BYTES_PER_ELEMENT * 8 * 4
     expected = Sampler()._get_sampling_flags(SimpleNamespace(
         seqs=seqs, needs_repetition_penalty=False))["need_temperature"]
-    transform, seen = runner._mtp_target_probs_static, []
+    transform, seen = runner._mtp_compact_target_stats, []
     def observe(logits, *args, **kwargs):
         seen.append(kwargs["need_temperature"])
         return transform(logits, *args, **kwargs)
-    monkeypatch.setattr(runner, "_mtp_target_probs_static", observe)
+    monkeypatch.setattr(runner, "_mtp_compact_target_stats", observe)
     runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
     assert seen == [expected] * 3
+
+
+@cuda
+@pytest.mark.parametrize("sparse_q", [False, True])
+@pytest.mark.parametrize("boundary", ["top_p", "mixed_greedy", "temperature_zero"])
+def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, boundary):
+    from gllm.layers import sampler as sampler_module
+    from gllm.runtime.input_data import InputData
+
+    runner, seqs, hidden = _runner(monkeypatch, asynchronous=False, sparse=sparse_q)
+    runner.memory_manager.dtype = torch.bfloat16
+    runner.memory_manager.build_repetition_penalty_mask = lambda seqs: None
+    for i, seq in enumerate(seqs):
+        seq.temperature = .6 if boundary != "top_p" else 1.
+        seq.top_k = 1 if boundary == "mixed_greedy" and i == 0 else 2
+        if boundary == "temperature_zero" and i == 0:
+            seq.temperature, seq.top_k = 0., 20
+        seq.top_p = .9
+        seq.repetition_penalty = 1.
+    # Use the real ordinary uploader and real speculative pinned-buffer uploader.
+    data = InputData.__new__(InputData)
+    data.seqs, data.memory_manager = seqs, runner.memory_manager
+    data.prepare_sample()
+    runner._sp_host_f = runner._sp_host_k = None
+    runner._sp_dev_f = runner._sp_dev_k = None
+    runner._mtp_sample_params = MtpMixin._mtp_sample_params.__get__(runner)
+    values = [0., -2.1875] if boundary == "top_p" else [1.21875, 1.2265625]
+    base = torch.full((3, 8), -float("inf"), dtype=torch.bfloat16, device="cuda")
+    base[:, :2] = torch.tensor(values, dtype=torch.bfloat16, device="cuda")
+    ordinary_probs = []
+    def ordinary_sample(probs, ks, ps):
+        filtered = sampler_module._joint_top_k_top_p_probs(probs, ks, ps)
+        ordinary_probs.append(filtered.clone())
+        return filtered.argmax(-1)
+    monkeypatch.setattr(sampler_module, "_fused_top_k_top_p_sample", ordinary_sample)
+    ordinary = sampler_module.Sampler()
+    tokens = ordinary.forward_gpu(base.clone(), data)
+    expected = ordinary_probs[0]
+    greedy = data.top_k == 1
+    expected[greedy] = 0.
+    expected[greedy, tokens[greedy]] = 1.
+    if boundary == "top_p":
+        assert expected[:, 1].eq(0).all()
+    else:
+        assert tokens[0].item() == (1 if boundary == "temperature_zero" else 0)
+    # Verify uses identical fixed logits in every candidate position. Force
+    # request-aligned chunks so the upload/cast is checked for every chunk.
+    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
+        base.repeat_interleave(4, dim=0), hidden, None, [])
+    runner._DENSE_P_CHUNK_BYTES = runner._COMPACT_P_WORK_BYTES_PER_ELEMENT * 8 * 4
+    transform, accept, seen, selected = runner._mtp_compact_target_stats, runner._mtp_target_accept, [], []
+    def inspect(logits, temps, ks, ps, capacity, **kwargs):
+        assert temps.dtype == ps.dtype == data.temperature.dtype == torch.bfloat16
+        seen.append((temps.clone(), ks.clone(), ps.clone()))
+        return transform(logits, temps, ks, ps, capacity, **kwargs)
+    def inspect_accept(*args, **kwargs):
+        result = accept(*args, **kwargs)
+        selected.append(result[1])
+        return result
+    runner._mtp_compact_target_stats = inspect
+    runner._mtp_target_accept = inspect_accept
+    draft_original = runner._draft_chain_graph
+    proposals = []
+    def draft(*args, **kwargs):
+        result = draft_original(*args, **kwargs)
+        q = result[1]
+        saved = {name: getattr(q, name).clone() for name in ("dense", "vals", "idx", "drawn")
+                 if getattr(q, name) is not None}
+        proposals.append((q, saved))
+        return result
+    runner._draft_chain_graph = draft
+    runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
+    assert len(seen) == 3
+    torch.testing.assert_close(torch.cat([x[0] for x in seen]), data.temperature[:, None].repeat_interleave(4, 0),
+                               atol=0, rtol=0)
+    torch.testing.assert_close(torch.cat([x[1] for x in seen]), data.top_k.repeat_interleave(4),
+                               atol=0, rtol=0)
+    torch.testing.assert_close(torch.cat([x[2] for x in seen]), data.top_p.repeat_interleave(4),
+                               atol=0, rtol=0)
+    assert len(selected) == 1
+    torch.testing.assert_close(selected[0], expected, atol=0, rtol=0)
+    assert proposals
+    for q, saved in proposals:
+        for name, value in saved.items():
+            assert torch.equal(getattr(q, name), value)
+    # Target casts must not rewrite the shared FP32 staging used by Draft.
+    assert runner._sp_dev_f.dtype == torch.float32
+    torch.testing.assert_close(runner._sp_dev_f[0, :3],
+                               torch.tensor([s.temperature if s.temperature > 1e-5 else 1.
+                                             for s in seqs], device="cuda"))
+    torch.testing.assert_close(runner._sp_dev_f[1, :3],
+                               torch.tensor([s.top_p for s in seqs], device="cuda"))
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("sparse_q", [False, True])
+def test_compact_target_shared_accept_replays_without_scalar_reads(dtype, sparse_q):
+    runner = MtpMixin()
+    n, k, vocab, cap = 3, 3, 129, 84
+    dev = "cuda"
+    runner._DENSE_P_CHUNK_BYTES = runner._COMPACT_P_WORK_BYTES_PER_ELEMENT*vocab*(k+1)
+    logits = torch.linspace(2, -10, vocab, dtype=dtype, device=dev).repeat(n*(k+1), 1)
+    temps = torch.full((n*(k+1), 1), .6, dtype=dtype, device=dev)
+    ks = torch.full((n*(k+1),), 20, device=dev)
+    ps = torch.full((n*(k+1),), .9, dtype=dtype, device=dev)
+    drafts = torch.tensor([[0, 1, 2], [2, 1, 0], [1, 0, 3]], device=dev)
+    q = torch.zeros(n, k, vocab, device=dev)
+    q[:, :, :4] = .25
+    if sparse_q:
+        vals, idx = q.topk(4, dim=-1)
+        dist = MtpQDist(vals=vals, idx=idx, drawn=q.gather(2, drafts[:, :, None]).squeeze(-1))
+    else:
+        dist = MtpQDist(dense=q)
+    q_d = runner._mtp_q_drawn(dist, drafts)
+    u = torch.tensor([[.99, .1, .1], [.1, .99, .1], [.01, .01, .01]], device=dev)
+    def execute():
+        na, p = runner._mtp_target_accept(
+            logits, temps, ks, ps, drafts, q_d, u, capacity=cap)
+        q_row = runner._mtp_q_row(dist, na.clamp(max=k-1), vocab)
+        weights = runner._mtp_target_residual(p, q_row, na == k)
+        tokens = torch.multinomial(weights, 1).squeeze(1)
+        return na, weights, tokens
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(2):
+            execute()
+    stream.synchronize()
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                           torch.profiler.ProfilerActivity.CUDA]) as eager_prof:
+        execute()
+        torch.cuda.synchronize()
+    assert not [e.name for e in eager_prof.events() if e.name in
+                ("aten::item", "aten::_local_scalar_dense", "aten::is_nonzero", "aten::sort")]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = execute()
+    for kind in ("safe", "spill", "mixed", "safe_again"):
+        logits.copy_(torch.linspace(2, -10, vocab, dtype=dtype, device=dev).repeat(n*(k+1), 1))
+        ks.fill_(20)
+        if kind == "spill":
+            logits.zero_()
+        elif kind == "mixed":
+            logits[:k+1].zero_()
+            ks[-(k+1):].fill_(1)
+            logits[-(k+1):].fill_(-1000.)
+            logits[-(k+1):, 0] = 1.21875
+            logits[-(k+1):, 1] = 1.2265625
+        expected_na, expected_p = runner._mtp_dense_accept(logits, temps, ks, ps, drafts, q_d, u)
+        q_row = runner._mtp_q_row(dist, expected_na.clamp(max=k-1), vocab)
+        expected = runner._mtp_target_residual(expected_p, q_row, expected_na == k)
+        torch.cuda.synchronize()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                               torch.profiler.ProfilerActivity.CUDA]) as prof:
+            graph.replay()
+            torch.cuda.synchronize()
+        scalar = [e.name for e in prof.events() if e.name in
+                  ("aten::item", "aten::_local_scalar_dense", "aten::is_nonzero", "aten::sort")]
+        assert not scalar, scalar
+        na, actual, tokens = captured
+        assert torch.equal(na, expected_na)
+        assert torch.equal(actual > 0, expected > 0)
+        torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-6)
+        assert actual.gather(1, tokens[:, None]).gt(0).all()
+    graph.reset()
+
+
+@cuda
+def test_target_profile_exercises_dense_and_compact_transforms(monkeypatch):
+    runner = MtpMixin()
+    runner.mtp_enabled = runner._mtp_can_sample = True
+    runner.speculative_num_draft_tokens = 3
+    runner.max_running_seqs, runner.max_num_batched_tokens = 3, 12
+    runner._mtp_max_batch = 0
+    runner.memory_manager = SimpleNamespace(vocab_size=129, dtype=torch.bfloat16,
+        gpu_memory_util=.9, max_recurrent_requests=lambda budget: None)
+    runner.model_loader = SimpleNamespace(dtype=torch.bfloat16)
+    monkeypatch.setattr(mtp_module, "is_last_pp_rank", lambda: True)
+    original = runner._mtp_target_accept
+    seen = []
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        seen.append((kwargs["capacity"], tuple(result[1].shape)))
+        return result
+    runner._mtp_target_accept = observe
+    with runner.mtp_profile_step():
+        assert seen == []
+    assert seen == [(None, (3, 129)), (128, (3, 129))]
 
 
 def _confidence_runner(monkeypatch, mode):
@@ -504,3 +859,91 @@ def test_dspark_confidence_unsupported_decode_fails_before_rng_or_forward(monkey
         )
     assert runner._mtp_step == 0
     assert torch.equal(initial, torch.cuda.get_rng_state())
+
+
+@cuda
+@pytest.mark.parametrize("boundary", ["all_greedy", "mixed_greedy", "tiny_unrestricted", "top_p"])
+def test_dspark_confidence_observation_preserves_bf16_dispatch_and_parameter_staging(
+    monkeypatch, boundary,
+):
+    from gllm.runtime.input_data import InputData
+    from gllm.speculative.dspark_confidence import DSparkConfidenceObserver
+
+    mode = "dense" if boundary == "tiny_unrestricted" else "sparse"
+    plain, _, plain_q = _confidence_runner(monkeypatch, mode)
+    observed, _, observed_q = _confidence_runner(monkeypatch, mode)
+    staged = []
+    for runner in (plain, observed):
+        runner.memory_manager.dtype = torch.bfloat16
+        runner.memory_manager.build_repetition_penalty_mask = lambda seqs: None
+        for seq in runner.input_data.seqs:
+            seq.temperature, seq.top_k = 1., 2
+            seq.repetition_penalty = 1.
+            if boundary == "all_greedy":
+                seq.temperature, seq.top_k = .6, 1
+            elif boundary == "tiny_unrestricted":
+                seq.temperature, seq.top_k = 1e-6, -1
+            elif boundary == "top_p":
+                seq.top_p = .9
+        if boundary == "mixed_greedy":
+            runner.input_data.seqs[0].temperature = .6
+            runner.input_data.seqs[0].top_k = 1
+        data = InputData.__new__(InputData)
+        data.seqs, data.memory_manager = runner.input_data.seqs, runner.memory_manager
+        data.prepare_sample()
+        staged.append(data)
+        logits = torch.full((12, 8), -float("inf"), dtype=torch.bfloat16, device="cuda")
+        values = [0., -2.1875] if boundary == "top_p" else [1.21875, 1.2265625]
+        logits[:, :2] = torch.tensor(values, device="cuda")
+        runner._mtp_verify_target = lambda logits=logits, **kwargs: MtpVerifyResult(
+            logits.clone(), torch.zeros(12, 2, device="cuda"), None, [])
+
+    observer = DSparkConfidenceObserver("synthetic-worker")
+    observed._dspark_confidence_observer = observer
+    # Inspect the actual Target upload; keep the production accept implementation.
+    accept, target_calls = observed._mtp_target_accept, []
+    def inspect(logits, temps, ks, ps, *args, **kwargs):
+        data = staged[1]
+        torch.testing.assert_close(temps, data.temperature[:, None].repeat_interleave(4, 0),
+                                   atol=0, rtol=0)
+        torch.testing.assert_close(ks, data.top_k.repeat_interleave(4), atol=0, rtol=0)
+        torch.testing.assert_close(ps, data.top_p.repeat_interleave(4), atol=0, rtol=0)
+        assert temps.dtype == ps.dtype == torch.bfloat16
+        target_calls.append(kwargs)
+        return accept(logits, temps, ks, ps, *args, **kwargs)
+    observed._mtp_target_accept = inspect
+
+    initial_rng = torch.cuda.get_rng_state()
+    hidden = torch.zeros(3, 2, device="cuda")
+    expected = plain._mtp_decode(hidden, [5, 5, 5])
+    plain_rng = torch.cuda.get_rng_state()
+    torch.cuda.set_rng_state(initial_rng)
+    actual = observed._mtp_decode(hidden, [5, 5, 5])
+    assert actual == expected
+    assert torch.equal(plain_rng, torch.cuda.get_rng_state())
+    if plain._mtp_rng is not None:
+        assert torch.equal(plain._mtp_rng.get_state(), observed._mtp_rng.get_state())
+    assert len(plain_q) == len(observed_q)
+    for first, second in zip(plain_q, observed_q):
+        assert all(torch.equal(a, b) for a, b in zip(first, second))
+    rows = observer.drain()
+    assert len(rows) == 3
+    assert [r.candidates for r in rows] == [(1, 1, 1)] * 3
+    assert all(r.finite for r in rows)
+    assert all(len(output) == r.accepted_drafts + 1 for output, r in zip(actual, rows))
+    if boundary == "all_greedy":
+        assert actual == [[1, 1, 1, 1]] * 3
+        assert not target_calls and not observed_q
+        assert all(r.sampling_signature[4:7] == (False, False, False) for r in rows)
+    elif boundary == "mixed_greedy":
+        # Scaling the BF16 pair creates a tie on the greedy row.
+        assert actual[0] == [0]
+        assert len(target_calls) == 1
+        assert all(r.sampling_signature[4:7] == (True, True, True) for r in rows)
+    elif boundary == "tiny_unrestricted":
+        assert len(target_calls) == 1 and target_calls[0]["capacity"] is None
+        assert all(r.sampling_signature[4:7] == (True, False, False) for r in rows)
+    else:
+        assert actual == [[0]] * 3
+        assert len(target_calls) == 1
+        assert all(r.sampling_signature[4:7] == (True, True, False) for r in rows)

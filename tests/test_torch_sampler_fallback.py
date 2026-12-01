@@ -240,3 +240,154 @@ def test_target_chunking_preserves_batch_temperature_gate(chunk_requests, width)
     )
     torch.testing.assert_close(row, expected, atol=0, rtol=0)
     assert torch.equal(accepted, torch.zeros(3, dtype=torch.int64))
+
+
+@pytest.mark.parametrize("sampled_peer", [False, True])
+def test_target_bf16_mixed_greedy_scaling_tie_matches_ordinary(monkeypatch, sampled_peer):
+    from types import SimpleNamespace
+    from gllm.speculative.mtp import MtpMixin
+
+    seqs = [SimpleNamespace(temperature=.6, top_k=1),
+            SimpleNamespace(temperature=1., top_k=2 if sampled_peer else 1)]
+    logits = torch.tensor([[1.21875, 1.2265625], [0., -1.]], dtype=torch.bfloat16)
+    data = SimpleNamespace(seqs=seqs, needs_repetition_penalty=False,
+                           temperature=torch.tensor([.6, 1.], dtype=torch.bfloat16),
+                           top_k=torch.tensor([s.top_k for s in seqs]),
+                           top_p=torch.ones(2, dtype=torch.bfloat16))
+    monkeypatch.setattr(sampler, "top_k_top_p_sampling_from_probs", None)
+    ordinary = sampler.Sampler()
+    tokens = ordinary.forward_gpu(logits.clone(), data)
+    flags = ordinary._get_sampling_flags(data)
+    # Entirely greedy batches bypass temperature scaling in both paths.
+    actual = MtpMixin._mtp_target_probs_static(
+        logits, data.temperature[:, None], data.top_k, data.top_p,
+        need_temperature=flags["need_temperature"] and not flags["is_all_greedy"])
+    assert tokens[0].item() == (0 if sampled_peer else 1)
+    assert actual[0].tolist() == ([1., 0.] if sampled_peer else [0., 1.])
+    if not sampled_peer:
+        assert torch.equal(actual.argmax(-1), tokens)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("top_k", [1, 2, 20, 64])
+@pytest.mark.parametrize("top_p", [.1, .9, 1.])
+def test_compact_target_matches_dense_and_independent_groups(device, dtype, top_k, top_p):
+    from gllm.speculative.mtp import MtpMixin
+    values = [[2.-i/16 for i in range(129)], [0.]*129]
+    logits = torch.tensor(values, dtype=dtype, device=device)
+    temps = torch.full((2, 1), .6, dtype=dtype, device=device)
+    ks = torch.full((2,), top_k, dtype=torch.int32, device=device)
+    ps = torch.full((2,), top_p, dtype=dtype, device=device)
+    original = logits.clone()
+    empty = logits.new_empty((2, 0))
+    _, p = MtpMixin()._mtp_target_accept(
+        logits, temps, ks, ps, empty.long(), empty, empty, capacity=84
+    )
+    expected = MtpMixin._mtp_target_probs_static(logits, temps, ks, ps)
+    assert torch.equal(p > 0, expected > 0)
+    torch.testing.assert_close(p, expected, atol=1e-7, rtol=1e-6)
+    assert torch.equal(logits, original)
+    if top_k != 1:
+        assert p[1].gt(0).all()
+    else:
+        assert p[1, 0] == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("rows,width,vocab", [(1, 84, 4099), (4, 84, 248320),
+                                             (32, 128, 248320), (129, 96, 4099)])
+def test_candidate_cumsum_matches_dense_cuda_rounding(rows, width, vocab):
+    from gllm.speculative.mtp import MtpMixin
+
+    generator = torch.Generator(device="cuda").manual_seed(358)
+    values = torch.exp2(-24 * torch.rand(rows, width, device="cuda", generator=generator))
+    values = values.sort(dim=1, descending=True).values
+    dense = torch.nn.functional.pad(values, (0, vocab - width)).cumsum(1)
+    actual = MtpMixin._mtp_candidate_cumsum(values, vocab)
+    torch.testing.assert_close(actual[:, :width], dense[:, :width], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("k", [None, -1, 0, 1, 20, 64, 65])
+@pytest.mark.parametrize("temperature", [0., 1e-6, 1e-5, 1.00001e-5, .6])
+def test_target_capacity_routes_from_host_effective_parameters(k, temperature):
+    from types import SimpleNamespace
+    from gllm.speculative.mtp import MtpMixin
+    runner = MtpMixin()
+    runner.memory_manager = SimpleNamespace(vocab_size=129)
+    seqs = [SimpleNamespace(temperature=temperature, top_k=k)]
+    effective_k = 1 if temperature == 0 else k
+    expected = (min(effective_k+64, 129)
+                if effective_k is not None and 1 <= effective_k <= 64 else None)
+    assert runner._mtp_target_capacity(seqs) == expected
+    # Temperature zero stages effective k=1 without changing Draft's routing.
+    seqs[0].temperature = 0.
+    assert runner._mtp_target_capacity(seqs) == 65
+    seqs.append(SimpleNamespace(temperature=1., top_k=-1))
+    assert runner._mtp_target_capacity(seqs) is None
+
+
+@pytest.mark.parametrize("capacity", [None, 2])
+@pytest.mark.parametrize("k", [0, 1, 3])
+@pytest.mark.parametrize("chunk_requests", [1, 3])
+def test_target_accept_residual_preserves_selected_global_ids(capacity, k, chunk_requests):
+    from gllm.speculative.mtp import MtpMixin
+    runner = MtpMixin()
+    n, width, vocab = 3, k+1, 4
+    logits = torch.tensor([[2., 1., 0., -1.], [0.]*4, [0., -1., -2., -3.]])
+    logits = logits.repeat_interleave(width, 0)
+    temps = torch.ones(n*width, 1)
+    ks, ps = torch.full((n*width,), 2), torch.ones(n*width)
+    drafts = torch.zeros(n, k, dtype=torch.long)
+    q_d = torch.ones(n, k)
+    uniforms = torch.full((n, k), .99)
+    bytes_per_element = (runner._TARGET_P_WORK_BYTES_PER_ELEMENT if capacity is None
+                         else runner._COMPACT_P_WORK_BYTES_PER_ELEMENT)
+    runner._DENSE_P_CHUNK_BYTES = bytes_per_element * vocab * width * chunk_requests
+    expected_na, expected_p = runner._mtp_dense_accept(logits, temps, ks, ps, drafts, q_d, uniforms)
+    accepted, p = runner._mtp_target_accept(
+        logits, temps, ks, ps, drafts, q_d, uniforms, capacity=capacity)
+    assert torch.equal(accepted, expected_na)
+    torch.testing.assert_close(p, expected_p, atol=0, rtol=0)
+    q = torch.tensor([[.8, .2, 0., 0.]]*n) if k else None
+    expected = runner._mtp_target_residual(expected_p, q, accepted == k)
+    actual = runner._mtp_target_residual(p, q, accepted == k)
+    assert torch.equal(actual > 0, expected > 0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("direction", [-1, 0, 1])
+def test_compact_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction):
+    from gllm.speculative.mtp import MtpMixin
+    logits = torch.tensor([[0., -.5, -1., -5.], [1.21875, 1.2265625, -1000., -1000.]], dtype=dtype)
+    temps = torch.tensor([[1.], [.6]], dtype=dtype)
+    ps = logits[0].softmax(-1)[:1].repeat(2)
+    if direction:
+        ps = torch.nextafter(ps, torch.full_like(ps, 0. if direction < 0 else float("inf")))
+    ks = torch.tensor([2, 1])
+    empty = logits.new_empty((2, 0))
+    _, actual = MtpMixin()._mtp_target_accept(
+        logits, temps, ks, ps, empty.long(), empty, empty, capacity=3
+    )
+    expected = MtpMixin._mtp_target_probs_static(logits, temps, ks, ps)
+    assert torch.equal(actual > 0, expected > 0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    weights = MtpMixin._mtp_target_residual(actual, None, torch.ones(2, dtype=torch.bool))
+    assert torch.equal(weights, expected)
+
+
+def test_residual_threshold_keeps_original_vocab_reduction():
+    from gllm.speculative.mtp import MtpMixin
+    generator = torch.Generator().manual_seed(918)
+    for _ in range(12):
+        tail = torch.rand(19, generator=generator)
+        tail = tail / tail.sum() * 1e-12
+        raw = torch.cat((torch.ones(1), tail, torch.zeros(109)))
+        p = raw[torch.randperm(129, generator=generator)][None]
+        q = torch.where(p > .5, p, 0.)
+        expected = (p-q).clamp_min(0)
+        expected = torch.where(expected.sum(1, keepdim=True) > 1e-12, expected, p)
+        actual = MtpMixin._mtp_target_residual(p, q, torch.tensor([False]))
+        assert torch.equal(actual, expected)

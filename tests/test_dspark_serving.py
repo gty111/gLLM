@@ -264,3 +264,35 @@ def test_dspark_confidence_runner_free_invalidates_history_without_changing_rele
     assert second.request_identity == first.request_identity
     assert second.cache_epoch == first.cache_epoch + 1
     assert second.previous_round_id is None and second.round_id == 2
+
+
+@pytest.mark.parametrize("temperature,top_k,sampled,peer,expected", [
+    (.6, 1, False, None, False),
+    (0., 20, False, None, False),
+    (1e-6, -1, True, None, False),
+    (1e-5, 20, True, None, False),
+    (1.+5e-6, 20, True, None, False),
+    (.6, 20, True, None, True),
+    (.6, 1, True, (1., 20), True),
+    (1.+5e-6, 20, True, (.6, 20), True),
+])
+def test_dspark_confidence_signature_matches_effective_temperature_gate(
+    temperature, top_k, sampled, peer, expected,
+):
+    from gllm.speculative.dspark_confidence import DSparkConfidenceObserver
+
+    seq = _confidence_seq(1)
+    seq.temperature, seq.top_k = temperature, top_k
+    seqs = [seq]
+    if peer is not None:
+        other = _confidence_seq(2)
+        other.temperature, other.top_k = peer
+        seqs.append(other)
+    observer = DSparkConfidenceObserver("worker-test")
+    rows = observer.begin(
+        seqs, [1] * len(seqs), [5] * len(seqs), 3,
+        sampled=sampled, sparse=all(s.top_k > 0 for s in seqs),
+    )
+    # This is the effective Target scaling gate, not the requested temperature.
+    # An entirely greedy batch bypasses scaling even at temperature 0.6.
+    assert all(row.sampling_signature[6] is expected for row in rows)

@@ -147,7 +147,9 @@ class DSparkConfidenceObserver:
     def begin(self, seqs, positions, anchors, k, *, sampled, sparse):
         if len(seqs) != len(positions) or len(seqs) != len(anchors) or k < 1:
             raise ValueError("observation rows must match the actual draft batch")
-        temperature_gate = any(
+        # Match decode dispatch: entirely greedy batches use unscaled logits.
+        # In sampled batches the gate is shared, including any greedy peers.
+        temperature_gate = sampled and any(
             seq.temperature > 1e-5 and abs(seq.temperature - 1.0) > 1e-5 for seq in seqs
         )
         started = time.perf_counter_ns()
