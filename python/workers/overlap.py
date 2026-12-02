@@ -216,36 +216,27 @@ class OverlapWorker(Worker):
         if not abort_ids:
             return Worker.check_abort_seqs(self)
 
-        owners = {seq.seq_id: seq for seq in self._pending_frees}
-        if self._prefetched_input is not None:
-            owners.update((seq.seq_id, seq) for seq in self._prefetched_input.seqs)
-        for batch in self._gpu_pending:
-            owners.update((seq.seq_id, seq) for seq in batch.input_data.seqs)
+        groups = [self._pending_frees]
+        groups.extend(batch.input_data.seqs for batch in self._gpu_pending)
         for batch in self._mtp_pending:
-            owners.update((seq.seq_id, seq) for seq in batch.seqs)
-            owners.update((seq.seq_id, seq) for seq in batch.release_after)
+            groups.extend((batch.release_after, batch.seqs))
+        if self._prefetched_input is not None:
+            groups.append(self._prefetched_input.seqs)
+        newest, objects = OverlapScheduler.abort_owners(groups)
 
-        settle = bool(abort_ids.intersection(owners))
+        settle = bool(abort_ids.intersection(newest))
         if settle:
             # Queue-only sweeps miss owners already selected for the next tick.
             # Finalize every launched reader before exposing those owners to the
             # ordinary cancellation/free path. Normal ticks never drain here.
             self._drain_pending()
             self._drain_mtp_pending()
-            for sid, seq in owners.items():
-                if sid not in abort_ids:
-                    continue
-                if getattr(seq, "_overlap_freed", False):
-                    # EOS/budget may have retired this owner during the drain.
-                    abort_ids.discard(sid)
-                    continue
-                queue = (self.scheduler.seqs_to_decode if seq.computed_prompt
-                         else self.scheduler.seqs_to_prefill)
-                if seq not in queue:
-                    queue.append(seq)
+            self.scheduler.requeue_abort_owners(newest)
 
+        pending = set(abort_ids)
         Worker.check_abort_seqs(self)
         if settle:
+            OverlapScheduler.mark_retired_copies(objects, pending - abort_ids)
             self._refresh_prefetched_input()
 
 

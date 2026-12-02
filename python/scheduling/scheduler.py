@@ -992,6 +992,51 @@ class OverlapScheduler(Scheduler):
     # ``FutureMap.wait_for_inputs`` makes the consumer's ``forward_stream``
     # wait on that slot's readiness event rather than on the CPU.
 
+    @staticmethod
+    def abort_owners(groups):
+        """Index the scheduled request objects a cancellation must settle.
+
+        ``groups`` are sequence lists ordered oldest to newest. A chunked
+        prefill leaves one object per scheduled chunk
+        (``copy_for_next_prefill_chunk``), so a request id can map to several
+        objects; only the newest one, or a copy still waiting in a queue,
+        carries its live progress. Returns ``(newest by seq_id, every object)``.
+        """
+        newest, objects = {}, []
+        for seqs in groups:
+            for seq in seqs:
+                newest[seq.seq_id] = seq
+                objects.append(seq)
+        return newest, objects
+
+    def requeue_abort_owners(self, newest) -> None:
+        """Expose drained owners to the queue sweep that applies aborts.
+
+        A request already waiting in a queue is swept from there; queueing an
+        older chunk copy as well would retire that copy while the live one
+        kept running and later released the same pages again.
+        """
+        queued = {seq.seq_id for seq in self.seqs_to_prefill}
+        queued.update(seq.seq_id for seq in self.seqs_to_decode)
+        for sid, seq in newest.items():
+            if sid not in self.abort_ids:
+                continue
+            if getattr(seq, "_overlap_freed", False):
+                # EOS/budget may have retired this owner during the drain.
+                self.abort_ids.discard(sid)
+                continue
+            if sid in queued:
+                continue
+            queue = self.seqs_to_decode if seq.computed_prompt else self.seqs_to_prefill
+            queue.append(seq)
+
+    @staticmethod
+    def mark_retired_copies(objects, retired_ids) -> None:
+        """Latch retirement on every chunk copy, so stale rows are dropped."""
+        for seq in objects:
+            if seq.seq_id in retired_ids:
+                seq._overlap_freed = True
+
     def process_output_deferred(self, future_slot_ids: list[int]):
         """Update seq state with placeholders; return metadata for later finalize."""
         if len(self.batch_running) == 0:
