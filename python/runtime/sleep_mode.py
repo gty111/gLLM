@@ -77,6 +77,13 @@ class _Allocation:
     # Released for good by ``trim``: the segment holds no live tensor and its
     # pool is closed, so it is never mapped again.
     trimmed: bool = False
+    reserved_size: int = 0
+    tail_size: int = 0
+    tail_handle: Optional[object] = None
+
+    @property
+    def physical_size(self) -> int:
+        return self.size + self.tail_size
 
 
 _ALLOC_FN = ctypes.CFUNCTYPE(
@@ -128,6 +135,7 @@ class SleepAllocator:
 
         self._allocations: Dict[int, _Allocation] = {}
         self._current_tag: Optional[str] = None
+        self._initial_cache_bytes: Optional[int] = None
         self._sleeping: set = set()
         # Pinned host backup for the ``weights`` tag, kept across cycles so a
         # second sleep does not pay cudaHostAlloc again.
@@ -156,11 +164,20 @@ class SleepAllocator:
         except Exception:
             _check(driver.cuMemRelease(handle))
             raise
-        _check(driver.cuMemSetAccess(ptr, size, [self._access], 1))
+        try:
+            _check(driver.cuMemSetAccess(ptr, size, [self._access], 1))
+        except Exception:
+            _check(driver.cuMemUnmap(ptr, size))
+            _check(driver.cuMemRelease(handle))
+            raise
         return handle
 
     def _unmap(self, ptr: int, alloc: _Allocation) -> None:
         driver = self._driver
+        if alloc.tail_handle is not None:
+            _check(driver.cuMemUnmap(ptr + alloc.size, alloc.tail_size))
+            _check(driver.cuMemRelease(alloc.tail_handle))
+            alloc.tail_handle = None
         _check(driver.cuMemUnmap(ptr, alloc.size))
         _check(driver.cuMemRelease(alloc.handle))
         alloc.handle = None
@@ -175,12 +192,17 @@ class SleepAllocator:
             g = self._granularity
             aligned = (int(size) + g - 1) // g * g
             ptr = int(_check(self._driver.cuMemAddressReserve(aligned, g, 0, 0)))
+            mapped = aligned
+            if self._initial_cache_bytes is not None:
+                mapped = (self._initial_cache_bytes + g - 1) // g * g
             try:
-                handle = self._map(ptr, aligned)
+                handle = self._map(ptr, mapped)
             except Exception:
                 _check(self._driver.cuMemAddressFree(ptr, aligned))
                 raise
-            self._allocations[ptr] = _Allocation(aligned, tag, handle)
+            self._allocations[ptr] = _Allocation(
+                mapped, tag, handle, reserved_size=aligned,
+            )
             return ptr
         except Exception:
             logger.exception("sleep-mode allocation of %d bytes failed", size)
@@ -199,13 +221,42 @@ class SleepAllocator:
                 return
             if alloc.handle is not None:
                 self._unmap(int(ptr), alloc)
-            _check(self._driver.cuMemAddressFree(int(ptr), alloc.size))
+            _check(self._driver.cuMemAddressFree(int(ptr), alloc.reserved_size))
         except Exception:
             logger.exception("sleep-mode free of 0x%x failed", ptr)
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    @property
+    def granularity(self) -> int:
+        return self._granularity
+
+    def reserve_cache(self, capacity: int, initial: int) -> torch.Tensor:
+        """Create an arena backing whose unused virtual suffix is unmapped."""
+        if not 0 < initial <= capacity or KV_CACHE_TAG in self._pools:
+            raise ValueError("Expected a fresh cache pool and a valid initial size")
+        with self.use_pool(KV_CACHE_TAG):
+            self._initial_cache_bytes = initial
+            try:
+                storage = torch.UntypedStorage(capacity, device="cuda")
+                return torch.empty(0, dtype=torch.uint8, device="cuda").set_(
+                    storage, 0, (capacity,), (1,),
+                )
+            finally:
+                self._initial_cache_bytes = None
+
+    def extend_cache(self, backing: torch.Tensor, size: int) -> None:
+        ptr = backing.data_ptr()
+        alloc = self._allocations[ptr]
+        if not 0 < size <= backing.numel() or alloc.tail_size:
+            raise ValueError("Expected one final cache commit within its reservation")
+        g = self._granularity
+        tail = (size + g - 1) // g * g - alloc.size
+        if tail > 0:
+            alloc.tail_handle = self._map(ptr + alloc.size, tail)
+            alloc.tail_size = tail
+
     @contextlib.contextmanager
     def use_pool(self, tag: str):
         """Route this thread's CUDA allocations to the VMM pool for ``tag``."""
@@ -234,7 +285,8 @@ class SleepAllocator:
     def tag_bytes(self, tag: str) -> int:
         """Physical bytes ``tag`` holds while awake."""
         return sum(
-            a.size for a in self._allocations.values() if a.tag == tag and not a.trimmed
+            a.physical_size for a in self._allocations.values()
+            if a.tag == tag and not a.trimmed
         )
 
     def _live(self, tag: str):
@@ -321,7 +373,7 @@ class SleepAllocator:
                     offset += alloc.size
             for ptr, alloc in items:
                 self._unmap(ptr, alloc)
-            freed[tag] = sum(a.size for _, a in items)
+            freed[tag] = sum(a.physical_size for _, a in items)
             self._sleeping.add(tag)
         return freed
 
@@ -337,6 +389,8 @@ class SleepAllocator:
                 for ptr, alloc in items:
                     alloc.handle = self._map(ptr, alloc.size)
                     mapped.append((ptr, alloc))
+                    if alloc.tail_size:
+                        alloc.tail_handle = self._map(ptr + alloc.size, alloc.tail_size)
             except Exception:
                 # Roll back so the tag is consistently asleep and can be retried.
                 for ptr, alloc in mapped:
@@ -352,7 +406,9 @@ class SleepAllocator:
                 else:
                     # Discarded contents: start from a deterministic state.
                     _check(driver.cuMemsetD8(ptr, 0, alloc.size))
-            restored[tag] = sum(a.size for _, a in items)
+                    if alloc.tail_size:
+                        _check(driver.cuMemsetD8(ptr + alloc.size, 0, alloc.tail_size))
+            restored[tag] = sum(a.physical_size for _, a in items)
             self._sleeping.discard(tag)
         torch.cuda.synchronize()
         return restored

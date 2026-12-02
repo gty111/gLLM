@@ -147,6 +147,10 @@ class RegisteredCache:
         return self.cache_type.num_slots
 
     @property
+    def capacity_slots(self) -> int:
+        return self.arena.backing.numel() // self.slot_bytes
+
+    @property
     def entry_bytes(self) -> int:
         return self.layout.entry_bytes
 
@@ -168,17 +172,56 @@ class RegisteredCache:
 class CacheArena:
     """One GPU storage allocation plus its generic physical-page allocator."""
 
-    def __init__(self, backing: torch.Tensor, physical_page_bytes: int):
+    def __init__(
+        self, backing: torch.Tensor, physical_page_bytes: int,
+        *, committed_bytes: Optional[int] = None,
+    ):
         if backing.dtype != torch.uint8 or not backing.is_contiguous():
             raise ValueError("cache arena backing must be contiguous uint8")
         if physical_page_bytes <= 0 or backing.numel() % physical_page_bytes:
             raise ValueError((backing.numel(), physical_page_bytes))
         self.backing = backing
         self.physical_page_bytes = int(physical_page_bytes)
-        self.allocator = CacheArenaAllocator(
-            backing.numel() // self.physical_page_bytes
-        )
+        if committed_bytes is None:
+            committed_bytes = backing.numel()
+        if not 0 < committed_bytes <= backing.numel() or committed_bytes % physical_page_bytes:
+            raise ValueError(committed_bytes)
+        self.allocator = CacheArenaAllocator(committed_bytes // physical_page_bytes)
         self._registered_caches: Dict[str, RegisteredCache] = {}
+
+    def expand_startup_capacity(self, committed_bytes: int) -> None:
+        """Publish a larger mapped prefix before requests can enter the arena."""
+        pages = committed_bytes // self.physical_page_bytes
+        if (
+            committed_bytes % self.physical_page_bytes
+            or committed_bytes > self.backing.numel()
+            or pages < self.allocator.num_physical_pages
+        ):
+            raise ValueError(committed_bytes)
+        if pages == self.allocator.num_physical_pages:
+            return
+        allocator = CacheArenaAllocator(pages)
+        for name in self.allocator.cache_type_names:
+            old = self.allocator.cache_type(name)
+            allocator.register_type(
+                name, old.entry_bytes, self.physical_page_bytes, prefer_high=old.prefer_high,
+            )
+        for name in self.allocator.cache_type_names:
+            old = self.allocator.cache_type(name)
+            if old.retained_slots:
+                raise RuntimeError("Cannot resize an arena with retained prefixes")
+            for slot in old.live_slots:
+                if allocator.allocate(name, slot=slot) != [slot]:
+                    raise RuntimeError(f"Could not preserve reserved {name} slot {slot}")
+        for name in self.allocator.cache_type_names:
+            old = self.allocator.cache_type(name)
+            new = allocator.cache_type(name)
+            new.evictor = old.evictor
+            new.reclaimer = old.reclaimer
+            new.reclaimable_count = old.reclaimable_count
+        self.allocator = allocator
+        for name, cache in self._registered_caches.items():
+            cache.cache_type = allocator.cache_type(name)
 
     def register_cache(self, layout: CacheLayout) -> RegisteredCache:
         """Register a multi-bank cache and materialize all of its views."""
@@ -241,7 +284,10 @@ class CacheArena:
             running *= int(dim)
         return self.strided_view(
             dtype,
-            (cache_type.num_slots, *tuple(trailing_shape)),
+            (
+                self.backing.numel() // (cache_type.pages_per_slot * self.physical_page_bytes),
+                *tuple(trailing_shape),
+            ),
             (
                 cache_type.pages_per_slot * self.physical_page_bytes // item_size,
                 *reversed(inner_stride),
@@ -281,7 +327,10 @@ class ArenaSlotAllocator:
     def __init__(self, arena: CacheArena, cache_type: str):
         self.arena = arena
         self.cache_type = cache_type
-        self.size = arena.allocator.cache_type(cache_type).num_slots
+
+    @property
+    def size(self):
+        return self.arena.allocator.cache_type(self.cache_type).num_slots
 
     def allocate(self, id: Optional[int] = None):
         slots = self.arena.allocator.allocate(

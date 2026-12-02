@@ -47,7 +47,7 @@ class LLM:
         launch_mode: str = "normal",
         worker_ranks: str = None,
         load_format: str = "auto",
-        gpu_memory_util=0.9,
+        gpu_memory_util=None,
         page_size=16,
         # ``maxd`` caps the number of concurrently running (decode) sequences,
         # which also sizes ``max_running_seqs``. Hybrid GDN/Mamba models claim
