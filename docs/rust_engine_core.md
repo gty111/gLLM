@@ -1,0 +1,244 @@
+# Rust engine core: scheduling boundary
+
+Status: design for the first stage. The Python scheduler stays the default
+until the Rust core matches it on replay and on live parity runs.
+
+## Goal
+
+Move request state and cache-page lifetime out of Python objects into a Rust
+core that owns admission, chunked prefill, decode queueing, cancellation,
+preemption and retirement. The existing Python/PyTorch runner keeps executing
+the model. Each tick the core emits one `BatchPlan`; the runner executes it and
+returns one `Completion`. The core turns completions into client-visible
+output events.
+
+```
+frontend events ──► EngineCore.step() ──► BatchPlan ──► runner (Python)
+                         ▲                                  │
+                         └──────────── Completion ◄─────────┘
+                         │
+                         └──► OutputEvents ──► frontend
+```
+
+What this stage buys is measured, not assumed: scheduling is about 12% of the
+driver loop on a small model at high concurrency, and overlap already hides
+CPU work behind the GPU. The saving shows up only where CPU time bounds the
+step (small models, speculative decoding, low-concurrency latency). The second
+stage runs the core on its own thread so the next plan is ready before the
+runner asks for it.
+
+## Ownership
+
+| State | Owner after this stage |
+| --- | --- |
+| Request queues (waiting, decoding, in flight) | Rust core |
+| Token history used for stop rules and prefix hashing | Rust core |
+| `computed`, `prompt_len`, output budget, finish tokens | Rust core |
+| KV page tables, prefix retention, page hash chains | Rust core (uses the `cache_arena` crate directly) |
+| Device page tables, sampling buffers, CUDA graphs | Python runner |
+| Logprobs, prompt logprobs, structured-output grammar state | Python runner (sidecars keyed by `req`) |
+
+Python never mutates request progress. It reads plans, executes them and
+reports completions.
+
+## Identifiers
+
+- `seq_id: u64`: frontend request id, unchanged.
+- `req: u32`: dense request slot, assigned at admission and stable until the
+  request is released. The runner uses it to index persistent per-request
+  device state (sampling parameters, page-table row). Slots are reused only
+  after the release boundary below.
+- `step: u64`: monotonically increasing plan id. Completions name the step
+  they finish.
+
+## Inputs to the core
+
+```rust
+enum Event {
+    Admit(Request),            // tokens, output budget, finish tokens, sampling params
+    Abort(u64),                // seq_id
+    Complete(Completion),      // results of an earlier step
+}
+```
+
+`Request` carries what the scheduler needs (prompt tokens, `output_len`,
+`finish_tokens`, `ignore_eos`) plus an opaque sampling-parameter blob that is
+forwarded once in the plan that first schedules the request.
+
+## BatchPlan
+
+Rows keep today's order: the decode prefix, then the prefill suffix.
+
+```rust
+struct BatchPlan {
+    step: u64,
+    num_decode: u32,               // rows [0, num_decode) are decode rows
+    decode_width: u32,             // query tokens per decode row: 1, or 1 + k for MTP
+    rows: RowColumns,
+    tokens: Vec<i32>,              // host-known input tokens, packed by row
+    waits_on: Vec<u64>,            // earlier steps whose sampled tokens this step reads
+    admitted: Vec<Admitted>,       // first appearance of a req in any plan
+    page_updates: PageUpdates,
+    released: Vec<u32>,            // reqs whose slots and pages are now free
+}
+
+struct RowColumns {                // one entry per row, struct of arrays
+    req: Vec<u32>,
+    ctx: Vec<u32>,                 // tokens already in the KV cache
+    qlen: Vec<u32>,                // query tokens this step
+    device_input: Vec<bool>,       // first input token is `last_token[req]` on the device
+    samples: Vec<bool>,            // row produces an output token this step
+}
+
+struct Admitted { req: u32, seq_id: u64, sampling: Bytes }
+
+struct PageUpdates {               // applied before the step reads page tables
+    reset: Vec<u32>,               // reqs whose page table restarts (preemption)
+    req: Vec<u32>,                 // appended pages, grouped by req
+    offset: Vec<u32>,              // first page index written for that req
+    pages: Vec<u32>,
+}
+```
+
+`ctx` and `qlen` match the per-row facts the device derive kernel already
+consumes (`RowField.CTX`, `RowField.QLEN`), so the runner stages them without
+touching per-token data.
+
+A row contributes `qlen` entries to `tokens`, minus one when `device_input`
+is set: that row's first input token is read on the device from
+`last_token[req]`, the persistent per-request array the sampler writes. No
+token value, negative or otherwise, stands in for an unknown sample; see
+"Pending tokens".
+
+## Completion
+
+```rust
+struct Completion {
+    step: u64,
+    offsets: Vec<u32>,             // len = rows + 1; empty range for rows that do not sample
+    tokens: Vec<i32>,              // committed candidates per row (MTP: accepted drafts + bonus)
+}
+```
+
+Completions arrive in step order. A completion may name a row whose request
+was aborted or finished after the plan was built; the core drops those rows.
+
+## Output events
+
+```rust
+struct StepOutput {
+    seq_id: Vec<u64>,
+    offsets: Vec<u32>,
+    tokens: Vec<i32>,              // tokens kept after stop and budget rules
+    finished: Vec<u64>,
+    errors: Vec<(u64, String)>,    // terminal capacity errors
+}
+```
+
+The Python driver attaches logprob sidecars by row and converts the result to
+the existing `IPCPackage` until the output path moves to shared memory.
+
+## Pending tokens
+
+Overlap launches step N+1 before step N's tokens reach the host. Today the
+scheduler appends a negative placeholder (or `-1` × width for MTP) to
+`token_ids` and patches it at finalize. That placeholder does three jobs:
+it advances the length used for `ctx` and page demand, it carries the future
+slot into the next step's input ids, and it marks the position finalize
+overwrites. The core splits them. Per request it keeps:
+
+- `committed`: the token history, only ever holding real tokens;
+- `pending`: the number of in-flight output tokens reserved but not yet known
+  (1 for an ordinary decode, `1 + k` for an MTP verify row, 1 for the final
+  prefill chunk);
+- `producer`: the step whose sample is the newest pending token.
+
+The token itself never visits the host before it is consumed. The sampler of
+step N scatters each sampled row into `last_token[req]`; step N+1 gathers its
+decode inputs from the same array. With one pipeline stage both run on the
+forward stream, so stream order is the only synchronization. MTP verify rows
+already read their first input from the speculative GPU state and do not
+change. This replaces the future map, its negative token ids and
+`resolve_future`.
+
+Each sample is consumed by exactly one later step, the request's next one, and
+that step's own sample is produced only after its input was read. A scatter
+therefore never overwrites a value an unlaunched reader still needs.
+
+Scheduling uses `len = committed + pending` for page demand and context
+length. Prefix hashes are registered only over `committed`, so a speculative
+token can never enter the prefix index. At completion the reservation is
+replaced by the kept tokens and `pending` drops by the reserved width; the
+difference between reserved and kept tokens (rejected drafts) is subtracted
+from `ctx`.
+
+As today, a successor may launch before its predecessor's EOS is known. If the
+completion retires the request, the successor's row is dropped when its own
+completion arrives, and the release boundary keeps its pages valid until then.
+
+## Release boundary
+
+A request that finishes or aborts may still be read by steps already handed to
+the runner. Retirement is logical at once (no further rows, output emitted),
+but its pages and `req` slot are released only when every step that contains
+it has completed. The core tracks, per request, the last step that includes
+it; the request appears in `BatchPlan.released` of the first plan built after
+that step's completion. This replaces `_pending_frees` / `release_after` in
+the overlap worker.
+
+## Multi-rank consistency
+
+Every TP rank of a pipeline stage runs its own scheduler today and stays in
+lockstep because the scheduler is deterministic and sees identical inputs. The
+core keeps that contract:
+
+- no hash-map iteration order, wall-clock time or randomness affects a
+  decision (the decode-budget jitter stays a counter);
+- inputs (admits, aborts, completions) are applied in the order the driver
+  broadcasts them.
+
+DP attention keeps its per-step barrier outside the core.
+
+## Pipeline parallelism
+
+The plan is already a per-step delta (new requests, page updates, rows,
+releases), so stage 0 forwards the `BatchPlan` itself to the later stages. It
+replaces `DriverPayloadBuilder`, `SeqRegister` / `SeqUpdate` and the follower
+sequence mirror; later stages keep per-request page tables indexed by `req`.
+
+Sampled tokens are produced on the last stage and needed on stage 0. The last
+stage sends a step's sampled rows back as it does today. Stage 0 receives them
+on the feedback stream into that step's row buffer, scatters them into
+`last_token[req]` with the step's `req` column, and records one event per
+step. A step that reads pending tokens waits only on the events of the steps
+in its `waits_on` list. The core fills `waits_on` from each decode row's
+`producer`; with one stage it is left empty. Per-step events replace the
+future map's per-slot events.
+
+## Scope of the first stage
+
+In scope:
+
+- attention-only models (no recurrent or DeepSeek-V4 state segments);
+- prefix caching on and off;
+- `chunked_prefill`, `split_pd` and `token_throttling`, including the adaptive
+  decode reserve and preemption;
+- abort, completion, budget and stop rules;
+- the overlap pending-token protocol, including MTP reservation width;
+- pipeline parallelism through the forwarded plan and per-step feedback events.
+
+Out of scope, keeps the Python scheduler: hybrid SSM and DeepSeek-V4 state,
+multimodal hashing and encoder disaggregation, prompt logprobs (they require
+recomputing cached prefixes).
+
+## Verification
+
+1. **Replay.** Record a trace from the Python scheduler: admits, aborts and
+   completions with the plan each tick produced. Replay the same events into
+   the Rust core and compare each plan (rows, `ctx`, `qlen`, page updates),
+   each output event, preemption victims and released pages. Page ids are
+   compared exactly: both sides drive the same arena code in the same order.
+2. **Live parity.** Greedy outputs with the Rust core must be bit-identical to
+   the Python scheduler on the existing parity configurations.
+3. **Performance.** Scheduling CPU time per step, GPU idle time between steps
+   and TPOT at several concurrencies, A/B inside one job.
