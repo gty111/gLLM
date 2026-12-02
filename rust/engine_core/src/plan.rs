@@ -1,0 +1,57 @@
+//! What the core hands the runner each step, and what it reports to clients.
+
+/// One step of work. Rows are the decode prefix followed by the prefill
+/// suffix. Columns are per row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchPlan {
+    pub step: u64,
+    pub num_decode: usize,
+    /// Request slot of each row.
+    pub req: Vec<u32>,
+    /// Tokens already in the KV cache.
+    pub ctx: Vec<u32>,
+    /// Query tokens this step.
+    pub qlen: Vec<u32>,
+    /// The row's first input is the request's previous sample, which only
+    /// the device holds (`last_token[req]`); its other inputs are in `tokens`.
+    pub device_input: Vec<bool>,
+    /// The row produces an output token.
+    pub samples: Vec<bool>,
+    /// Host-known input tokens, packed by row.
+    pub tokens: Vec<i32>,
+    /// Requests seen for the first time: `(req, seq_id)`.
+    pub admitted: Vec<(u32, u64)>,
+    /// Page-table changes to apply before the step reads page tables.
+    pub page_reset: Vec<u32>,
+    pub page_req: Vec<u32>,
+    pub page_offset: Vec<u32>,
+    pub page_count: Vec<u32>,
+    pub pages: Vec<u32>,
+    /// Request slots whose pages were released; the slot may be reused by a
+    /// later `admitted` entry.
+    pub released: Vec<u32>,
+}
+
+impl BatchPlan {
+    pub fn num_rows(&self) -> usize {
+        self.req.len()
+    }
+}
+
+/// Client-visible results, in the order they were produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Output {
+    /// Requests that produced a token, with the token.
+    pub seq_ids: Vec<u64>,
+    pub tokens: Vec<i32>,
+    /// Requests that are finished, aborted or rejected.
+    pub free_ids: Vec<u64>,
+    /// Terminal errors, keyed by request.
+    pub errors: Vec<(u64, String)>,
+}
+
+impl Output {
+    pub fn is_empty(&self) -> bool {
+        self.seq_ids.is_empty() && self.free_ids.is_empty() && self.errors.is_empty()
+    }
+}

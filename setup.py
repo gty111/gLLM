@@ -99,6 +99,14 @@ setup(
             debug=False,
         ),
         RustExtension(
+            "gllm._engine_core",
+            path="rust/engine_core/Cargo.toml",
+            binding=Binding.PyO3,
+            features=["python", "pyo3/extension-module"],
+            py_limited_api=True,
+            debug=False,
+        ),
+        RustExtension(
             "gllm._offline_tokenizer",
             path="rust/frontend/Cargo.toml",
             binding=Binding.PyO3,

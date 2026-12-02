@@ -1,0 +1,59 @@
+"""The Rust engine core against the Python scheduler on the same requests.
+
+Without aborts both must pick identical steps (rows, context, query length
+and page ids) and emit identical outputs. With aborts the core may settle
+a cancellation a step earlier or later, so only per-request results are
+compared. Either way every completed request
+must reproduce its greedy oracle, and every page must come back.
+"""
+import pytest
+
+from engine_core_sim import PyDriver, RustDriver, oracle, run, workload
+
+METHODS = ["chunked_prefill", "split_pd", "token_throttling"]
+
+
+def _check_oracle(trace, specs, *, aborted=()):
+    for spec in specs:
+        if spec.seq_id in trace.errors:
+            continue
+        got = trace.outputs.get(spec.seq_id, [])
+        want = oracle(spec.prompt, spec.output_len)
+        if spec.seq_id in aborted:
+            assert got == want[:len(got)], spec.seq_id
+        else:
+            assert got == want, spec.seq_id
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("pages,seed,heavy", [
+    (400, 1, False), (400, 2, False), (40, 3, False), (24, 4, False), (24, 5, False),
+    # Long prompts in a tiny cache: preemption, stalled-prefill recovery and
+    # requests rejected because they cannot fit alone.
+    (8, 21, True), (10, 22, True), (12, 23, True),
+])
+def test_identical_steps_and_outputs(method, prefix, pages, seed, heavy):
+    specs = (workload(seed, num_requests=16, max_prompt=140, max_output=60)
+             if heavy else workload(seed))
+    py = run(PyDriver(pages=pages, prefix=prefix, method=method), specs)
+    rs = run(RustDriver(pages=pages, prefix=prefix, method=method), specs)
+    for tick, (a, b) in enumerate(zip(py.plans, rs.plans)):
+        assert a == b, f"tick {tick}"
+    assert len(py.plans) == len(rs.plans)
+    assert py.events == rs.events
+    _check_oracle(rs, specs)
+    assert py.errors == rs.errors
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("pages,seed", [(400, 11), (40, 12), (24, 13)])
+def test_aborts_keep_outputs_and_return_every_page(method, prefix, pages, seed):
+    specs = workload(seed, abort_rate=0.4)
+    aborted = {s.seq_id for s in specs if s.abort is not None}
+    driver = RustDriver(pages=pages, prefix=prefix, method=method)
+    trace = run(driver, specs)
+    _check_oracle(trace, specs, aborted=aborted)
+    assert trace.finished == {s.seq_id for s in specs}
+    assert driver.num_free_pages() == pages

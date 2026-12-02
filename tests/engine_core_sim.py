@@ -1,6 +1,7 @@
 """CPU stand-ins for the GPU and the overlap worker.
 
-A fake model writes every input token into its KV page and
+The same request stream drives the Python ``OverlapScheduler`` and the Rust
+``EngineCore``. A fake model writes every input token into its KV page and
 samples from the context it reads back through the page table, so a wrong
 page table, a page released while a launched step still reads it, or a
 stale prefix hit changes the generated text. Each request's output must
@@ -283,3 +284,88 @@ class PyDriver:
 
     def num_free_pages(self):
         return self.mm.get_num_free_pages()
+
+
+# ---- Rust engine core ---------------------------------------------------
+
+class RustDriver:
+    """The same tick around ``gllm._engine_core.EngineCore``."""
+
+    def __init__(self, *, pages, prefix, method):
+        from gllm._engine_core import EngineCore
+
+        self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
+                               schedule_method=method, **LIMITS)
+        self.gpu = Gpu()
+        self.trace = Trace()
+        self.tokens: Dict[int, List[int]] = {}
+        # Runner-side views rebuilt only from plan deltas.
+        self.seq_of: Dict[int, int] = {}
+        self.tables: Dict[int, List[int]] = {}
+
+    def _drain(self, steps):
+        return [self.tokens.pop(s) for s in steps]
+
+    def _emit(self):
+        for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
+            self.trace.record(seq_ids, tokens, free_ids, dict(errors))
+
+    def _apply(self, plan):
+        for r in plan["released"]:
+            self.seq_of.pop(r)
+            self.tables.pop(r, None)
+        for r, sid in plan["admitted"]:
+            assert r not in self.seq_of, "slot reused before release"
+            self.seq_of[r] = sid
+            self.tables[r] = []
+        for r in plan["page_reset"]:
+            self.tables[r] = []
+        at = 0
+        for r, off, n in zip(plan["page_req"], plan["page_offset"], plan["page_count"]):
+            table = self.tables[r]
+            assert len(table) == off, "page delta out of order"
+            table.extend(plan["pages"][at:at + n])
+            at += n
+
+    def tick(self, admits, aborts):
+        for s in admits:
+            self.core.add_request(s.seq_id, list(s.prompt), [EOS], s.output_len, False)
+        if aborts:
+            self.core.add_aborts(aborts)
+        self.core.check_aborts(self._drain)
+        self._emit()
+        if not self.core.has_prefetched():
+            self.core.build(self._drain)
+            self._emit()
+        plan = self.core.launch()
+        if plan is not None:
+            self._apply(plan)
+            rows, at = [], 0
+            for i, r in enumerate(plan["req"]):
+                ctx, qlen = plan["ctx"][i], plan["qlen"][i]
+                if plan["device_input"][i]:
+                    inputs = None
+                else:
+                    inputs = plan["tokens"][at:at + qlen]
+                    at += qlen
+                rows.append((r, ctx, qlen, inputs, list(self.tables[r]), plan["samples"][i]))
+            self.trace.plans.append(
+                [(self.seq_of[r[0]], r[1], r[2], tuple(r[4])) for r in rows])
+            self.tokens[plan["step"]] = self.gpu.run(rows)
+            steps = self.core.in_flight_steps()
+            while len(steps) > COLLECT_LAG:
+                step = steps.pop(0)
+                self.core.complete(step, self.tokens.pop(step))
+        else:
+            self.trace.plans.append([])
+            self.core.drain(self._drain)
+        self._emit()
+        self.core.build(self._drain)
+        self._emit()
+
+    def idle(self):
+        return (not self.core.has_prefetched() and not self.core.in_flight_steps()
+                and self.core.num_live_requests() == 0)
+
+    def num_free_pages(self):
+        return self.core.num_free_pages()
