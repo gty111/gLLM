@@ -221,7 +221,7 @@ class _State:
         self.guard = None
         if self.tokenizer is not None and (self.ctx is None or (
                 self.spec.tag is not None and (self.spec.thinking or self.spec.allow_think_start))):
-            from gllm.tokenizers.reasoning import ReasoningGuard
+            from gllm._offline_tokenizer import ReasoningGuard
 
             self.guard = ReasoningGuard(
                 self.tokenizer, prefilled=self.spec.thinking, prefix=self.spec.prefix_tail,
@@ -231,7 +231,7 @@ class _State:
 
     def accept(self, token):
         if self.guard is not None:
-            if self.matcher is not None and self.guard.parser.state == "content":
+            if self.matcher is not None and self.guard.in_content:
                 if not self.matcher.is_terminated() and not self.matcher.accept_token(token):
                     raise RuntimeError(f"Structured output sampled an invalid token: {token}")
             else:
@@ -282,8 +282,8 @@ class _State:
 
     def fill_mask(self, mask, row):
         if self.guard is not None:
-            if self.matcher is None or self.guard.parser.state != "content":
-                if self.matcher is not None and not self.guard.parser.started:
+            if self.matcher is None or not self.guard.in_content:
+                if self.matcher is not None and not self.guard.started:
                     self.matcher.fill_next_token_bitmask(mask, row)
                     token = self.spec.think_start
                     if token is not None:

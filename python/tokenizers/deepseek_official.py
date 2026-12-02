@@ -6,6 +6,7 @@ import importlib.util
 import inspect
 import json
 import os
+from functools import lru_cache
 from typing import Any, Optional
 
 from huggingface_hub import hf_hub_download, try_to_load_from_cache
@@ -14,17 +15,15 @@ from huggingface_hub import hf_hub_download, try_to_load_from_cache
 _ENCODER_CACHE: dict[tuple[str, str], Optional[Any]] = {}
 
 
-def load_deepseek_encoder(model_path: str, variant: str) -> Optional[Any]:
-    """Load the checkpoint's ``encoding/encoding_<variant>.py`` module.
+@lru_cache(maxsize=32)
+def deepseek_encoder_file(model_path: str, variant: str) -> str:
+    """Find the checkpoint's ``encoding/encoding_<variant>.py`` source.
 
     ``model_path`` may be either a local checkpoint directory or a Hugging Face
     repository id.  Prefer the local HF cache so normal offline serving does
     not perform a network request; download only the small encoder source when
     the checkpoint was addressed by repo id and that file is not cached yet.
     """
-    key = (model_path, variant)
-    if key in _ENCODER_CACHE:
-        return _ENCODER_CACHE[key]
     relative_path = f"encoding/encoding_{variant}.py"
     path = os.path.join(model_path, relative_path)
     if not os.path.isfile(path) and not os.path.isdir(model_path):
@@ -36,6 +35,15 @@ def load_deepseek_encoder(model_path: str, variant: str) -> Optional[Any]:
                 path = hf_hub_download(model_path, relative_path)
             except Exception:
                 path = ""
+    return path
+
+
+def load_deepseek_encoder(model_path: str, variant: str) -> Optional[Any]:
+    """Load a checkpoint's official message encoder on first use."""
+    key = (model_path, variant)
+    if key in _ENCODER_CACHE:
+        return _ENCODER_CACHE[key]
+    path = deepseek_encoder_file(model_path, variant)
     module: Optional[Any] = None
     if os.path.isfile(path):
         try:
