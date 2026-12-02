@@ -16,7 +16,7 @@ from gllm.runtime.cache_arena import (
     select_physical_page_bytes,
 )
 from gllm.runtime.sequence import GenerationSequence
-from gllm.runtime.sleep_mode import KV_CACHE_TAG
+from gllm.runtime.sleep_mode import KV_CACHE_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.utils import async_tensor_h2d, get_dtype_bytes
 
@@ -369,7 +369,7 @@ class DeepseekV4StateSegment(RecurrentStateSegment):
         # [blocks, layers, window_size, row_width]: one sliding-window ring per
         # request, addressed by ``position % window_size``.
         self.window = state_cache.tensor("window")
-        expected = (self.num_blocks, cfg.state_numel)
+        expected = (state_cache.capacity_slots, cfg.state_numel)
         if self.kv.shape != expected or self.score.shape != expected:
             raise ValueError((self.kv.shape, self.score.shape, expected))
 
@@ -570,11 +570,11 @@ class SSMSegment(RecurrentStateSegment):
         self.auxiliary_states = {
             name: state_cache.tensor(name) for name in cfg.auxiliary_shapes
         }
-        if self.conv_state.shape != (cfg.num_layers, self.num_blocks, *conv_shape):
+        if self.conv_state.shape != (cfg.num_layers, state_cache.capacity_slots, *conv_shape):
             raise ValueError(self.conv_state.shape)
         if self.temporal_state.shape != (
             cfg.num_layers,
-            self.num_blocks,
+            state_cache.capacity_slots,
             *temp_shape,
         ):
             raise ValueError(self.temporal_state.shape)
@@ -804,7 +804,7 @@ class Segment:
             keys = cache.tensor("key")
             values = cache.tensor("value")
             expected = (
-                self.num_pages,
+                cache.capacity_slots,
                 num_layers,
                 page_size,
                 kv_head_num,
@@ -935,7 +935,7 @@ class Segment:
 class MemoryManager:
     def __init__(
         self,
-        gpu_memory_util: float,
+        gpu_memory_util: Optional[float],
         num_layers: int,
         dtype: torch.dtype,
         page_size: int,
@@ -1056,7 +1056,10 @@ class MemoryManager:
         """
         return 0
 
-    def init(self, segment_cls=Segment, reserve_dummy_page: bool = False):
+    def init(
+        self, segment_cls=Segment, reserve_dummy_page: bool = False,
+        *, auto_cache: bool = False, warmup_kv_pages: int = 1,
+    ):
         """Allocate one arena and register every persistent model cache."""
         layouts = self._cache_layouts()
         physical_page_bytes = select_physical_page_bytes(layouts.values())
@@ -1067,27 +1070,44 @@ class MemoryManager:
             (kv_page_bytes + physical_page_bytes - 1) // physical_page_bytes
             * physical_page_bytes
         )
-        arena_budget = int(free_mem * self.gpu_memory_util)
-        # PP ranks may have different layouts and accounting grains. Their
-        # shared request page tables still require equal logical KV capacity.
-        num_kv_slots = arena_budget // kv_slot_bytes
-        if dist.is_initialized():
-            gathered = [None for _ in range(dist.get_world_size())]
-            dist.all_gather_object(gathered, num_kv_slots)
-            num_kv_slots = min(gathered)
-        if num_kv_slots <= 0:
-            raise RuntimeError("not enough GPU memory for one cache arena page")
-
-        device = torch.device("cuda", torch.cuda.current_device())
-        # Only the backing goes into the releasable pool: its contents may be
-        # discarded while asleep. Other small tensors made here must persist.
-        with sleep_memory_pool(KV_CACHE_TAG):
-            backing = torch.empty(
-                num_kv_slots * kv_slot_bytes,
-                dtype=torch.uint8,
-                device=device,
-            )
-        arena = CacheArena(backing, physical_page_bytes=physical_page_bytes)
+        self._kv_slot_bytes = kv_slot_bytes
+        if auto_cache:
+            allocator = SleepAllocator.get()
+            budget = free_mem
+            if self.gpu_memory_util is not None:
+                budget = int(free_mem * self.gpu_memory_util)
+            budget = budget // allocator.granularity * allocator.granularity
+            num_kv_slots = self._common_slots(budget // kv_slot_bytes)
+            # Slot zero is reserved for graph padding. Piecewise capture also
+            # borrows one request's states before releasing them again.
+            recurrent_bytes = 0
+            for name in ("ssm_state", "dsv4_state"):
+                if name not in layouts:
+                    continue
+                entry = layouts[name].entry_bytes
+                stride = (entry + physical_page_bytes - 1) // physical_page_bytes * physical_page_bytes
+                slots = 2 + self.speculative_num_draft_tokens if name == "ssm_state" else 2
+                recurrent_bytes += slots * stride
+            warmup_slots = warmup_kv_pages
+            if recurrent_bytes:
+                # Slot alignment can leave a partial KV slot between groups.
+                warmup_slots += 1 + (recurrent_bytes + kv_slot_bytes - 1) // kv_slot_bytes
+            warmup_slots = self._common_slots(warmup_slots, reduce=max)
+            if warmup_slots > num_kv_slots:
+                raise RuntimeError("Not enough GPU memory to warm up the cache arena")
+            committed_bytes = warmup_slots * kv_slot_bytes
+            backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
+        else:
+            utilization = self.gpu_memory_util if self.gpu_memory_util is not None else 0.9
+            num_kv_slots = self._common_slots(int(free_mem * utilization) // kv_slot_bytes)
+            committed_bytes = num_kv_slots * kv_slot_bytes
+            if committed_bytes <= 0:
+                raise RuntimeError("not enough GPU memory for one cache arena page")
+            with sleep_memory_pool(KV_CACHE_TAG):
+                backing = torch.empty(committed_bytes, dtype=torch.uint8, device="cuda")
+        arena = CacheArena(
+            backing, physical_page_bytes=physical_page_bytes, committed_bytes=committed_bytes,
+        )
         # The same immutable layouts drive grain selection and registration.
         # New persistent groups must be declared in _cache_layouts as well.
         caches = {name: arena.register_cache(layout) for name, layout in layouts.items()}
@@ -1120,7 +1140,7 @@ class MemoryManager:
                 raise RuntimeError(
                     f"cache arena needs >= {need / (1 << 30):.1f} GB to run "
                     f"one request with MTP k={self.speculative_num_draft_tokens}, but its total budget "
-                    f"is {backing.numel() / (1 << 30):.1f} GB. Raise "
+                    f"is {committed_bytes / (1 << 30):.1f} GB. Raise "
                     "--gpu-memory-util or --tp."
                 )
             self.ssm_segment = SSMSegment(
@@ -1139,7 +1159,7 @@ class MemoryManager:
                 raise RuntimeError(
                     f"cache arena needs >= {need / (1 << 30):.1f} GB to run "
                     "one DeepSeek-V4 request, but its total budget is "
-                    f"{backing.numel() / (1 << 30):.1f} GB. Raise "
+                    f"{committed_bytes / (1 << 30):.1f} GB. Raise "
                     "--gpu-memory-util or --tp."
                 )
             self.dsv4_state_segment = DeepseekV4StateSegment(
@@ -1153,9 +1173,10 @@ class MemoryManager:
 
         cache_names = ", ".join(arena.allocator.cache_type_names)
         logger.info(
-            "Cache arena: %.2f GB, physical page %.2f KB; registered caches: "
+            "%s cache arena: %.2f GiB, physical page %.2f KB; registered caches: "
             "%s; KV=%d pages (%d tokens/page, %.2f KB/token)",
-            backing.numel() / (1 << 30),
+            "Warmup" if auto_cache else "Fixed",
+            committed_bytes / (1 << 30),
             physical_page_bytes / 1024,
             cache_names,
             self.num_pages,
@@ -1178,10 +1199,55 @@ class MemoryManager:
         self.k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
         self.v_scale = self.k_scale
 
+    @staticmethod
+    def _common_slots(local: int, *, reduce=min) -> int:
+        if not dist.is_initialized():
+            return local
+        gathered = [None for _ in range(dist.get_world_size())]
+        dist.all_gather_object(gathered, local)
+        return reduce(gathered)
+
+    def finalize_auto_capacity(self, transient_peak: int, reserve_growth: int) -> None:
+        """Commit remaining cache pages once graphs and warmup are resident."""
+        arena = self.cache_arena
+        allocator = SleepAllocator.get()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        free_mem, _ = torch.cuda.mem_get_info()
+        initial_bytes = arena.allocator.num_physical_pages * arena.physical_page_bytes
+        margin = max(1 << 30, 3 * transient_peak // 4)
+        headroom = max(transient_peak, reserve_growth) + margin
+        # Allow for driver allocation granularity at the end of the mapping.
+        candidate_slots = 0
+        if free_mem >= headroom:
+            budget = max(0, free_mem - headroom - (allocator.granularity - 1))
+            candidate_slots = min(
+                arena.backing.numel() // self._kv_slot_bytes,
+                self.num_pages + budget // self._kv_slot_bytes,
+            )
+        slots = self._common_slots(candidate_slots)
+        size = slots * self._kv_slot_bytes
+        if size < initial_bytes:
+            raise RuntimeError("Not enough GPU memory to retain the measured runtime headroom")
+        allocator.extend_cache(arena.backing, size)
+        arena.expand_startup_capacity(size)
+        self.num_pages = self.segment.num_pages = slots
+        if isinstance(self.segment, PrefixSegment):
+            self.segment._prefix = PrefixCore(slots)
+        if self.recurrent_segment is not None:
+            segment = self.recurrent_segment
+            segment.num_blocks = arena.cache(segment.arena_type).num_slots
+        logger.info(
+            "Automatic cache arena: %.2f GiB, %d KV pages, %.2f GiB runtime "
+            "headroom (%.2f GiB transient peak, %.2f GiB allocator growth)",
+            size / (1 << 30), slots, headroom / (1 << 30),
+            transient_peak / (1 << 30), reserve_growth / (1 << 30),
+        )
+
     def validate_model_max_length(
         self, model_max_length: int, *, mtp_lookahead: int = 0,
     ) -> int:
-        """Check single-request capacity at startup, before graph capture.
+        """Check the final single-request capacity before admitting requests.
 
         The shared arena's advertised KV and recurrent capacities overlap.
         Claim one request's working states in the allocator to account for
@@ -1825,8 +1891,14 @@ class PrefixMemoryManager(MemoryManager):
     before the new forward runs.
     """
 
-    def init(self, reserve_dummy_page: bool = False):
-        super().init(segment_cls=PrefixSegment, reserve_dummy_page=reserve_dummy_page)
+    def init(
+        self, reserve_dummy_page: bool = False,
+        *, auto_cache: bool = False, warmup_kv_pages: int = 1,
+    ):
+        super().init(
+            segment_cls=PrefixSegment, reserve_dummy_page=reserve_dummy_page,
+            auto_cache=auto_cache, warmup_kv_pages=warmup_kv_pages,
+        )
         self.segment.ssm_segment = self.ssm_segment
         self.cache_arena.allocator.set_evictor(
             "kv_cache", self.segment.evict_arena_slot

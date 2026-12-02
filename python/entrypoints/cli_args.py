@@ -68,8 +68,9 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--gpu-memory-util",
         type=float,
-        help="GPU memory utilization for KV cache (excluding model weights)",
-        default=0.9,
+        help="Additional upper bound for KV cache as a fraction of post-profile "
+             "free GPU memory. Default: automatic sizing on CUDA.",
+        default=None,
     )
     p.add_argument(
         "--sleep-mode",
