@@ -215,21 +215,28 @@ in its `waits_on` list. The core fills `waits_on` from each decode row's
 `producer`; with one stage it is left empty. Per-step events replace the
 future map's per-slot events.
 
-## Scope of the first stage
+## Scope
 
-In scope:
+The core replaces the Python scheduler for every model family; the Python
+scheduler is removed once all of them run on the core.
 
-- attention-only models (no recurrent or DeepSeek-V4 state segments);
-- prefix caching on and off;
+- Attention-only models, with and without prefix caching.
 - `chunked_prefill`, `split_pd` and `token_throttling`, including the adaptive
-  decode reserve and preemption;
-- abort, completion, budget and stop rules;
-- the overlap pending-token protocol, including MTP reservation width;
-- pipeline parallelism through the forwarded plan and per-step feedback events.
-
-Out of scope, keeps the Python scheduler: hybrid SSM and DeepSeek-V4 state,
-multimodal hashing and encoder disaggregation, prompt logprobs (they require
-recomputing cached prefixes).
+  decode reserve, preemption and stalled-prefill recovery.
+- Abort, completion, budget and stop rules.
+- Overlap pending tokens, MTP / DSpark reservation width and the asynchronous
+  speculative chain.
+- Hybrid recurrent state: working slots and MTP block tables in the shared
+  arena, snapshot borrowing and LRU reclaim, chunk alignment to the snapshot
+  stride, snapshot restore on prefix hits. Tensor copies and resets stay in
+  the runner; the plan carries them as commands (copy snapshot to working
+  slot, reset slot).
+- DeepSeek-V4 compressor state, handled like recurrent state.
+- Multimodal requests: the runner computes content-derived hash ids before
+  admission and passes them with the request. Encoder-disaggregation
+  embedding arrivals are events that bound how far a prefill may advance.
+- Prompt logprobs (such requests skip prefix hits).
+- Pipeline parallelism through the forwarded plan and per-step feedback events.
 
 ## Verification
 
