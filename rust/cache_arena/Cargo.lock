@@ -6,8 +6,13 @@ version = 4
 name = "gllm-cache-arena"
 version = "0.1.0"
 dependencies = [
+ "gllm-cache-arena-core",
  "pyo3",
 ]
+
+[[package]]
+name = "gllm-cache-arena-core"
+version = "0.1.0"
 
 [[package]]
 name = "heck"

@@ -1,87 +1,41 @@
-//! Prefix metadata only. Tensor writes and arena ownership remain with their owners.
+//! Python bindings for the prefix index, plus the per-request hash chain over
+//! Python token lists.
+use crate::{py, ArenaCore};
 use pyo3::exceptions::{PyIndexError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple, PyType};
 use std::collections::HashMap;
 
-#[derive(Default)]
-struct Page {
-    hash: Option<isize>,
-    canary: Option<Vec<i64>>,
-    refs: usize,
-    snapshot: Option<usize>,
-    valid: bool,
-    pins: usize,
-    older: Option<usize>,
-    newer: Option<usize>,
-    queued: bool,
-}
-#[pyclass(module = "gllm._cache_arena")]
+#[pyclass(module = "gllm._cache_arena", name = "PrefixCore")]
 pub struct PrefixCore {
-    pages: Vec<Page>,
-    index: HashMap<isize, usize>,
-    oldest: Option<usize>,
-    newest: Option<usize>,
-    reclaimable_count: usize,
+    inner: cache_arena_core::PrefixCore,
 }
+
 impl PrefixCore {
-    fn page(&self, p: usize) -> PyResult<&Page> {
-        self.pages
-            .get(p)
-            .ok_or_else(|| PyIndexError::new_err("prefix page out of range"))
-    }
-    fn untouch(&mut self, p: usize) {
-        if !self.pages[p].queued {
-            return;
+    fn scan_pages(
+        &self,
+        src: &Bound<'_, PyList>,
+        hashes: &mut PrefixHashes,
+        page_size: usize,
+        count: usize,
+        canary: &[i64],
+    ) -> PyResult<Vec<usize>> {
+        if page_size == 0 || count > src.len() / page_size {
+            return Err(PyRuntimeError::new_err("invalid prefix scan length"));
         }
-        let (older, newer) = (self.pages[p].older, self.pages[p].newer);
-        if let Some(i) = older {
-            self.pages[i].newer = newer;
-        } else {
-            self.oldest = newer;
-        }
-        if let Some(i) = newer {
-            self.pages[i].older = older;
-        } else {
-            self.newest = older;
-        }
-        self.pages[p].older = None;
-        self.pages[p].newer = None;
-        self.pages[p].queued = false;
-        self.reclaimable_count -= 1;
-    }
-    fn touch(&mut self, p: usize) {
-        self.untouch(p);
-        if self.pages[p].valid && self.pages[p].pins == 0 {
-            self.pages[p].older = self.newest;
-            if let Some(i) = self.newest {
-                self.pages[i].newer = Some(p);
-            } else {
-                self.oldest = Some(p);
-            }
-            self.newest = Some(p);
-            self.pages[p].queued = true;
-            self.reclaimable_count += 1;
-        }
+        self.inner
+            .scan(count, canary, |i| hashes.page_hash(src, page_size, i))
     }
 }
+
 #[pymethods]
 impl PrefixCore {
     #[new]
     fn new(count: usize) -> Self {
-        Self {
-            pages: (0..count).map(|_| Page::default()).collect(),
-            index: HashMap::new(),
-            oldest: None,
-            newest: None,
-            reclaimable_count: 0,
-        }
+        Self { inner: cache_arena_core::PrefixCore::new(count) }
     }
     fn lookup(&self, hash: isize, canary: Vec<i64>) -> Option<usize> {
-        self.index
-            .get(&hash)
-            .copied()
-            .filter(|&p| self.pages[p].canary.as_ref() == Some(&canary))
+        self.inner.lookup(hash, &canary)
     }
     fn scan(
         &self,
@@ -91,82 +45,21 @@ impl PrefixCore {
         count: usize,
         canary: Vec<i64>,
     ) -> PyResult<Vec<usize>> {
-        if page_size == 0 || count > src.len() / page_size {
-            return Err(PyRuntimeError::new_err("invalid prefix scan length"));
-        }
-        let mut result = Vec::new();
-        for i in 0..count {
-            let hash = hashes.page_hash(src, page_size, i)?;
-            match self.index.get(&hash).copied() {
-                Some(p) if self.pages[p].canary.as_ref() == Some(&canary) => result.push(p),
-                _ => break,
-            }
-        }
-        Ok(result)
+        self.scan_pages(src, hashes, page_size, count, &canary)
     }
     fn register(&mut self, p: usize, hash: isize, canary: Vec<i64>, replace: bool) -> PyResult<()> {
-        self.page(p)?;
-        if !replace && self.index.contains_key(&hash) {
-            return Ok(());
-        }
-        if let Some(old) = self.pages[p].hash {
-            if self.index.get(&old) == Some(&p) {
-                self.index.remove(&old);
-            }
-        }
-        self.pages[p].hash = Some(hash);
-        self.pages[p].canary = Some(canary);
-        self.index.insert(hash, p);
-        Ok(())
+        py(self.inner.register(p, hash, canary, replace))
     }
     fn retain(&mut self, pages: Vec<usize>) -> PyResult<()> {
-        for &p in &pages {
-            self.page(p)?;
-        }
-        for p in pages {
-            self.pages[p].refs += 1;
-        }
-        Ok(())
+        py(self.inner.retain(pages))
     }
     fn release(&mut self, pages: Vec<usize>) -> PyResult<(Vec<usize>, Vec<usize>, Vec<usize>)> {
-        // Validate the entire batch before changing any reference counts.
-        let mut sorted = pages.clone();
-        sorted.sort_unstable();
-        let mut i = 0;
-        while i < sorted.len() {
-            let p = sorted[i];
-            let start = i;
-            while i < sorted.len() && sorted[i] == p {
-                i += 1;
-            }
-            if self.page(p)?.refs < i - start {
-                return Err(PyRuntimeError::new_err("prefix reference underflow"));
-            }
-        }
-        let mut released = Vec::new();
-        for p in pages {
-            self.pages[p].refs -= 1;
-            if self.pages[p].refs == 0 {
-                released.push(p);
-            }
-        }
-        let mut cached = Vec::new();
-        let mut discarded = Vec::new();
-        for &p in released.iter().rev() {
-            if self.pages[p]
-                .hash
-                .is_some_and(|h| self.index.get(&h) == Some(&p))
-            {
-                cached.push(p);
-            } else {
-                discarded.push(p);
-            }
-        }
-        Ok((released, cached, discarded))
+        py(self.inner.release(pages))
     }
+    #[allow(clippy::too_many_arguments)]
     fn retain_scanned(
         &mut self,
-        mut arena: PyRefMut<'_, super::ArenaCore>,
+        mut arena: PyRefMut<'_, ArenaCore>,
         group: usize,
         src: &Bound<'_, PyList>,
         hashes: &mut PrefixHashes,
@@ -174,196 +67,92 @@ impl PrefixCore {
         count: usize,
         canary: Vec<i64>,
     ) -> PyResult<Vec<usize>> {
-        let pages = self.scan(src, hashes, page_size, count, canary)?;
-        if arena.retain_many(group, pages.clone())?.is_none() {
-            return Err(PyRuntimeError::new_err(
-                "cannot retain occupied prefix arena slots",
-            ));
-        }
-        self.retain(pages.clone())?;
-        Ok(pages)
+        let pages = self.scan_pages(src, hashes, page_size, count, &canary)?;
+        py(self.inner.retain_pages(&mut arena.inner, group, pages))
     }
     fn release_arena(
         &mut self,
-        mut arena: PyRefMut<'_, super::ArenaCore>,
+        mut arena: PyRefMut<'_, ArenaCore>,
         group: usize,
         pages: Vec<usize>,
     ) -> PyResult<()> {
-        arena.check_group(group)?;
-        // Validate arena ownership before dropping any request references.
-        for &p in &pages {
-            self.page(p)?;
-            arena.groups[group].extent(p)?;
-            if !arena.groups[group].live[p] {
-                return Err(PyRuntimeError::new_err("prefix page is not owned by arena"));
-            }
-        }
-        let (released, cached, discarded) = self.release(pages)?;
-        if released.is_empty() {
-            arena.changed.clear();
-            return Ok(());
-        }
-        arena.discard_cached(group, discarded)?;
-        arena.mark_cached(group, cached)?;
-        arena.free(group, released)
+        py(self.inner.release_arena(&mut arena.inner, group, pages))
     }
     fn evict(&mut self, p: usize) -> PyResult<()> {
-        let page = self.page(p)?;
-        if page.refs != 0 || page.pins != 0 || page.snapshot.is_some() {
-            return Err(PyRuntimeError::new_err(
-                "cannot evict referenced page or attached snapshot",
-            ));
-        }
-        if let Some(h) = page.hash {
-            if self.index.get(&h) == Some(&p) {
-                self.index.remove(&h);
-            }
-        }
-        self.untouch(p);
-        self.pages[p] = Page::default();
-        Ok(())
+        py(self.inner.evict(p))
     }
     fn assert_evictable(&self, p: usize) -> PyResult<()> {
-        let page = self.page(p)?;
-        if page.refs != 0 || page.pins != 0 {
-            return Err(PyRuntimeError::new_err("cannot evict pinned prefix page"));
-        }
-        Ok(())
+        py(self.inner.assert_evictable(p))
     }
     fn __len__(&self) -> usize {
-        self.pages.len()
+        self.inner.len()
     }
     fn __getitem__(&self, p: usize) -> PyResult<Option<usize>> {
-        self.snapshot(p)
+        py(self.inner.snapshot(p))
     }
     fn mirror_snapshots(&mut self, pages: Vec<usize>, slots: Vec<isize>) -> PyResult<()> {
-        if pages.len() != slots.len() {
-            return Err(PyRuntimeError::new_err(
-                "snapshot assignment length mismatch",
-            ));
-        }
-        for (&p, &slot) in pages.iter().zip(&slots) {
-            let page = self.page(p)?;
-            let new = if slot < 0 { None } else { Some(slot as usize) };
-            if page.pins != 0 && page.snapshot != new {
-                return Err(PyRuntimeError::new_err(
-                    "cannot replace pinned SSM snapshot",
-                ));
-            }
-        }
-        for (p, slot) in pages.into_iter().zip(slots) {
-            self.set_snapshot(p, if slot < 0 { None } else { Some(slot as usize) })?;
-        }
-        Ok(())
+        py(self.inner.mirror_snapshots(pages, slots))
     }
     fn snapshot(&self, p: usize) -> PyResult<Option<usize>> {
-        Ok(self.page(p)?.snapshot)
+        py(self.inner.snapshot(p))
     }
     fn set_snapshot(&mut self, p: usize, slot: Option<usize>) -> PyResult<()> {
-        let old = self.page(p)?;
-        if old.pins != 0 && old.snapshot != slot {
-            return Err(PyRuntimeError::new_err(
-                "cannot replace pinned SSM snapshot",
-            ));
-        }
-        self.untouch(p);
-        self.pages[p].snapshot = slot;
-        self.pages[p].valid = false;
-        Ok(())
+        py(self.inner.set_snapshot(p, slot))
     }
     fn prepare_snapshot(&mut self, p: usize) -> PyResult<Option<usize>> {
-        self.page(p)?;
-        self.untouch(p);
-        self.pages[p].valid = false;
-        Ok(self.pages[p].snapshot)
+        py(self.inner.prepare_snapshot(p))
     }
     fn publish(&mut self, p: usize, slot: usize) -> PyResult<()> {
-        if self.page(p)?.snapshot == Some(slot) {
-            self.pages[p].valid = true;
-            self.touch(p);
-        }
-        Ok(())
+        py(self.inner.publish(p, slot))
     }
     fn valid_snapshot(&mut self, p: usize) -> PyResult<Option<usize>> {
-        if !self.page(p)?.valid {
-            return Ok(None);
-        }
-        self.touch(p);
-        Ok(self.pages[p].snapshot)
+        py(self.inner.valid_snapshot(p))
     }
     fn pin(&mut self, p: usize) -> PyResult<()> {
-        self.page(p)?;
-        self.untouch(p);
-        self.pages[p].pins += 1;
-        Ok(())
+        py(self.inner.pin(p))
     }
     fn unpin(&mut self, p: usize) -> PyResult<()> {
-        if self.page(p)?.pins == 0 {
-            return Err(PyRuntimeError::new_err("SSM snapshot pin underflow"));
-        }
-        self.pages[p].pins -= 1;
-        if self.pages[p].pins == 0 {
-            self.touch(p);
-        }
-        Ok(())
+        py(self.inner.unpin(p))
     }
     fn oldest_snapshot(&self) -> Option<usize> {
-        self.oldest
+        self.inner.oldest_snapshot()
     }
     fn reclaimable(&self) -> usize {
-        self.reclaimable_count
+        self.inner.reclaimable()
     }
     fn can_release_snapshot(&self, p: usize) -> PyResult<()> {
-        if self.page(p)?.pins != 0 {
-            return Err(PyRuntimeError::new_err(
-                "cannot release pinned SSM snapshot",
-            ));
-        }
-        Ok(())
+        py(self.inner.can_release_snapshot(p))
     }
     fn cacheable(&self, p: usize) -> PyResult<bool> {
-        Ok(self.page(p)?.hash.is_some())
+        py(self.inner.cacheable(p))
     }
     // Diagnostic snapshots are never used in the scheduling hot path.
     fn refs(&self) -> Vec<usize> {
-        self.pages.iter().map(|p| p.refs).collect()
+        self.inner.refs()
     }
     fn hashes(&self) -> Vec<isize> {
-        self.pages.iter().map(|p| p.hash.unwrap_or(0)).collect()
+        self.inner.hashes()
     }
     fn canaries(&self) -> Vec<Option<Vec<i64>>> {
-        self.pages.iter().map(|p| p.canary.clone()).collect()
+        self.inner.canaries()
     }
     fn set_canary(&mut self, p: usize, canary: Vec<i64>) -> PyResult<()> {
-        self.page(p)?;
-        self.pages[p].canary = Some(canary);
-        Ok(())
+        py(self.inner.set_canary(p, canary))
     }
     fn snapshots(&self) -> Vec<Option<usize>> {
-        self.pages.iter().map(|p| p.snapshot).collect()
+        self.inner.snapshots()
     }
     fn validity(&self) -> Vec<bool> {
-        self.pages.iter().map(|p| p.valid).collect()
+        self.inner.validity()
     }
     fn pins(&self) -> HashMap<usize, usize> {
-        self.pages
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.pins != 0)
-            .map(|(i, p)| (i, p.pins))
-            .collect()
+        self.inner.pins()
     }
     fn lru(&self) -> Vec<usize> {
-        let mut result = Vec::with_capacity(self.reclaimable_count);
-        let mut next = self.oldest;
-        while let Some(p) = next {
-            result.push(p);
-            next = self.pages[p].newer;
-        }
-        result
+        self.inner.lru()
     }
     fn index(&self) -> HashMap<isize, usize> {
-        self.index.clone()
+        self.inner.index()
     }
 }
 
