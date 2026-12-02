@@ -53,6 +53,9 @@ pub struct Request {
     /// Page-table delta cursor for plans: pages and epoch already sent.
     pub sent_pages: usize,
     pub sent_epoch: Option<u64>,
+    /// A launched speculative step holds `pending` output slots whose
+    /// length is not known yet; no page is hashed until it completes.
+    pub spec_pending: bool,
 }
 
 impl Request {
@@ -81,6 +84,7 @@ impl Request {
             retired: false,
             sent_pages: 0,
             sent_epoch: None,
+            spec_pending: false,
         }
     }
 
@@ -128,5 +132,6 @@ impl Request {
         self.to_compute = 0;
         self.prompt_len = self.len();
         self.page_table.clear();
+        self.spec_pending = false;
     }
 }

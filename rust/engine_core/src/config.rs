@@ -47,4 +47,27 @@ pub struct Config {
     pub method: ScheduleMethod,
     pub pp_size: usize,
     pub world_size: usize,
+    /// Draft tokens per speculative step; 0 disables speculation.
+    pub spec_k: usize,
+    /// Largest decode batch that speculates; 0 means no limit.
+    pub spec_max_batch: usize,
+    /// Launched steps that may stay uncollected.
+    pub collect_lag: usize,
+}
+
+impl Config {
+    /// Query tokens reserved per decode row for `num_decode` rows: the
+    /// verify window when such a batch may speculate, else one.
+    pub fn reservation_width(&self, num_decode: usize) -> usize {
+        let width = 1 + self.spec_k;
+        if self.spec_k == 0
+            || num_decode == 0
+            || (self.spec_max_batch > 0 && num_decode > self.spec_max_batch)
+            || width > self.max_num_batched_tokens
+        {
+            1
+        } else {
+            width
+        }
+    }
 }

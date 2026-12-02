@@ -1,8 +1,9 @@
-//! Admission, chunked prefill, decode, preemption and retirement.
+//! Admission, chunked prefill, decode, speculation, preemption and
+//! retirement.
 //!
 //! Decisions match the Python `Scheduler` / `OverlapScheduler` and the
-//! overlap worker's retirement rules step for step, so the two can be
-//! compared on the same request stream.
+//! overlap worker's tick step for step, so the two can be compared on the
+//! same request stream.
 
 use crate::config::{Config, ScheduleMethod};
 use crate::kv::KvCache;
@@ -15,22 +16,36 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {
     pub req: u32,
-    /// Cached tokens before this step.
+    pub seq_id: u64,
+    /// Cached tokens before this step when it was scheduled.
     pub ctx: usize,
     /// Query tokens this step.
     pub qlen: usize,
     /// A prefill chunk that does not finish the prompt. Its progress is
     /// applied when it is scheduled so the next chunk can follow at once.
     pub chunk: bool,
+    /// Scheduled as a decode row.
+    pub decode: bool,
 }
 
-/// An output token reserved at launch, filled at completion.
+/// A scheduled step waiting for launch.
+#[derive(Debug, Clone)]
+struct Batch {
+    rows: Vec<Row>,
+    /// Query tokens reserved in the page tables for each decode row.
+    width: usize,
+}
+
+/// Output slots reserved at launch, filled at completion.
 #[derive(Debug, Clone, Copy)]
 struct Deferred {
     idx: usize,
     req: u32,
     seq_id: u64,
+    /// Request length before the slots.
     pos: usize,
+    /// Slots reserved: 1, or the verify window of a speculative row.
+    width: usize,
 }
 
 #[derive(Debug)]
@@ -43,9 +58,29 @@ struct Launched {
     release_after: Vec<u32>,
 }
 
-/// Supplies the sampled tokens of the given launched steps, oldest first,
-/// waiting for them if needed. One inner vector per step, one token per row.
-pub type Drain<'a> = dyn FnMut(&[u64]) -> Result<Vec<Vec<i32>>> + 'a;
+/// Executes plans. Calls come from the thread that ticks the core.
+pub trait Runner {
+    /// Enqueue a step. Steps execute in launch order.
+    fn launch(&mut self, plan: &BatchPlan) -> Result<()>;
+    /// Output of the oldest uncollected step, waiting for it if needed: per
+    /// row the committed tokens (empty for a row that samples nothing).
+    fn collect(&mut self, step: u64) -> Result<Vec<Vec<i32>>>;
+    /// Whether the decode rows `seq_ids` speculate this step. Asked only
+    /// when the core reserved the verify window for them.
+    fn speculate(&mut self, seq_ids: &[u64]) -> Result<bool>;
+    /// Whether the speculative step for `seq_ids` can continue the one in
+    /// flight on the device; otherwise the core collects it first.
+    fn can_chain(&mut self, seq_ids: &[u64]) -> Result<bool>;
+}
+
+/// Where a retired request's pages go.
+enum Release<'a> {
+    Now,
+    /// After the next launched step completes.
+    NextLaunch,
+    /// After the given launched step completes.
+    Into(&'a mut Vec<u32>),
+}
 
 const STALL_ERROR: &str = "Insufficient cache capacity for a single request even without \
 concurrent cache owners; reduce input/output length or increase cache capacity.";
@@ -60,7 +95,7 @@ pub struct Core {
     prefill: VecDeque<u32>,
     decode: VecDeque<u32>,
     /// Scheduled but not launched. With overlap this is the prefetched step.
-    running: VecDeque<Vec<Row>>,
+    running: VecDeque<Batch>,
 
     new_token_ratio: f64,
     min_reserve_pages: usize,
@@ -73,7 +108,10 @@ pub struct Core {
     barrier_epoch: u64,
     follower_frees: Vec<u64>,
 
+    /// Launched one-token steps, oldest first.
     in_flight: VecDeque<Launched>,
+    /// Launched speculative steps, oldest first. Never both kinds at once.
+    spec_flight: VecDeque<Launched>,
     pending_frees: Vec<u32>,
     next_step: u64,
     released: Vec<u32>,
@@ -83,9 +121,24 @@ pub struct Core {
 const NEW_TOKEN_RATIO_STEP: f64 = 0.05;
 const NEW_TOKEN_RATIO_DECAY: f64 = 0.002;
 
+/// Leading tokens a request keeps: up to and including the first finish
+/// token, within its remaining output budget.
+fn output_prefix_length(tokens: &[i32], remaining: usize, finish: &[i32], ignore_eos: bool) -> usize {
+    let count = tokens.len().min(remaining);
+    if !ignore_eos {
+        if let Some(i) = tokens[..count].iter().position(|t| finish.contains(t)) {
+            return i + 1;
+        }
+    }
+    count
+}
+
 impl Core {
     pub fn new(cfg: Config) -> Result<Self> {
         let kv = KvCache::new(cfg.num_pages, cfg.page_size, cfg.prefix_cache)?;
+        if cfg.spec_k > 0 && cfg.pp_size > 1 {
+            bail!("speculative decoding requires pp_size 1");
+        }
         Ok(Self {
             new_token_ratio: cfg.init_new_token_ratio,
             min_reserve_pages: cfg.pp_size.max(1),
@@ -106,6 +159,7 @@ impl Core {
             barrier_epoch: 0,
             follower_frees: Vec::new(),
             in_flight: VecDeque::new(),
+            spec_flight: VecDeque::new(),
             pending_frees: Vec::new(),
             next_step: 0,
             released: Vec::new(),
@@ -121,6 +175,11 @@ impl Core {
 
     fn rq_mut(&mut self, r: u32) -> &mut Request {
         self.reqs[r as usize].as_mut().expect("live request slot")
+    }
+
+    /// Whether slot `r` still holds the unretired request `seq_id`.
+    fn live(&self, r: u32, seq_id: u64) -> bool {
+        self.reqs[r as usize].as_ref().is_some_and(|q| q.seq_id == seq_id && !q.retired)
     }
 
     pub fn request(&self, seq_id: u64) -> Option<&Request> {
@@ -165,12 +224,8 @@ impl Core {
         std::mem::take(&mut self.outbox)
     }
 
-    pub fn num_in_flight(&self) -> usize {
-        self.in_flight.len()
-    }
-
-    pub fn in_flight_steps(&self) -> Vec<u64> {
-        self.in_flight.iter().map(|l| l.step).collect()
+    pub fn num_launched(&self) -> usize {
+        self.in_flight.len() + self.spec_flight.len()
     }
 
     pub fn has_prefetched(&self) -> bool {
@@ -187,6 +242,14 @@ impl Core {
 
     pub fn num_live_requests(&self) -> usize {
         self.by_seq.len()
+    }
+
+    /// Nothing scheduled, launched or left to run.
+    pub fn idle(&self) -> bool {
+        self.running.is_empty()
+            && self.num_launched() == 0
+            && self.prefill.is_empty()
+            && self.decode.is_empty()
     }
 
     /// Release a request's pages. A retired request also gives up its slot.
@@ -219,18 +282,17 @@ impl Core {
         }
     }
 
-    /// Stop scheduling `r` and report it finished. With `defer`, its pages
-    /// wait for the next launched step to complete.
-    fn retire(&mut self, r: u32, out: &mut Output, defer: bool) -> Result<()> {
+    /// Stop scheduling `r` and report it finished.
+    fn retire(&mut self, r: u32, out: &mut Output, release: Release<'_>) -> Result<()> {
         let seq_id = self.rq(r).seq_id;
         out.free_ids.push(seq_id);
         self.follower_frees.push(seq_id);
         self.rq_mut(r).retired = true;
         Self::remove_from(&mut self.decode, r);
-        if defer {
-            self.pending_frees.push(r);
-        } else {
-            self.free_pages(r)?;
+        match release {
+            Release::Now => self.free_pages(r)?,
+            Release::NextLaunch => self.pending_frees.push(r),
+            Release::Into(list) => list.push(r),
         }
         Ok(())
     }
@@ -268,8 +330,8 @@ impl Core {
             }
         }
         for batch in &self.running {
-            for row in batch {
-                if seen.insert(self.rq(row.req).seq_id) && !row.chunk {
+            for row in &batch.rows {
+                if seen.insert(row.seq_id) && !row.chunk {
                     reserve += self.seq_reserve_pages(row.req, ratio);
                 }
             }
@@ -282,7 +344,7 @@ impl Core {
     }
 
     fn num_decode_seqs(&self) -> usize {
-        self.decode.len() + self.running.iter().map(|b| b.len()).sum::<usize>()
+        self.decode.len() + self.running.iter().map(|b| b.rows.len()).sum::<usize>()
     }
 
     fn decay_token_ratio(&mut self) {
@@ -302,54 +364,26 @@ impl Core {
         budget.min(self.cfg.maxd)
     }
 
-    // ---- retirement of launched steps ----------------------------------
+    // ---- collecting launched steps -------------------------------------
 
-    /// Complete every launched step, then release deferred frees.
-    pub fn drain(&mut self, drain: &mut Drain<'_>) -> Result<()> {
-        if !self.in_flight.is_empty() {
-            let steps = self.in_flight_steps();
-            let tokens = drain(&steps)?;
-            if tokens.len() != steps.len() {
-                bail!("drain returned {} steps for {}", tokens.len(), steps.len());
-            }
-            for (step, toks) in steps.into_iter().zip(tokens) {
-                self.complete(step, &toks)?;
-            }
-        }
-        for r in std::mem::take(&mut self.pending_frees) {
-            self.free_pages(r)?;
-        }
-        Ok(())
-    }
-
-    /// Retire launched readers before cache pressure resets a request.
-    fn barrier(&mut self, drain: &mut Drain<'_>) -> Result<bool> {
-        let changed = !self.in_flight.is_empty() || !self.pending_frees.is_empty();
-        self.drain(drain)?;
-        Ok(changed)
-    }
-
-    /// Accept the sampled tokens of the oldest launched step.
-    pub fn complete(&mut self, step: u64, tokens: &[i32]) -> Result<()> {
-        let Some(front) = self.in_flight.front() else {
-            bail!("completion for step {step} with nothing in flight");
-        };
-        if front.step != step {
-            bail!("completion for step {step}, oldest in flight is {}", front.step);
-        }
-        let launched = self.in_flight.pop_front().unwrap();
-        if tokens.len() < launched.rows.len() {
-            bail!("step {step} completed {} of {} rows", tokens.len(), launched.rows.len());
+    /// Collect the oldest one-token step.
+    fn collect(&mut self, rn: &mut dyn Runner) -> Result<()> {
+        let launched = self.in_flight.pop_front().expect("a launched step");
+        let rows = rn.collect(launched.step)?;
+        if rows.len() < launched.rows.len() {
+            bail!("step {} returned {} of {} rows", launched.step, rows.len(), launched.rows.len());
         }
         for r in launched.release_after {
             self.free_pages(r)?;
         }
         let mut out = Output::default();
         for d in launched.deferred {
-            if self.by_seq.get(&d.seq_id) != Some(&d.req) || self.rq(d.req).retired {
+            if !self.live(d.req, d.seq_id) {
                 continue;
             }
-            let tok = tokens[d.idx];
+            let Some(&tok) = rows[d.idx].first() else {
+                bail!("step {} sampled nothing for request {}", launched.step, d.seq_id);
+            };
             let mut req = self.reqs[d.req as usize].take().unwrap();
             if req.pending == 0 || d.pos != req.tokens.len() {
                 let seq_id = req.seq_id;
@@ -359,17 +393,16 @@ impl Core {
             req.tokens.push(tok);
             req.pending -= 1;
             let res = self.kv.register_boundary(&mut req, d.pos);
-            let seq_id = req.seq_id;
             let computed_prompt = req.computed_prompt();
             let eos = !req.ignore_eos && req.finish_tokens.contains(&tok);
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.seq_ids.push(seq_id);
-                out.tokens.push(tok);
+                out.seq_ids.push(d.seq_id);
+                out.tokens.push(vec![tok]);
                 if eos || at_max {
-                    self.retire(d.req, &mut out, true)?;
+                    self.retire(d.req, &mut out, Release::NextLaunch)?;
                 }
             }
         }
@@ -379,7 +412,122 @@ impl Core {
         Ok(())
     }
 
+    /// Collect a speculative step: replace each row's reserved slots by the
+    /// tokens it committed.
+    fn collect_spec(
+        &mut self,
+        launched: Launched,
+        mut defer: Option<&mut Vec<u32>>,
+        rn: &mut dyn Runner,
+    ) -> Result<()> {
+        let rows = rn.collect(launched.step)?;
+        for r in launched.release_after {
+            self.free_pages(r)?;
+        }
+        let page_size = self.cfg.page_size;
+        let mut out = Output::default();
+        for d in launched.deferred {
+            if d.idx >= rows.len() {
+                bail!("step {} is missing row {}", launched.step, d.idx);
+            }
+            if !self.live(d.req, d.seq_id) {
+                continue;
+            }
+            let row = &rows[d.idx];
+            let mut req = self.reqs[d.req as usize].take().unwrap();
+            if req.pending != d.width || req.tokens.len() != d.pos || row.is_empty() {
+                self.reqs[d.req as usize] = Some(req);
+                bail!("request {} completed out of order", d.seq_id);
+            }
+            req.pending = 0;
+            req.computed -= d.width - 1;
+            req.spec_pending = false;
+            let remaining = req.output_len.saturating_sub(req.generated()).max(1);
+            let kept = output_prefix_length(row, remaining, &req.finish_tokens, req.ignore_eos);
+            let start = req.tokens.len();
+            req.tokens.extend_from_slice(&row[..kept]);
+            req.computed += kept - 1;
+            let mut res = Ok(());
+            let mut n = (start / page_size + 1) * page_size;
+            while res.is_ok() && n <= start + kept {
+                res = self.kv.register_boundary(&mut req, n - 1);
+                n += page_size;
+            }
+            let computed_prompt = req.computed_prompt();
+            let finished = computed_prompt
+                && ((!req.ignore_eos && req.finish_tokens.contains(&row[kept - 1]))
+                    || req.generated() >= req.output_len);
+            self.reqs[d.req as usize] = Some(req);
+            res?;
+            if computed_prompt {
+                out.seq_ids.push(d.seq_id);
+                out.tokens.push(row[..kept].to_vec());
+            }
+            if finished {
+                let release = match defer.as_deref_mut() {
+                    Some(list) => Release::Into(list),
+                    None => Release::Now,
+                };
+                self.retire(d.req, &mut out, release)?;
+            }
+        }
+        if !out.is_empty() {
+            self.outbox.push(out);
+        }
+        Ok(())
+    }
+
+    /// Collect every one-token step, then release deferred frees that no
+    /// scheduled step still reads.
+    fn drain(&mut self, rn: &mut dyn Runner) -> Result<()> {
+        while !self.in_flight.is_empty() {
+            self.collect(rn)?;
+        }
+        let scheduled = self.scheduled_prefills();
+        for r in std::mem::take(&mut self.pending_frees) {
+            if scheduled.contains(&self.rq(r).seq_id) {
+                self.pending_frees.push(r);
+            } else {
+                self.free_pages(r)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_spec(&mut self, rn: &mut dyn Runner) -> Result<()> {
+        while let Some(launched) = self.spec_flight.pop_front() {
+            self.collect_spec(launched, None, rn)?;
+        }
+        Ok(())
+    }
+
+    /// Collect everything launched and release every deferred page.
+    pub fn drain_all(&mut self, rn: &mut dyn Runner) -> Result<()> {
+        self.drain(rn)?;
+        self.drain_spec(rn)
+    }
+
+    /// Retire launched readers before cache pressure resets a request.
+    fn barrier(&mut self, rn: &mut dyn Runner) -> Result<bool> {
+        let launched = self.num_launched() > 0;
+        let held = self.pending_frees.len();
+        self.drain_all(rn)?;
+        Ok(launched || self.pending_frees.len() < held)
+    }
+
     // ---- cancellation --------------------------------------------------
+
+    /// Requests with a prefill row in a scheduled step. That row still
+    /// launches when its request is cancelled: its prompt pages are already
+    /// in the prefix index, and other rows of the step may have hit them.
+    fn scheduled_prefills(&self) -> BTreeSet<u64> {
+        self.running
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .filter(|row| !row.decode)
+            .map(|row| row.seq_id)
+            .collect()
+    }
 
     fn sweep_aborts(&mut self, decode: bool, out: &mut Output) -> Result<()> {
         let queue: Vec<u32> = if decode { &self.decode } else { &self.prefill }
@@ -395,7 +543,12 @@ impl Core {
                 let q = if decode { &mut self.decode } else { &mut self.prefill };
                 Self::remove_from(q, r);
                 if !self.rq(r).retired {
-                    self.retire(r, out, false)?;
+                    let release = if self.scheduled_prefills().contains(&seq_id) {
+                        Release::NextLaunch
+                    } else {
+                        Release::Now
+                    };
+                    self.retire(r, out, release)?;
                 }
                 self.abort_ids.remove(&seq_id);
             }
@@ -423,34 +576,34 @@ impl Core {
     /// Apply pending aborts. Requests still read by a launched or prefetched
     /// step are settled first, so their pages are released only after every
     /// reader completed.
-    pub fn check_aborts(&mut self, drain: &mut Drain<'_>) -> Result<()> {
+    fn check_aborts(&mut self, rn: &mut dyn Runner) -> Result<()> {
         if self.abort_ids.is_empty() {
             return self.scheduler_check_aborts();
         }
         let mut owners: Vec<u64> = Vec::new();
-        let push = |owners: &mut Vec<u64>, id: u64| {
+        let mut push = |id: u64| {
             if !owners.contains(&id) {
                 owners.push(id);
             }
         };
         for &r in &self.pending_frees {
-            push(&mut owners, self.rq(r).seq_id);
-        }
-        for batch in &self.running {
-            for row in batch {
-                push(&mut owners, self.rq(row.req).seq_id);
-            }
+            push(self.rq(r).seq_id);
         }
         for l in &self.in_flight {
-            for row in &l.rows {
-                if let Some(req) = self.reqs[row.req as usize].as_ref() {
-                    push(&mut owners, req.seq_id);
-                }
+            l.rows.iter().for_each(|row| push(row.seq_id));
+        }
+        for l in &self.spec_flight {
+            for &r in &l.release_after {
+                push(self.rq(r).seq_id);
             }
+            l.rows.iter().for_each(|row| push(row.seq_id));
+        }
+        for batch in &self.running {
+            batch.rows.iter().for_each(|row| push(row.seq_id));
         }
         let settle = owners.iter().any(|id| self.abort_ids.contains(id));
         if settle {
-            self.drain(drain)?;
+            self.drain_all(rn)?;
             for id in owners {
                 if !self.abort_ids.contains(&id) {
                     continue;
@@ -476,20 +629,22 @@ impl Core {
         Ok(())
     }
 
-    /// Drop rows of requests retired after the prefetched step was built.
+    /// Drop decode rows of requests retired after the prefetched step was
+    /// built. Prefill rows stay (see `scheduled_prefills`).
     fn refresh_prefetched(&mut self) {
         let Some(batch) = self.running.back() else {
             return;
         };
         let kept: Vec<Row> = batch
+            .rows
             .iter()
             .copied()
-            .filter(|row| self.reqs[row.req as usize].as_ref().is_some_and(|q| !q.retired))
+            .filter(|row| !row.decode || self.live(row.req, row.seq_id))
             .collect();
         if kept.is_empty() {
             self.running.pop_back();
         } else {
-            *self.running.back_mut().unwrap() = kept;
+            self.running.back_mut().unwrap().rows = kept;
         }
     }
 
@@ -498,11 +653,11 @@ impl Core {
     /// Free decode requests (largest first) until `needed` pages are free.
     /// Returns true when a barrier retired launched work instead, in which
     /// case the caller recomputes its demand.
-    fn check_preempt(&mut self, needed: usize, drain: &mut Drain<'_>) -> Result<bool> {
+    fn check_preempt(&mut self, needed: usize, rn: &mut dyn Runner) -> Result<bool> {
         if self.kv.num_free() >= needed || self.decode.is_empty() {
             return Ok(false);
         }
-        if self.barrier(drain)? {
+        if self.barrier(rn)? {
             self.barrier_epoch += 1;
             return Ok(true);
         }
@@ -528,8 +683,8 @@ impl Core {
         Ok(false)
     }
 
-    fn recover_stalled_prefills(&mut self, drain: &mut Drain<'_>) -> Result<()> {
-        if self.barrier(drain)? {
+    fn recover_stalled_prefills(&mut self, rn: &mut dyn Runner) -> Result<()> {
+        if self.barrier(rn)? {
             return Ok(());
         }
         let owners: Vec<u32> = self.prefill.iter().copied().filter(|&r| self.owns_cache(r)).collect();
@@ -641,7 +796,8 @@ impl Core {
                 self.rq_mut(r).computed += to_compute;
                 chunks.push(r);
             }
-            batch.push(Row { req: r, ctx, qlen: to_compute, chunk });
+            let seq_id = self.rq(r).seq_id;
+            batch.push(Row { req: r, seq_id, ctx, qlen: to_compute, chunk, decode: false });
         }
         for &r in deferred.iter().rev() {
             self.prefill.push_front(r);
@@ -652,50 +808,71 @@ impl Core {
         Ok((batch, num_tokens))
     }
 
+    /// Pop up to `budget` decode rows and allocate their pages. Returns the
+    /// rows and the query tokens reserved for each: the verify window when
+    /// the batch may speculate, else 1.
     fn schedule_decode_batch(
         &mut self,
         budget: usize,
         token_budget: Option<usize>,
-        drain: &mut Drain<'_>,
-    ) -> Result<Vec<Row>> {
+        rn: &mut dyn Runner,
+    ) -> Result<(Vec<Row>, usize)> {
         let page_size = self.cfg.page_size;
+        let mut lookahead;
         loop {
+            let candidates = budget.min(self.decode.len());
+            let width = self.cfg.reservation_width(candidates);
+            lookahead = if width > 1 { width } else { 0 };
             let needed: usize = self
                 .decode
                 .iter()
                 .take(budget)
                 .map(|&r| {
                     let req = self.rq(r);
-                    req.len().div_ceil(page_size).saturating_sub(req.page_table.len())
+                    (req.len() + lookahead).div_ceil(page_size).saturating_sub(req.page_table.len())
                 })
                 .sum();
             if self.kv.num_free() >= needed || self.decode.is_empty() {
                 break;
             }
-            self.check_preempt(needed, drain)?;
+            self.check_preempt(needed, rn)?;
         }
         let mut num = budget.min(self.decode.len());
         if let Some(tb) = token_budget {
             if num > 0 {
-                num = num.min(tb);
+                num = num.min(tb / self.cfg.reservation_width(num));
             }
         }
         let mut rows = Vec::with_capacity(num);
         for _ in 0..num {
             let Some(r) = self.decode.pop_front() else { break };
-            self.rq_mut(r).to_compute = 1;
-            rows.push(Row { req: r, ctx: self.rq(r).computed, qlen: 1, chunk: false });
+            let req = self.rq_mut(r);
+            req.to_compute = 1;
+            rows.push(Row { req: r, seq_id: req.seq_id, ctx: req.computed, qlen: 1, chunk: false, decode: true });
         }
         for row in &rows {
             let mut req = self.reqs[row.req as usize].take().unwrap();
-            let res = self.kv.grow(&mut req, row.ctx + 1, true);
+            let cacheable = !req.spec_pending;
+            let res = self.kv.grow(&mut req, row.ctx + 1, cacheable);
             self.reqs[row.req as usize] = Some(req);
             res?;
         }
-        Ok(rows)
+        if lookahead > 0 {
+            // Claim the verify window now: prefill admitted later in this
+            // step could otherwise take the pages.
+            for row in &rows {
+                let mut req = self.reqs[row.req as usize].take().unwrap();
+                let len = req.len() + lookahead;
+                let res = self.kv.grow(&mut req, len, false);
+                self.reqs[row.req as usize] = Some(req);
+                res?;
+            }
+        }
+        let width = if lookahead > 0 && !rows.is_empty() { lookahead } else { 1 };
+        Ok((rows, width))
     }
 
-    fn chunked_prefill(&mut self, drain: &mut Drain<'_>) -> Result<Vec<Row>> {
+    fn chunked_prefill(&mut self, rn: &mut dyn Runner) -> Result<Batch> {
         let mut budget = self.cfg.maxp;
         let reserve = self.decode_reserve_pages();
         let num_decode = self.num_decode_seqs();
@@ -706,21 +883,22 @@ impl Core {
         if prefer_prefill {
             decode_budget = 0;
         }
-        let mut decode = self.schedule_decode_batch(decode_budget, Some(budget), drain)?;
-        budget -= decode.len();
+        let (mut decode, mut width) = self.schedule_decode_batch(decode_budget, Some(budget), rn)?;
+        budget = budget.saturating_sub(decode.len() * self.cfg.reservation_width(decode.len()));
         let row_budget = self.cfg.maxd - decode.len();
         let (prefill, _) =
             self.schedule_prefill_batch(budget as i64, row_budget, reserve, !decode.is_empty())?;
         if prefer_prefill && prefill.is_empty() && decode.is_empty() {
             let fallback = self.balanced_decode_budget(num_decode).min(self.cfg.maxp);
-            decode = self.schedule_decode_batch(fallback, Some(self.cfg.max_num_batched_tokens), drain)?;
+            (decode, width) =
+                self.schedule_decode_batch(fallback, Some(self.cfg.max_num_batched_tokens), rn)?;
         }
         self.decay_token_ratio();
         decode.extend(prefill);
-        Ok(decode)
+        Ok(Batch { rows: decode, width })
     }
 
-    fn token_throttling(&mut self, drain: &mut Drain<'_>) -> Result<Vec<Row>> {
+    fn token_throttling(&mut self, rn: &mut dyn Runner) -> Result<Batch> {
         let reserve = self.decode_reserve_pages();
         let mut prefill_budget = self.cfg.maxp as i64;
         if self.cfg.world_size > 1 {
@@ -747,22 +925,20 @@ impl Core {
             .balanced_decode_budget(num_decode)
             .min(self.cfg.maxd - prefill.len());
         let capacity = self.cfg.max_num_batched_tokens.saturating_sub(prefill_tokens);
-        let mut decode = self.schedule_decode_batch(decode_budget, Some(capacity), drain)?;
+        let (mut decode, width) = self.schedule_decode_batch(decode_budget, Some(capacity), rn)?;
         self.decay_token_ratio();
         decode.extend(prefill);
-        Ok(decode)
+        Ok(Batch { rows: decode, width })
     }
 
-    fn schedule_once(&mut self, drain: &mut Drain<'_>) -> Result<Vec<Row>> {
+    fn schedule_once(&mut self, rn: &mut dyn Runner) -> Result<()> {
         if !self.recovery_ids.is_empty() {
             let mut live = BTreeSet::new();
             for &r in self.prefill.iter().chain(self.decode.iter()) {
                 live.insert(self.rq(r).seq_id);
             }
             for batch in &self.running {
-                for row in batch {
-                    live.insert(self.rq(row.req).seq_id);
-                }
+                live.extend(batch.rows.iter().map(|row| row.seq_id));
             }
             self.recovery_ids.retain(|id| live.contains(id));
         }
@@ -771,45 +947,60 @@ impl Core {
             let preempted_before = self.num_preempted;
             let barrier_epoch = self.barrier_epoch;
             let batch = match self.cfg.method {
-                ScheduleMethod::TokenThrottling => self.token_throttling(drain)?,
-                _ => self.chunked_prefill(drain)?,
+                ScheduleMethod::TokenThrottling => self.token_throttling(rn)?,
+                _ => self.chunked_prefill(rn)?,
             };
-            if batch.is_empty()
+            if batch.rows.is_empty()
                 && self.running.is_empty()
                 && self.decode.is_empty()
                 && !self.blocked.is_empty()
                 && self.num_preempted == preempted_before
                 && self.barrier_epoch == barrier_epoch
             {
-                self.recover_stalled_prefills(drain)?;
+                self.recover_stalled_prefills(rn)?;
             }
-            if !batch.is_empty() {
-                self.running.push_back(batch.clone());
-                return Ok(batch);
+            if !batch.rows.is_empty() {
+                self.running.push_back(batch);
             }
         }
-        Ok(Vec::new())
+        Ok(())
     }
 
-    /// Schedule the next step if none is waiting to launch. Returns whether
-    /// a step is ready.
-    pub fn build(&mut self, drain: &mut Drain<'_>) -> Result<bool> {
+    /// Schedule the next step if none is waiting to launch.
+    fn build(&mut self, rn: &mut dyn Runner) -> Result<()> {
         if self.running.is_empty() {
-            self.schedule_once(drain)?;
+            self.schedule_once(rn)?;
             if self.cfg.pp_size <= 1 {
                 self.follower_frees.clear();
             }
         }
-        Ok(!self.running.is_empty())
+        Ok(())
     }
 
     // ---- launch --------------------------------------------------------
 
-    fn make_plan(&mut self, step: u64, rows: &[Row]) -> BatchPlan {
-        let mut plan = BatchPlan { step, released: std::mem::take(&mut self.released), ..Default::default() };
-        for row in rows {
+    /// The plan for `rows`, whose first `verify` rows check `width - 1`
+    /// drafts each.
+    fn make_plan(
+        &mut self,
+        step: u64,
+        rows: &[Row],
+        verify: usize,
+        width: usize,
+        chain: bool,
+    ) -> Result<BatchPlan> {
+        let mut plan = BatchPlan {
+            step,
+            decode_width: if verify > 0 { width } else { 1 },
+            chain,
+            released: std::mem::take(&mut self.released),
+            ..Default::default()
+        };
+        for (i, row) in rows.iter().enumerate() {
             let r = row.req;
-            let req = self.reqs[r as usize].as_mut().expect("live request slot");
+            let Some(req) = self.reqs[r as usize].as_mut().filter(|q| q.seq_id == row.seq_id) else {
+                bail!("step {step} launches released request {}", row.seq_id);
+            };
             if req.sent_epoch.is_none() {
                 plan.admitted.push((r, req.seq_id));
             }
@@ -828,46 +1019,52 @@ impl Core {
                 plan.pages.extend_from_slice(new);
                 req.sent_pages = req.page_table.len();
             }
-            let decode = row.ctx >= req.prompt_len;
-            if decode {
+            // A chunk's progress moved on when it was scheduled; every other
+            // row starts from the request's progress at launch, which a
+            // speculative step collected since scheduling may have changed.
+            let ctx = if row.chunk { row.ctx } else { req.computed };
+            let verifying = i < verify;
+            let qlen = if verifying { width } else { row.qlen };
+            let device = verifying || ctx >= req.prompt_len;
+            if device {
                 plan.num_decode += 1;
             } else {
-                plan.tokens.extend_from_slice(&req.tokens[row.ctx..row.ctx + row.qlen]);
+                plan.tokens.extend_from_slice(&req.tokens[ctx..ctx + qlen]);
             }
             plan.req.push(r);
-            plan.ctx.push(row.ctx as u32);
-            plan.qlen.push(row.qlen as u32);
-            plan.device_input.push(decode);
-            plan.samples.push(row.ctx + row.qlen >= req.prompt_len);
+            plan.ctx.push(ctx as u32);
+            plan.qlen.push(qlen as u32);
+            plan.device_input.push(device);
+            plan.samples.push(verifying || ctx + qlen >= req.prompt_len);
         }
-        plan
+        Ok(plan)
     }
 
-    /// Launch the prefetched step: its sampled tokens become pending output.
-    pub fn launch(&mut self) -> Result<Option<BatchPlan>> {
-        let Some(rows) = self.running.pop_front() else {
-            return Ok(None);
-        };
+    fn next_step(&mut self) -> u64 {
         let step = self.next_step;
         self.next_step += 1;
-        let plan = self.make_plan(step, &rows);
+        step
+    }
+
+    /// Launch a one-token step: its sampled tokens become pending output.
+    fn launch(&mut self, batch: Batch, rn: &mut dyn Runner) -> Result<()> {
+        let step = self.next_step();
+        let plan = self.make_plan(step, &batch.rows, 0, 1, false)?;
+        rn.launch(&plan)?;
         let mut deferred = Vec::new();
-        for (idx, row) in rows.iter().enumerate() {
-            if row.chunk {
+        for (idx, row) in batch.rows.iter().enumerate() {
+            if row.chunk || !self.live(row.req, row.seq_id) {
                 continue;
             }
             let pp = self.cfg.pp_size;
             let req = self.rq_mut(row.req);
-            if req.retired {
-                continue;
-            }
             req.computed += req.to_compute;
             if !req.computed_prompt() {
                 continue;
             }
             let pos = req.len();
             req.pending += 1;
-            deferred.push(Deferred { idx, req: row.req, seq_id: req.seq_id, pos });
+            deferred.push(Deferred { idx, req: row.req, seq_id: row.seq_id, pos, width: 1 });
             if req.generated() >= req.output_len {
                 continue;
             }
@@ -878,7 +1075,156 @@ impl Core {
             }
         }
         let release_after = std::mem::take(&mut self.pending_frees);
-        self.in_flight.push_back(Launched { step, rows, deferred, release_after });
-        Ok(Some(plan))
+        self.in_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after });
+        Ok(())
+    }
+
+    /// Reserve output slots for a launched speculative step: a verify row
+    /// may commit up to `width` tokens, a finished prompt one.
+    fn spec_deferred(&mut self, rows: &[Row], verify: usize, width: usize) -> Vec<Deferred> {
+        let mut deferred = Vec::new();
+        let mut requeue = Vec::new();
+        for (idx, row) in rows.iter().enumerate() {
+            if row.chunk || !self.live(row.req, row.seq_id) {
+                continue;
+            }
+            let req = self.rq_mut(row.req);
+            req.computed += req.to_compute;
+            if !req.computed_prompt() {
+                continue;
+            }
+            let slots = if idx < verify { width } else { 1 };
+            let pos = req.len();
+            req.pending += slots;
+            req.computed += slots - 1;
+            req.spec_pending = true;
+            deferred.push(Deferred { idx, req: row.req, seq_id: row.seq_id, pos, width: slots });
+            // Every row commits at least one token; a row that this token
+            // finishes must not be scheduled past its budget.
+            if pos + 1 >= req.raw_prompt_len + req.output_len {
+                continue;
+            }
+            requeue.push(row.req);
+        }
+        // Keep the batch order, so the next step's rows line up with the
+        // device state of this one.
+        for &r in requeue.iter().rev() {
+            self.decode.push_front(r);
+        }
+        deferred
+    }
+
+    // ---- speculation ---------------------------------------------------
+
+    /// Seq ids of the prefetched step's decode rows if they speculate.
+    fn plan_spec(&mut self, rn: &mut dyn Runner) -> Result<Option<Vec<u64>>> {
+        if self.cfg.spec_k == 0 {
+            return Ok(None);
+        }
+        let Some(batch) = self.running.front() else {
+            return Ok(None);
+        };
+        let ids: Vec<u64> = batch.rows.iter().take_while(|r| r.decode).map(|r| r.seq_id).collect();
+        let n = ids.len();
+        let fits = n > 0
+            && batch.width > 1
+            && n * batch.width <= self.cfg.max_num_batched_tokens
+            && (self.cfg.spec_max_batch == 0 || n <= self.cfg.spec_max_batch);
+        Ok((fits && rn.speculate(&ids)?).then_some(ids))
+    }
+
+    /// Leading rows of the prefetched step that belong to `ids`.
+    fn verify_rows(&self, ids: &[u64]) -> usize {
+        self.running
+            .front()
+            .map_or(0, |b| b.rows.iter().take_while(|r| ids.contains(&r.seq_id)).count())
+    }
+
+    fn run_spec(&mut self, ids: &[u64], rn: &mut dyn Runner) -> Result<()> {
+        self.drain(rn)?;
+        if self.running.is_empty() {
+            return self.build(rn);
+        }
+        self.refresh_prefetched();
+        if self.running.is_empty() {
+            self.drain_spec(rn)?;
+            return self.build(rn);
+        }
+        if self.verify_rows(ids) == 0 {
+            // Every decode row retired; the prefill rows run as an ordinary
+            // step next tick.
+            return self.drain_spec(rn);
+        }
+        self.launch_spec(ids, rn)
+    }
+
+    /// Launch the current speculative step, then collect the previous one
+    /// while it runs.
+    fn launch_spec(&mut self, ids: &[u64], rn: &mut dyn Runner) -> Result<()> {
+        let width = 1 + self.cfg.spec_k;
+        let mut verify = self.verify_rows(ids);
+        let decode_ids: Vec<u64> =
+            self.running.front().unwrap().rows[..verify].iter().map(|r| r.seq_id).collect();
+        let has_prev = !self.spec_flight.is_empty();
+        let chain = has_prev && rn.can_chain(&decode_ids)?;
+        if has_prev && !chain {
+            self.drain_spec(rn)?;
+            self.refresh_prefetched();
+            if self.running.is_empty() {
+                return self.build(rn);
+            }
+            verify = self.verify_rows(&decode_ids);
+            if verify == 0 {
+                return Ok(());
+            }
+        }
+        let rows = self.running.front().unwrap().rows.clone();
+        let step = self.next_step();
+        let plan = self.make_plan(step, &rows, verify, width, chain)?;
+        rn.launch(&plan)?;
+        let mut release_after = std::mem::take(&mut self.pending_frees);
+        if chain {
+            let prev = self.spec_flight.pop_front().unwrap();
+            self.collect_spec(prev, Some(&mut release_after), rn)?;
+        }
+        let batch = self.running.pop_front().unwrap();
+        let deferred = self.spec_deferred(&batch.rows, verify, width);
+        self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after });
+        self.build(rn)
+    }
+
+    // ---- the worker tick -----------------------------------------------
+
+    /// One iteration: apply aborts, launch the prefetched step, collect the
+    /// steps beyond the collect lag, and schedule the next step.
+    pub fn tick(&mut self, rn: &mut dyn Runner) -> Result<()> {
+        self.check_aborts(rn)?;
+        if self.running.is_empty() {
+            self.build(rn)?;
+        }
+        let mut spec = self.plan_spec(rn)?;
+        if !self.spec_flight.is_empty() && spec.is_none() {
+            // Leaving speculation: one-token inputs are host-derived, so the
+            // in-flight window must land first.
+            self.drain_spec(rn)?;
+            self.refresh_prefetched();
+            if self.running.is_empty() {
+                return self.build(rn);
+            }
+            spec = self.plan_spec(rn)?;
+        }
+        if let Some(ids) = spec {
+            return self.run_spec(&ids, rn);
+        }
+        match self.running.pop_front() {
+            Some(batch) => {
+                self.launch(batch, rn)?;
+                while self.in_flight.len() > self.cfg.collect_lag {
+                    self.collect(rn)?;
+                }
+            }
+            None => self.drain(rn)?,
+        }
+        self.build(rn)
     }
 }

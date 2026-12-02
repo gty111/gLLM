@@ -13,9 +13,9 @@ returns one `Completion`. The core turns completions into client-visible
 output events.
 
 ```
-frontend events ──► EngineCore.step() ──► BatchPlan ──► runner (Python)
-                         ▲                                  │
-                         └──────────── Completion ◄─────────┘
+frontend events ──► EngineCore.tick(runner) ──► BatchPlan ──► runner (Python)
+                         ▲                                        │
+                         └──────────── Completion ◄───────────────┘
                          │
                          └──► OutputEvents ──► frontend
 ```
@@ -53,13 +53,23 @@ reports completions.
 
 ## Inputs to the core
 
+The core runs the whole worker iteration (`Core::tick`): apply aborts, decide
+whether the prefetched step speculates, launch it, collect the steps beyond
+the collect lag, and schedule the next step. Everything that touches the
+device goes through one trait, called from the ticking thread:
+
 ```rust
-enum Event {
-    Admit(Request),            // tokens, output budget, finish tokens, sampling params
-    Abort(u64),                // seq_id
-    Complete(Completion),      // results of an earlier step
+trait Runner {
+    fn launch(&mut self, plan: &BatchPlan) -> Result<()>;
+    fn collect(&mut self, step: u64) -> Result<Vec<Vec<i32>>>; // per row: committed tokens
+    fn speculate(&mut self, seq_ids: &[u64]) -> Result<bool>;  // runner policy (draft seeds, batch crossover)
+    fn can_chain(&mut self, seq_ids: &[u64]) -> Result<bool>;  // device state covers these rows
 }
 ```
+
+The core asks `speculate` only for decode rows whose verify window it
+reserved in the page tables; the runner never allocates pages. Admissions and
+aborts are queued between ticks (`add_request`, `add_aborts`).
 
 `Request` carries what the scheduler needs (prompt tokens, `output_len`,
 `finish_tokens`, `ignore_eos`) plus an opaque sampling-parameter blob that is
@@ -74,6 +84,7 @@ struct BatchPlan {
     step: u64,
     num_decode: u32,               // rows [0, num_decode) are decode rows
     decode_width: u32,             // query tokens per decode row: 1, or 1 + k for MTP
+    chain: bool,                   // decode rows continue the in-flight speculative step
     rows: RowColumns,
     tokens: Vec<i32>,              // host-known input tokens, packed by row
     waits_on: Vec<u64>,            // earlier steps whose sampled tokens this step reads
@@ -120,8 +131,16 @@ struct Completion {
 }
 ```
 
-Completions arrive in step order. A completion may name a row whose request
-was aborted or finished after the plan was built; the core drops those rows.
+`Runner::collect` returns this per row (today as nested vectors; the packed
+form is for the shared-memory path). Completions arrive in step order. A
+completion may name a row whose request was aborted or finished after the
+plan was built; the core drops those rows.
+
+A verify row's `ctx` in the plan is an upper bound: it counts the whole
+window reserved by a speculative step still in flight. The device holds the
+accepted length, and `chain` in the plan says the decode rows continue that
+step without a host round trip. A step whose rows the device cannot chain
+waits for the previous one to be collected, and its `ctx` is then exact.
 
 ## Output events
 
@@ -185,6 +204,13 @@ it has completed. The core tracks, per request, the last step that includes
 it; the request appears in `BatchPlan.released` of the first plan built after
 that step's completion. This replaces `_pending_frees` / `release_after` in
 the overlap worker.
+
+A scheduled step is not shrunk to drop a cancelled prefill row. Its prompt
+pages entered the prefix index when they were allocated, and later rows,
+possibly in the same step, may already have hit them. Dropping the row would
+leave indexed pages that nothing writes. The row launches, its output is
+discarded, and its pages are released after that step. Decode rows of retired
+requests are dropped, because their verify window is never indexed.
 
 ## Multi-rank consistency
 

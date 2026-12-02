@@ -6,6 +6,11 @@ samples from the context it reads back through the page table, so a wrong
 page table, a page released while a launched step still reads it, or a
 stale prefix hit changes the generated text. Each request's output must
 match ``oracle`` -- greedy generation from the prompt alone.
+
+With speculation, a verify row starts from the device's own accepted length
+and last token, drafts ``k`` tokens (some deliberately wrong), and commits
+the accepted drafts plus a bonus token. Draft tokens are written into the
+KV cache like any input, so the scheduler must have reserved their pages.
 """
 import random
 from collections import deque
@@ -26,6 +31,14 @@ def model(context) -> int:
     if h % 23 == 0:
         return EOS
     return 3 + h % (VOCAB - 3)
+
+
+def draft(context) -> int:
+    """The drafter: right two times in three."""
+    tok = model(context)
+    if hash((7, tuple(context))) % 3:
+        return tok
+    return 3 + (tok - 2) % (VOCAB - 3)
 
 
 def oracle(prompt, output_len) -> List[int]:
@@ -63,31 +76,84 @@ def workload(seed, *, num_requests=24, shared_prefixes=3, max_prompt=150,
 
 
 class Gpu:
-    """Executes rows in launch order: write inputs to KV, then sample."""
+    """Executes rows in launch order: write inputs to KV, then sample.
+
+    ``rows`` are ``(key, ctx, qlen, inputs, page_table, samples, verify)``.
+    ``inputs`` is None when the first input is the device's last token.
+    Returns the committed tokens of each row.
+    """
 
     def __init__(self):
         self.kv: Dict[int, List[Optional[int]]] = {}
+        self.pos: Dict[object, int] = {}
         self.last: Dict[object, int] = {}
+        self.cohort: tuple = ()
 
-    def run(self, rows) -> List[int]:
-        for key, ctx, qlen, inputs, table, _ in rows:
-            if inputs is None:
+    def _read(self, table, n):
+        return [self.kv[table[p // PAGE_SIZE]][p % PAGE_SIZE] for p in range(n)]
+
+    def _write(self, table, pos, tok):
+        page = self.kv.setdefault(table[pos // PAGE_SIZE], [None] * PAGE_SIZE)
+        page[pos % PAGE_SIZE] = tok
+
+    def run(self, rows) -> List[List[int]]:
+        staged = []
+        for key, ctx, qlen, inputs, table, samples, verify in rows:
+            if verify:
+                # The plan's context is an upper bound; the device knows
+                # how much the previous step accepted.
+                start = self.pos[key]
+                assert start <= ctx, (key, start, ctx)
+                assert start + qlen <= len(table) * PAGE_SIZE, "verify window has no page"
+                context = self._read(table, start) + [self.last[key]]
+                inputs = [self.last[key]]
+                for _ in range(qlen - 1):
+                    inputs.append(draft(context + inputs[1:]))
+                ctx = start
+            elif inputs is None:
+                assert self.pos[key] == ctx, (key, self.pos[key], ctx)
                 inputs = [self.last[key]]
             assert len(inputs) == qlen
             for i, tok in enumerate(inputs):
-                pos = ctx + i
-                page = self.kv.setdefault(table[pos // PAGE_SIZE], [None] * PAGE_SIZE)
-                page[pos % PAGE_SIZE] = tok
+                self._write(table, ctx + i, tok)
+            staged.append((key, ctx, inputs, table, samples, verify))
         out = []
-        for key, ctx, qlen, _, table, samples in rows:
+        for key, ctx, inputs, table, samples, verify in staged:
             if not samples:
-                out.append(0)
+                out.append([])
                 continue
-            context = [self.kv[table[p // PAGE_SIZE]][p % PAGE_SIZE] for p in range(ctx + qlen)]
-            tok = model(context)
-            self.last[key] = tok
-            out.append(tok)
+            n = ctx + 1 if verify else ctx + len(inputs)
+            committed = [model(self._read(table, n))]
+            if verify:
+                for i in range(1, len(inputs)):
+                    if inputs[i] != committed[-1]:
+                        break
+                    committed.append(model(self._read(table, n + i)))
+            self.pos[key] = n - 1 + len(committed)
+            self.last[key] = committed[-1]
+            out.append(committed)
+        verified = tuple(r[0] for r in rows if r[6])
+        if verified:
+            self.cohort = verified
         return out
+
+
+class Policy:
+    """The runner's speculation choices, identical for both drivers as long
+    as they ask the same questions in the same order."""
+
+    def __init__(self):
+        self.asked = 0
+
+    def speculate(self, seq_ids) -> bool:
+        self.asked += 1
+        return hash((1, tuple(seq_ids), self.asked)) % 4 != 0
+
+    def can_chain(self, seq_ids, cohort) -> bool:
+        self.asked += 1
+        if len(set(seq_ids)) != len(seq_ids) or not set(seq_ids) <= set(cohort):
+            return False
+        return hash((2, tuple(seq_ids), self.asked)) % 5 != 0
 
 
 @dataclass
@@ -99,10 +165,11 @@ class Trace:
     errors: set = field(default_factory=set)
 
     def record(self, seq_ids, tokens, free_ids, errors):
+        tokens = [tuple(t) if isinstance(t, list) else (t,) for t in tokens]
         self.events.append((tuple(seq_ids), tuple(tokens), tuple(free_ids),
                             tuple(sorted(errors))))
-        for sid, tok in zip(seq_ids, tokens):
-            self.outputs.setdefault(sid, []).append(tok)
+        for sid, toks in zip(seq_ids, tokens):
+            self.outputs.setdefault(sid, []).extend(toks)
         self.finished.update(free_ids)
         self.errors.update(errors)
 
@@ -158,37 +225,71 @@ def _manager(pages, prefix):
     return manager
 
 
+
 LIMITS = dict(maxd=8, maxp=64, max_num_batched_tokens=64, minp=1, iterp=1,
               init_new_token_ratio=0.1, min_new_token_ratio=0.1)
 
 
 class PyDriver:
-    """The overlap worker's tick around the Python ``OverlapScheduler``."""
+    """``OverlapWorker.run_pp0`` around the Python ``OverlapScheduler``."""
 
-    def __init__(self, *, pages, prefix, method):
+    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0):
         from gllm.scheduling.scheduler import OverlapScheduler
 
         self.mm = _manager(pages, prefix)
         self.pages = pages
+        self.spec_k = spec_k
+        self.spec_max_batch = spec_max_batch
         runner = SimpleNamespace(
-            memory_manager=self.mm, page_size=PAGE_SIZE, mtp_enabled=False,
+            memory_manager=self.mm, page_size=PAGE_SIZE, mtp_enabled=spec_k > 0,
+            speculative_num_draft_tokens=spec_k, mtp_max_batch=spec_max_batch,
+            model=SimpleNamespace(mtp=object() if spec_k else None),
             free=self.mm.free, _mm_precompute_hash=lambda seq: None,
             disagg_prefill_limit=lambda seq: None,
             register_decode_page_hash=self.mm.register_decode_boundary, **LIMITS,
         )
+        # The core speculates only on rows whose verify window the scheduler
+        # reserved; the stand-in runner notes when the scheduler did.
+        reserve = self.mm.pre_allocate_page_for_lengths
+
+        def pre_allocate_page_for_lengths(seqs, lengths):
+            self._window_reserved |= bool(seqs)
+            reserve(seqs, lengths)
+
+        self.mm.pre_allocate_page_for_lengths = pre_allocate_page_for_lengths
+        self._window_reserved = False
         self.sched = OverlapScheduler(1, runner, method)
         self.sched.log = False
         self.sched.preemption_barrier = self.barrier
         self.gpu = Gpu()
+        self.policy = Policy()
         self.trace = Trace()
         self.prefetched = None
+        self.reserved = False
         self.in_flight = deque()
+        self.mtp_pending = deque()
         self.pending_frees = []
 
     def _emit(self, ipc):
         if ipc is not None:
             self.trace.record(ipc.act_schedule_ids, ipc.next_tokens, ipc.free_ids,
                               ipc.request_errors)
+
+    def _launch(self, seqs, verify_ids=()):
+        width = 1 + self.spec_k
+        rows = []
+        for seq in seqs:
+            verify = seq.seq_id in verify_ids
+            ctx = seq.computed_token_num
+            qlen = width if verify else seq.to_compute_token_num
+            device = verify or seq.computed_prompt
+            inputs = None if device else list(seq.token_ids[ctx:ctx + qlen])
+            rows.append((seq.seq_id, ctx, qlen, inputs, list(seq.page_table),
+                         verify or ctx + qlen >= seq.prompt_len, verify))
+        self.trace.plans.append([(r[0], r[1], r[2], tuple(r[4]), r[6]) for r in rows])
+        return self.gpu.run(rows)
+
+    # ---- ordinary overlap ----
 
     def _collect(self, entry):
         for seq in entry["release_after"]:
@@ -203,15 +304,107 @@ class PyDriver:
             self.mm.free(seq)
         self.pending_frees.clear()
 
-    def barrier(self):
-        changed = bool(self.in_flight or self.pending_frees)
+    # ---- speculation ----
+
+    def _collect_mtp(self, entry, defer=None):
+        for seq in entry["release_after"]:
+            self.mm.free(seq)
+        entry["release_after"].clear()
+        self._emit(self.sched.process_mtp_output_finalize(
+            entry["deferred"], entry["tokens"], defer_frees=defer))
+
+    def drain_mtp(self):
+        while self.mtp_pending:
+            self._collect_mtp(self.mtp_pending.popleft())
+
+    def _plan_mtp(self):
+        if not self.spec_k or not self.prefetched:
+            return None
+        decode = []
+        for seq in self.prefetched:
+            if not seq.computed_prompt:
+                break
+            decode.append(seq.seq_id)
+        n = len(decode)
+        fits = (n > 0 and self.reserved
+                and n * (1 + self.spec_k) <= LIMITS["max_num_batched_tokens"]
+                and (self.spec_max_batch == 0 or n <= self.spec_max_batch))
+        return tuple(decode) if fits and self.policy.speculate(decode) else None
+
+    def _run_mtp(self, decode_ids):
         self.drain()
+        if self.prefetched is None:
+            self.build()
+            return
+        seqs = self._filter(self.prefetched)
+        self.prefetched = None
+        if not seqs:
+            self.drain_mtp()
+            self.build()
+            return
+        decode = [s for s in seqs if s.seq_id in decode_ids]
+        if not decode:
+            self.drain_mtp()
+            self.prefetched = [s for s in seqs if s.seq_id not in decode_ids]
+            return
+        self._launch_mtp(seqs, decode)
+
+    def _launch_mtp(self, seqs, decode):
+        decode_ids = {s.seq_id for s in decode}
+        prev = self.mtp_pending[0] if self.mtp_pending else None
+        chain = prev is not None and self.policy.can_chain(
+            [s.seq_id for s in decode], self.gpu.cohort)
+        if prev is not None and not chain:
+            self.drain_mtp()
+            seqs = self._filter(seqs)
+            if not seqs:
+                self.build()
+                return
+            decode = [s for s in seqs if s.seq_id in decode_ids]
+            if not decode:
+                self.prefetched = [s for s in seqs if s.seq_id not in decode_ids]
+                return
+        tokens = self._launch(seqs, {s.seq_id for s in decode})
+        current = dict(seqs=seqs, tokens=tokens, release_after=[])
+        if chain:
+            assert self.mtp_pending.popleft() is prev
+            self._collect_mtp(prev, defer=current["release_after"])
+        current["deferred"] = self.sched.process_mtp_output_deferred(
+            decode_rows=len(decode), width=1 + self.spec_k)
+        self.mtp_pending.append(current)
+        self.build()
+
+    # ---- worker ----
+
+    def barrier(self):
+        changed = bool(self.in_flight or self.mtp_pending or self.pending_frees)
+        self.drain()
+        self.drain_mtp()
         return changed
 
     def build(self):
+        self._window_reserved = False
         seqs = self.sched.schedule_once()
         self.sched.consume_pending_follower_frees()
         self.prefetched = seqs or None
+        self.reserved = self._window_reserved
+
+    def _filter(self, seqs):
+        """``OverlapWorker._filter_prefetched_freed``."""
+        if not any(getattr(s, "_overlap_freed", False) for s in seqs):
+            return seqs
+        kept = [s for s in seqs if not getattr(s, "_overlap_freed", False)]
+        running = self.sched.batch_running
+        if running and running[-1] is seqs:
+            if kept:
+                running[-1] = kept
+            else:
+                running.pop()
+        return kept
+
+    def _refresh(self):
+        if self.prefetched is not None:
+            self.prefetched = self._filter(self.prefetched) or None
 
     def check_aborts(self):
         """``OverlapWorker.check_abort_seqs`` around the scheduler helpers."""
@@ -221,26 +414,21 @@ class PyDriver:
             return
         groups = [self.pending_frees]
         groups.extend(entry["seqs"] for entry in self.in_flight)
+        for entry in self.mtp_pending:
+            groups.extend((entry["release_after"], entry["seqs"]))
         if self.prefetched is not None:
             groups.append(self.prefetched)
         newest, objects = self.sched.abort_owners(groups)
         settle = bool(aborts.intersection(newest))
         if settle:
             self.drain()
+            self.drain_mtp()
             self.sched.requeue_abort_owners(newest)
         pending = set(aborts)
         self._emit(self.sched.check_abort_seqs())
         if settle:
             self.sched.mark_retired_copies(objects, pending - aborts)
-            if self.prefetched is not None:
-                kept = [s for s in self.prefetched if not getattr(s, "_overlap_freed", False)]
-                running = self.sched.batch_running
-                if len(kept) != len(self.prefetched) and running and running[-1] is self.prefetched:
-                    if kept:
-                        running[-1] = kept
-                    else:
-                        running.pop()
-                self.prefetched = kept or None
+            self._refresh()
 
     def tick(self, admits, aborts):
         from gllm.runtime.sequence import GenerationSequence
@@ -254,18 +442,21 @@ class PyDriver:
         self.check_aborts()
         if self.prefetched is None:
             self.build()
+        decode_ids = self._plan_mtp()
+        if self.mtp_pending and decode_ids is None:
+            self.drain_mtp()
+            self._refresh()
+            if self.prefetched is None:
+                self.build()
+                return
+            decode_ids = self._plan_mtp()
+        if decode_ids is not None:
+            self._run_mtp(decode_ids)
+            return
         seqs = self.prefetched
         if seqs is not None:
             self.prefetched = None
-            rows = []
-            for seq in seqs:
-                decode = seq.computed_prompt
-                ctx, qlen = seq.computed_token_num, seq.to_compute_token_num
-                inputs = None if decode else list(seq.token_ids[ctx:ctx + qlen])
-                rows.append((seq.seq_id, ctx, qlen, inputs, list(seq.page_table),
-                             ctx + qlen >= seq.prompt_len))
-            self.trace.plans.append([(r[0], r[1], r[2], tuple(r[4])) for r in rows])
-            tokens = self.gpu.run(rows)
+            tokens = [row[0] if row else 0 for row in self._launch(seqs)]
             deferred = self.sched.process_output_deferred(list(range(1, len(seqs) + 1)))
             entry = dict(seqs=list(seqs), tokens=tokens, deferred=deferred,
                          release_after=list(self.pending_frees))
@@ -274,12 +465,11 @@ class PyDriver:
             while len(self.in_flight) > COLLECT_LAG:
                 self._collect(self.in_flight.popleft())
         else:
-            self.trace.plans.append([])
             self.drain()
         self.build()
 
     def idle(self):
-        return (self.prefetched is None and not self.in_flight
+        return (self.prefetched is None and not self.in_flight and not self.mtp_pending
                 and not self.sched.seqs_to_prefill and not self.sched.seqs_to_decode)
 
     def num_free_pages(self):
@@ -289,26 +479,22 @@ class PyDriver:
 # ---- Rust engine core ---------------------------------------------------
 
 class RustDriver:
-    """The same tick around ``gllm._engine_core.EngineCore``."""
+    """``EngineCore.tick`` with this object as its runner."""
 
-    def __init__(self, *, pages, prefix, method):
+    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0):
         from gllm._engine_core import EngineCore
 
         self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
-                               schedule_method=method, **LIMITS)
+                               schedule_method=method, spec_k=spec_k,
+                               spec_max_batch=spec_max_batch, collect_lag=COLLECT_LAG,
+                               **LIMITS)
         self.gpu = Gpu()
+        self.policy = Policy()
         self.trace = Trace()
-        self.tokens: Dict[int, List[int]] = {}
+        self.results: Dict[int, List[List[int]]] = {}
         # Runner-side views rebuilt only from plan deltas.
         self.seq_of: Dict[int, int] = {}
         self.tables: Dict[int, List[int]] = {}
-
-    def _drain(self, steps):
-        return [self.tokens.pop(s) for s in steps]
-
-    def _emit(self):
-        for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
-            self.trace.record(seq_ids, tokens, free_ids, dict(errors))
 
     def _apply(self, plan):
         for r in plan["released"]:
@@ -327,45 +513,49 @@ class RustDriver:
             table.extend(plan["pages"][at:at + n])
             at += n
 
+    # ---- runner ----
+
+    def launch(self, plan):
+        self._apply(plan)
+        verify_width = plan["decode_width"] > 1
+        rows, at = [], 0
+        for i, r in enumerate(plan["req"]):
+            ctx, qlen = plan["ctx"][i], plan["qlen"][i]
+            device = plan["device_input"][i]
+            if device:
+                inputs = None
+            else:
+                inputs = plan["tokens"][at:at + qlen]
+                at += qlen
+            rows.append((self.seq_of[r], ctx, qlen, inputs, list(self.tables[r]),
+                         plan["samples"][i], device and verify_width))
+        self.trace.plans.append([(r[0], r[1], r[2], tuple(r[4]), r[6]) for r in rows])
+        assert plan["step"] not in self.results
+        self.results[plan["step"]] = self.gpu.run(rows)
+
+    def collect(self, step):
+        assert step == min(self.results), "collected out of order"
+        return self.results.pop(step)
+
+    def speculate(self, seq_ids):
+        return self.policy.speculate(seq_ids)
+
+    def can_chain(self, seq_ids):
+        return self.policy.can_chain(seq_ids, self.gpu.cohort)
+
+    # ---- driver ----
+
     def tick(self, admits, aborts):
         for s in admits:
             self.core.add_request(s.seq_id, list(s.prompt), [EOS], s.output_len, False)
         if aborts:
             self.core.add_aborts(aborts)
-        self.core.check_aborts(self._drain)
-        self._emit()
-        if not self.core.has_prefetched():
-            self.core.build(self._drain)
-            self._emit()
-        plan = self.core.launch()
-        if plan is not None:
-            self._apply(plan)
-            rows, at = [], 0
-            for i, r in enumerate(plan["req"]):
-                ctx, qlen = plan["ctx"][i], plan["qlen"][i]
-                if plan["device_input"][i]:
-                    inputs = None
-                else:
-                    inputs = plan["tokens"][at:at + qlen]
-                    at += qlen
-                rows.append((r, ctx, qlen, inputs, list(self.tables[r]), plan["samples"][i]))
-            self.trace.plans.append(
-                [(self.seq_of[r[0]], r[1], r[2], tuple(r[4])) for r in rows])
-            self.tokens[plan["step"]] = self.gpu.run(rows)
-            steps = self.core.in_flight_steps()
-            while len(steps) > COLLECT_LAG:
-                step = steps.pop(0)
-                self.core.complete(step, self.tokens.pop(step))
-        else:
-            self.trace.plans.append([])
-            self.core.drain(self._drain)
-        self._emit()
-        self.core.build(self._drain)
-        self._emit()
+        self.core.tick(self)
+        for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
+            self.trace.record(seq_ids, tokens, free_ids, dict(errors))
 
     def idle(self):
-        return (not self.core.has_prefetched() and not self.core.in_flight_steps()
-                and self.core.num_live_requests() == 0)
+        return self.core.idle() and self.core.num_live_requests() == 0
 
     def num_free_pages(self):
         return self.core.num_free_pages()

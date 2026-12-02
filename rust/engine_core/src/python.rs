@@ -2,7 +2,7 @@
 
 use crate::config::{Config, ScheduleMethod};
 use crate::plan::BatchPlan;
-use crate::sched::Core;
+use crate::sched::{Core, Runner};
 use crate::EngineError;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -17,51 +17,77 @@ pub struct EngineCore {
     core: Core,
 }
 
-/// Calls `drain(step_ids) -> [[token, ...], ...]`, keeping a Python error
-/// to re-raise once the core returns.
-fn with_drain<T>(
-    py: Python<'_>,
-    drain: &Bound<'_, PyAny>,
-    f: impl FnOnce(&mut crate::sched::Drain<'_>) -> crate::Result<T>,
-) -> PyResult<T> {
-    let mut failure: Option<PyErr> = None;
-    let result = {
-        let mut cb = |steps: &[u64]| -> crate::Result<Vec<Vec<i32>>> {
-            let r = drain
-                .call1((steps.to_vec(),))
-                .and_then(|v| v.extract::<Vec<Vec<i32>>>());
-            r.map_err(|e| {
-                failure = Some(e);
-                EngineError("drain callback failed".into())
-            })
-        };
-        f(&mut cb)
-    };
-    let _ = py;
-    match (result, failure) {
+/// A `Runner` backed by a Python object with `launch(plan)`,
+/// `collect(step)`, `speculate(seq_ids)` and `can_chain(seq_ids)`. The
+/// first Python error is kept and re-raised once the core returns.
+struct PyRunner<'a, 'py> {
+    obj: &'a Bound<'py, PyAny>,
+    failure: Option<PyErr>,
+}
+
+impl PyRunner<'_, '_> {
+    fn call<T>(&mut self, r: PyResult<T>, what: &str) -> crate::Result<T> {
+        r.map_err(|e| {
+            self.failure.get_or_insert(e);
+            EngineError(format!("runner.{what} failed"))
+        })
+    }
+}
+
+impl Runner for PyRunner<'_, '_> {
+    fn launch(&mut self, plan: &BatchPlan) -> crate::Result<()> {
+        let r = plan_dict(self.obj.py(), plan).and_then(|d| self.obj.call_method1("launch", (d,)));
+        self.call(r, "launch").map(|_| ())
+    }
+
+    fn collect(&mut self, step: u64) -> crate::Result<Vec<Vec<i32>>> {
+        let r = self.obj.call_method1("collect", (step,)).and_then(|v| v.extract());
+        self.call(r, "collect")
+    }
+
+    fn speculate(&mut self, seq_ids: &[u64]) -> crate::Result<bool> {
+        let r = self.obj.call_method1("speculate", (seq_ids.to_vec(),)).and_then(|v| v.extract());
+        self.call(r, "speculate")
+    }
+
+    fn can_chain(&mut self, seq_ids: &[u64]) -> crate::Result<bool> {
+        let r = self.obj.call_method1("can_chain", (seq_ids.to_vec(),)).and_then(|v| v.extract());
+        self.call(r, "can_chain")
+    }
+}
+
+fn with_runner(
+    runner: &Bound<'_, PyAny>,
+    f: impl FnOnce(&mut dyn Runner) -> crate::Result<()>,
+) -> PyResult<()> {
+    let mut rn = PyRunner { obj: runner, failure: None };
+    let result = f(&mut rn);
+    match (result, rn.failure) {
         (_, Some(e)) => Err(e),
-        (Ok(v), None) => Ok(v),
+        (Ok(()), None) => Ok(()),
         (Err(e), None) => Err(err(e)),
     }
 }
 
-fn plan_dict<'py>(py: Python<'py>, p: BatchPlan) -> PyResult<Bound<'py, PyDict>> {
+fn plan_dict<'py>(py: Python<'py>, p: &BatchPlan) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("step", p.step)?;
     d.set_item("num_decode", p.num_decode)?;
-    d.set_item("req", p.req)?;
-    d.set_item("ctx", p.ctx)?;
-    d.set_item("qlen", p.qlen)?;
-    d.set_item("device_input", p.device_input)?;
-    d.set_item("samples", p.samples)?;
-    d.set_item("tokens", p.tokens)?;
-    d.set_item("admitted", p.admitted)?;
-    d.set_item("page_reset", p.page_reset)?;
-    d.set_item("page_req", p.page_req)?;
-    d.set_item("page_offset", p.page_offset)?;
-    d.set_item("page_count", p.page_count)?;
-    d.set_item("pages", p.pages)?;
-    d.set_item("released", p.released)?;
+    d.set_item("decode_width", p.decode_width)?;
+    d.set_item("chain", p.chain)?;
+    d.set_item("req", &p.req)?;
+    d.set_item("ctx", &p.ctx)?;
+    d.set_item("qlen", &p.qlen)?;
+    d.set_item("device_input", &p.device_input)?;
+    d.set_item("samples", &p.samples)?;
+    d.set_item("tokens", &p.tokens)?;
+    d.set_item("admitted", &p.admitted)?;
+    d.set_item("page_reset", &p.page_reset)?;
+    d.set_item("page_req", &p.page_req)?;
+    d.set_item("page_offset", &p.page_offset)?;
+    d.set_item("page_count", &p.page_count)?;
+    d.set_item("pages", &p.pages)?;
+    d.set_item("released", &p.released)?;
     Ok(d)
 }
 
@@ -70,7 +96,8 @@ impl EngineCore {
     #[new]
     #[pyo3(signature = (*, page_size, num_pages, prefix_cache, maxd, maxp,
         max_num_batched_tokens, minp, iterp, init_new_token_ratio,
-        min_new_token_ratio, schedule_method, pp_size=1, world_size=1))]
+        min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
+        spec_max_batch=0, collect_lag=1))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         page_size: usize,
@@ -86,6 +113,9 @@ impl EngineCore {
         schedule_method: &str,
         pp_size: usize,
         world_size: usize,
+        spec_k: usize,
+        spec_max_batch: usize,
+        collect_lag: usize,
     ) -> PyResult<Self> {
         let method = ScheduleMethod::parse(schedule_method)
             .ok_or_else(|| PyValueError::new_err(format!("unknown schedule method {schedule_method:?}")))?;
@@ -103,6 +133,9 @@ impl EngineCore {
             method,
             pp_size,
             world_size,
+            spec_k,
+            spec_max_batch,
+            collect_lag,
         };
         Ok(Self { core: Core::new(cfg).map_err(err)? })
     }
@@ -124,35 +157,21 @@ impl EngineCore {
         self.core.add_aborts(ids);
     }
 
-    fn check_aborts(&mut self, py: Python<'_>, drain: &Bound<'_, PyAny>) -> PyResult<()> {
+    /// One worker iteration against `runner`.
+    fn tick(&mut self, runner: &Bound<'_, PyAny>) -> PyResult<()> {
         let core = &mut self.core;
-        with_drain(py, drain, |d| core.check_aborts(d))
+        with_runner(runner, |rn| core.tick(rn))
     }
 
-    fn build(&mut self, py: Python<'_>, drain: &Bound<'_, PyAny>) -> PyResult<bool> {
+    /// Collect every launched step and release every deferred page.
+    fn drain_all(&mut self, runner: &Bound<'_, PyAny>) -> PyResult<()> {
         let core = &mut self.core;
-        with_drain(py, drain, |d| core.build(d))
-    }
-
-    fn drain(&mut self, py: Python<'_>, drain: &Bound<'_, PyAny>) -> PyResult<()> {
-        let core = &mut self.core;
-        with_drain(py, drain, |d| core.drain(d))
-    }
-
-    fn launch<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        match self.core.launch().map_err(err)? {
-            Some(p) => Ok(Some(plan_dict(py, p)?)),
-            None => Ok(None),
-        }
-    }
-
-    fn complete(&mut self, step: u64, tokens: Vec<i32>) -> PyResult<()> {
-        self.core.complete(step, &tokens).map_err(err)
+        with_runner(runner, |rn| core.drain_all(rn))
     }
 
     /// `[(seq_ids, tokens, free_ids, errors), ...]` since the last call.
     #[allow(clippy::type_complexity)]
-    fn take_outputs(&mut self) -> Vec<(Vec<u64>, Vec<i32>, Vec<u64>, Vec<(u64, String)>)> {
+    fn take_outputs(&mut self) -> Vec<(Vec<u64>, Vec<Vec<i32>>, Vec<u64>, Vec<(u64, String)>)> {
         self.core
             .take_outputs()
             .into_iter()
@@ -160,12 +179,8 @@ impl EngineCore {
             .collect()
     }
 
-    fn in_flight_steps(&self) -> Vec<u64> {
-        self.core.in_flight_steps()
-    }
-
-    fn has_prefetched(&self) -> bool {
-        self.core.has_prefetched()
+    fn idle(&self) -> bool {
+        self.core.idle()
     }
 
     /// `(tokens, pending, computed, page_table)` of a live request.

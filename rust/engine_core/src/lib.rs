@@ -1,9 +1,9 @@
 //! Request lifecycle, scheduling and cache-page ownership.
 //!
-//! The core owns every request's progress and its KV pages. Each tick it
-//! builds one [`plan::BatchPlan`]; the runner executes it and reports the
-//! sampled tokens back through [`sched::Core::complete`]. See
-//! `docs/rust_engine_core.md`.
+//! The core owns every request's progress and its KV pages. Each
+//! [`sched::Core::tick`] hands the [`sched::Runner`] one
+//! [`plan::BatchPlan`] and collects the committed tokens of earlier steps.
+//! See `docs/rust_engine_core.md`.
 
 pub mod config;
 pub mod kv;

@@ -6,6 +6,13 @@
 pub struct BatchPlan {
     pub step: u64,
     pub num_decode: usize,
+    /// Query tokens of a decode row: 1, or `1 + k` when the decode rows
+    /// verify `k` drafts. A verify row's `ctx` is an upper bound; the
+    /// device holds the accepted length of the step before.
+    pub decode_width: usize,
+    /// The decode rows continue the previous speculative step on the
+    /// device without a host round trip.
+    pub chain: bool,
     /// Request slot of each row.
     pub req: Vec<u32>,
     /// Tokens already in the KV cache.
@@ -41,9 +48,9 @@ impl BatchPlan {
 /// Client-visible results, in the order they were produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
-    /// Requests that produced a token, with the token.
+    /// Requests that produced tokens, with the tokens of each.
     pub seq_ids: Vec<u64>,
-    pub tokens: Vec<i32>,
+    pub tokens: Vec<Vec<i32>>,
     /// Requests that are finished, aborted or rejected.
     pub free_ids: Vec<u64>,
     /// Terminal errors, keyed by request.
