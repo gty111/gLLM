@@ -70,14 +70,23 @@ impl KvCache {
         Ok(())
     }
 
-    /// Grow the page table to cover `seq_len` tokens. Pages that close a
-    /// complete committed page are registered for prefix reuse.
+    /// Grow the page table to cover `seq_len` tokens. With `cacheable`, the
+    /// pages whose last slot this step writes are registered for prefix
+    /// reuse: a page is registered only by the step that fills it, since a
+    /// later chunk may never run. A prefill chunk also registers the earlier
+    /// page it completes.
     pub fn grow(&mut self, req: &mut Request, seq_len: usize, cacheable: bool) -> Result<()> {
         let have = req.page_table.len();
-        let want = seq_len.div_ceil(self.page_size);
+        let ps = self.page_size;
+        if cacheable && self.prefix.is_some() && !req.computed_prompt() {
+            for n_pages in req.computed / ps + 1..=(seq_len / ps).min(have) {
+                self.register_boundary(req, n_pages * ps - 1)?;
+            }
+        }
+        let want = seq_len.div_ceil(ps);
         for i in have..want {
-            let end = (i + 1) * self.page_size;
-            let page = if cacheable && self.prefix.is_some() && end <= req.len() {
+            let end = (i + 1) * ps;
+            let page = if cacheable && self.prefix.is_some() && end <= seq_len {
                 self.allocate(Some((req, end)))?
             } else {
                 self.allocate(None)?

@@ -75,6 +75,21 @@ def workload(seed, *, num_requests=24, shared_prefixes=3, max_prompt=150,
     return specs
 
 
+def followup_workload(seed, num_requests=16) -> List[Spec]:
+    """Requests plus a later turn of each: earlier prompt, its full output,
+    then new tokens. The later turn hits every page the first one closed,
+    including a page closed by its final token."""
+    base = workload(seed, num_requests=num_requests, max_output=40)
+    rng = random.Random(seed + 1000)
+    specs = list(base)
+    for i, s in enumerate(base):
+        turn = s.prompt + oracle(s.prompt, s.output_len)
+        turn += [rng.randrange(3, VOCAB) for _ in range(rng.randrange(1, 20))]
+        specs.append(Spec(num_requests + 1 + i, turn, rng.randrange(1, 20),
+                          s.arrive + 60 + rng.randrange(30)))
+    return specs
+
+
 class Gpu:
     """Executes rows in launch order: write inputs to KV, then sample.
 
@@ -297,12 +312,20 @@ class PyDriver:
         self._emit(self.sched.process_output_finalize(
             entry["deferred"], entry["tokens"], defer_frees=self.pending_frees))
 
+    def _scheduled_prefill_ids(self):
+        return {s.seq_id for s in self.prefetched or () if not s.computed_prompt}
+
     def drain(self):
         while self.in_flight:
             self._collect(self.in_flight.popleft())
+        scheduled = self._scheduled_prefill_ids()
+        kept = []
         for seq in self.pending_frees:
-            self.mm.free(seq)
-        self.pending_frees.clear()
+            if seq.seq_id in scheduled:
+                kept.append(seq)
+            else:
+                self.mm.free(seq)
+        self.pending_frees[:] = kept
 
     # ---- speculation ----
 
@@ -365,7 +388,9 @@ class PyDriver:
                 self.prefetched = [s for s in seqs if s.seq_id not in decode_ids]
                 return
         tokens = self._launch(seqs, {s.seq_id for s in decode})
-        current = dict(seqs=seqs, tokens=tokens, release_after=[])
+        self.sched.note_launched(seqs)
+        current = dict(seqs=seqs, tokens=tokens, release_after=list(self.pending_frees))
+        self.pending_frees.clear()
         if chain:
             assert self.mtp_pending.popleft() is prev
             self._collect_mtp(prev, defer=current["release_after"])
@@ -377,10 +402,11 @@ class PyDriver:
     # ---- worker ----
 
     def barrier(self):
-        changed = bool(self.in_flight or self.mtp_pending or self.pending_frees)
+        launched = bool(self.in_flight or self.mtp_pending)
+        held = len(self.pending_frees)
         self.drain()
         self.drain_mtp()
-        return changed
+        return launched or len(self.pending_frees) < held
 
     def build(self):
         self._window_reserved = False
@@ -391,9 +417,12 @@ class PyDriver:
 
     def _filter(self, seqs):
         """``OverlapWorker._filter_prefetched_freed``."""
-        if not any(getattr(s, "_overlap_freed", False) for s in seqs):
+        def dropped(s):
+            return getattr(s, "_overlap_freed", False) and s.computed_prompt
+
+        if not any(dropped(s) for s in seqs):
             return seqs
-        kept = [s for s in seqs if not getattr(s, "_overlap_freed", False)]
+        kept = [s for s in seqs if not dropped(s)]
         running = self.sched.batch_running
         if running and running[-1] is seqs:
             if kept:
@@ -425,7 +454,8 @@ class PyDriver:
             self.drain_mtp()
             self.sched.requeue_abort_owners(newest)
         pending = set(aborts)
-        self._emit(self.sched.check_abort_seqs())
+        self._emit(self.sched.check_abort_seqs(
+            defer_ids=self._scheduled_prefill_ids(), defer_frees=self.pending_frees))
         if settle:
             self.sched.mark_retired_copies(objects, pending - aborts)
             self._refresh()

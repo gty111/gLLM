@@ -46,6 +46,8 @@ struct Deferred {
     pos: usize,
     /// Slots reserved: 1, or the verify window of a speculative row.
     width: usize,
+    /// `Request::launches` when this row launched.
+    launches: u64,
 }
 
 #[derive(Debug)]
@@ -392,7 +394,10 @@ impl Core {
             }
             req.tokens.push(tok);
             req.pending -= 1;
-            let res = self.kv.register_boundary(&mut req, d.pos);
+            // The token is in the KV cache only if a later launched step
+            // consumed it as input.
+            let written = req.launches > d.launches;
+            let res = self.register_boundary(&mut req, d.pos, written);
             let computed_prompt = req.computed_prompt();
             let eos = !req.ignore_eos && req.finish_tokens.contains(&tok);
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
@@ -447,10 +452,16 @@ impl Core {
             let start = req.tokens.len();
             req.tokens.extend_from_slice(&row[..kept]);
             req.computed += kept - 1;
+            // Accepted drafts were verify inputs, so they are in the KV
+            // cache; the bonus token is written by the next launched step.
+            let last = start + kept - 1;
+            let successor = req.launches > d.launches;
             let mut res = Ok(());
             let mut n = (start / page_size + 1) * page_size;
             while res.is_ok() && n <= start + kept {
-                res = self.kv.register_boundary(&mut req, n - 1);
+                let pos = n - 1;
+                let written = pos < last || kept < row.len() || successor;
+                res = self.register_boundary(&mut req, pos, written);
                 n += page_size;
             }
             let computed_prompt = req.computed_prompt();
@@ -473,6 +484,40 @@ impl Core {
         }
         if !out.is_empty() {
             self.outbox.push(out);
+        }
+        Ok(())
+    }
+
+    /// Index the page closed by the committed token at `pos` once a launched
+    /// step has written that token; until then remember it.
+    fn register_boundary(&mut self, req: &mut Request, pos: usize, written: bool) -> Result<()> {
+        if (pos + 1) % self.cfg.page_size != 0 {
+            return Ok(());
+        }
+        if written {
+            self.kv.register_boundary(req, pos)
+        } else {
+            req.pending_boundary = Some(pos);
+            Ok(())
+        }
+    }
+
+    /// A step including `rows` was launched. A row's first input is its
+    /// request's newest committed token, so a page that token closes is now
+    /// written and may enter the prefix index.
+    fn note_launched(&mut self, rows: &[Row]) -> Result<()> {
+        for row in rows {
+            if !self.live(row.req, row.seq_id) {
+                continue;
+            }
+            let mut req = self.reqs[row.req as usize].take().unwrap();
+            req.launches += 1;
+            let res = match req.pending_boundary.take() {
+                Some(pos) if pos < req.tokens.len() => self.kv.register_boundary(&mut req, pos),
+                _ => Ok(()),
+            };
+            self.reqs[row.req as usize] = Some(req);
+            res?;
         }
         Ok(())
     }
@@ -1051,6 +1096,7 @@ impl Core {
         let step = self.next_step();
         let plan = self.make_plan(step, &batch.rows, 0, 1, false)?;
         rn.launch(&plan)?;
+        self.note_launched(&batch.rows)?;
         let mut deferred = Vec::new();
         for (idx, row) in batch.rows.iter().enumerate() {
             if row.chunk || !self.live(row.req, row.seq_id) {
@@ -1064,7 +1110,8 @@ impl Core {
             }
             let pos = req.len();
             req.pending += 1;
-            deferred.push(Deferred { idx, req: row.req, seq_id: row.seq_id, pos, width: 1 });
+            let launches = req.launches;
+            deferred.push(Deferred { idx, req: row.req, seq_id: row.seq_id, pos, width: 1, launches });
             if req.generated() >= req.output_len {
                 continue;
             }
@@ -1098,7 +1145,8 @@ impl Core {
             req.pending += slots;
             req.computed += slots - 1;
             req.spec_pending = true;
-            deferred.push(Deferred { idx, req: row.req, seq_id: row.seq_id, pos, width: slots });
+            let launches = req.launches;
+            deferred.push(Deferred { idx, req: row.req, seq_id: row.seq_id, pos, width: slots, launches });
             // Every row commits at least one token; a row that this token
             // finishes must not be scheduled past its budget.
             if pos + 1 >= req.raw_prompt_len + req.output_len {
@@ -1182,6 +1230,7 @@ impl Core {
         let step = self.next_step();
         let plan = self.make_plan(step, &rows, verify, width, chain)?;
         rn.launch(&plan)?;
+        self.note_launched(&rows)?;
         let mut release_after = std::mem::take(&mut self.pending_frees);
         if chain {
             let prev = self.spec_flight.pop_front().unwrap();

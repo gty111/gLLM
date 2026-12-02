@@ -56,6 +56,11 @@ pub struct Request {
     /// A launched speculative step holds `pending` output slots whose
     /// length is not known yet; no page is hashed until it completes.
     pub spec_pending: bool,
+    /// Launched steps that include this request.
+    pub launches: u64,
+    /// A committed token that closes a page but is not in the KV cache yet;
+    /// the page is indexed once a launched step writes it.
+    pub pending_boundary: Option<usize>,
 }
 
 impl Request {
@@ -85,6 +90,8 @@ impl Request {
             sent_pages: 0,
             sent_epoch: None,
             spec_pending: false,
+            launches: 0,
+            pending_boundary: None,
         }
     }
 
@@ -133,5 +140,6 @@ impl Request {
         self.prompt_len = self.len();
         self.page_table.clear();
         self.spec_pending = false;
+        self.pending_boundary = None;
     }
 }

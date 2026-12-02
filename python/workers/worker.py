@@ -1069,6 +1069,7 @@ class Worker(TorchProfilerMixin):
             output = self.model_runner.step_once(dp_padded_size=padded_size)
         finally:
             set_dp_forward_counts(None)
+        self.scheduler.note_launched(schedule_seqs)
 
         # Within a DP group (tp_size > 1) the sampled tokens must match across
         # TP ranks; random samplers aren't TP-identical, so broadcast from the
@@ -1125,6 +1126,7 @@ class Worker(TorchProfilerMixin):
             output = self.model_runner.step_once(dp_padded_size=padded_size)
         finally:
             set_dp_forward_counts(None)
+        self.scheduler.note_launched(schedule_seqs)
         # PP=0 is never the last stage: forward hidden states downstream.
         send_pp_data(output, get_next_pp_rank())
 
@@ -1173,6 +1175,7 @@ class Worker(TorchProfilerMixin):
             )
             self.comm.send_schedule_payload(pp_payload)
         output = self.model_runner.step_once()
+        self.scheduler.note_launched(schedule_seqs)
 
         if is_last_pp_rank():
             # ``step_once`` returns a List[int] of sampled tokens on

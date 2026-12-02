@@ -1868,7 +1868,10 @@ def _ensure_canary(seq: GenerationSequence) -> tuple:
     src = _hash_source(seq, 0)
     _maybe_invalidate_seq_hash_cache(seq, src)
     c = seq._canary_cache
-    if c is None:
+    if c is None or len(c) < _PREFIX_CANARY_LEN:
+        # A prompt shorter than the canary grows by decoding; caching its
+        # short canary would key every later page on a prefix no other
+        # request's canary matches.
         c = tuple(src[:_PREFIX_CANARY_LEN])
         seq._canary_cache = c
     return c
@@ -2093,15 +2096,27 @@ class PrefixMemoryManager(MemoryManager):
         a stale mapping and corrupt the page ref-count (double-free). The real
         hash is registered later over committed tokens via
         ``register_decode_boundary`` (from the scheduler's finalize hook).
+
+        A page is registered only by the step that writes its last slot: a
+        later chunk may never run (cancellation, preemption), and a hit on a
+        partly written page would read slots nobody filled. A prefill chunk
+        therefore also registers the earlier page it completes.
         """
         for seq in seqs:
             seq_cacheable = cacheable and not getattr(seq, "_mtp_async_pending", False)
             len_page_table = len(seq.page_table)
+            if seq_cacheable and not seq.computed_prompt:
+                first = seq.computed_token_num // self.page_size + 1
+                last = min(seq.seq_len // self.page_size, len_page_table)
+                for n_pages in range(first, last + 1):
+                    self.segment.update(
+                        seq, n_pages * self.page_size, seq.page_table[n_pages - 1]
+                    )
             num_page = (
                 seq.seq_len + self.page_size - 1
             ) // self.page_size - len_page_table
             for i in range(len_page_table, len_page_table + num_page):
-                if seq_cacheable and (i + 1) * self.page_size <= len(seq):
+                if seq_cacheable and (i + 1) * self.page_size <= seq.seq_len:
                     page_num = self.segment.allocate(seq, (i + 1) * self.page_size)
                 else:
                     page_num = self.segment.allocate()

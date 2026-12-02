@@ -30,6 +30,8 @@ class _MtpDeferredRow:
     seq: GenerationSequence
     start: int
     placeholder_width: int
+    # ``seq._launches`` when this row launched.
+    launches: int = 0
 
 
 def _runner_config_field(name):
@@ -362,6 +364,33 @@ class Scheduler:
     def set_log(self, log):
         self.log = log
 
+    def note_launched(self, seqs) -> None:
+        """Record that a step including ``seqs`` was launched.
+
+        A row's first input is the request's newest committed token, so a page
+        that token closes is now written and may enter the prefix index.
+        """
+        for seq in seqs:
+            if getattr(seq, "_overlap_freed", False):
+                continue
+            seq._launches += 1
+            pos = seq._pending_boundary
+            if pos is not None:
+                seq._pending_boundary = None
+                if pos < len(seq.token_ids) and seq.token_ids[pos] >= 0:
+                    self.model_runner.register_decode_page_hash(seq, pos)
+
+    def _register_boundary(self, seq, pos: int, *, written: bool) -> None:
+        """Index the page closed by the committed token at ``pos`` once a
+        launched step has written that token; until then remember it."""
+        memory_manager = getattr(self.model_runner, "memory_manager", None)
+        if (pos + 1) % getattr(memory_manager, "page_size", 1):
+            return
+        if written:
+            self.model_runner.register_decode_page_hash(seq, pos)
+        else:
+            seq._pending_boundary = pos
+
     def process_output(self):
         if len(self.next_tokens_queue) == 0:
             return None
@@ -390,9 +419,13 @@ class Scheduler:
                     committed, remaining_tokens=remaining,
                     finish_tokens=seq.finish_tokens, ignore_eos=seq.ignore_eos,
                 )
-                for t in committed[:kept]:
+                for i, t in enumerate(committed[:kept]):
                     seq.append(t)
-                    self.model_runner.register_decode_page_hash(seq, len(seq) - 1)
+                    # Accepted drafts were inputs of this step; the last kept
+                    # token reaches the KV cache only with the next step.
+                    self._register_boundary(
+                        seq, len(seq) - 1, written=i < len(committed) - 1
+                    )
                 # Cached beyond the base decode's +1 (which covers x1): the
                 # accepted drafts.
                 extra = kept - 1
@@ -492,7 +525,9 @@ class Scheduler:
                     "(reduce --maxd or request output lengths if this persists)."
                 )
 
-    def check_abort_seqs_list(self, seqs: deque, ipc_package: IPCPackage):
+    def check_abort_seqs_list(
+        self, seqs: deque, ipc_package: IPCPackage, defer_ids=(), defer_frees=None
+    ):
         for seq in list(seqs):
             if len(self.abort_ids) == 0:
                 break
@@ -504,17 +539,28 @@ class Scheduler:
                 # notification so they can drop the FollowerSeq mirror.
                 seqs.remove(seq)
                 if not getattr(seq, "_overlap_freed", False):
-                    self._retire_seq(seq, ipc_package)
+                    self._retire_seq(
+                        seq, ipc_package, defer_frees if id in defer_ids else None
+                    )
                 self.abort_ids.remove(id)
 
-    def check_abort_seqs(self):
+    def check_abort_seqs(self, defer_ids=(), defer_frees=None):
+        """Retire cancelled requests still waiting in a queue.
+
+        Requests in ``defer_ids`` are still read by an already scheduled
+        step; their pages go to ``defer_frees`` instead of being released.
+        """
         ipc_package = IPCPackage([])
         ipc_package.request_errors = self._pending_request_errors
         self._pending_request_errors = {}
         ipc_package.free_ids.extend(ipc_package.request_errors)
         self.abort_ids.difference_update(ipc_package.request_errors)
-        self.check_abort_seqs_list(self.seqs_to_prefill, ipc_package)
-        self.check_abort_seqs_list(self.seqs_to_decode, ipc_package)
+        self.check_abort_seqs_list(
+            self.seqs_to_prefill, ipc_package, defer_ids, defer_frees
+        )
+        self.check_abort_seqs_list(
+            self.seqs_to_decode, ipc_package, defer_ids, defer_frees
+        )
         if len(ipc_package.free_ids) != 0:
             return ipc_package
         else:
@@ -1043,6 +1089,7 @@ class OverlapScheduler(Scheduler):
             return None
 
         schedule_seqs: List[GenerationSequence] = self.batch_running.popleft()
+        self.note_launched(schedule_seqs)
         deferred_seqs = []
 
         for idx, seq in enumerate(schedule_seqs):
@@ -1053,7 +1100,7 @@ class OverlapScheduler(Scheduler):
                 placeholder = -future_slot_ids[idx]
                 placeholder_pos = len(seq.token_ids)
                 seq.append(placeholder)
-                deferred_seqs.append((idx, seq, placeholder_pos))
+                deferred_seqs.append((idx, seq, placeholder_pos, seq._launches))
                 # This pending token already exhausts the known output budget.
                 # Finalize must still publish it, but no successor may consume
                 # it and advance beyond the request/context limit meanwhile.
@@ -1119,6 +1166,7 @@ class OverlapScheduler(Scheduler):
                     seq=seq,
                     start=start,
                     placeholder_width=placeholder_width,
+                    launches=seq._launches,
                 )
             )
             # Every row commits at least one token. A row whose first token
@@ -1186,13 +1234,20 @@ class OverlapScheduler(Scheduler):
 
             # Prefix registration is a no-op away from page boundaries.  Jump
             # directly between the boundaries crossed by this accepted span.
+            # Accepted drafts were verify inputs, so they are in the KV cache;
+            # the bonus token is written by the next launched step.
             memory_manager = getattr(self.model_runner, "memory_manager", None)
             page_size = getattr(memory_manager, "page_size", 1)
+            last = append_start + kept - 1
+            successor = seq._launches > item.launches
             first_boundary = ((append_start // page_size) + 1) * page_size
             for n_tokens in range(
                 first_boundary, append_start + kept + 1, page_size
             ):
-                self.model_runner.register_decode_page_hash(seq, n_tokens - 1)
+                pos = n_tokens - 1
+                self._register_boundary(
+                    seq, pos, written=pos < last or kept < len(row) or successor
+                )
 
             if seq.computed_prompt:
                 append_output_row(ipc_package, seq, committed_tokens)
@@ -1223,7 +1278,7 @@ class OverlapScheduler(Scheduler):
 
         ipc_package = IPCPackage([])
 
-        for batch_idx, seq, placeholder_pos in deferred_seqs:
+        for batch_idx, seq, placeholder_pos, launches in deferred_seqs:
             if getattr(seq, "_overlap_freed", False):
                 continue
 
@@ -1234,7 +1289,11 @@ class OverlapScheduler(Scheduler):
             # the prefix-cache hash for any page boundary it completed. Decode
             # boundary registration lives only here / in process_output (never
             # in pre_allocate_page) so it is always computed over real tokens.
-            self.model_runner.register_decode_page_hash(seq, placeholder_pos)
+            # The token is in the KV cache only if a later launched step
+            # consumed it as input.
+            self._register_boundary(
+                seq, placeholder_pos, written=seq._launches > launches
+            )
 
             if seq.computed_prompt:
                 row_logprobs = None

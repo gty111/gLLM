@@ -106,9 +106,16 @@ def test_sync_output_keeps_prefix_and_cache_progress(
     assert package.act_schedule_ids == [seq.seq_id]
     assert package.next_tokens == [expected if isinstance(payload, list) else payload]
     assert package.logprobs == [None]
+    # Every page is one token here. Accepted drafts were inputs of this step
+    # and are indexed now; the last committed sample is indexed only once a
+    # later launched step writes it.
+    committed = payload if isinstance(payload, list) else [payload]
+    written = [3 + i for i in range(len(expected)) if i < len(committed) - 1]
     assert scheduler.model_runner.hash_positions == [
-        (seq.seq_id, pos) for pos in range(3, 3 + len(expected))
+        (seq.seq_id, pos) for pos in written
     ]
+    last = 3 + len(expected) - 1
+    assert seq._pending_boundary == (None if last in written else last)
     assert allocations == ([[seq.seq_id]] if len(expected) > 1 else [])
     retired = [seq.seq_id] if seq.is_finish else []
     assert package.free_ids == scheduler.model_runner.freed == retired
@@ -223,7 +230,12 @@ def test_mtp_deferred_compacts_rejected_tail():
     assert seq.computed_token_num == 4
     assert not seq._mtp_async_pending
     assert package.next_tokens == [[20, 21]]
+    # 20 was a verify input; the bonus 21 is indexed once a step writes it.
+    assert scheduler.model_runner.hash_positions == [(1, 3)]
+    assert seq._pending_boundary == 4
+    scheduler.note_launched([seq])
     assert scheduler.model_runner.hash_positions == [(1, 3), (1, 4)]
+    assert seq._pending_boundary is None
 
 
 def test_mtp_deferred_truncates_at_max_tokens_and_frees():
@@ -471,7 +483,7 @@ def test_overlap_worker_builds_one_mtp_plan_for_pure_and_mixed_batches(top_k):
 
 def test_filter_prefetched_freed_releases_empty_inflight_batch_slot():
     worker = OverlapWorker.__new__(OverlapWorker)
-    freed = SimpleNamespace(seq_id=41, _overlap_freed=True)
+    freed = SimpleNamespace(seq_id=41, _overlap_freed=True, computed_prompt=True)
     scheduled = [freed]
     worker.scheduler = SimpleNamespace(batch_running=deque([scheduled]))
 
@@ -483,8 +495,8 @@ def test_filter_prefetched_freed_releases_empty_inflight_batch_slot():
 
 def test_filter_prefetched_freed_keeps_surviving_inflight_rows():
     worker = OverlapWorker.__new__(OverlapWorker)
-    freed = SimpleNamespace(seq_id=42, _overlap_freed=True)
-    live = SimpleNamespace(seq_id=43, _overlap_freed=False)
+    freed = SimpleNamespace(seq_id=42, _overlap_freed=True, computed_prompt=True)
+    live = SimpleNamespace(seq_id=43, _overlap_freed=False, computed_prompt=True)
     scheduled = [freed, live]
     worker.scheduler = SimpleNamespace(batch_running=deque([scheduled]))
 
@@ -492,6 +504,21 @@ def test_filter_prefetched_freed_keeps_surviving_inflight_rows():
 
     assert kept == [live]
     assert list(worker.scheduler.batch_running) == [[live]]
+
+
+def test_filter_prefetched_freed_keeps_retired_prefill_rows():
+    # The prompt pages of a scheduled prefill row are already in the prefix
+    # index, so the row launches even though its request was cancelled.
+    worker = OverlapWorker.__new__(OverlapWorker)
+    decode = SimpleNamespace(seq_id=44, _overlap_freed=True, computed_prompt=True)
+    prefill = SimpleNamespace(seq_id=45, _overlap_freed=True, computed_prompt=False)
+    scheduled = [decode, prefill]
+    worker.scheduler = SimpleNamespace(batch_running=deque([scheduled]))
+
+    kept = worker._filter_prefetched_freed(scheduled)
+
+    assert kept == [prefill]
+    assert list(worker.scheduler.batch_running) == [[prefill]]
 
 
 def test_plain_decode_transition_drains_mtp_before_input_refresh():

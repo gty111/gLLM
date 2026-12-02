@@ -8,7 +8,7 @@ reproduce its greedy oracle, and every page must come back.
 """
 import pytest
 
-from engine_core_sim import PyDriver, RustDriver, oracle, run, workload
+from engine_core_sim import PyDriver, RustDriver, followup_workload, oracle, run, workload
 
 METHODS = ["chunked_prefill", "split_pd", "token_throttling"]
 # (draft tokens, largest batch that speculates; 0 = any)
@@ -66,3 +66,20 @@ def test_aborts_keep_outputs_and_return_every_page(spec, method, prefix, pages, 
     _check_oracle(trace, specs, aborted=aborted)
     assert trace.finished == {s.seq_id for s in specs}
     assert driver.num_free_pages() == pages
+
+
+@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("pages,seed", [(400, 50), (400, 53), (40, 59)])
+def test_later_turns_hit_only_written_pages(spec, method, pages, seed):
+    """A page enters the prefix index only once its last slot is written,
+    including a page closed by a request's final token."""
+    specs = followup_workload(seed)
+    kw = dict(pages=pages, prefix=True, method=method,
+              spec_k=spec[0], spec_max_batch=spec[1])
+    py = run(PyDriver(**kw), specs)
+    rs = run(RustDriver(**kw), specs)
+    assert py.plans == rs.plans
+    assert py.events == rs.events
+    _check_oracle(rs, specs)
+    assert rs.errors == py.errors

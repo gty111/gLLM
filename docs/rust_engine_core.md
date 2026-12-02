@@ -186,7 +186,15 @@ therefore never overwrites a value an unlaunched reader still needs.
 
 Scheduling uses `len = committed + pending` for page demand and context
 length. Prefix hashes are registered only over `committed`, so a speculative
-token can never enter the prefix index. At completion the reservation is
+token can never enter the prefix index.
+
+A page enters the prefix index only once a launched step has written its last
+slot. A prefill chunk registers the pages it fills completely, including an
+earlier page it completes; a page that a later chunk would finish waits for
+that chunk, which may never run. A sampled token reaches the KV cache only as
+the input of the request's next step, so the page it closes is registered when
+that step is launched. If the request finishes first, that page is never
+registered. At completion the reservation is
 replaced by the kept tokens and `pending` drops by the reserved width; the
 difference between reserved and kept tokens (rejected drafts) is subtracted
 from `ctx`.

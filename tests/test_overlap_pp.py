@@ -128,6 +128,8 @@ class _DeferredSeq:
         self.output_len = 64
         self.token_ids = [1, 2, 3, 4, 5]
         self._overlap_freed = False
+        self._launches = 0
+        self._pending_boundary = None
 
     @property
     def computed_prompt(self):
@@ -150,7 +152,7 @@ def test_pp_overlap_rotates_completed_microbatch_to_decode_tail():
 
     deferred = scheduler.process_output_deferred([7])
 
-    assert deferred == [(0, first, 5)]
+    assert deferred == [(0, first, 5, 1)]
     assert [seq.seq_id for seq in scheduler.seqs_to_decode] == [2, 1]
     assert first.token_ids[-1] == -7
 

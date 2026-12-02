@@ -413,7 +413,11 @@ def test_abort_settles_partial_prefill_before_free(setup_pending):
     assert w._prefetched_input.seqs is s.batch_running[-1]
     s.add_abort_ids([seq.seq_id])
     w.check_abort_seqs()
-    assert events == ["settled", "free"]
-    assert not s.abort_ids and not s.seqs_to_prefill and not s.batch_running
-    assert w._prefetched_input is None
+    # The request retires now, but its prefetched prefill row still launches:
+    # its prompt pages are already in the prefix index. The pages wait for
+    # that launch instead of being freed here.
+    assert events == ["settled"]
+    assert not s.abort_ids and not s.seqs_to_prefill
+    assert w._prefetched_input.seqs == [seq] and list(s.batch_running) == [[seq]]
+    assert w._pending_frees == [seq]
     assert len(emitted) == 1 and emitted[0].free_ids == [seq.seq_id]

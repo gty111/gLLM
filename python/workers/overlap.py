@@ -205,10 +205,23 @@ class OverlapWorker(Worker):
         All launched readers must finish before physical cache release, even
         if the victim's own output has already been collected.
         """
-        changed = bool(self._gpu_pending or self._mtp_pending or self._pending_frees)
+        launched = bool(self._gpu_pending or self._mtp_pending)
+        held = len(self._pending_frees)
         self._drain_pending()
         self._drain_mtp_pending()
-        return changed
+        return launched or len(self._pending_frees) < held
+
+    def _scheduled_prefill_ids(self) -> set:
+        """Requests with a prefill row in the prefetched batch.
+
+        That row launches even if its request is cancelled meanwhile: its
+        prompt pages entered the prefix index when they were allocated, and
+        later rows, possibly of the same batch, may already have hit them.
+        Dropping it would leave indexed pages that nothing writes.
+        """
+        if self._prefetched_input is None:
+            return set()
+        return {s.seq_id for s in self._prefetched_input.seqs if not s.computed_prompt}
 
     def check_abort_seqs(self):
         """Settle cancelled owners before freeing or rebuilding a prefetched batch."""
@@ -234,7 +247,11 @@ class OverlapWorker(Worker):
             self.scheduler.requeue_abort_owners(newest)
 
         pending = set(abort_ids)
-        Worker.check_abort_seqs(self)
+        ipc_package = self.scheduler.check_abort_seqs(
+            defer_ids=self._scheduled_prefill_ids(), defer_frees=self._pending_frees
+        )
+        if ipc_package is not None and self._polls_frontend():
+            self.comm.send_output(ipc_package)
         if settle:
             OverlapScheduler.mark_retired_copies(objects, pending - abort_ids)
             self._refresh_prefetched_input()
@@ -490,12 +507,17 @@ class OverlapWorker(Worker):
     def _drain_pending(self) -> None:
         while self._gpu_pending:
             self._collect_batch(self._take_oldest())
-        # Nothing is in flight and nothing is scheduled, so no row can still
-        # be reading these pages; releasing them here keeps a drained pipeline
-        # from stranding capacity until the next launch.
+        # Nothing is in flight, so only a prefill row of the prefetched batch
+        # can still read these pages; releasing the rest here keeps a drained
+        # pipeline from stranding capacity until the next launch.
+        scheduled = self._scheduled_prefill_ids()
+        kept = []
         for seq in self._pending_frees:
-            self.model_runner.free(seq)
-        self._pending_frees.clear()
+            if seq.seq_id in scheduled:
+                kept.append(seq)
+            else:
+                self.model_runner.free(seq)
+        self._pending_frees[:] = kept
 
     def _collect_mtp_batch(
         self,
@@ -539,11 +561,16 @@ class OverlapWorker(Worker):
                 materialize_state=not self._mtp_pending,
             )
 
+    @staticmethod
+    def _dropped_row(seq) -> bool:
+        """A retired decode row; prefill rows stay (``_scheduled_prefill_ids``)."""
+        return getattr(seq, "_overlap_freed", False) and seq.computed_prompt
+
     def _filter_prefetched_freed(self, schedule_seqs):
-        """Drop rows retired by the predecessor after this batch was scheduled."""
-        if not any(getattr(s, "_overlap_freed", False) for s in schedule_seqs):
+        """Drop decode rows retired after this batch was scheduled."""
+        if not any(self._dropped_row(s) for s in schedule_seqs):
             return schedule_seqs
-        kept = [s for s in schedule_seqs if not getattr(s, "_overlap_freed", False)]
+        kept = [s for s in schedule_seqs if not self._dropped_row(s)]
         if self.scheduler.batch_running and self.scheduler.batch_running[-1] is schedule_seqs:
             if kept:
                 self.scheduler.batch_running[-1] = kept
@@ -726,6 +753,7 @@ class OverlapWorker(Worker):
         next_tokens, default_stream, forward_stream = self._launch_mtp_step(
             batch, asynchronous=False
         )
+        self.scheduler.note_launched(batch.seqs)
         # ``process_output`` may immediately free/zero accepted sequences on
         # the default stream. Make that work wait for the verify/state commit.
         default_stream.wait_stream(forward_stream)
@@ -828,11 +856,15 @@ class OverlapWorker(Worker):
             completion, _, _ = self._launch_mtp_step(
                 batch, asynchronous=True
             )
+        self.scheduler.note_launched(batch.seqs)
         current = _PendingMtpBatch(
             completion=completion,
             seqs=batch.seqs,
             decode_seqs=batch.decode,
         )
+        # Frees held for a cancelled prefill row of this batch.
+        current.release_after.extend(self._pending_frees)
+        self._pending_frees.clear()
 
         # The launch above is the overlap boundary. Now collect N while N+1 is
         # executing. Finalize before reserving N+1's placeholders so compacting
