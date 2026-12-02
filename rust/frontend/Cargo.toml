@@ -17,7 +17,7 @@ name = "_offline_tokenizer"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-python = ["dep:pyo3"]
+python = ["dep:icu_properties", "dep:pyo3"]
 
 [dependencies]
 # Protocol-agnostic layers of vLLM's Rust front end (chat templates, tokenizer,
@@ -54,6 +54,7 @@ thiserror = "2.0.16"
 uuid = { version = "1.22.0", features = ["v4"] }
 zeromq = { git = "https://github.com/zeromq/zmq.rs", rev = "67dcba97559ebe8e8206dab753710d8b9cb07591", default-features = false, features = ["tokio-runtime", "all-transport"] }
 pyo3 = { version = "0.29.3", features = ["abi3-py39"], optional = true }
+icu_properties = { version = "2.1.2", optional = true }
 
 [profile.release]
 lto = "thin"

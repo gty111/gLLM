@@ -1333,6 +1333,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
+ "icu_properties",
  "libc",
  "memmap2",
  "pyo3",

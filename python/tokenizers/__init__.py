@@ -4,8 +4,6 @@
   model-native chat templates.
 - :mod:`gllm.tokenizers.deepseek_official` -- DeepSeek official message
   encoder (loaded from the checkpoint's ``encoding/`` dir).
-- :mod:`gllm.tokenizers.reasoning` -- ``<think>`` handling used by the
-  structured-output sampler.
 """
 
 from gllm.tokenizers.chat_messages import (
