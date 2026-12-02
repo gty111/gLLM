@@ -10,7 +10,7 @@ from gllm.distributed.parallel_state import (
     is_last_pp_rank,
 )
 from gllm.runtime.input_data import InputData
-from gllm.runtime.piecewise_cuda_graph import piecewise_dynamic_tensor
+from gllm.runtime.piecewise_cuda_graph import PiecewiseRuntime, piecewise_dynamic_tensor
 from gllm.layers.activation import SiluAndMul
 from gllm.layers.attention.base import AttentionLayerBase
 from gllm.layers.attention.qkv import QKVAttention
@@ -68,6 +68,42 @@ class Qwen2MLP(nn.Module):
         return self.down_proj(self.act_fn(self.gate_up_proj(x)))
 
 
+def attention_forward_piecewise(attn, input_data, hidden_states, *passthrough):
+    """qkv -> eager ``attn._core`` -> o_proj, the projections graph-captured.
+
+    The core writes its result straight into the boundary buffer when the
+    attention backend can, saving a copy per layer.
+    """
+
+    def core_into(out, qkv):
+        result = attn._core(input_data, qkv, out=out)
+        if result.data_ptr() != out.data_ptr():
+            out.copy_(result)
+        return out
+
+    attn_out, *bridged = piecewise_dynamic_tensor(
+        lambda qkv: attn._core(input_data, qkv),
+        attn.qkv_proj(hidden_states),
+        *passthrough,
+        output_shape=(attn.q_size,),
+        out_fn=core_into,
+    )
+    return (attn.o_proj(attn_out), *bridged)
+
+
+def run_attention(attn, input_data, hidden_states, residual):
+    """Attention block of a decoder layer, piecewise-graph aware.
+
+    An attention with ``forward_piecewise`` keeps its projections inside the
+    captured segments; any other runs whole between them.
+    """
+    if PiecewiseRuntime.current() is not None and hasattr(attn, "forward_piecewise"):
+        return attn.forward_piecewise(input_data, hidden_states, residual)
+    return piecewise_dynamic_tensor(
+        lambda x: attn(input_data, x), hidden_states, residual
+    )
+
+
 class Qwen2Attention(AttentionLayerBase):
     def __init__(self, layer_id: int, config, qkv_bias=True):
         super().__init__(
@@ -119,12 +155,17 @@ class Qwen2Attention(AttentionLayerBase):
         )
 
     def forward(self, input_data: InputData, hidden_states: torch.Tensor):
-        qkv = self.qkv_proj(hidden_states)
+        return self.o_proj(self._core(input_data, self.qkv_proj(hidden_states)))
+
+    def _core(self, input_data: InputData, qkv: torch.Tensor, out=None):
+        """Position- and KV-dependent part; eager under piecewise graphs."""
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(input_data.get_position(), q, k)
-        attn_output = self.attn.forward(q, k, v, input_data)
-        output = self.o_proj(attn_output)
-        return output
+        return self.attn.forward(q, k, v, input_data, out=out)
+
+    def forward_piecewise(self, input_data: InputData, hidden_states, *passthrough):
+        """Projections inside the captured segments; only ``_core`` between."""
+        return attention_forward_piecewise(self, input_data, hidden_states, *passthrough)
 
 
 class Qwen2DecoderLayer(nn.Module):
@@ -168,8 +209,8 @@ class Qwen2DecoderLayer(nn.Module):
             hidden_states, residual = maybe_fused_norm(
                 hidden_states, residual, self.input_layernorm, self._fuse_input
             )
-        hidden_states, residual = piecewise_dynamic_tensor(
-            lambda x: self.self_attn(input_data, x), hidden_states, residual
+        hidden_states, residual = run_attention(
+            self.self_attn, input_data, hidden_states, residual
         )
 
         hidden_states, residual = maybe_fused_norm(
