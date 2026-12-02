@@ -7,6 +7,8 @@ import torch
 
 from gllm.distributed.parallel_state import get_pp_size
 from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
+from gllm.runtime.input_kernels import ROW_W, RowField, derive_token_metadata
+from gllm.runtime.device_page_table import REC_ATTR, shared_device_page_tables
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.sequence import GenerationSequence
 from gllm.utils import async_tensor_h2d, cdiv, round_down
@@ -97,6 +99,15 @@ class InputData:
             )
             self.query_start_loc = torch.zeros(
                 max_running_seqs + 1, dtype=torch.int32, device=device
+            )
+            # Live requests' page tables stay resident on the device and are
+            # shared with every other InputData on this memory manager (MTP
+            # draft/verify inputs); a step uploads only new pages.
+            self.page_tables = shared_device_page_tables(
+                memory_manager, max_running_seqs, self.max_num_block, device
+            )
+            self._row_meta_dev = torch.zeros(
+                (max_running_seqs, ROW_W), dtype=torch.int64, device=device
             )
 
             if self.use_recurrent_state:
@@ -222,10 +233,76 @@ class InputData:
         self.num_decode_tokens = plan.num_decodes
         self.num_prefills = plan.batch_size - plan.num_decodes
 
-        self.tokens_cpu = self._cal_tokens(seqs)
-        self.positions_cpu = self._cal_position(seqs)
+        # One pass over the rows; per-token positions / KV slots and the
+        # block table are derived on the device from these per-row facts
+        # (``_derive_device_metadata``). The same pass finds each row's
+        # device page-table row and queues the pages it gained: an inline
+        # ``DevicePageTables.sync`` (same fast path, ``row_for`` otherwise),
+        # kept inline so the batch is walked once.
+        n = len(seqs)
+        tokens: List[int] = []
+        ctx_l: List[int] = []
+        seq_len_l: List[int] = []
+        qlen_l: List[int] = []
+        table_rows: List[int] = []
+        page_counts: List[int] = []
+        tables = getattr(self.memory_manager, "_device_page_tables", None)
+        if tables is not None:
+            tables.begin()
+            owner = tables.owner
+            row_for = tables.row_for
+        for seq in seqs:
+            computed = seq.computed_token_num
+            seq_len = seq.seq_len
+            ctx_l.append(computed)
+            seq_len_l.append(seq_len)
+            qlen_l.append(seq.to_compute_token_num)
+            tokens.extend(
+                seq[computed:seq_len]
+                if seq.to_compute_tokens is None
+                else seq.to_compute_tokens
+            )
+            pt = seq.page_table
+            pages = len(pt)
+            page_counts.append(pages)
+            if tables is not None:
+                rec = getattr(seq, REC_ATTR, None)
+                if (
+                    rec is not None and rec[1] is pt and rec[2] == pages
+                    and owner[rec[0]] is rec
+                ):
+                    table_rows.append(rec[0])
+                else:
+                    table_rows.append(row_for(seq, pt, pages, table_rows))
+        # Pinned so the H2D in ``copy_to_input_buffer`` stays asynchronous.
+        self.tokens_cpu = torch.tensor(tokens, dtype=torch.long, device="cpu", pin_memory=True)
         self.mrope_positions_cpu = None
-        if self.tokens_cpu.shape != self.positions_cpu.shape:
+        ctx = np.array(ctx_l, dtype=np.int32)
+        seq_lens_np = np.array(seq_len_l, dtype=np.int32)
+        qlen = np.array(qlen_l, dtype=np.int32)
+        qsl = torch.empty(n + 1, dtype=torch.int32, device="cpu", pin_memory=True)
+        qsl_np = qsl.numpy()
+        qsl_np[0] = 0
+        np.cumsum(qlen, out=qsl_np[1:])
+        self.seq_lens_cpu = torch.from_numpy(seq_lens_np)
+        self.max_seq_len = int(seq_lens_np.max())
+        self.query_start_loc_cpu = qsl
+        self.max_query_len = int(qlen.max())
+        self.row_ctx_cpu = ctx
+        self.row_qlen_cpu = qlen
+        self.block_table_cols = max(1, max(page_counts))
+        if tables is not None:
+            rows_np = np.array(table_rows, dtype=np.int32)
+            tables.end(rows_np)
+            self.row_table_cpu = rows_np
+            self.row_table_epoch = tables.epoch
+        else:
+            self.row_table_cpu = None
+        self.row_pages_cpu = np.array(page_counts, dtype=np.int32)
+        num_positions = int(seq_lens_np.sum(dtype=np.int64) - ctx.sum(dtype=np.int64))
+        if self.tokens_cpu.shape[0] != num_positions or (
+            int(qsl_np[-1]) != num_positions
+        ):
             rows = [
                 {
                     "seq_id": s.seq_id,
@@ -243,12 +320,8 @@ class InputData:
             raise RuntimeError(
                 "input token/position shape mismatch: "
                 f"tokens={tuple(self.tokens_cpu.shape)} "
-                f"positions={tuple(self.positions_cpu.shape)} rows={rows}"
+                f"positions={num_positions} rows={rows}"
             )
-        self.slot_mapping_cpu = self._cal_slot_mapping(seqs)
-        self.block_table_cpu = self._cal_block_table(seqs)
-        self.max_seq_len, self.seq_lens_cpu = self._cal_seq_lens(seqs)
-        self.max_query_len, self.query_start_loc_cpu = self._cal_query_start_loc(seqs)
 
         if self.use_recurrent_state:
             self._cal_recurrent_state_metadata(seqs)
@@ -397,7 +470,8 @@ class InputData:
         self.tokens[: self.tokens_cpu.shape[0]].copy_(
             self.tokens_cpu, non_blocking=True
         )
-        self.positions[: self.positions_cpu.shape[0]].copy_(self.positions_cpu, non_blocking=True)
+        self._derive_device_metadata()
+        num_tokens = self.tokens_cpu.shape[0]
         if (
             hasattr(self, "mrope_positions_cpu")
             and self.mrope_positions_cpu is not None
@@ -406,24 +480,9 @@ class InputData:
                 self.mrope_positions_cpu, non_blocking=True
             )
         elif getattr(self, "requires_mrope_buffer", False):
-            self.mrope_positions[:, : self.positions_cpu.shape[0]].copy_(self.positions_cpu.expand(3, -1), non_blocking=True)
-        self.slot_mapping[: self.slot_mapping_cpu.shape[0]].copy_(
-            self.slot_mapping_cpu, non_blocking=True
-        )
-        # H2D only the columns we actually filled in ``_cal_block_table``
-        # (see its docstring for the bandwidth motivation). The persistent
-        # ``self.block_table`` device buffer keeps the full width so the
-        # captured-graph kernel signature is stable; only the bytes that are
-        # read by the paged QKV backend (the first ``max_blocks_used`` cols of each
-        # row, where ``max_blocks_used >= ceil(cache_seqlens[i]/page_size)``
-        # for every row in the current batch) get overwritten this step.
-        bs_, used_cols = self.block_table_cpu.shape
-        self.block_table[:bs_, :used_cols].copy_(
-            self.block_table_cpu, non_blocking=True
-        )
-        self.seq_lens[: self.seq_lens_cpu.shape[0]].copy_(
-            self.seq_lens_cpu, non_blocking=True
-        )
+            self.mrope_positions[:, :num_tokens].copy_(
+                self.positions[:num_tokens].expand(3, -1)
+            )
         self.query_start_loc[: self.query_start_loc_cpu.shape[0]].copy_(
             self.query_start_loc_cpu, non_blocking=True
         )
@@ -472,6 +531,38 @@ class InputData:
         else:
             self.cal_input(seqs, num_decodes=num_decodes)
         self.copy_to_input_buffer()
+
+    def _derive_device_metadata(self) -> None:
+        """Positions, KV slots, seq lens and block table from per-row facts."""
+        num_rows = len(self.seqs)
+        tables = self.page_tables
+        table_rows = self.row_table_cpu
+        if table_rows is None or self.row_table_epoch != tables.epoch:
+            # No rows yet, or a row was recycled since ``cal_input``.
+            table_rows, _ = tables.sync(self.seqs)
+        else:
+            tables.flush()
+        meta = torch.zeros((num_rows, ROW_W), dtype=torch.int64, device="cpu", pin_memory=True)
+        meta_np = meta.numpy()
+        meta_np[:, RowField.CTX] = self.row_ctx_cpu
+        meta_np[:, RowField.QLEN] = self.row_qlen_cpu
+        meta_np[:, RowField.START] = self.query_start_loc_cpu.numpy()[:-1]
+        meta_np[:, RowField.TABLE] = table_rows
+        meta_np[:, RowField.PAGES] = self.row_pages_cpu
+        meta_dev = self._row_meta_dev[:num_rows]
+        meta_dev.copy_(meta, non_blocking=True)
+        derive_token_metadata(
+            meta_dev,
+            self.page_tables.table,
+            self.positions,
+            self.slot_mapping,
+            self.seq_lens,
+            self.block_table,
+            num_rows=num_rows,
+            max_query_len=int(self.max_query_len),
+            cols=self.block_table_cols,
+            page_size=self.page_size,
+        )
 
     def _materialize_ssm_snapshot_targets(self) -> None:
         """Reserve snapshot slots only for a batch that will really launch.
@@ -577,9 +668,6 @@ class InputData:
 
             shapes = {
                 "tokens_cpu": _e(ntok, dtype=torch.long),
-                "positions_cpu": _e(ntok, dtype=torch.long),
-                "slot_mapping_cpu": _e(ntok, dtype=torch.int64),
-                "block_table_cpu": _e(num_rows, self.max_num_block, dtype=torch.int32),
                 "seq_lens_cpu": _e(num_rows, dtype=torch.int32),
                 "query_start_loc_cpu": _e(num_rows + 1, dtype=torch.int32),
             }
@@ -614,6 +702,7 @@ class InputData:
             cache[key] = shapes
         for name, tensor in shapes.items():
             setattr(self, name, tensor)
+        self.block_table_cols = self.max_num_block
         self._ssm_snapshot_candidates = ()
         self._ssm_snapshot_writes_pending = ()
         self._ssm_snapshot_valid_rows = ()
@@ -671,10 +760,13 @@ class InputData:
     _PREBUILT_COMMON_ATTRS = (
         "seqs",
         "tokens_cpu",
-        "positions_cpu",
         "mrope_positions_cpu",
-        "slot_mapping_cpu",
-        "block_table_cpu",
+        "row_ctx_cpu",
+        "row_qlen_cpu",
+        "row_table_cpu",
+        "row_table_epoch",
+        "row_pages_cpu",
+        "block_table_cols",
         "max_seq_len",
         "seq_lens_cpu",
         "max_query_len",
@@ -750,58 +842,14 @@ class InputData:
         self.set_input_from_prebuilt_cpu(input_data)
         self.copy_to_input_buffer()
 
-    def _cal_tokens(self, seqs: List[GenerationSequence]):
-        tokens_list = []
-        for seq in seqs:
-            tokens_list.extend(
-                seq[seq.computed_token_num : seq.seq_len]
-                if seq.to_compute_tokens is None
-                else seq.to_compute_tokens
-            )
-        # Pin the CPU staging buffer so the H2D into ``self.tokens`` issued
-        # from ``copy_to_input_buffer`` with ``non_blocking=True`` is truly
-        # async on the prep stream. Pageable sources cause CUDA to fall back
-        # to a synchronous staging copy, which would defeat the host/GPU
-        # overlap the rest of the pipeline relies on.
-        return torch.tensor(
-            tokens_list, dtype=torch.long, device="cpu", pin_memory=True
-        )
-
     def get_tokens(self):
         return self.tokens[: self.tokens_cpu.shape[0]]
-
-    def _cal_position(self, seqs: List[GenerationSequence]):
-        # Position ids are just consecutive integers per seq, so we write
-        # them straight into a pinned tensor via its numpy view instead of
-        # building a Python list and going through ``torch.tensor(list,
-        # pin_memory=True)``. The old path was fine for tiny decode batches
-        # but cost ~200 us per prefill batch (1024 tokens -> 1024 Python int
-        # boxings + list growth + tensor conversion); microbench shows the
-        # vectorized form is ~22x faster on a single 1024-token prefill and
-        # within noise for pure decode.
-        total = sum(seq.seq_len - seq.computed_token_num for seq in seqs)
-        out = torch.empty(
-            total, dtype=torch.long, device="cpu", pin_memory=True
-        )
-        out_np = out.numpy()
-        offset = 0
-        for seq in seqs:
-            start = seq.computed_token_num
-            n = seq.seq_len - start
-            if n == 1:
-                out_np[offset] = start
-            elif n > 1:
-                out_np[offset : offset + n] = np.arange(
-                    start, start + n, dtype=np.int64
-                )
-            offset += n
-        return out
 
     def get_position(self):
         if self.mrope_positions_cpu is not None:
             return self.mrope_positions[:, : self.mrope_positions_cpu.shape[1]]
         else:
-            return self.positions[: self.positions_cpu.shape[0]]
+            return self.positions[: self.tokens_cpu.shape[0]]
 
     def set_mrope_position(self, mrope_positions: torch.Tensor):
         self.mrope_positions_cpu = mrope_positions
@@ -915,81 +963,11 @@ class InputData:
             self.ssm_snapshot_dst_idx[first : first + count],
         )
 
-    def _cal_block_table(self, seqs: List[GenerationSequence]):
-        block_tables_list = [seq.page_table for seq in seqs]
-        bs = len(block_tables_list)
-        # Write straight into a numpy view of the pinned tensor (no
-        # intermediate numpy buffer + host ``copy_`` round-trip; the extra
-        # 1 MB write dominated ``cal_input`` at ~3.2 ms/batch, now <1 ms).
-        # See ``_cal_query_start_loc`` for why ``device="cpu"`` is required
-        # (default device is CUDA under ``ModelLoader``).
-        #
-        # Width: only allocate / fill / H2D ``max_blocks_used`` columns
-        # instead of the full ``self.max_num_block`` (= ceil(model_max_length /
-        # page_size)); everything beyond ``ceil(max(seq_len)/page_size)`` is
-        # dead padding. The paged QKV backend only reads up to
-        # ``cache_seqlens[i] / page_size`` columns per row in the persistent
-        # device-side ``block_table`` buffer, so leaving stale data beyond
-        # ``max_blocks_used`` is safe. ``copy_to_input_buffer`` H2Ds only
-        # ``[:bs, :max_blocks_used]`` to match; the kernel-facing
-        # ``get_block_table`` view stays wide so the captured CUDA graph
-        # signature is unaffected.
-        max_blocks_used = max((len(t) for t in block_tables_list), default=1)
-        if max_blocks_used == 0:
-            max_blocks_used = 1
-        out = torch.empty(
-            (bs, max_blocks_used),
-            dtype=torch.int32,
-            device="cpu",
-            pin_memory=True,
-        )
-        out_np = out.numpy()
-        out_np.fill(0)
-        for idx, block_table in enumerate(block_tables_list):
-            out_np[idx, : len(block_table)] = block_table
-        return out
-
     def get_block_table(self):
-        return self.block_table[: self.block_table_cpu.shape[0]]
-
-    def _cal_slot_mapping(self, seqs: List[GenerationSequence]):
-        # Same motivation as ``_cal_position``: write straight into a pinned
-        # tensor's numpy view. For prefill seqs we vectorize via numpy:
-        # precompute the token index range, derive ``(page_idx, slot_idx)``
-        # with integer ops, then ``page_table_np[page_idx] * page_size +
-        # slot_idx`` in a single numpy expression. Decode (n == 1) keeps a
-        # fast scalar path because the numpy overhead would dominate
-        # one-element batches.
-        # Microbench: ~8x faster on a 4x1024 prefill batch, ~1.3x on a 32x1
-        # decode batch.
-        page_size = self.page_size
-        total = sum(seq.seq_len - seq.computed_token_num for seq in seqs)
-        out = torch.empty(
-            total, dtype=torch.int64, device="cpu", pin_memory=True
-        )
-        out_np = out.numpy()
-        offset = 0
-        for seq in seqs:
-            start = seq.computed_token_num
-            n = seq.seq_len - start
-            if n == 1:
-                out_np[offset] = (
-                    seq.page_table[start // page_size] * page_size
-                    + (start % page_size)
-                )
-            elif n > 1:
-                token_indices = np.arange(start, start + n, dtype=np.int64)
-                page_idx = token_indices // page_size
-                slot_idx = token_indices - page_idx * page_size
-                page_table_np = np.asarray(seq.page_table, dtype=np.int64)
-                out_np[offset : offset + n] = (
-                    page_table_np[page_idx] * page_size + slot_idx
-                )
-            offset += n
-        return out
+        return self.block_table[: self.seq_lens_cpu.shape[0]]
 
     def get_slot_mapping(self):
-        return self.slot_mapping[: self.slot_mapping_cpu.shape[0]]
+        return self.slot_mapping[: self.tokens_cpu.shape[0]]
 
     def _cal_mla_metadata(self, seqs: List[GenerationSequence]):
         self.num_actual_tokens = self.tokens_cpu.shape[0]

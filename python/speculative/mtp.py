@@ -30,7 +30,7 @@ from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
-from gllm.speculative.gpu_prep import META_CTX, META_X1, MTP_DRAFT_POS_OFFSET
+from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import (
     SpeculativeRepetitionPenalty,
     apply_speculative_penalties,
@@ -1621,15 +1621,14 @@ class MtpMixin:
         if gp is None or drafter is None or not buckets:
             return
         self._dspark_drafts = torch.zeros(
-            (buckets[-1], drafter.num_draft_tokens), dtype=torch.int64, device=gp._d_meta.device
+            (buckets[-1], drafter.num_draft_tokens), dtype=torch.int64, device=gp.device
         )
         self._dspark_draft_graphs = {}
-        gp._d_meta.zero_()
-        gp._d_meta[:, META_CTX] = 1
-        gp._d_meta[:, META_X1] = 1
-        gp._d_pt.fill_(self.memory_manager.dummy_page or 0)
+        block_table = gp.enable_block_table()
+        gp.fill_padding()
+        block_table.fill_(self.memory_manager.dummy_page or 0)
         for bucket in buckets:
-            args = (gp._d_meta[:bucket, META_X1], gp._d_meta[:bucket, META_CTX], gp._d_pt[:bucket])
+            args = (gp.x1_gpu(bucket), gp.ctx_gpu(bucket), block_table[:bucket])
             self._dspark_drafts[:bucket].copy_(drafter.propose(*args))  # warm up
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
@@ -1648,7 +1647,8 @@ class MtpMixin:
         """
         gp = self._mtp_gpu_prep
         drafter = self._dspark_drafter
-        dev = gp._d_meta.device
+        dev = gp.device
+        block_table = gp.enable_block_table()
         rows, k = buckets[-1], drafter.num_draft_tokens
         k_pad = min(self._sparse_kpad_capture, self.memory_manager.vocab_size)
         self._dspark_temp = torch.ones((rows, 1), dtype=torch.float32, device=dev)
@@ -1667,8 +1667,7 @@ class MtpMixin:
                 self._dspark_topp[:bucket], k_pad, record,
             )
             drafts = drafter.propose_with(
-                gp._d_meta[:bucket, META_X1], gp._d_meta[:bucket, META_CTX],
-                gp._d_pt[:bucket], pick,
+                gp.x1_gpu(bucket), gp.ctx_gpu(bucket), block_table[:bucket], pick,
             )
             self._dspark_sampled_drafts[:bucket].copy_(drafts)
             vals, idx, drawn = (torch.stack(part, dim=1) for part in zip(*record))
@@ -1883,11 +1882,13 @@ class MtpMixin:
             context_lens = torch.tensor(
                 ctx_lens, dtype=torch.int32
             ).to(dev, non_blocking=True)
-        pages = max(len(s.page_table) for s in decode_seqs)
-        table = torch.zeros((nd, pages), dtype=torch.int32)
-        for row, seq in enumerate(decode_seqs):
-            table[row, : len(seq.page_table)] = torch.tensor(seq.page_table, dtype=torch.int32)
-        block_table = table.pin_memory().to(dev, non_blocking=True)
+        # Block table straight from the shared device page tables.
+        tables = self.input_data.page_tables
+        rows, counts = tables.sync(decode_seqs)
+        block_table = torch.empty((nd, int(counts.max())), dtype=torch.int32, device=dev)
+        tables.gather_block_table(
+            torch.from_numpy(rows).to(dev), torch.from_numpy(counts).to(dev), block_table
+        )
         drafter = self._dspark_drafter
         if not sampled:
             return drafter.propose(x1_gpu[:nd], context_lens, block_table)

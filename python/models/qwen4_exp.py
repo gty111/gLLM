@@ -357,7 +357,7 @@ class Qwen4ExpAttention(nn.Module):
             search_context=(
                 None
                 if torch.cuda.is_current_stream_capturing()
-                else input_data.block_table_cpu.shape[1] * segment.page_size
+                else input_data.block_table_cols * segment.page_size
             ),
             page_size=segment.page_size,
             ratio=self.ratio,
