@@ -1,7 +1,7 @@
 //! Python bindings: `gllm._engine_core.EngineCore`.
 
-use crate::config::{Config, ScheduleMethod};
-use crate::plan::BatchPlan;
+use crate::config::{Config, ScheduleMethod, StateConfig};
+use crate::plan::{BatchPlan, StateOp};
 use crate::sched::{Core, Runner};
 use crate::EngineError;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -87,6 +87,19 @@ fn plan_dict<'py>(py: Python<'py>, p: &BatchPlan) -> PyResult<Bound<'py, PyDict>
     d.set_item("page_offset", &p.page_offset)?;
     d.set_item("page_count", &p.page_count)?;
     d.set_item("pages", &p.pages)?;
+    d.set_item("state_req", &p.state_req)?;
+    d.set_item("state_blocks", &p.state_blocks)?;
+    // `(src, dst)`: a restore from snapshot `src`, or a reset when `src` is -1.
+    let ops: Vec<(i64, u32)> = p
+        .state_ops
+        .iter()
+        .map(|op| match *op {
+            StateOp::Reset(dst) => (-1, dst),
+            StateOp::Restore { src, dst } => (src as i64, dst),
+        })
+        .collect();
+    d.set_item("state_ops", ops)?;
+    d.set_item("snapshot", &p.snapshot)?;
     d.set_item("released", &p.released)?;
     Ok(d)
 }
@@ -97,7 +110,7 @@ impl EngineCore {
     #[pyo3(signature = (*, page_size, num_pages, prefix_cache, maxd, maxp,
         max_num_batched_tokens, minp, iterp, init_new_token_ratio,
         min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
-        spec_max_batch=0, collect_lag=1))]
+        spec_max_batch=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         page_size: usize,
@@ -116,12 +129,18 @@ impl EngineCore {
         spec_k: usize,
         spec_max_batch: usize,
         collect_lag: usize,
+        kv_span: usize,
+        state_span: usize,
+        snapshot_stride: usize,
     ) -> PyResult<Self> {
         let method = ScheduleMethod::parse(schedule_method)
             .ok_or_else(|| PyValueError::new_err(format!("unknown schedule method {schedule_method:?}")))?;
         let cfg = Config {
             page_size,
             num_pages,
+            kv_span,
+            // A hybrid model passes the arena span of one state block.
+            state: (state_span > 0).then_some(StateConfig { span: state_span, snapshot_stride }),
             prefix_cache,
             maxd,
             maxp,

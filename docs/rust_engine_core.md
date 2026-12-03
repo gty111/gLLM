@@ -90,6 +90,7 @@ struct BatchPlan {
     waits_on: Vec<u64>,            // earlier steps whose sampled tokens this step reads
     admitted: Vec<Admitted>,       // first appearance of a req in any plan
     page_updates: PageUpdates,
+    state: StateUpdates,           // hybrid models only; see "Recurrent state"
     released: Vec<u32>,            // reqs whose slots and pages are now free
 }
 
@@ -120,6 +121,49 @@ is set: that row's first input token is read on the device from
 `last_token[req]`, the persistent per-request array the sampler writes. No
 token value, negative or otherwise, stands in for an unknown sample; see
 "Pending tokens".
+
+struct StateUpdates {
+    req: Vec<u32>,                 // reqs whose working blocks changed
+    blocks: Vec<u32>,              // one equal-length run per req
+    ops: Vec<StateOp>,             // applied in order before the forward
+    snapshot: Vec<i32>,            // per row: block receiving its final state, or -1
+}
+
+enum StateOp { Reset(u32), Restore { src: u32, dst: u32 } }
+```
+
+## Recurrent state
+
+Hybrid models keep a recurrent state per request next to the KV pages of
+their attention layers. State blocks live in the same arena as KV pages, in
+two groups on one slot grid: working blocks owned by requests and prefix
+snapshots owned by cached pages. Block 0 is the padding target of
+graph-captured rows and is never handed out.
+
+- **Working blocks.** A request claims its blocks when it is first
+  scheduled, before the prefix lookup pins pages (pinned pages could leave no
+  room for them): one block, or `1 + k` with speculative decoding (the running
+  state and one checkpoint per verify input). Which block holds the running
+  state after a verify step is the runner's business; the core only owns the
+  set. The blocks are released with the request's pages. A request deferred
+  in the same pass gives them back at once.
+- **Snapshots.** A prefill row whose chunk ends on a page boundary on the
+  snapshot grid (`snapshot_stride` pages) copies its final state into a
+  snapshot block attached to that page. The block is reserved when the step
+  launches, not when it is scheduled, and the snapshot becomes valid once the
+  step is enqueued. Chunks are cut down to the grid so their ends can be
+  cached. Snapshots are the arena's reclaimable entries: any allocation that
+  finds no free slot frees the least recently used one, and the KV capacity
+  the core schedules against counts them as free.
+- **Restore.** On a prefix hit the cached prefix is cut back to the deepest
+  page whose snapshot is valid, and a `Restore` copies that snapshot into the
+  request's running block. A full hit gives back its last page rather than
+  one token, because recomputing one token would apply its recurrence twice.
+- **Ops.** Resets of newly claimed blocks and restores are recorded while a
+  step is scheduled and run, in that order, before the next launched step's
+  forward. A block deferred and freed in the same pass may still appear in
+  them; any later user of that block comes after them in the list or in the
+  forward.
 
 ## Completion
 

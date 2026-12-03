@@ -1,5 +1,7 @@
 //! What the core hands the runner each step, and what it reports to clients.
 
+pub use crate::kv::StateOp;
+
 /// One step of work. Rows are the decode prefix followed by the prefill
 /// suffix. Columns are per row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,6 +36,15 @@ pub struct BatchPlan {
     pub page_offset: Vec<u32>,
     pub page_count: Vec<u32>,
     pub pages: Vec<u32>,
+    /// Recurrent state. Requests whose working blocks changed: `state_req[i]`
+    /// now owns the `state_blocks` run `i`, every run the same length.
+    pub state_req: Vec<u32>,
+    pub state_blocks: Vec<u32>,
+    /// Applied in order before the forward.
+    pub state_ops: Vec<StateOp>,
+    /// Per row: snapshot block that receives the row's final state, or -1.
+    /// Empty without recurrent state.
+    pub snapshot: Vec<i32>,
     /// Request slots whose pages were released; the slot may be reused by a
     /// later `admitted` entry.
     pub released: Vec<u32>,

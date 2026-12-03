@@ -1,14 +1,17 @@
 """The Rust engine core against the Python scheduler on the same requests.
 
 Without aborts both must pick identical steps (rows, context, query length,
-page ids and verify rows) and emit identical outputs, with and without
-speculative decoding. With aborts only the core runs; every request must
+page ids, verify rows and, for hybrid models, state blocks, snapshots and
+state commands) and emit identical outputs, with and without speculative
+decoding. With aborts only the core runs; every request must
 keep a prefix of its oracle. Either way every completed request must
 reproduce its greedy oracle, and every page must come back.
 """
 import pytest
 
-from engine_core_sim import PyDriver, RustDriver, followup_workload, oracle, run, workload
+from engine_core_sim import (
+    PyDriver, RustDriver, followup_workload, oracle, repeat_workload, run, workload,
+)
 
 METHODS = ["chunked_prefill", "split_pd", "token_throttling"]
 # (draft tokens, largest batch that speculates; 0 = any)
@@ -70,11 +73,12 @@ def test_aborts_keep_outputs_and_return_every_page(spec, method, prefix, pages, 
 
 @pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
 @pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("pages,seed", [(400, 50), (400, 53), (40, 59)])
+@pytest.mark.parametrize("pages,seed", [(400, 50), (400, 53), (40, 59), (400, -60)])
 def test_later_turns_hit_only_written_pages(spec, method, pages, seed):
     """A page enters the prefix index only once its last slot is written,
-    including a page closed by a request's final token."""
-    specs = followup_workload(seed)
+    including a page closed by a request's final token. A negative seed
+    repeats whole-page prompts, which hit every prompt page."""
+    specs = followup_workload(seed) if seed >= 0 else repeat_workload(-seed)
     kw = dict(pages=pages, prefix=True, method=method,
               spec_k=spec[0], spec_max_batch=spec[1])
     py = run(PyDriver(**kw), specs)
@@ -83,3 +87,74 @@ def test_later_turns_hit_only_written_pages(spec, method, pages, seed):
     assert py.events == rs.events
     _check_oracle(rs, specs)
     assert rs.errors == py.errors
+
+
+# Snapshot stride in pages; one stride page also covers requests below it.
+HYBRID = [1, 2]
+
+
+def _free_at_start(**kw):
+    return RustDriver(**kw).num_free_pages()
+
+
+@pytest.mark.parametrize("stride", HYBRID, ids=lambda s: f"stride{s}")
+@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("pages,seed,heavy", [
+    (400, 1, False), (400, 2, False), (60, 3, False), (40, 4, False),
+    (16, 21, True), (20, 22, True),
+])
+def test_hybrid_identical_steps_and_outputs(stride, spec, method, prefix, pages, seed, heavy):
+    specs = (workload(seed, num_requests=16, max_prompt=140, max_output=60)
+             if heavy else workload(seed))
+    kw = dict(pages=pages, prefix=prefix, method=method, state=stride,
+              spec_k=spec[0], spec_max_batch=spec[1])
+    py = run(PyDriver(**kw), specs)
+    rs = run(RustDriver(**kw), specs)
+    for tick, (a, b) in enumerate(zip(py.plans, rs.plans)):
+        assert a == b, f"tick {tick}"
+    assert len(py.plans) == len(rs.plans)
+    assert py.events == rs.events
+    _check_oracle(rs, specs)
+    assert py.errors == rs.errors
+
+
+@pytest.mark.parametrize("stride", HYBRID, ids=lambda s: f"stride{s}")
+@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("pages,seed", [(400, 50), (400, 53), (60, 59), (400, -60), (400, -61)])
+def test_hybrid_later_turns_restore_snapshots(stride, spec, method, pages, seed):
+    """Later turns resume from prefix snapshots, which must hold the state of
+    exactly the tokens their page ends. A negative seed repeats whole-page
+    prompts: the repeat gives back its last page rather than one token."""
+    specs = followup_workload(seed) if seed >= 0 else repeat_workload(-seed)
+    kw = dict(pages=pages, prefix=True, method=method, state=stride,
+              spec_k=spec[0], spec_max_batch=spec[1])
+    py = run(PyDriver(**kw), specs)
+    rs = run(RustDriver(**kw), specs)
+    assert py.plans == rs.plans
+    assert py.events == rs.events
+    _check_oracle(rs, specs)
+    assert rs.errors == py.errors
+    if pages >= 400:
+        # A small cache reclaims snapshots before the later turn arrives.
+        assert any(src >= 0 for _, ops in rs.plans for src, _ in ops)
+
+
+@pytest.mark.parametrize("stride", HYBRID, ids=lambda s: f"stride{s}")
+@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("pages,seed", [(400, 11), (60, 12), (400, 35)])
+def test_hybrid_aborts_return_every_page(stride, spec, method, prefix, pages, seed):
+    specs = workload(seed, abort_rate=0.4)
+    aborted = {s.seq_id for s in specs if s.abort is not None}
+    kw = dict(pages=pages, prefix=prefix, method=method, state=stride,
+              spec_k=spec[0], spec_max_batch=spec[1])
+    free = _free_at_start(**kw)
+    driver = RustDriver(**kw)
+    trace = run(driver, specs)
+    _check_oracle(trace, specs, aborted=aborted)
+    assert trace.finished == {s.seq_id for s in specs}
+    assert driver.num_free_pages() == free

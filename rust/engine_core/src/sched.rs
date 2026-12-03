@@ -117,6 +117,8 @@ pub struct Core {
     pending_frees: Vec<u32>,
     next_step: u64,
     released: Vec<u32>,
+    /// Snapshots written by the step being launched: `(page, block)`.
+    captures: Vec<(u32, u32)>,
     outbox: Vec<Output>,
 }
 
@@ -137,7 +139,7 @@ fn output_prefix_length(tokens: &[i32], remaining: usize, finish: &[i32], ignore
 
 impl Core {
     pub fn new(cfg: Config) -> Result<Self> {
-        let kv = KvCache::new(cfg.num_pages, cfg.page_size, cfg.prefix_cache)?;
+        let kv = KvCache::new(&cfg)?;
         if cfg.spec_k > 0 && cfg.pp_size > 1 {
             bail!("speculative decoding requires pp_size 1");
         }
@@ -165,6 +167,7 @@ impl Core {
             pending_frees: Vec::new(),
             next_step: 0,
             released: Vec::new(),
+            captures: Vec::new(),
             outbox: Vec::new(),
         })
     }
@@ -254,10 +257,13 @@ impl Core {
             && self.decode.is_empty()
     }
 
-    /// Release a request's pages. A retired request also gives up its slot.
+    /// Release a request's pages and recurrent state. A retired request also
+    /// gives up its slot.
     fn free_pages(&mut self, r: u32) -> Result<()> {
-        let pages = self.rq(r).page_table.clone();
-        self.kv.free(&pages)?;
+        let mut req = self.reqs[r as usize].take().unwrap();
+        let res = self.kv.free(&mut req);
+        self.reqs[r as usize] = Some(req);
+        res?;
         if self.rq(r).retired {
             let req = self.reqs[r as usize].take().unwrap();
             self.by_seq.remove(&req.seq_id);
@@ -271,7 +277,7 @@ impl Core {
     }
 
     fn owns_cache(&self, r: u32) -> bool {
-        !self.rq(r).page_table.is_empty()
+        !self.rq(r).page_table.is_empty() || !self.rq(r).state.is_empty()
     }
 
     fn remove_from(queue: &mut VecDeque<u32>, r: u32) -> bool {
@@ -799,6 +805,12 @@ impl Core {
             let fresh = self.rq(r).computed == 0 && self.rq(r).page_table.is_empty();
             let counts = (fresh && self.kv.has_prefix())
                 .then_some((self.kv.num_allocated_pages, self.kv.num_hit_pages));
+            // Claim the recurrent state before the prefix lookup pins pages:
+            // both share the arena, and pinned pages can leave no room for it.
+            if !self.claim_state(r)? {
+                self.defer_prefill(r, fresh, counts, &mut deferred)?;
+                continue;
+            }
             if self.kv.has_prefix() && self.rq(r).computed == 0 {
                 let mut req = self.reqs[r as usize].take().unwrap();
                 let res = self.kv.retain_prefix(&mut req);
@@ -811,23 +823,22 @@ impl Core {
             let capacity = ((req.page_table.len() + new_pages) * page_size) as i64;
             avail = avail.min((capacity - req.computed as i64).max(0));
             if avail <= 0 {
-                self.rq_mut(r).to_compute = 0;
-                if fresh {
-                    self.free_pages(r)?;
-                    self.rq_mut(r).preempt();
-                    if let Some((a, h)) = counts {
-                        self.kv.num_allocated_pages = a;
-                        self.kv.num_hit_pages = h;
-                    }
-                }
-                deferred.push(r);
-                self.blocked.push(r);
+                self.defer_prefill(r, fresh, counts, &mut deferred)?;
                 continue;
             }
-            let to_compute = avail.min(budget) as usize;
+            let mut to_compute = avail.min(budget) as usize;
+            let ctx = self.rq(r).computed;
+            // A snapshot is taken only where a chunk ends, so end chunks on
+            // the snapshot grid; otherwise no later request could restore it.
+            if let Some(stride) = self.kv.snapshot_stride() {
+                let end = ctx + to_compute;
+                let aligned = end / stride * stride;
+                if end % stride != 0 && aligned > ctx {
+                    to_compute = aligned - ctx;
+                }
+            }
             num_tokens += to_compute;
             budget -= to_compute as i64;
-            let ctx = self.rq(r).computed;
             self.rq_mut(r).to_compute = to_compute;
             {
                 let mut req = self.reqs[r as usize].take().unwrap();
@@ -851,6 +862,38 @@ impl Core {
             self.prefill.push_front(r);
         }
         Ok((batch, num_tokens))
+    }
+
+    /// Claim the request's recurrent state if it has none.
+    fn claim_state(&mut self, r: u32) -> Result<bool> {
+        let mut req = self.reqs[r as usize].take().unwrap();
+        let res = self.kv.alloc_state(&mut req);
+        self.reqs[r as usize] = Some(req);
+        res
+    }
+
+    /// Put back a request that cannot be scheduled now. A request admitted
+    /// in this pass gives back everything it claimed, so its prefix stays
+    /// evictable.
+    fn defer_prefill(
+        &mut self,
+        r: u32,
+        fresh: bool,
+        counts: Option<(usize, usize)>,
+        deferred: &mut Vec<u32>,
+    ) -> Result<()> {
+        self.rq_mut(r).to_compute = 0;
+        if fresh {
+            self.free_pages(r)?;
+            self.rq_mut(r).preempt();
+            if let Some((a, h)) = counts {
+                self.kv.num_allocated_pages = a;
+                self.kv.num_hit_pages = h;
+            }
+        }
+        deferred.push(r);
+        self.blocked.push(r);
+        Ok(())
     }
 
     /// Pop up to `budget` decode rows and allocate their pages. Returns the
@@ -1039,8 +1082,10 @@ impl Core {
             decode_width: if verify > 0 { width } else { 1 },
             chain,
             released: std::mem::take(&mut self.released),
+            state_ops: std::mem::take(&mut self.kv.ops),
             ..Default::default()
         };
+        let mut capture = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             let r = row.req;
             let Some(req) = self.reqs[r as usize].as_mut().filter(|q| q.seq_id == row.seq_id) else {
@@ -1064,6 +1109,11 @@ impl Core {
                 plan.pages.extend_from_slice(new);
                 req.sent_pages = req.page_table.len();
             }
+            if !req.state.is_empty() && !req.state_sent {
+                plan.state_req.push(r);
+                plan.state_blocks.extend_from_slice(&req.state);
+                req.state_sent = true;
+            }
             // A chunk's progress moved on when it was scheduled; every other
             // row starts from the request's progress at launch, which a
             // speculative step collected since scheduling may have changed.
@@ -1075,6 +1125,13 @@ impl Core {
                 plan.num_decode += 1;
             } else {
                 plan.tokens.extend_from_slice(&req.tokens[ctx..ctx + qlen]);
+                // A prefill row ending on a page boundary may leave its
+                // state as that page's prefix snapshot.
+                let end = ctx + qlen;
+                let page_size = self.cfg.page_size;
+                if end % page_size == 0 && end / page_size <= req.page_table.len() {
+                    capture.push((i, req.page_table[end / page_size - 1], end));
+                }
             }
             plan.req.push(r);
             plan.ctx.push(ctx as u32);
@@ -1082,7 +1139,26 @@ impl Core {
             plan.device_input.push(device);
             plan.samples.push(verifying || ctx + qlen >= req.prompt_len);
         }
+        if self.kv.has_state() {
+            plan.snapshot = vec![-1; rows.len()];
+            for (i, page, end) in capture {
+                if let Some(block) = self.kv.reserve_snapshot(page, end)? {
+                    plan.snapshot[i] = block as i32;
+                    self.captures.push((page, block));
+                }
+            }
+        }
         Ok(plan)
+    }
+
+    /// Enqueue a plan. Its snapshots hold valid state from then on: anything
+    /// that later reads them runs after it.
+    fn enqueue(&mut self, plan: &BatchPlan, rn: &mut dyn Runner) -> Result<()> {
+        rn.launch(plan)?;
+        for (page, block) in std::mem::take(&mut self.captures) {
+            self.kv.publish_snapshot(page, block)?;
+        }
+        Ok(())
     }
 
     fn next_step(&mut self) -> u64 {
@@ -1095,7 +1171,7 @@ impl Core {
     fn launch(&mut self, batch: Batch, rn: &mut dyn Runner) -> Result<()> {
         let step = self.next_step();
         let plan = self.make_plan(step, &batch.rows, 0, 1, false)?;
-        rn.launch(&plan)?;
+        self.enqueue(&plan, rn)?;
         self.note_launched(&batch.rows)?;
         let mut deferred = Vec::new();
         for (idx, row) in batch.rows.iter().enumerate() {
@@ -1229,7 +1305,7 @@ impl Core {
         let rows = self.running.front().unwrap().rows.clone();
         let step = self.next_step();
         let plan = self.make_plan(step, &rows, verify, width, chain)?;
-        rn.launch(&plan)?;
+        self.enqueue(&plan, rn)?;
         self.note_launched(&rows)?;
         let mut release_after = std::mem::take(&mut self.pending_frees);
         if chain {

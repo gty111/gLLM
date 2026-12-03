@@ -61,6 +61,11 @@ pub struct Request {
     /// A committed token that closes a page but is not in the KV cache yet;
     /// the page is indexed once a launched step writes it.
     pub pending_boundary: Option<usize>,
+    /// Working recurrent-state blocks: the running state, then the verify
+    /// checkpoints of a speculative step. Empty without recurrent state.
+    pub state: Vec<u32>,
+    /// `state` was sent to the runner.
+    pub state_sent: bool,
 }
 
 impl Request {
@@ -92,6 +97,8 @@ impl Request {
             spec_pending: false,
             launches: 0,
             pending_boundary: None,
+            state: Vec::new(),
+            state_sent: false,
         }
     }
 
@@ -134,6 +141,7 @@ impl Request {
     /// Drop cached progress so the whole history is prefilled again.
     pub fn preempt(&mut self) {
         debug_assert_eq!(self.pending, 0, "preempting a request with launched output");
+        debug_assert!(self.state.is_empty(), "preempting a request that holds state");
         self.epoch += 1;
         self.computed = 0;
         self.to_compute = 0;

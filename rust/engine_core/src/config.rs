@@ -22,12 +22,26 @@ impl ScheduleMethod {
     }
 }
 
+/// Per-request recurrent state (linear-attention layers) kept in the same
+/// arena as the KV cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateConfig {
+    /// Arena pages one state block spans.
+    pub span: usize,
+    /// Prefix snapshots are taken only at multiples of this many KV pages.
+    /// Used only with a prefix cache.
+    pub snapshot_stride: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Tokens per KV page.
     pub page_size: usize,
-    /// KV pages in the arena.
+    /// Pages in the arena. A KV page spans `kv_span` of them.
     pub num_pages: usize,
+    pub kv_span: usize,
+    /// Recurrent state, for hybrid models.
+    pub state: Option<StateConfig>,
     /// Retain finished prefixes for reuse.
     pub prefix_cache: bool,
     /// Maximum rows per batch.

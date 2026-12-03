@@ -1,32 +1,84 @@
-//! Paged KV ownership on top of the shared cache arena.
+//! Paged KV and recurrent-state ownership on top of the shared cache arena.
 
+use crate::config::Config;
 use crate::request::Request;
 use crate::{bail, Result};
 use cache_arena_core::{ArenaCore, PrefixCore};
+
+/// A recurrent-state command the runner applies, in order, before the
+/// forward of the plan that carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateOp {
+    /// Zero a freshly allocated working block.
+    Reset(u32),
+    /// Copy a prefix snapshot into a request's working block.
+    Restore { src: u32, dst: u32 },
+}
+
+/// Recurrent-state groups. Working blocks and prefix snapshots use the same
+/// slot grid, so their ids index the same tensors.
+struct StateGroups {
+    working: usize,
+    snapshot: usize,
+    span: usize,
+    /// Snapshot grid, in tokens.
+    stride_tokens: usize,
+    /// Working blocks per request: one, or `1 + k` verify checkpoints.
+    blocks: usize,
+}
+
+/// Working block 0 is the padding target of graph-captured rows.
+const DUMMY_BLOCK: u32 = 0;
 
 pub struct KvCache {
     arena: ArenaCore,
     prefix: Option<PrefixCore>,
     group: usize,
+    state: Option<StateGroups>,
+    kv_span: usize,
     pub page_size: usize,
     pub num_pages: usize,
     /// Prefix-cache statistics: prompt pages looked up and pages hit.
     pub num_allocated_pages: usize,
     pub num_hit_pages: usize,
+    /// State commands for the next launched plan.
+    pub ops: Vec<StateOp>,
 }
 
 impl KvCache {
-    pub fn new(num_pages: usize, page_size: usize, prefix_cache: bool) -> Result<Self> {
-        let mut arena = ArenaCore::new(num_pages)?;
-        let group = arena.register(1, false)?;
+    pub fn new(cfg: &Config) -> Result<Self> {
+        let kv_span = cfg.kv_span.max(1);
+        let mut arena = ArenaCore::new(cfg.num_pages)?;
+        let group = arena.register(kv_span, false)?;
+        let num_pages = cfg.num_pages / kv_span;
+        let state = match &cfg.state {
+            Some(s) => {
+                let working = arena.register(s.span, true)?;
+                let snapshot = arena.register(s.span, true)?;
+                if arena.allocate(working, 1, Some(DUMMY_BLOCK as usize), false)?.is_none() {
+                    bail!("cannot reserve the padding state block");
+                }
+                Some(StateGroups {
+                    working,
+                    snapshot,
+                    span: s.span,
+                    stride_tokens: s.snapshot_stride.max(1) * cfg.page_size,
+                    blocks: 1 + cfg.spec_k,
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             arena,
-            prefix: prefix_cache.then(|| PrefixCore::new(num_pages)),
+            prefix: cfg.prefix_cache.then(|| PrefixCore::new(num_pages)),
             group,
-            page_size,
+            state,
+            kv_span,
+            page_size: cfg.page_size,
             num_pages,
             num_allocated_pages: 0,
             num_hit_pages: 0,
+            ops: Vec::new(),
         })
     }
 
@@ -34,23 +86,101 @@ impl KvCache {
         self.prefix.is_some()
     }
 
+    pub fn has_state(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// Snapshot grid in tokens when prefill chunks should end on it.
+    pub fn snapshot_stride(&self) -> Option<usize> {
+        self.state.as_ref().filter(|_| self.prefix.is_some()).map(|s| s.stride_tokens)
+    }
+
+    fn free_slots(&self, group: usize) -> usize {
+        self.arena.counts(group).map(|c| c.0).unwrap_or(0)
+    }
+
+    /// KV pages available to new work: free pages plus those that reclaiming
+    /// prefix snapshots would free.
     pub fn num_free(&self) -> usize {
-        self.arena.counts(self.group).map(|c| c.0).unwrap_or(0)
+        let reclaimable = match (&self.state, &self.prefix) {
+            (Some(s), Some(p)) => p.reclaimable() * s.span,
+            _ => 0,
+        };
+        self.num_pages.min(self.free_slots(self.group) + reclaimable / self.kv_span)
+    }
+
+    // ---- arena -----------------------------------------------------------
+
+    /// Detach and free the snapshot of `page`.
+    fn release_snapshot(&mut self, page: usize) -> Result<()> {
+        let (Some(state), Some(prefix)) = (&self.state, self.prefix.as_mut()) else {
+            return Ok(());
+        };
+        if let Some(slot) = prefix.snapshot(page)? {
+            prefix.can_release_snapshot(page)?;
+            self.arena.free(state.snapshot, vec![slot])?;
+        }
+        prefix.set_snapshot(page, None)?;
+        Ok(())
+    }
+
+    /// Forget the prefix entry of a KV page whose arena pages were taken.
+    fn evict_page(&mut self, page: usize) -> Result<()> {
+        if let Some(prefix) = self.prefix.as_ref() {
+            prefix.assert_evictable(page)?;
+        }
+        self.release_snapshot(page)?;
+        if let Some(prefix) = self.prefix.as_mut() {
+            prefix.evict(page)?;
+        }
+        Ok(())
+    }
+
+    /// Free the least recently used unpinned snapshot.
+    fn reclaim_snapshot(&mut self) -> Result<bool> {
+        if self.state.is_none() {
+            return Ok(false);
+        }
+        let Some(page) = self.prefix.as_ref().and_then(|p| p.oldest_snapshot()) else {
+            return Ok(false);
+        };
+        self.release_snapshot(page)?;
+        Ok(true)
+    }
+
+    /// Claim `count` slots of `group`, reclaiming snapshots for any other
+    /// group, and drop the prefix entries of KV pages the claim overwrites.
+    fn alloc(&mut self, group: usize, count: usize) -> Result<Option<Vec<usize>>> {
+        let donor = self.state.as_ref().map(|s| s.snapshot).filter(|&s| s != group);
+        while self.free_slots(group) < count {
+            if donor.is_none() || !self.reclaim_snapshot()? {
+                return Ok(None);
+            }
+        }
+        let Some(slots) = self.arena.allocate(group, count, None, false)? else {
+            return Ok(None);
+        };
+        if self.prefix.is_some() {
+            for (g, slot) in self.arena.invalidate(group, slots.clone(), vec![true], false)? {
+                if g == self.group {
+                    self.evict_page(slot)?;
+                }
+            }
+        }
+        Ok(Some(slots))
     }
 
     /// Claim one page. With a prefix cache the page's previous tenant is
     /// evicted from the index and, for `cacheable`, the page is registered
     /// under the hash of `req`'s first `n_tokens` tokens.
     fn allocate(&mut self, cacheable: Option<(&mut Request, usize)>) -> Result<u32> {
-        let Some(slots) = self.arena.allocate(self.group, 1, None, false)? else {
+        let Some(slots) = self.alloc(self.group, 1)? else {
             bail!("no free kv arena slot");
         };
         let page = slots[0];
-        if let Some(prefix) = self.prefix.as_mut() {
-            for (_, slot) in self.arena.invalidate(self.group, slots, vec![true], false)? {
-                prefix.assert_evictable(slot)?;
-                prefix.evict(slot)?;
-            }
+        if self.prefix.is_some() {
+            self.release_snapshot(page)?;
+            let prefix = self.prefix.as_mut().unwrap();
             prefix.evict(page)?;
             if let Some((req, n_tokens)) = cacheable {
                 let hash = req.page_hash(self.page_size, n_tokens / self.page_size - 1);
@@ -61,14 +191,50 @@ impl KvCache {
         Ok(page as u32)
     }
 
-    pub fn free(&mut self, pages: &[u32]) -> Result<()> {
-        let pages: Vec<usize> = pages.iter().map(|&p| p as usize).collect();
+    /// Release a request's pages and working state.
+    pub fn free(&mut self, req: &mut Request) -> Result<()> {
+        let pages: Vec<usize> = req.page_table.iter().map(|&p| p as usize).collect();
         match self.prefix.as_mut() {
             Some(prefix) => prefix.release_arena(&mut self.arena, self.group, pages)?,
             None => self.arena.free(self.group, pages)?,
         }
+        if let Some(state) = &self.state {
+            let blocks: Vec<usize> = req
+                .state
+                .drain(..)
+                .filter(|&b| b != DUMMY_BLOCK)
+                .map(|b| b as usize)
+                .collect();
+            if !blocks.is_empty() {
+                self.arena.free(state.working, blocks)?;
+            }
+        }
+        req.state.clear();
+        req.state_sent = false;
         Ok(())
     }
+
+    /// Claim the request's working state blocks, zeroed before the next
+    /// step. False when the arena cannot hold them.
+    pub fn alloc_state(&mut self, req: &mut Request) -> Result<bool> {
+        let Some((working, blocks)) = self.state.as_ref().map(|s| (s.working, s.blocks)) else {
+            return Ok(true);
+        };
+        if !req.state.is_empty() {
+            return Ok(true);
+        }
+        let Some(slots) = self.alloc(working, blocks)? else {
+            return Ok(false);
+        };
+        for &b in &slots {
+            self.ops.push(StateOp::Reset(b as u32));
+        }
+        req.state = slots.into_iter().map(|b| b as u32).collect();
+        req.state_sent = false;
+        Ok(true)
+    }
+
+    // ---- prefix cache ----------------------------------------------------
 
     /// Grow the page table to cover `seq_len` tokens. With `cacheable`, the
     /// pages whose last slot this step writes are registered for prefix
@@ -97,8 +263,10 @@ impl KvCache {
     }
 
     /// Pin the longest cached prefix of a request that owns no pages yet and
-    /// count it as computed. A full hit keeps the last token to recompute so
-    /// the step still produces a sample.
+    /// count it as computed. At least one token is left to compute so the
+    /// step still produces a sample. With recurrent state the prefix is cut
+    /// back to the deepest page whose snapshot is valid, and the snapshot is
+    /// restored into the request's working block.
     pub fn retain_prefix(&mut self, req: &mut Request) -> Result<()> {
         let Some(prefix) = self.prefix.as_mut() else {
             return Ok(());
@@ -116,12 +284,41 @@ impl KvCache {
             Ok::<isize, crate::EngineError>(req.page_hash(page_size, i))
         })?;
         let pages = prefix.retain_pages(&mut self.arena, self.group, pages)?;
-        self.arena.invalidate_claimed(self.group, vec![true], true)?;
+        for (g, slot) in self.arena.invalidate_claimed(self.group, vec![true], true)? {
+            if g == self.group {
+                self.evict_page(slot)?;
+            }
+        }
         req.page_table.extend(pages.iter().map(|&p| p as u32));
         req.computed += pages.len() * self.page_size;
         self.num_hit_pages += pages.len();
-        if req.computed > 0 && req.computed >= req.len() {
-            req.computed = req.len() - 1;
+        if req.computed == 0 {
+            return Ok(());
+        }
+        if self.state.is_none() {
+            if req.computed >= req.len() {
+                req.computed = req.len() - 1;
+            }
+            return Ok(());
+        }
+        // Recomputing one token would apply its recurrence twice; give back
+        // the whole last page instead.
+        if req.computed >= req.len() {
+            req.computed -= self.page_size;
+            self.num_hit_pages -= 1;
+        }
+        let prefix = self.prefix.as_mut().unwrap();
+        while req.computed > 0 {
+            let page = req.page_table[req.computed / self.page_size - 1] as usize;
+            if let Some(src) = prefix.valid_snapshot(page)? {
+                let Some(&dst) = req.state.first() else {
+                    bail!("snapshot restore without a working block");
+                };
+                self.ops.push(StateOp::Restore { src: src as u32, dst });
+                return Ok(());
+            }
+            req.computed -= self.page_size;
+            self.num_hit_pages -= 1;
         }
         Ok(())
     }
@@ -139,6 +336,44 @@ impl KvCache {
         if idx < req.page_table.len() {
             let hash = req.page_hash(self.page_size, idx);
             prefix.register(req.page_table[idx] as usize, hash, req.canary(), false)?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot block for the state after the first `n_tokens` tokens, held
+    /// by `page` (the page those tokens end), or `None` when that boundary is
+    /// off the snapshot grid, the page is not indexed, or the arena has no
+    /// room. Called for a step about to launch; the snapshot becomes valid
+    /// with [`KvCache::publish_snapshot`] once that step is enqueued.
+    pub fn reserve_snapshot(&mut self, page: u32, n_tokens: usize) -> Result<Option<u32>> {
+        let Some((snapshot, stride)) = self.state.as_ref().map(|s| (s.snapshot, s.stride_tokens))
+        else {
+            return Ok(None);
+        };
+        let Some(prefix) = self.prefix.as_mut() else {
+            return Ok(None);
+        };
+        let page = page as usize;
+        if n_tokens == 0 || n_tokens % stride != 0 || !prefix.cacheable(page)? {
+            return Ok(None);
+        }
+        if let Some(slot) = prefix.prepare_snapshot(page)? {
+            return Ok(Some(slot as u32));
+        }
+        let mut slot = self.alloc(snapshot, 1)?;
+        while slot.is_none() && self.reclaim_snapshot()? {
+            slot = self.alloc(snapshot, 1)?;
+        }
+        let Some(slot) = slot.map(|s| s[0]) else {
+            return Ok(None);
+        };
+        self.prefix.as_mut().unwrap().set_snapshot(page, Some(slot))?;
+        Ok(Some(slot as u32))
+    }
+
+    pub fn publish_snapshot(&mut self, page: u32, slot: u32) -> Result<()> {
+        if let Some(prefix) = self.prefix.as_mut() {
+            prefix.publish(page as usize, slot as usize)?;
         }
         Ok(())
     }

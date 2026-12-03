@@ -11,6 +11,13 @@ With speculation, a verify row starts from the device's own accepted length
 and last token, drafts ``k`` tokens (some deliberately wrong), and commits
 the accepted drafts plus a bonus token. Draft tokens are written into the
 KV cache like any input, so the scheduler must have reserved their pages.
+
+A hybrid model also folds every input token into a recurrent state held in
+the request's working block, and a row may copy its final state into a
+prefix snapshot. A verify row leaves a checkpoint per input in its blocks
+and keeps the accepted one. State blocks and KV pages share one arena, so
+writing either clobbers whatever else occupied those arena pages; every row
+checks that its state matches the context it reads back.
 """
 import random
 from collections import deque
@@ -23,6 +30,21 @@ VOCAB = 50_000
 PAGE_SIZE = 16
 # The overlap worker retires a launched step one launch later (PP = 1).
 COLLECT_LAG = 1
+# Arena pages per KV page and per recurrent-state block.
+KV_SPAN = 1
+STATE_SPAN = 3
+S0 = 1
+
+
+def fold(state, tok) -> int:
+    return hash((state, tok)) & 0xFFFF_FFFF
+
+
+def fold_all(tokens) -> int:
+    s = S0
+    for tok in tokens:
+        s = fold(s, tok)
+    return s
 
 
 def model(context) -> int:
@@ -90,16 +112,36 @@ def followup_workload(seed, num_requests=16) -> List[Spec]:
     return specs
 
 
-class Gpu:
-    """Executes rows in launch order: write inputs to KV, then sample.
+def repeat_workload(seed, num_requests=16) -> List[Spec]:
+    """Whole-page prompts that arrive again later: the repeat hits every
+    prompt page, and the scheduler must still leave work to sample from."""
+    base = workload(seed, num_requests=num_requests)
+    rng = random.Random(seed + 2000)
+    specs = []
+    for s in base:
+        n = max(PAGE_SIZE, len(s.prompt) // PAGE_SIZE * PAGE_SIZE)
+        prompt = (s.prompt * 2)[:n]
+        specs.append(Spec(s.seq_id, prompt, s.output_len, s.arrive))
+        specs.append(Spec(num_requests + s.seq_id, list(prompt), rng.randrange(1, 20),
+                          s.arrive + 40 + rng.randrange(30)))
+    return specs
 
-    ``rows`` are ``(key, ctx, qlen, inputs, page_table, samples, verify)``.
-    ``inputs`` is None when the first input is the device's last token.
-    Returns the committed tokens of each row.
+
+class Gpu:
+    """Executes rows in launch order: apply state ops, write inputs to KV and
+    state, then sample.
+
+    ``rows`` are ``(key, ctx, qlen, inputs, page_table, samples, verify,
+    blocks, snapshot)``. ``inputs`` is None when the first input is the
+    device's last token. ``blocks`` are the request's working state blocks
+    (empty without recurrent state); ``snapshot`` receives the row's final
+    state unless it is -1. ``ops`` are ``(src, dst)`` restores, or resets
+    when ``src`` is -1. Returns the committed tokens of each row.
     """
 
     def __init__(self):
         self.kv: Dict[int, List[Optional[int]]] = {}
+        self.state: Dict[int, int] = {}
         self.pos: Dict[object, int] = {}
         self.last: Dict[object, int] = {}
         self.cohort: tuple = ()
@@ -108,12 +150,35 @@ class Gpu:
         return [self.kv[table[p // PAGE_SIZE]][p % PAGE_SIZE] for p in range(n)]
 
     def _write(self, table, pos, tok):
-        page = self.kv.setdefault(table[pos // PAGE_SIZE], [None] * PAGE_SIZE)
-        page[pos % PAGE_SIZE] = tok
+        page = table[pos // PAGE_SIZE]
+        if page not in self.kv:
+            # The page's arena pages may have held a state block.
+            lo, hi = page * KV_SPAN, (page + 1) * KV_SPAN
+            for blk in range(lo // STATE_SPAN, (hi - 1) // STATE_SPAN + 1):
+                self.state.pop(blk, None)
+            self.kv[page] = [None] * PAGE_SIZE
+        self.kv[page][pos % PAGE_SIZE] = tok
 
-    def run(self, rows) -> List[List[int]]:
+    def _set_state(self, blk, value):
+        lo, hi = blk * STATE_SPAN, (blk + 1) * STATE_SPAN
+        for page in range(lo // KV_SPAN, (hi - 1) // KV_SPAN + 1):
+            self.kv.pop(page, None)
+        self.state[blk] = value
+
+    def _check_state(self, key, blk, table, n):
+        got = self.state.get(blk)
+        assert got == fold_all(self._read(table, n)), f"request {key}: stale state in block {blk}"
+        return got
+
+    def run(self, rows, ops=()) -> List[List[int]]:
+        for src, dst in ops:
+            if src < 0:
+                self._set_state(dst, 0)
+            else:
+                assert src in self.state, f"restore from unwritten snapshot {src}"
+                self._set_state(dst, self.state[src])
         staged = []
-        for key, ctx, qlen, inputs, table, samples, verify in rows:
+        for key, ctx, qlen, inputs, table, samples, verify, blocks, snapshot in rows:
             if verify:
                 # The plan's context is an upper bound; the device knows
                 # how much the previous step accepted.
@@ -131,9 +196,20 @@ class Gpu:
             assert len(inputs) == qlen
             for i, tok in enumerate(inputs):
                 self._write(table, ctx + i, tok)
-            staged.append((key, ctx, inputs, table, samples, verify))
+            if blocks:
+                assert not verify or qlen <= len(blocks), "verify window has no state block"
+                s = S0 if ctx == 0 else self._check_state(key, blocks[0], table, ctx)
+                for i, tok in enumerate(inputs):
+                    s = fold(s, tok)
+                    if verify:
+                        self._set_state(blocks[i], s)
+                if not verify:
+                    self._set_state(blocks[0], s)
+                if snapshot >= 0:
+                    self._set_state(snapshot, s)
+            staged.append((key, ctx, inputs, table, samples, verify, blocks))
         out = []
-        for key, ctx, inputs, table, samples, verify in staged:
+        for key, ctx, inputs, table, samples, verify, blocks in staged:
             if not samples:
                 out.append([])
                 continue
@@ -146,6 +222,9 @@ class Gpu:
                     committed.append(model(self._read(table, n + i)))
             self.pos[key] = n - 1 + len(committed)
             self.last[key] = committed[-1]
+            if verify and blocks:
+                # Keep the checkpoint after the last accepted input.
+                self._set_state(blocks[0], self.state[blocks[len(committed) - 1]])
             out.append(committed)
         verified = tuple(r[0] for r in rows if r[6])
         if verified:
@@ -208,7 +287,38 @@ def run(driver, specs, max_ticks=5000) -> Trace:
 
 # ---- Python scheduler ---------------------------------------------------
 
-def _manager(pages, prefix):
+def _ssm_segment(arena, ops):
+    """``SSMSegment`` allocation over the arena; tensor work is recorded."""
+    from gllm.runtime.memory_manager import SSMSegment
+
+    class SimSSMSegment(SSMSegment):
+        def __init__(self):
+            self.cache_arena = arena
+            self.arena_type = "ssm_state"
+            self.snapshot_arena_type = "ssm_snapshot"
+            self._reserve_dummy_slot()
+
+        def _reset_block(self, block):
+            pass
+
+        def allocate_block_table(self, n):
+            blocks = super().allocate_block_table(n)
+            ops.extend((-1, b) for b in blocks or ())
+            return blocks
+
+        def allocate_block(self):
+            block = super().allocate_block()
+            if block is not None:
+                ops.append((-1, block))
+            return block
+
+        def copy_state(self, src_kind, src_slot, dst_kind, dst_slot):
+            ops.append((src_slot, dst_slot))
+
+    return SimSSMSegment()
+
+
+def _manager(pages, prefix, *, state=None, spec_k=0, ops=None):
     import torch
 
     from gllm.runtime.cache_arena import CacheArena
@@ -222,6 +332,9 @@ def _manager(pages, prefix):
     arena = CacheArena(torch.empty(pages * layout.entry_bytes, dtype=torch.uint8),
                        physical_page_bytes=layout.entry_bytes)
     cache = arena.register_cache(layout)
+    if state is not None:
+        for name in ("ssm_state", "ssm_snapshot"):
+            arena.register_cache_type(name, STATE_SPAN * layout.entry_bytes, prefer_high=True)
     if prefix:
         segment = PrefixSegment(1, PAGE_SIZE, 1, 8, False, cache)
         arena.allocator.set_evictor(cache.name, segment.evict_arena_slot)
@@ -233,12 +346,28 @@ def _manager(pages, prefix):
     manager.page_size = PAGE_SIZE
     manager.num_pages = pages
     manager.ssm_segment = manager.dsv4_state_segment = None
+    manager.ssm_cache_config = manager.dsv4_state_cache_config = None
+    manager.speculative_num_draft_tokens = spec_k
     manager.num_allocated_pages = manager.num_hit_pages = 0
     manager._rep_pool = None
     manager._rep_free_slots = None
     manager._pending_ssm_restores = {}
+    manager._ssm_restore_pins = {}
+    if state is not None:
+        manager.ssm_cache_config = object()
+        manager.ssm_segment = _ssm_segment(arena, ops)
+        if prefix:
+            segment.ssm_segment = manager.ssm_segment
+            segment.ssm_snapshot_stride = state
+            arena.allocator.set_reclaimer(
+                "ssm_snapshot", segment.reclaim_one_ssm_snapshot,
+                segment.num_reclaimable_ssm_snapshots)
     return manager
 
+
+def _plan_record(rows, ops):
+    """What both drivers must agree on for one launched step."""
+    return ([(r[0], r[1], r[2], tuple(r[4]), r[6], tuple(r[7]), r[8]) for r in rows], ops)
 
 
 LIMITS = dict(maxd=8, maxp=64, max_num_batched_tokens=64, minp=1, iterp=1,
@@ -248,10 +377,12 @@ LIMITS = dict(maxd=8, maxp=64, max_num_batched_tokens=64, minp=1, iterp=1,
 class PyDriver:
     """``OverlapWorker.run_pp0`` around the Python ``OverlapScheduler``."""
 
-    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0):
+    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None):
         from gllm.scheduling.scheduler import OverlapScheduler
 
-        self.mm = _manager(pages, prefix)
+        self.ops = []
+        self.state = state
+        self.mm = _manager(pages, prefix, state=state, spec_k=spec_k, ops=self.ops)
         self.pages = pages
         self.spec_k = spec_k
         self.spec_max_batch = spec_max_batch
@@ -291,18 +422,41 @@ class PyDriver:
                               ipc.request_errors)
 
     def _launch(self, seqs, verify_ids=()):
+        """Launch ``seqs``. Like the runner's input staging, a prefill row
+        that ends on a page boundary reserves that page's state snapshot
+        here, and the snapshot is published once the step is enqueued."""
         width = 1 + self.spec_k
-        rows = []
+        segment = self.mm.segment
+        reserve = getattr(segment, "reserve_ssm_snapshot", None) if self.state else None
+        rows, captures = [], []
         for seq in seqs:
             verify = seq.seq_id in verify_ids
             ctx = seq.computed_token_num
             qlen = width if verify else seq.to_compute_token_num
             device = verify or seq.computed_prompt
             inputs = None if device else list(seq.token_ids[ctx:ctx + qlen])
-            rows.append((seq.seq_id, ctx, qlen, inputs, list(seq.page_table),
-                         verify or ctx + qlen >= seq.prompt_len, verify))
-        self.trace.plans.append([(r[0], r[1], r[2], tuple(r[4]), r[6]) for r in rows])
-        return self.gpu.run(rows)
+            table = list(seq.page_table)
+            blocks = ()
+            if self.state is not None:
+                blocks = tuple(seq.ssm_block_table or [seq.recurrent_state_slot])
+            snapshot = -1
+            end = ctx + qlen
+            if reserve is not None and not device and end % PAGE_SIZE == 0 \
+                    and end // PAGE_SIZE <= len(table):
+                page = table[end // PAGE_SIZE - 1]
+                slot = reserve(page, end)
+                if slot is not None:
+                    snapshot = slot
+                    captures.append((page, slot))
+            rows.append((seq.seq_id, ctx, qlen, inputs, table,
+                         verify or ctx + qlen >= seq.prompt_len, verify, blocks, snapshot))
+        ops = tuple(self.ops)
+        self.ops.clear()
+        self.trace.plans.append(_plan_record(rows, ops))
+        out = self.gpu.run(rows, ops)
+        for page, slot in captures:
+            segment.publish_ssm_snapshot(page, slot)
+        return out
 
     # ---- ordinary overlap ----
 
@@ -511,13 +665,16 @@ class PyDriver:
 class RustDriver:
     """``EngineCore.tick`` with this object as its runner."""
 
-    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0):
+    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None):
         from gllm._engine_core import EngineCore
 
+        hybrid = {}
+        if state is not None:
+            hybrid = dict(kv_span=KV_SPAN, state_span=STATE_SPAN, snapshot_stride=state)
         self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
                                schedule_method=method, spec_k=spec_k,
                                spec_max_batch=spec_max_batch, collect_lag=COLLECT_LAG,
-                               **LIMITS)
+                               **hybrid, **LIMITS)
         self.gpu = Gpu()
         self.policy = Policy()
         self.trace = Trace()
@@ -525,11 +682,13 @@ class RustDriver:
         # Runner-side views rebuilt only from plan deltas.
         self.seq_of: Dict[int, int] = {}
         self.tables: Dict[int, List[int]] = {}
+        self.blocks: Dict[int, tuple] = {}
 
     def _apply(self, plan):
         for r in plan["released"]:
             self.seq_of.pop(r)
             self.tables.pop(r, None)
+            self.blocks.pop(r, None)
         for r, sid in plan["admitted"]:
             assert r not in self.seq_of, "slot reused before release"
             self.seq_of[r] = sid
@@ -542,6 +701,11 @@ class RustDriver:
             assert len(table) == off, "page delta out of order"
             table.extend(plan["pages"][at:at + n])
             at += n
+        reqs, blocks = plan["state_req"], plan["state_blocks"]
+        if reqs:
+            w = len(blocks) // len(reqs)
+            for i, r in enumerate(reqs):
+                self.blocks[r] = tuple(blocks[i * w:(i + 1) * w])
 
     # ---- runner ----
 
@@ -557,11 +721,14 @@ class RustDriver:
             else:
                 inputs = plan["tokens"][at:at + qlen]
                 at += qlen
+            snapshot = plan["snapshot"][i] if plan["snapshot"] else -1
             rows.append((self.seq_of[r], ctx, qlen, inputs, list(self.tables[r]),
-                         plan["samples"][i], device and verify_width))
-        self.trace.plans.append([(r[0], r[1], r[2], tuple(r[4]), r[6]) for r in rows])
+                         plan["samples"][i], device and verify_width,
+                         self.blocks.get(r, ()), snapshot))
+        ops = tuple(tuple(op) for op in plan["state_ops"])
+        self.trace.plans.append(_plan_record(rows, ops))
         assert plan["step"] not in self.results
-        self.results[plan["step"]] = self.gpu.run(rows)
+        self.results[plan["step"]] = self.gpu.run(rows, ops)
 
     def collect(self, step):
         assert step == min(self.results), "collected out of order"
