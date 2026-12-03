@@ -52,6 +52,9 @@ pub struct Config {
     pub kv_span: usize,
     /// Recurrent state, for hybrid models.
     pub state: Option<StateConfig>,
+    /// KV pages the runner keeps for itself (the graph-padding page); never
+    /// handed to a request.
+    pub reserved_pages: Vec<u32>,
     /// Retain finished prefixes for reuse.
     pub prefix_cache: bool,
     /// Maximum rows per batch.

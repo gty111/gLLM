@@ -66,6 +66,17 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
         ),
     )
     p.add_argument(
+        "--engine-core",
+        dest="engine_core",
+        choices=("python", "rust"),
+        default="python",
+        help=(
+            "Scheduler that drives the workers: the Python scheduler (default) "
+            "or the Rust engine core (needs overlap scheduling; one pipeline "
+            "stage, no DP attention, no speculative decoding yet)"
+        ),
+    )
+    p.add_argument(
         "--gpu-memory-util",
         type=float,
         help="Additional upper bound for KV cache as a fraction of post-profile "

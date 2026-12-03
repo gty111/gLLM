@@ -17,7 +17,10 @@ the request's working block, and a row may copy its final state into a
 prefix snapshot. A verify row leaves a checkpoint per input in its blocks
 and keeps the accepted one. State blocks and KV pages share one arena, so
 writing either clobbers whatever else occupied those arena pages; every row
-checks that its state matches the context it reads back.
+checks that its state matches the context it reads back. Attention reads
+whole pages and masks the unwritten slots arithmetically, so a KV page
+whose arena pages held a state that was never zeroed (a NaN bit pattern,
+once reinterpreted) poisons every row that reads it.
 
 A multimodal prompt carries placeholder tokens; the model sees each image
 through its content (``hash_prompt``), which is also what the prefix cache
@@ -43,6 +46,8 @@ COLLECT_LAG = 1
 KV_SPAN = 1
 STATE_SPAN = 3
 S0 = 1
+# An unwritten KV slot over arena pages that last held a nonzero state.
+POISON = -7
 
 
 def fold(state, tok) -> int:
@@ -200,14 +205,21 @@ class Gpu:
     def _read(self, table, n):
         return [self.kv[table[p // PAGE_SIZE]][p % PAGE_SIZE] for p in range(n)]
 
+    def _attend(self, table, n):
+        """The context attention sees: every slot of the pages it covers."""
+        for page in table[:(n + PAGE_SIZE - 1) // PAGE_SIZE]:
+            assert POISON not in self.kv.get(page, ()), f"page {page} holds unzeroed state"
+        return self._read(table, n)
+
     def _write(self, table, pos, tok):
         page = table[pos // PAGE_SIZE]
         if page not in self.kv:
             # The page's arena pages may have held a state block.
             lo, hi = page * KV_SPAN, (page + 1) * KV_SPAN
+            dirty = False
             for blk in range(lo // STATE_SPAN, (hi - 1) // STATE_SPAN + 1):
-                self.state.pop(blk, None)
-            self.kv[page] = [None] * PAGE_SIZE
+                dirty |= self.state.pop(blk, 0) != 0
+            self.kv[page] = [POISON if dirty else None] * PAGE_SIZE
         self.kv[page][pos % PAGE_SIZE] = tok
 
     def _set_state(self, blk, value):
@@ -271,12 +283,12 @@ class Gpu:
                 out.append([])
                 continue
             n = ctx + 1 if verify else ctx + len(inputs)
-            committed = [model(self._read(table, n))]
+            committed = [model(self._attend(table, n))]
             if verify:
                 for i in range(1, len(inputs)):
                     if inputs[i] != committed[-1]:
                         break
-                    committed.append(model(self._read(table, n + i)))
+                    committed.append(model(self._attend(table, n + i)))
             self.pos[key] = n - 1 + len(committed)
             self.last[key] = committed[-1]
             if verify and blocks:
@@ -405,6 +417,22 @@ def _ssm_segment(arena, ops):
                 ops.append((-1, block))
             return block
 
+        # Freed state is zeroed too, before its arena pages can be reused.
+        def free_block(self, block):
+            if block is not None and block != self.dummy_working_slot:
+                ops.append((-1, block))
+            super().free_block(block)
+
+        def free_block_table(self, blocks):
+            ops.extend((-1, int(b)) for b in blocks or ()
+                       if b is not None and int(b) != self.dummy_working_slot)
+            super().free_block_table(blocks)
+
+        def free_snapshot(self, slot):
+            if slot is not None and slot != self.dummy_working_slot:
+                ops.append((-1, slot))
+            super().free_snapshot(slot)
+
         def copy_state(self, src_kind, src_slot, dst_kind, dst_slot):
             ops.append((src_slot, dst_slot))
 
@@ -429,6 +457,11 @@ def _compressor_segment(arena, ops):
             if block is not None:
                 ops.append((-1, block))
             return block
+
+        def free_block(self, block):
+            if block is not None and block != self.dummy_working_slot:
+                ops.append((-1, block))
+            super().free_block(block)
 
     return SimCompressorSegment()
 

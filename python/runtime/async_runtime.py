@@ -155,6 +155,80 @@ class FutureMap:
         self._slot_ready_events[:] = [None] * self.future_buffer_len
 
 
+class LastTokens:
+    """Each request's newest sampled token, on the device, indexed by ``req``.
+
+    The engine core names a decode row's first input as ``last_token[req]``
+    instead of a token value. The runner stages that input as ``-(req + 1)``,
+    the forward resolves it from this array, and the sampler scatters every
+    row's sample back into it by the step's ``req`` column. Producer and
+    consumer run on the forward stream, so stream order is the only
+    synchronization. Offers the subset of :class:`FutureMap` that one pipeline
+    stage uses.
+    """
+
+    def __init__(self, capacity: int, device: Union[torch.device, str]):
+        self.device = torch.device(device)
+        # Entry 0 is never addressed: placeholders start at ``-1``.
+        self.token_ids_buf = torch.zeros(
+            (max(capacity, 1) + 1,), dtype=torch.int64, device=self.device
+        )
+        self._rows: Optional[torch.Tensor] = None
+
+    def set_rows(self, reqs, stream: torch.cuda.Stream) -> None:
+        """Name the request of each row of the step about to launch."""
+        with torch.cuda.stream(stream):
+            self._fit(reqs)
+            host = torch.tensor([r + 1 for r in reqs], dtype=torch.int64, pin_memory=True)
+            self._rows = host.to(self.device, non_blocking=True)
+
+    def _fit(self, reqs) -> None:
+        need = max(reqs, default=-1) + 2
+        if need > self.token_ids_buf.numel():
+            grown = torch.zeros(
+                (max(need, 2 * self.token_ids_buf.numel()),),
+                dtype=torch.int64, device=self.device,
+            )
+            grown[: self.token_ids_buf.numel()] = self.token_ids_buf
+            self.token_ids_buf = grown
+
+    def write(self, reqs, tokens, stream: torch.cuda.Stream) -> None:
+        """Set ``last_token[req]`` from the host, in ``stream`` order.
+
+        A speculative step commits on the device without the sampler's
+        scatter; its collected tokens are written back for a plain step that
+        follows.
+        """
+        with torch.cuda.stream(stream):
+            self._fit(reqs)
+            index = torch.tensor([r + 1 for r in reqs], dtype=torch.int64, pin_memory=True)
+            values = torch.tensor(tokens, dtype=torch.int64, pin_memory=True)
+            self.token_ids_buf.index_copy_(
+                0, index.to(self.device, non_blocking=True),
+                values.to(self.device, non_blocking=True),
+            )
+
+    def alloc_future_indices(self, batch_size: int) -> FutureIndices:
+        rows, self._rows = self._rows, None
+        if rows is None or rows.numel() != batch_size:
+            raise RuntimeError("LastTokens.set_rows must name every row of the step")
+        return FutureIndices(indices=rows, interval=slice(0, 0))
+
+    has_futures = staticmethod(FutureMap.has_futures)
+
+    def resolve_future(self, input_ids: torch.Tensor) -> None:
+        resolve_future_inplace(input_ids, self.token_ids_buf)
+
+    def store_to_map(self, future_indices: FutureIndices, next_token_ids: torch.Tensor) -> None:
+        self.token_ids_buf.index_copy_(0, future_indices.indices, next_token_ids)
+
+    def wait_for_inputs(self, input_ids_cpu, stream) -> bool:
+        raise NotImplementedError("pipeline parallelism does not run on the engine core yet")
+
+    def reset(self) -> None:
+        self._rows = None
+
+
 class OverlapRuntime:
     """CUDA streams used to overlap scheduling, forward, and D2H copies.
 

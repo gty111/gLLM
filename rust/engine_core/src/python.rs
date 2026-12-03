@@ -112,7 +112,7 @@ impl EngineCore {
         max_num_batched_tokens, minp, iterp, init_new_token_ratio,
         min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
         spec_max_batch=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1,
-        state_kind="ssm"))]
+        state_kind="ssm", reserved_pages=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         page_size: usize,
@@ -135,6 +135,7 @@ impl EngineCore {
         state_span: usize,
         snapshot_stride: usize,
         state_kind: &str,
+        reserved_pages: Vec<u32>,
     ) -> PyResult<Self> {
         let kind = match state_kind {
             "ssm" => StateKind::Ssm,
@@ -149,6 +150,7 @@ impl EngineCore {
             kv_span,
             // A hybrid model passes the arena span of one state block.
             state: (state_span > 0).then_some(StateConfig { kind, span: state_span, snapshot_stride }),
+            reserved_pages,
             prefix_cache,
             maxd,
             maxp,
@@ -216,6 +218,17 @@ impl EngineCore {
             .into_iter()
             .map(|o| (o.seq_ids, o.tokens, o.free_ids, o.errors))
             .collect()
+    }
+
+    /// Forget the prefix cache (its memory is about to be discarded); only
+    /// on an idle core. Returns the number of pages dropped.
+    fn drop_cached_contents(&mut self) -> PyResult<usize> {
+        self.core.drop_cached_contents().map_err(err)
+    }
+
+    /// Request slots released since the last plan; see `BatchPlan.released`.
+    fn take_released(&mut self) -> Vec<u32> {
+        self.core.take_released()
     }
 
     fn idle(&self) -> bool {

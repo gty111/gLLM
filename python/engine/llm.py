@@ -68,6 +68,7 @@ class LLM:
         assigned_layers=None,
         schedule_method="chunked_prefill",
         overlap_scheduling=True,
+        engine_core="python",
         disable_cuda_graph=False,
         piecewise_cuda_graph=True,
         max_piecewise_cuda_graph_tokens=None,
@@ -116,6 +117,7 @@ class LLM:
             assigned_layers=assigned_layers,
             schedule_method=schedule_method,
             overlap_scheduling=overlap_scheduling,
+            engine_core=engine_core,
             disable_cuda_graph=disable_cuda_graph,
             piecewise_cuda_graph=piecewise_cuda_graph,
             max_piecewise_cuda_graph_tokens=max_piecewise_cuda_graph_tokens,
@@ -324,7 +326,12 @@ class LLM:
             self.load_progress()
 
     def build_worker(self, local_rank, pp_rank, tp_rank, dp_rank=0):
-        if self.overlap_scheduling:
+        if self.config.engine_core == "rust":
+            from gllm.workers.core_worker import CoreWorker
+
+            worker_cls = CoreWorker
+            run_target = run_worker
+        elif self.overlap_scheduling:
             worker_cls = OverlapWorker
             run_target = run_overlap_worker
         else:

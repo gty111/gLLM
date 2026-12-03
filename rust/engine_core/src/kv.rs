@@ -70,6 +70,11 @@ impl KvCache {
             }
             None => None,
         };
+        for &page in &cfg.reserved_pages {
+            if arena.allocate(group, 1, Some(page as usize), false)?.is_none() {
+                bail!("cannot reserve KV page {page}");
+            }
+        }
         Ok(Self {
             arena,
             prefix: cfg.prefix_cache.then(|| PrefixCore::new(num_pages)),
@@ -125,6 +130,9 @@ impl KvCache {
         };
         if let Some(slot) = prefix.snapshot(page)? {
             prefix.can_release_snapshot(page)?;
+            // Zeroed before its arena pages can hold anything else: a KV
+            // page's unwritten slots must never read as NaN.
+            self.ops.push(StateOp::Reset(slot as u32));
             self.arena.free(group, vec![slot])?;
         }
         prefix.set_snapshot(page, None)?;
@@ -141,6 +149,21 @@ impl KvCache {
             prefix.evict(page)?;
         }
         Ok(())
+    }
+
+    /// Forget every cached prefix page and its snapshot, before the arena's
+    /// memory is discarded (sleep mode). Requires that no request holds a
+    /// page. Returns the number of pages dropped.
+    pub fn drop_cached_contents(&mut self) -> Result<usize> {
+        if self.prefix.is_none() {
+            return Ok(0);
+        }
+        let retained = self.arena.slots(self.group, "retained")?;
+        for &page in &retained {
+            self.evict_page(page)?;
+        }
+        self.arena.discard_cached(self.group, retained.clone())?;
+        Ok(retained.len())
     }
 
     /// Free the least recently used unpinned snapshot.
@@ -213,6 +236,8 @@ impl KvCache {
                 .map(|b| b as usize)
                 .collect();
             if !blocks.is_empty() {
+                // As for snapshots: freed state is zeroed before reuse.
+                self.ops.extend(blocks.iter().map(|&b| StateOp::Reset(b as u32)));
                 self.arena.free(state.working, blocks)?;
             }
         }

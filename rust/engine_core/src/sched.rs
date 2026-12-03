@@ -241,6 +241,21 @@ impl Core {
         std::mem::take(&mut self.outbox)
     }
 
+    /// Drop the prefix cache before the arena's memory is discarded. Only
+    /// when no request is live.
+    pub fn drop_cached_contents(&mut self) -> Result<usize> {
+        if self.num_live_requests() != 0 || self.num_launched() != 0 {
+            bail!("cannot drop cached pages while requests are live");
+        }
+        self.kv.drop_cached_contents()
+    }
+
+    /// Slots released since the last plan, which would otherwise reach the
+    /// runner only with the next one (`BatchPlan::released`).
+    pub fn take_released(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.released)
+    }
+
     pub fn num_launched(&self) -> usize {
         self.in_flight.len() + self.spec_flight.len()
     }
@@ -1114,7 +1129,6 @@ impl Core {
             decode_width: if verify > 0 { width } else { 1 },
             chain,
             released: std::mem::take(&mut self.released),
-            state_ops: std::mem::take(&mut self.kv.ops),
             ..Default::default()
         };
         let mut capture = Vec::new();
@@ -1180,6 +1194,9 @@ impl Core {
                 }
             }
         }
+        // Last: reserving a snapshot may reclaim one, whose reset belongs to
+        // this step.
+        plan.state_ops = std::mem::take(&mut self.kv.ops);
         Ok(plan)
     }
 

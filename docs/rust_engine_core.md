@@ -1,7 +1,9 @@
 # Rust engine core: scheduling boundary
 
-Status: design for the first stage. The Python scheduler stays the default
-until the Rust core matches it on replay and on live parity runs.
+Status: the core matches the Python scheduler on replay for every model
+family in scope, and drives the workers with `--engine-core rust` on one
+pipeline stage (see "Running the core"). The Python scheduler stays the
+default until the remaining configurations run on it.
 
 ## Goal
 
@@ -334,6 +336,47 @@ scheduler is removed once all of them run on the core.
   embedding arrivals are events that bound how far a prefill may advance.
 - Prompt logprobs (such requests skip prefix hits).
 - Pipeline parallelism through the forwarded plan and per-step feedback events.
+
+## Running the core
+
+`--engine-core rust` (default `python`) replaces the Python scheduler on
+every PP-0 TP rank with `gllm.workers.core_worker.CoreWorker`. The worker is
+the core's runner: each loop iteration it hands frontend admissions and
+aborts to the core, calls `EngineCore.tick(worker)`, and forwards the core's
+outputs to the frontend as `IPCPackage`s.
+
+- `launch(plan)` applies the plan's deltas to per-request runner records
+  (the frontend's `GenerationSequence`, kept for sampling parameters,
+  repetition-penalty rows, grammar state and prompt logprobs), overwrites
+  their progress fields from the row columns, and launches the step through
+  the existing input builder and `run_batch_async`. Progress fields on those
+  records never decide anything.
+- `last_token[req]` is `LastTokens`, a device array that takes the place of
+  the runner's future map: a `device_input` row stages `-(req + 1)` as its
+  first input, the forward resolves it from the array, and the sampler
+  scatters every row's sample back by the step's `req` column.
+- `collect(step)` waits for the step's D2H copy and returns one token per
+  sampling row. Generation logprobs are queued per request and attached to
+  the tokens the core keeps.
+- Recurrent state: the plan's state blocks become each record's
+  `recurrent_state_slot` (and `ssm_block_table` with speculation), its state
+  commands run on the forward stream before the step, and the runner's
+  snapshot reservation hook returns the block the plan chose for that page.
+- Speculative decoding: `speculate` and `can_chain` answer with the runner's
+  own gates (draft seeds, sampling, graph buckets). A step with
+  `decode_width > 1` launches through the MTP entry points, fused with its
+  prefill rows; it is collected while its successor runs, and its last
+  committed tokens are written back to `last_token[req]` for a plain step
+  that may follow. Records keep the Python scheduler's placeholder
+  discipline in `token_ids` (the verify window per speculative row, one per
+  plain sampling row), because the speculative runner reads the verify
+  context and the host relay from it.
+- Slots released after the last launch are taken with `take_released()` so
+  runner records do not wait for another plan. Sleep mode drops the core's
+  prefix cache (`drop_cached_contents`) before the arena's memory goes.
+
+Not yet on the core: pipeline parallelism, DP attention and encoder
+disaggregation; the worker refuses them at startup.
 
 ## Verification
 
