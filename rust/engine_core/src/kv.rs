@@ -1,6 +1,6 @@
 //! Paged KV and recurrent-state ownership on top of the shared cache arena.
 
-use crate::config::Config;
+use crate::config::{Config, StateKind};
 use crate::request::Request;
 use crate::{bail, Result};
 use cache_arena_core::{ArenaCore, PrefixCore};
@@ -19,7 +19,8 @@ pub enum StateOp {
 /// slot grid, so their ids index the same tensors.
 struct StateGroups {
     working: usize,
-    snapshot: usize,
+    /// Absent for compressor state, which a prefix hit cannot restore.
+    snapshot: Option<usize>,
     span: usize,
     /// Snapshot grid, in tokens.
     stride_tokens: usize,
@@ -53,8 +54,9 @@ impl KvCache {
         let num_pages = cfg.num_pages / kv_span;
         let state = match &cfg.state {
             Some(s) => {
+                let ssm = s.kind == StateKind::Ssm;
                 let working = arena.register(s.span, true)?;
-                let snapshot = arena.register(s.span, true)?;
+                let snapshot = if ssm { Some(arena.register(s.span, true)?) } else { None };
                 if arena.allocate(working, 1, Some(DUMMY_BLOCK as usize), false)?.is_none() {
                     bail!("cannot reserve the padding state block");
                 }
@@ -63,7 +65,7 @@ impl KvCache {
                     snapshot,
                     span: s.span,
                     stride_tokens: s.snapshot_stride.max(1) * cfg.page_size,
-                    blocks: 1 + cfg.spec_k,
+                    blocks: if ssm { 1 + cfg.spec_k } else { 1 },
                 })
             }
             None => None,
@@ -92,7 +94,10 @@ impl KvCache {
 
     /// Snapshot grid in tokens when prefill chunks should end on it.
     pub fn snapshot_stride(&self) -> Option<usize> {
-        self.state.as_ref().filter(|_| self.prefix.is_some()).map(|s| s.stride_tokens)
+        self.state
+            .as_ref()
+            .filter(|s| s.snapshot.is_some() && self.prefix.is_some())
+            .map(|s| s.stride_tokens)
     }
 
     fn free_slots(&self, group: usize) -> usize {
@@ -103,7 +108,7 @@ impl KvCache {
     /// prefix snapshots would free.
     pub fn num_free(&self) -> usize {
         let reclaimable = match (&self.state, &self.prefix) {
-            (Some(s), Some(p)) => p.reclaimable() * s.span,
+            (Some(s), Some(p)) if s.snapshot.is_some() => p.reclaimable() * s.span,
             _ => 0,
         };
         self.num_pages.min(self.free_slots(self.group) + reclaimable / self.kv_span)
@@ -113,12 +118,14 @@ impl KvCache {
 
     /// Detach and free the snapshot of `page`.
     fn release_snapshot(&mut self, page: usize) -> Result<()> {
-        let (Some(state), Some(prefix)) = (&self.state, self.prefix.as_mut()) else {
+        let (Some(group), Some(prefix)) =
+            (self.state.as_ref().and_then(|s| s.snapshot), self.prefix.as_mut())
+        else {
             return Ok(());
         };
         if let Some(slot) = prefix.snapshot(page)? {
             prefix.can_release_snapshot(page)?;
-            self.arena.free(state.snapshot, vec![slot])?;
+            self.arena.free(group, vec![slot])?;
         }
         prefix.set_snapshot(page, None)?;
         Ok(())
@@ -138,7 +145,7 @@ impl KvCache {
 
     /// Free the least recently used unpinned snapshot.
     fn reclaim_snapshot(&mut self) -> Result<bool> {
-        if self.state.is_none() {
+        if self.state.as_ref().and_then(|s| s.snapshot).is_none() {
             return Ok(false);
         }
         let Some(page) = self.prefix.as_ref().and_then(|p| p.oldest_snapshot()) else {
@@ -151,7 +158,7 @@ impl KvCache {
     /// Claim `count` slots of `group`, reclaiming snapshots for any other
     /// group, and drop the prefix entries of KV pages the claim overwrites.
     fn alloc(&mut self, group: usize, count: usize) -> Result<Option<Vec<usize>>> {
-        let donor = self.state.as_ref().map(|s| s.snapshot).filter(|&s| s != group);
+        let donor = self.state.as_ref().and_then(|s| s.snapshot).filter(|&s| s != group);
         while self.free_slots(group) < count {
             if donor.is_none() || !self.reclaim_snapshot()? {
                 return Ok(None);
@@ -295,11 +302,21 @@ impl KvCache {
         if req.computed == 0 {
             return Ok(());
         }
-        if self.state.is_none() {
-            if req.computed >= req.len() {
-                req.computed = req.len() - 1;
+        match self.state.as_ref().map(|s| s.snapshot.is_some()) {
+            None => {
+                if req.computed >= req.len() {
+                    req.computed = req.len() - 1;
+                }
+                return Ok(());
             }
-            return Ok(());
+            Some(false) => {
+                // Compressor windows are not cached: keep the pinned pages
+                // as allocation targets and recompute the prompt.
+                self.num_hit_pages -= req.computed / self.page_size;
+                req.computed = 0;
+                return Ok(());
+            }
+            Some(true) => {}
         }
         // Recomputing one token would apply its recurrence twice; give back
         // the whole last page instead.
@@ -346,7 +363,8 @@ impl KvCache {
     /// room. Called for a step about to launch; the snapshot becomes valid
     /// with [`KvCache::publish_snapshot`] once that step is enqueued.
     pub fn reserve_snapshot(&mut self, page: u32, n_tokens: usize) -> Result<Option<u32>> {
-        let Some((snapshot, stride)) = self.state.as_ref().map(|s| (s.snapshot, s.stride_tokens))
+        let Some((snapshot, stride)) =
+            self.state.as_ref().and_then(|s| Some((s.snapshot?, s.stride_tokens)))
         else {
             return Ok(None);
         };

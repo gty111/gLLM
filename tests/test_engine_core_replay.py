@@ -10,7 +10,8 @@ reproduce its greedy oracle, and every page must come back.
 import pytest
 
 from engine_core_sim import (
-    PyDriver, RustDriver, followup_workload, oracle, repeat_workload, run, workload,
+    PyDriver, RustDriver, followup_workload, mm_workload, oracle, repeat_workload, run,
+    workload,
 )
 
 METHODS = ["chunked_prefill", "split_pd", "token_throttling"]
@@ -23,7 +24,7 @@ def _check_oracle(trace, specs, *, aborted=()):
         if spec.seq_id in trace.errors:
             continue
         got = trace.outputs.get(spec.seq_id, [])
-        want = oracle(spec.prompt, spec.output_len)
+        want = oracle(spec.model_prompt, spec.output_len)
         if spec.seq_id in aborted:
             assert got == want[:len(got)], spec.seq_id
         else:
@@ -158,3 +159,51 @@ def test_hybrid_aborts_return_every_page(stride, spec, method, prefix, pages, se
     _check_oracle(trace, specs, aborted=aborted)
     assert trace.finished == {s.seq_id for s in specs}
     assert driver.num_free_pages() == free
+
+
+def _assert_identical(py, rs, specs):
+    for tick, (a, b) in enumerate(zip(py.plans, rs.plans)):
+        assert a == b, f"tick {tick}"
+    assert len(py.plans) == len(rs.plans)
+    assert py.events == rs.events
+    _check_oracle(rs, specs)
+    assert py.errors == rs.errors
+
+
+@pytest.mark.parametrize("state", [None, 1], ids=["attn", "ssm"])
+@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("pages,seed,disagg", [
+    (400, 70, 0.0), (400, 71, 0.5), (60, 72, 0.5), (400, 73, 1.0),
+])
+def test_multimodal_identical_steps(state, spec, method, prefix, pages, seed, disagg):
+    """Prompts that differ only in their images never share pages, prompt
+    logprob requests skip the cache, and a prefill never runs past an image
+    whose embedding has not arrived."""
+    specs = mm_workload(seed, disagg_rate=disagg)
+    kw = dict(pages=pages, prefix=prefix, method=method, state=state,
+              spec_k=spec[0], spec_max_batch=spec[1])
+    _assert_identical(run(PyDriver(**kw), specs), run(RustDriver(**kw), specs), specs)
+
+
+@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("pages,kind", [
+    (400, "plain"), (40, "plain"), (16, "heavy"), (400, "followup"), (400, "repeat"),
+    (400, "mm"),
+])
+def test_compressor_identical_steps(spec, method, prefix, pages, kind):
+    """Compressor state: one block per request and no snapshots, so a prefix
+    hit keeps its pages but computes the prompt again."""
+    specs = {
+        "plain": lambda: workload(80),
+        "heavy": lambda: workload(81, num_requests=16, max_prompt=140, max_output=60),
+        "followup": lambda: followup_workload(82),
+        "repeat": lambda: repeat_workload(83),
+        "mm": lambda: mm_workload(84, disagg_rate=0.5),
+    }[kind]()
+    kw = dict(pages=pages, prefix=prefix, method=method, state=1, state_kind="compressor",
+              spec_k=spec[0], spec_max_batch=spec[1])
+    _assert_identical(run(PyDriver(**kw), specs), run(RustDriver(**kw), specs), specs)

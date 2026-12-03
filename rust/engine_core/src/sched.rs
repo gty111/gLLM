@@ -8,7 +8,7 @@
 use crate::config::{Config, ScheduleMethod};
 use crate::kv::KvCache;
 use crate::plan::{BatchPlan, Output};
-use crate::request::Request;
+use crate::request::{Extras, Request};
 use crate::{bail, Result};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
@@ -198,6 +198,7 @@ impl Core {
         finish_tokens: Vec<i32>,
         output_len: usize,
         ignore_eos: bool,
+        extras: Extras,
     ) -> Result<()> {
         if self.by_seq.contains_key(&seq_id) {
             bail!("request {seq_id} is already admitted");
@@ -205,7 +206,10 @@ impl Core {
         if tokens.is_empty() {
             bail!("request {seq_id} has an empty prompt");
         }
-        let req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos);
+        if extras.hash_prompt.as_ref().is_some_and(|ids| ids.len() != tokens.len()) {
+            bail!("request {seq_id}: hash ids do not cover the prompt");
+        }
+        let req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
         let r = match self.free_slots.pop() {
             Some(r) => {
                 self.reqs[r as usize] = Some(req);
@@ -219,6 +223,14 @@ impl Core {
         self.by_seq.insert(seq_id, r);
         self.prefill.push_back(r);
         Ok(())
+    }
+
+    /// Bound how far a request's prefill may advance, or lift the bound.
+    /// Unknown requests are ignored: the request may have finished.
+    pub fn set_prefill_limit(&mut self, seq_id: u64, limit: Option<usize>) {
+        if let Some(&r) = self.by_seq.get(&seq_id) {
+            self.rq_mut(r).prefill_limit = limit;
+        }
     }
 
     pub fn add_aborts(&mut self, ids: impl IntoIterator<Item = u64>) {
@@ -786,6 +798,8 @@ impl Core {
         let mut batch = Vec::new();
         let mut chunks: Vec<u32> = Vec::new();
         let mut deferred: Vec<u32> = Vec::new();
+        // Waiting for embeddings, not for cache: requeued apart.
+        let mut gated: Vec<u32> = Vec::new();
         let mut attempts = self.prefill.len();
         let recovering = !self.recovery_ids.is_empty();
         let mut resident_work = recovering
@@ -811,14 +825,29 @@ impl Core {
                 self.defer_prefill(r, fresh, counts, &mut deferred)?;
                 continue;
             }
-            if self.kv.has_prefix() && self.rq(r).computed == 0 {
+            if self.kv.has_prefix() && self.rq(r).computed == 0 && !self.rq(r).extras.prompt_logprobs {
                 let mut req = self.reqs[r as usize].take().unwrap();
                 let res = self.kv.retain_prefix(&mut req);
                 self.reqs[r as usize] = Some(req);
                 res?;
             }
+            // Checked after the lookup: a hit must not jump past an item
+            // whose embedding is still missing.
+            let limit = self.rq(r).prefill_limit;
+            if limit.is_some_and(|l| l <= self.rq(r).computed) {
+                if fresh {
+                    self.defer_prefill(r, fresh, counts, &mut deferred)?;
+                    self.blocked.pop();
+                } else {
+                    gated.push(r);
+                }
+                continue;
+            }
             let req = self.rq(r);
             let mut avail = req.len() as i64 - req.computed as i64;
+            if let Some(l) = limit {
+                avail = avail.min(l as i64 - req.computed as i64);
+            }
             let new_pages = self.kv.num_free().saturating_sub(reserve_pages);
             let capacity = ((req.page_table.len() + new_pages) * page_size) as i64;
             avail = avail.min((capacity - req.computed as i64).max(0));
@@ -859,6 +888,9 @@ impl Core {
             self.prefill.push_front(r);
         }
         for &r in chunks.iter().rev() {
+            self.prefill.push_front(r);
+        }
+        for &r in gated.iter().rev() {
             self.prefill.push_front(r);
         }
         Ok((batch, num_tokens))

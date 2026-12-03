@@ -18,6 +18,12 @@ prefix snapshot. A verify row leaves a checkpoint per input in its blocks
 and keeps the accepted one. State blocks and KV pages share one arena, so
 writing either clobbers whatever else occupied those arena pages; every row
 checks that its state matches the context it reads back.
+
+A multimodal prompt carries placeholder tokens; the model sees each image
+through its content (``hash_prompt``), which is also what the prefix cache
+keys on. With encoder disaggregation an image's embedding arrives late, and
+a prefill that runs past ``Spec.gates``' current limit reads a missing
+embedding.
 """
 import random
 from collections import deque
@@ -26,6 +32,9 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional
 
 EOS = 2
+# Image placeholder token and the embedding a row reads before it arrived.
+PAD = 1
+MISSING = 0
 VOCAB = 50_000
 PAGE_SIZE = 16
 # The overlap worker retires a launched step one launch later (PP = 1).
@@ -80,6 +89,15 @@ class Spec:
     output_len: int
     arrive: int
     abort: Optional[int] = None
+    # Multimodal: the prompt with each placeholder replaced by its image id.
+    hash_prompt: Optional[List[int]] = None
+    prompt_logprobs: bool = False
+    # Encoder disaggregation: ``(tick, limit)`` prefill bounds; None lifts it.
+    gates: List[tuple] = field(default_factory=list)
+
+    @property
+    def model_prompt(self) -> List[int]:
+        return self.hash_prompt or self.prompt
 
 
 def workload(seed, *, num_requests=24, shared_prefixes=3, max_prompt=150,
@@ -109,6 +127,39 @@ def followup_workload(seed, num_requests=16) -> List[Spec]:
         turn += [rng.randrange(3, VOCAB) for _ in range(rng.randrange(1, 20))]
         specs.append(Spec(num_requests + 1 + i, turn, rng.randrange(1, 20),
                           s.arrive + 60 + rng.randrange(30)))
+    return specs
+
+
+def mm_workload(seed, num_requests=24, disagg_rate=0.0) -> List[Spec]:
+    """Prompts with image runs. Few distinct images and shared text heads,
+    so the same placeholders often stand for different images; some prompts
+    want prompt logprobs. A disaggregated request may prefill only up to its
+    first image until the image's embedding arrives."""
+    rng = random.Random(seed)
+    heads = [[rng.randrange(3, VOCAB) for _ in range(rng.choice([8, 16, 24]))]
+             for _ in range(2)]
+    specs = []
+    for sid in range(1, num_requests + 1):
+        head = list(rng.choice(heads)) if rng.random() < 0.7 else []
+        prompt, ids, spans = list(head), list(head), []
+        for _ in range(rng.randrange(1, 3)):
+            image = rng.randrange(3)
+            n = rng.choice([8, 16, 20])
+            spans.append(len(prompt))
+            prompt += [PAD] * n
+            ids += [VOCAB + 100 * image + j for j in range(n)]
+            tail = [rng.randrange(3, VOCAB) for _ in range(rng.randrange(0, 20))]
+            prompt += tail
+            ids += tail
+        arrive = rng.randrange(30)
+        gates = []
+        if rng.random() < disagg_rate:
+            gates.append((arrive, spans[0]))
+            if len(spans) > 1 and rng.random() < 0.5:
+                gates.append((arrive + rng.randrange(1, 10), spans[1]))
+            gates.append((gates[-1][0] + rng.randrange(1, 15), None))
+        specs.append(Spec(sid, prompt, rng.randrange(1, 30), arrive, hash_prompt=ids,
+                          prompt_logprobs=rng.random() < 0.15, gates=gates))
     return specs
 
 
@@ -196,20 +247,26 @@ class Gpu:
             assert len(inputs) == qlen
             for i, tok in enumerate(inputs):
                 self._write(table, ctx + i, tok)
+            posts = []
             if blocks:
-                assert not verify or qlen <= len(blocks), "verify window has no state block"
+                # Several blocks hold one checkpoint per verify input; a
+                # single block keeps only the accepted state.
+                checkpoints = len(blocks) > 1
+                assert not (verify and checkpoints) or qlen <= len(blocks), \
+                    "verify window has no state block"
                 s = S0 if ctx == 0 else self._check_state(key, blocks[0], table, ctx)
                 for i, tok in enumerate(inputs):
                     s = fold(s, tok)
-                    if verify:
+                    posts.append(s)
+                    if verify and checkpoints:
                         self._set_state(blocks[i], s)
                 if not verify:
                     self._set_state(blocks[0], s)
                 if snapshot >= 0:
                     self._set_state(snapshot, s)
-            staged.append((key, ctx, inputs, table, samples, verify, blocks))
+            staged.append((key, ctx, inputs, table, samples, verify, blocks, posts))
         out = []
-        for key, ctx, inputs, table, samples, verify, blocks in staged:
+        for key, ctx, inputs, table, samples, verify, blocks, posts in staged:
             if not samples:
                 out.append([])
                 continue
@@ -223,12 +280,45 @@ class Gpu:
             self.pos[key] = n - 1 + len(committed)
             self.last[key] = committed[-1]
             if verify and blocks:
-                # Keep the checkpoint after the last accepted input.
-                self._set_state(blocks[0], self.state[blocks[len(committed) - 1]])
+                # Keep the state after the last accepted input.
+                na = len(committed) - 1
+                if len(blocks) > 1:
+                    assert self.state[blocks[na]] == posts[na]
+                self._set_state(blocks[0], posts[na])
             out.append(committed)
         verified = tuple(r[0] for r in rows if r[6])
         if verified:
             self.cohort = verified
+        return out
+
+
+class Embedder:
+    """The runner's input embedding: an image placeholder becomes its image
+    id once that image's embedding has arrived."""
+
+    def __init__(self):
+        self.specs: Dict[int, Spec] = {}
+        self.limits: Dict[int, int] = {}
+
+    def admit(self, admits, gates):
+        for s in admits:
+            self.specs[s.seq_id] = s
+        for sid, limit in gates:
+            if limit is None:
+                self.limits.pop(sid, None)
+            else:
+                self.limits[sid] = limit
+
+    def __call__(self, seq_id, start, tokens):
+        spec = self.specs[seq_id]
+        if spec.hash_prompt is None:
+            return list(tokens)
+        limit = self.limits.get(seq_id)
+        out = []
+        for pos, tok in enumerate(tokens, start):
+            if pos < len(spec.prompt) and spec.prompt[pos] == PAD:
+                tok = MISSING if limit is not None and pos >= limit else spec.hash_prompt[pos]
+            out.append(tok)
         return out
 
 
@@ -274,11 +364,14 @@ def run(driver, specs, max_ticks=5000) -> Trace:
         by_tick.setdefault(spec.arrive, []).append(("admit", spec))
         if spec.abort is not None:
             by_tick.setdefault(spec.abort, []).append(("abort", spec))
+        for at, limit in spec.gates:
+            by_tick.setdefault(at, []).append(("gate", (spec.seq_id, limit)))
     pending = len(specs)
     for tick in range(max_ticks):
         actions = by_tick.get(tick, [])
         driver.tick([s for a, s in actions if a == "admit"],
-                    [s.seq_id for a, s in actions if a == "abort"])
+                    [s.seq_id for a, s in actions if a == "abort"],
+                    [g for a, g in actions if a == "gate"])
         done = driver.trace.finished
         if tick > max(by_tick, default=0) and len(done) == pending and driver.idle():
             return driver.trace
@@ -318,7 +411,29 @@ def _ssm_segment(arena, ops):
     return SimSSMSegment()
 
 
-def _manager(pages, prefix, *, state=None, spec_k=0, ops=None):
+def _compressor_segment(arena, ops):
+    """``RecurrentStateSegment`` allocation for compressor state."""
+    from gllm.runtime.memory_manager import RecurrentStateSegment
+
+    class SimCompressorSegment(RecurrentStateSegment):
+        def __init__(self):
+            self.cache_arena = arena
+            self.arena_type = "dsv4_state"
+            self._reserve_dummy_slot()
+
+        def _reset_block(self, block):
+            pass
+
+        def allocate_block(self):
+            block = super().allocate_block()
+            if block is not None:
+                ops.append((-1, block))
+            return block
+
+    return SimCompressorSegment()
+
+
+def _manager(pages, prefix, *, state=None, state_kind="ssm", spec_k=0, ops=None):
     import torch
 
     from gllm.runtime.cache_arena import CacheArena
@@ -333,7 +448,8 @@ def _manager(pages, prefix, *, state=None, spec_k=0, ops=None):
                        physical_page_bytes=layout.entry_bytes)
     cache = arena.register_cache(layout)
     if state is not None:
-        for name in ("ssm_state", "ssm_snapshot"):
+        names = ("ssm_state", "ssm_snapshot") if state_kind == "ssm" else ("dsv4_state",)
+        for name in names:
             arena.register_cache_type(name, STATE_SPAN * layout.entry_bytes, prefer_high=True)
     if prefix:
         segment = PrefixSegment(1, PAGE_SIZE, 1, 8, False, cache)
@@ -353,7 +469,10 @@ def _manager(pages, prefix, *, state=None, spec_k=0, ops=None):
     manager._rep_free_slots = None
     manager._pending_ssm_restores = {}
     manager._ssm_restore_pins = {}
-    if state is not None:
+    if state is not None and state_kind == "compressor":
+        manager.dsv4_state_cache_config = object()
+        manager.dsv4_state_segment = _compressor_segment(arena, ops)
+    elif state is not None:
         manager.ssm_cache_config = object()
         manager.ssm_segment = _ssm_segment(arena, ops)
         if prefix:
@@ -377,12 +496,20 @@ LIMITS = dict(maxd=8, maxp=64, max_num_batched_tokens=64, minp=1, iterp=1,
 class PyDriver:
     """``OverlapWorker.run_pp0`` around the Python ``OverlapScheduler``."""
 
-    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None):
+    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
+                 state_kind="ssm"):
         from gllm.scheduling.scheduler import OverlapScheduler
 
         self.ops = []
         self.state = state
-        self.mm = _manager(pages, prefix, state=state, spec_k=spec_k, ops=self.ops)
+        self.mm = _manager(pages, prefix, state=state, state_kind=state_kind, spec_k=spec_k,
+                           ops=self.ops)
+        self.embed = Embedder()
+
+        def precompute_hash(seq):
+            spec = self.embed.specs[seq.seq_id]
+            if spec.hash_prompt is not None and seq.hash_token_ids is None:
+                seq.hash_token_ids = list(spec.hash_prompt)
         self.pages = pages
         self.spec_k = spec_k
         self.spec_max_batch = spec_max_batch
@@ -390,8 +517,8 @@ class PyDriver:
             memory_manager=self.mm, page_size=PAGE_SIZE, mtp_enabled=spec_k > 0,
             speculative_num_draft_tokens=spec_k, mtp_max_batch=spec_max_batch,
             model=SimpleNamespace(mtp=object() if spec_k else None),
-            free=self.mm.free, _mm_precompute_hash=lambda seq: None,
-            disagg_prefill_limit=lambda seq: None,
+            free=self.mm.free, _mm_precompute_hash=precompute_hash,
+            disagg_prefill_limit=lambda seq: self.embed.limits.get(seq.seq_id),
             register_decode_page_hash=self.mm.register_decode_boundary, **LIMITS,
         )
         # The core speculates only on rows whose verify window the scheduler
@@ -434,11 +561,12 @@ class PyDriver:
             ctx = seq.computed_token_num
             qlen = width if verify else seq.to_compute_token_num
             device = verify or seq.computed_prompt
-            inputs = None if device else list(seq.token_ids[ctx:ctx + qlen])
+            inputs = None if device else self.embed(seq.seq_id, ctx, seq.token_ids[ctx:ctx + qlen])
             table = list(seq.page_table)
             blocks = ()
             if self.state is not None:
                 blocks = tuple(seq.ssm_block_table or [seq.recurrent_state_slot])
+                assert None not in blocks
             snapshot = -1
             end = ctx + qlen
             if reserve is not None and not device and end % PAGE_SIZE == 0 \
@@ -614,11 +742,13 @@ class PyDriver:
             self.sched.mark_retired_copies(objects, pending - aborts)
             self._refresh()
 
-    def tick(self, admits, aborts):
+    def tick(self, admits, aborts, gates=()):
         from gllm.runtime.sequence import GenerationSequence
 
+        self.embed.admit(admits, gates)
         self.sched.add_new_requests([
-            GenerationSequence(s.seq_id, list(s.prompt), [EOS], output_len=s.output_len)
+            GenerationSequence(s.seq_id, list(s.prompt), [EOS], output_len=s.output_len,
+                               prompt_logprobs_enabled=s.prompt_logprobs)
             for s in admits
         ])
         if aborts:
@@ -665,12 +795,15 @@ class PyDriver:
 class RustDriver:
     """``EngineCore.tick`` with this object as its runner."""
 
-    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None):
+    def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
+                 state_kind="ssm"):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
         if state is not None:
-            hybrid = dict(kv_span=KV_SPAN, state_span=STATE_SPAN, snapshot_stride=state)
+            hybrid = dict(kv_span=KV_SPAN, state_span=STATE_SPAN, snapshot_stride=state,
+                          state_kind=state_kind)
+        self.embed = Embedder()
         self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
                                schedule_method=method, spec_k=spec_k,
                                spec_max_batch=spec_max_batch, collect_lag=COLLECT_LAG,
@@ -719,7 +852,7 @@ class RustDriver:
             if device:
                 inputs = None
             else:
-                inputs = plan["tokens"][at:at + qlen]
+                inputs = self.embed(self.seq_of[r], ctx, plan["tokens"][at:at + qlen])
                 at += qlen
             snapshot = plan["snapshot"][i] if plan["snapshot"] else -1
             rows.append((self.seq_of[r], ctx, qlen, inputs, list(self.tables[r]),
@@ -742,9 +875,13 @@ class RustDriver:
 
     # ---- driver ----
 
-    def tick(self, admits, aborts):
+    def tick(self, admits, aborts, gates=()):
+        self.embed.admit(admits, gates)
         for s in admits:
-            self.core.add_request(s.seq_id, list(s.prompt), [EOS], s.output_len, False)
+            self.core.add_request(s.seq_id, list(s.prompt), [EOS], s.output_len, False,
+                                  hash_prompt=s.hash_prompt, prompt_logprobs=s.prompt_logprobs)
+        for sid, limit in gates:
+            self.core.set_prefill_limit(sid, limit)
         if aborts:
             self.core.add_aborts(aborts)
         self.core.tick(self)

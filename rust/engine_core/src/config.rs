@@ -22,10 +22,20 @@ impl ScheduleMethod {
     }
 }
 
-/// Per-request recurrent state (linear-attention layers) kept in the same
-/// arena as the KV cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateKind {
+    /// Linear-attention (SSM) state: prefix snapshots, and verify
+    /// checkpoints with speculative decoding.
+    Ssm,
+    /// Learned KV-compressor windows: one block per request and no
+    /// snapshots, so a request always computes its prompt from the start.
+    Compressor,
+}
+
+/// Per-request recurrent state kept in the same arena as the KV cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateConfig {
+    pub kind: StateKind,
     /// Arena pages one state block spans.
     pub span: usize,
     /// Prefix snapshots are taken only at multiples of this many KV pages.

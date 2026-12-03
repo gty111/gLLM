@@ -1,6 +1,7 @@
 //! Python bindings: `gllm._engine_core.EngineCore`.
 
-use crate::config::{Config, ScheduleMethod, StateConfig};
+use crate::config::{Config, ScheduleMethod, StateConfig, StateKind};
+use crate::request::Extras;
 use crate::plan::{BatchPlan, StateOp};
 use crate::sched::{Core, Runner};
 use crate::EngineError;
@@ -110,7 +111,8 @@ impl EngineCore {
     #[pyo3(signature = (*, page_size, num_pages, prefix_cache, maxd, maxp,
         max_num_batched_tokens, minp, iterp, init_new_token_ratio,
         min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
-        spec_max_batch=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1))]
+        spec_max_batch=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1,
+        state_kind="ssm"))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         page_size: usize,
@@ -132,7 +134,13 @@ impl EngineCore {
         kv_span: usize,
         state_span: usize,
         snapshot_stride: usize,
+        state_kind: &str,
     ) -> PyResult<Self> {
+        let kind = match state_kind {
+            "ssm" => StateKind::Ssm,
+            "compressor" => StateKind::Compressor,
+            _ => return Err(PyValueError::new_err(format!("unknown state kind {state_kind:?}"))),
+        };
         let method = ScheduleMethod::parse(schedule_method)
             .ok_or_else(|| PyValueError::new_err(format!("unknown schedule method {schedule_method:?}")))?;
         let cfg = Config {
@@ -140,7 +148,7 @@ impl EngineCore {
             num_pages,
             kv_span,
             // A hybrid model passes the arena span of one state block.
-            state: (state_span > 0).then_some(StateConfig { span: state_span, snapshot_stride }),
+            state: (state_span > 0).then_some(StateConfig { kind, span: state_span, snapshot_stride }),
             prefix_cache,
             maxd,
             maxp,
@@ -159,6 +167,9 @@ impl EngineCore {
         Ok(Self { core: Core::new(cfg).map_err(err)? })
     }
 
+    #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
+        *, hash_prompt=None, prompt_logprobs=false))]
+    #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
         seq_id: u64,
@@ -166,10 +177,19 @@ impl EngineCore {
         finish_tokens: Vec<i32>,
         output_len: usize,
         ignore_eos: bool,
+        hash_prompt: Option<Vec<i64>>,
+        prompt_logprobs: bool,
     ) -> PyResult<()> {
+        let extras = Extras { hash_prompt, prompt_logprobs };
         self.core
-            .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos)
+            .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
+    }
+
+    /// Bound a request's prefill at `limit` tokens; `None` lifts the bound.
+    #[pyo3(signature = (seq_id, limit))]
+    fn set_prefill_limit(&mut self, seq_id: u64, limit: Option<usize>) {
+        self.core.set_prefill_limit(seq_id, limit);
     }
 
     fn add_aborts(&mut self, ids: Vec<u64>) {

@@ -75,6 +75,23 @@ aborts are queued between ticks (`add_request`, `add_aborts`).
 `finish_tokens`, `ignore_eos`) plus an opaque sampling-parameter blob that is
 forwarded once in the plan that first schedules the request.
 
+Two optional properties change scheduling:
+
+- `hash_prompt`: one id per prompt token for prefix hashing. The runner
+  computes it for a multimodal prompt before admission, replacing each
+  item's placeholder run by an id derived from the item's content, so
+  prompts that differ only in their images never share pages.
+- `prompt_logprobs`: the request computes its whole prompt and never starts
+  from a cached prefix; its pages are still indexed for later requests.
+
+With encoder disaggregation an item's embedding arrives after admission.
+`set_prefill_limit(seq_id, limit)` bounds how far the request's prefill may
+advance (the start of the first item that has not fully arrived) and `None`
+lifts the bound. The bound is checked after the prefix lookup, so a hit
+cannot jump past a missing item. A request at its bound is set aside for the
+round without counting as blocked on cache; if it was admitted in that round
+it first gives back what it claimed.
+
 ## BatchPlan
 
 Rows keep today's order: the decode prefix, then the prefill suffix.
@@ -309,7 +326,9 @@ scheduler is removed once all of them run on the core.
   stride, snapshot restore on prefix hits. Tensor copies and resets stay in
   the runner; the plan carries them as commands (copy snapshot to working
   slot, reset slot).
-- DeepSeek-V4 compressor state, handled like recurrent state.
+- DeepSeek-V4 compressor state, handled like recurrent state with one block
+  per request and no snapshots: a prefix hit keeps its pages but computes
+  the prompt again.
 - Multimodal requests: the runner computes content-derived hash ids before
   admission and passes them with the request. Encoder-disaggregation
   embedding arrivals are events that bound how far a prefill may advance.

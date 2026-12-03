@@ -15,12 +15,25 @@ fn mix(mut x: u64) -> u64 {
 }
 
 /// Chain hash of one page given the previous page's hash.
-pub fn page_hash(prev: u64, tokens: &[i32]) -> u64 {
+pub fn page_hash(prev: u64, tokens: impl IntoIterator<Item = i64>) -> u64 {
     let mut h = mix(prev ^ HASH_SEED);
-    for &t in tokens {
-        h = mix(h ^ (t as u32 as u64));
+    for t in tokens {
+        h = mix(h ^ (t as u64));
     }
     h
+}
+
+/// Optional properties of a request at admission.
+#[derive(Debug, Clone, Default)]
+pub struct Extras {
+    /// Prompt ids for prefix hashing, one per prompt token: a multimodal
+    /// prompt replaces each item's placeholder run by an id derived from the
+    /// item's content, so prompts that differ only in their images do not
+    /// share pages.
+    pub hash_prompt: Option<Vec<i64>>,
+    /// Logprobs of every prompt token: the whole prompt is computed, so the
+    /// request never starts from a cached prefix.
+    pub prompt_logprobs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +79,10 @@ pub struct Request {
     pub state: Vec<u32>,
     /// `state` was sent to the runner.
     pub state_sent: bool,
+    pub extras: Extras,
+    /// Prefill may not go past this position yet (multimodal embeddings
+    /// computed elsewhere that have not arrived).
+    pub prefill_limit: Option<usize>,
 }
 
 impl Request {
@@ -75,6 +92,7 @@ impl Request {
         finish_tokens: Vec<i32>,
         output_len: usize,
         ignore_eos: bool,
+        extras: Extras,
     ) -> Self {
         let n = tokens.len();
         Self {
@@ -99,6 +117,8 @@ impl Request {
             pending_boundary: None,
             state: Vec::new(),
             state_sent: false,
+            extras,
+            prefill_limit: None,
         }
     }
 
@@ -123,8 +143,16 @@ impl Request {
         self.len() - self.raw_prompt_len
     }
 
+    /// Id of position `i` for prefix hashing.
+    fn hash_id(&self, i: usize) -> i64 {
+        match &self.extras.hash_prompt {
+            Some(ids) if i < ids.len() => ids[i],
+            _ => self.tokens[i] as i64,
+        }
+    }
+
     pub fn canary(&self) -> Vec<i64> {
-        self.tokens.iter().take(CANARY_LEN).map(|&t| t as i64).collect()
+        (0..self.tokens.len().min(CANARY_LEN)).map(|i| self.hash_id(i)).collect()
     }
 
     /// Hash of the first `idx + 1` complete pages.
@@ -133,7 +161,8 @@ impl Request {
         while self.hashes.len() <= idx {
             let i = self.hashes.len();
             let prev = if i == 0 { 0 } else { self.hashes[i - 1] };
-            self.hashes.push(page_hash(prev, &self.tokens[i * page_size..(i + 1) * page_size]));
+            let ids: Vec<i64> = (i * page_size..(i + 1) * page_size).map(|j| self.hash_id(j)).collect();
+            self.hashes.push(page_hash(prev, ids));
         }
         self.hashes[idx] as isize
     }
