@@ -1,15 +1,13 @@
 """Sampling-time reasoning boundaries, including speculative rollback."""
-import asyncio
 import os
 import re
-from types import SimpleNamespace
 
 import pytest
 import torch
 
 import gllm.structured_output as so
+from gllm._offline_tokenizer import ReasoningGuard
 from gllm.runtime.sequence import GenerationSequence
-from gllm.tokenizers.reasoning import ReasoningGuard, ThinkParser
 
 
 class ByteTokenizer:
@@ -109,11 +107,29 @@ def test_guard_fork_preserves_literal_waiting_state():
 
 
 def test_detokenizer_window_does_not_grow_with_output():
-    guard = ReasoningGuard(ByteTokenizer(), prefilled=True)
+    class WindowTrackingTokenizer(ByteTokenizer):
+        max_window = 0
+
+        def decode(self, ids, skip_special_tokens=False):
+            self.max_window = max(self.max_window, len(ids))
+            return super().decode(ids, skip_special_tokens)
+
+    tokenizer = WindowTrackingTokenizer()
+    guard = ReasoningGuard(tokenizer, prefilled=True)
     for _ in range(10000):
         guard.accept(ord('a'))
-    assert len(guard.decoder.token_ids) <= 1
+    assert tokenizer.max_window <= 2
     assert not guard.allows_eos
+
+
+def test_offline_stream_waits_for_complete_utf8():
+    sequence = GenerationSequence(0, [ord("a")], [], 4)
+    tokenizer = ByteTokenizer()
+    sequence.append(0xC3)
+    assert sequence.detokenize_inc(tokenizer) == ""
+    sequence.append(0xA9)
+    assert sequence.detokenize_inc(tokenizer) == "\u00e9"
+    assert sequence.detokenize_inc(tokenizer) == ""
 
 
 @pytest.mark.skipif(not os.environ.get('GLLM_TEST_QWEN_TOKENIZER'), reason='Checkpoint tokenizer unavailable')
@@ -130,6 +146,5 @@ def test_checkpoint_guard_tracks_literal_and_native_boundaries():
         branch.accept(token)
     assert branch.allows_eos
     assert not guard.allows_eos
-    assert len(branch.decoder.token_ids) <= 8
 
 

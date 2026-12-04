@@ -14,8 +14,14 @@ gllm-frontend --model-path <model> -- \
 ```
 
 * `--sleep-mode` / `--no-sleep-mode` is the master switch (default on).
-  With `--no-sleep-mode` weights and the cache arena use the ordinary
-  allocator and the sleep endpoints answer 400.
+  With `--no-sleep-mode` weights use the ordinary allocator and the sleep
+  endpoints answer 400. On CUDA, automatic cache sizing still uses virtual
+  memory mappings for the cache arena.
+* Omit `--gpu-memory-util` to size the CUDA cache arena after warmup and
+  graph capture. Supply a fraction to also cap the arena at that share of
+  the free memory measured after model profiling. Non-CUDA workers and
+  disaggregated workers that share the arena over RDMA default to the fixed
+  fraction of 0.9.
 * `--sleep-idle-timeout S` puts the server to sleep after `S` seconds with no
   request in flight. Leave it at `0` to sleep only through the endpoint.
 * `--sleep-idle-level 2` uses level 2 for idle sleep. The default is level 1.

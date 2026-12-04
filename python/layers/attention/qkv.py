@@ -37,7 +37,10 @@ class QKVAttention:
         k: torch.Tensor,
         v: torch.Tensor,
         input_data: InputData,
+        out: Optional[torch.Tensor] = None,
     ):
+        """Store ``k``/``v`` and attend; ``out`` (tokens x q width) is a hint
+        the backend may write into (see ``QKVAttentionBackend.forward``)."""
         # The KV segment is built only after the memory-profile forward.
         if getattr(input_data.memory_manager, "segment", None) is None:
             return q
@@ -61,11 +64,14 @@ class QKVAttention:
             raise RuntimeError(
                 "QKV attention metadata plan was not prepared before forward"
             )
+        # ``out`` only when given: backends without the hint stay valid.
+        extra = {} if out is None else {"out": out.view(q.shape)}
         output = self.backend.forward(
             q,
             k_cache,
             v_cache,
             plan.attention_metadata,
             self.scale,
+            **extra,
         )
         return output.view(-1, output.shape[-2] * output.shape[-1])

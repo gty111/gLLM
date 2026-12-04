@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from gllm.runtime.device_page_table import DevicePageTables
+
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
@@ -420,9 +422,10 @@ def _confidence_graph_runner(*, observed, capture=True, forbid_scores=False):
     runner._dspark_drafter = drafter
     runner._verify_size_to_graph = {1: None, 4: None}
     runner._mtp_gpu_prep = MtpGpuPrep(
-        max_bs=4, max_blocks=max(map(len, tables)), bt_width=0, page_size=16,
+        max_bs=4, page_tables=DevicePageTables(8, max(map(len, tables)), torch.device("cuda")), bt_width=0, page_size=16,
         uses_mrope=False, device=torch.device("cuda"),
     )
+    runner.input_data = SimpleNamespace(page_tables=runner._mtp_gpu_prep.page_tables)
     runner._mtp_gpu_prep_on = True
     runner._mtp_async_state = None
     runner._mtp_can_sample = True
@@ -464,7 +467,6 @@ def _confidence_graph_propose(runner, seqs, lengths, *, sampled, confidence_out=
 @pytest.mark.parametrize("sampled", [False, True])
 @torch.no_grad()
 def test_draft_graph_confidence_replay_refreshes_inputs_pages_and_valid_rows(sampled):
-    from gllm.speculative.gpu_prep import META_CTX, META_X1
 
     runner, all_seqs, lengths, scratch = _confidence_graph_runner(observed=True)
     pointer = scratch.data_ptr()
@@ -488,8 +490,8 @@ def test_draft_graph_confidence_replay_refreshes_inputs_pages_and_valid_rows(sam
             assert q.dense is None and q.drawn.shape == proposals.shape
         bucket = 1 if len(order) == 1 else 4
         gp = runner._mtp_gpu_prep
-        anchors = gp._d_meta[:bucket, META_X1]
-        contexts = gp._d_meta[:bucket, META_CTX]
+        anchors = gp.x1_gpu(bucket)
+        contexts = gp.ctx_gpu(bucket)
         full_proposals = (
             runner._dspark_sampled_drafts if sampled else runner._dspark_drafts
         )[:bucket]
@@ -688,7 +690,6 @@ def test_draft_graph_confidence_startup_profiles_actual_head_without_rng_or_roun
 @pytest.mark.parametrize("sampled", [False, True])
 @torch.no_grad()
 def test_draft_graph_confidence_startup_auto_capture_uses_reserved_scratch(monkeypatch, sampled):
-    from gllm.speculative.gpu_prep import META_CTX, META_X1
 
     runner, seqs, lengths = _confidence_prepared_graph_runner(monkeypatch)
     scratch = runner._dspark_confidence_scratch
@@ -708,13 +709,13 @@ def test_draft_graph_confidence_startup_auto_capture_uses_reserved_scratch(monke
         gp = runner._mtp_gpu_prep
         draft = runner._dspark_drafter.draft
         hidden = draft.noise_hidden(
-            gp._d_meta[:bucket, META_X1], gp._d_meta[:bucket, META_CTX],
+            gp.x1_gpu(bucket), gp.ctx_gpu(bucket),
             gp._d_pt[:bucket], runner._dspark_drafter.kv_views,
         )
         actual = (runner._dspark_sampled_drafts if sampled else runner._dspark_drafts)[:bucket]
         columns = iter(actual.unbind(1))
         ids, _, scores = draft.forward_head(
-            hidden, gp._d_meta[:bucket, META_X1], sample=lambda logits: next(columns),
+            hidden, gp.x1_gpu(bucket), sample=lambda logits: next(columns),
         )
         assert torch.equal(proposals, ids[:count, 1:])
         torch.testing.assert_close(output, scores[:count])
@@ -737,7 +738,6 @@ def test_draft_graph_confidence_startup_rejects_replacement_scratch_before_captu
 @pytest.mark.parametrize("sampled", [False, True])
 @torch.no_grad()
 def test_draft_graph_confidence_producer_snapshots_actual_positions_and_rows(monkeypatch, sampled):
-    from gllm.speculative.gpu_prep import META_CTX
 
     runner, bases, lengths = _confidence_prepared_graph_runner(monkeypatch)
     runner._capture_dspark_draft_graphs(torch.cuda.graph_pool_handle(), torch.cuda.Stream())
@@ -778,7 +778,7 @@ def test_draft_graph_confidence_producer_snapshots_actual_positions_and_rows(mon
         assert [row.request_identity[1] for row in rows] == [seq.seq_id for seq in selected]
         assert positions.tolist() == contexts
         # Graph/Verify scratch is mutable; the caller-owned snapshot must not be.
-        runner._mtp_gpu_prep._d_meta[:n, META_CTX].fill_(999)
+        runner._mtp_gpu_prep.ctx_gpu(n).fill_(999)
         assert positions.tolist() == contexts
         assert not observer.records
         observer.discard_async_rows(rows)

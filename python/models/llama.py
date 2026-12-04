@@ -10,7 +10,9 @@ from gllm.layers.rotary_embedding import (
     RotaryEmbedding,
 )
 
-from .qwen2 import Qwen2DecoderLayer, Qwen2ForCausalLM, Qwen2Model
+from .qwen2 import (
+    Qwen2DecoderLayer, Qwen2ForCausalLM, Qwen2Model, attention_forward_piecewise,
+)
 from .utils import extract_rope_config
 
 
@@ -82,12 +84,17 @@ class LlamaAttention(AttentionLayerBase):
         )
 
     def forward(self, input_data: InputData, hidden_states: torch.Tensor):
-        qkv = self.qkv_proj(hidden_states)
+        return self.o_proj(self._core(input_data, self.qkv_proj(hidden_states)))
+
+    def _core(self, input_data: InputData, qkv: torch.Tensor, out=None):
+        """RoPE and attention: eager under piecewise graphs."""
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=1)
         q, k = self.rotary_emb(input_data.get_position(), q, k)
-        attn_output = self.attn.forward(q, k, v, input_data)
-        output = self.o_proj(attn_output)
-        return output
+        return self.attn.forward(q, k, v, input_data, out=out)
+
+    def forward_piecewise(self, input_data: InputData, hidden_states, *passthrough):
+        """Projections inside the captured segments; only ``_core`` between."""
+        return attention_forward_piecewise(self, input_data, hidden_states, *passthrough)
 
 
 class LlamaDecoderLayer(Qwen2DecoderLayer):

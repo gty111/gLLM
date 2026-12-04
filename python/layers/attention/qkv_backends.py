@@ -8,7 +8,7 @@ forward plan, which retains the backend's transient opaque result.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from logger import logger
@@ -85,8 +85,13 @@ class QKVAttentionBackend(ABC):
         v_cache: torch.Tensor,
         metadata: PagedAttentionMetadata,
         softmax_scale: float,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Run paged causal attention with backend-prepared ``metadata``."""
+        """Run paged causal attention with backend-prepared ``metadata``.
+
+        ``out`` (shaped like ``q``) is a hint: a backend that can write into
+        it does and returns it, others return a new tensor.
+        """
 
 
 class FA4AttentionBackend(QKVAttentionBackend):
@@ -123,6 +128,7 @@ class FA4AttentionBackend(QKVAttentionBackend):
         v_cache: torch.Tensor,
         metadata: FA4PagedAttentionMetadata,
         softmax_scale: float,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         result = self._flash_attn_varlen_func(
             q,
@@ -175,6 +181,7 @@ class FA3AttentionBackend(QKVAttentionBackend):
         v_cache: torch.Tensor,
         metadata: PagedAttentionMetadata,
         softmax_scale: float,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return self._flash_attn_with_kvcache(
             q,
@@ -220,6 +227,9 @@ class FlashInferAttentionBackend(QKVAttentionBackend):
 
     name = "flashinfer"
     _WORKSPACE_BYTES = 128 * 1024 * 1024
+    # Query heads per rank the preallocated KV counters cover; a layer with
+    # more falls back to FlashInfer allocating its own.
+    _KV_COUNTER_MAX_HEADS = 256
 
     def __init__(self, model_max_length: int, max_running_seqs: int):
         super().__init__(model_max_length, max_running_seqs)
@@ -244,6 +254,21 @@ class FlashInferAttentionBackend(QKVAttentionBackend):
         )
         self.cum_seq_lens_q = torch.zeros(
             max_running_seqs + 1, dtype=torch.int32, device=device
+        )
+        # Multi-CTA KV semaphores (one int32 per row and query head). Left to
+        # FlashInfer, every call allocates and zeroes a fresh buffer; the
+        # kernel returns them to zero when it ends, so one zeroed buffer
+        # serves every layer. All calls are ordered on the forward stream.
+        from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
+
+        self._kv_counter = torch.zeros(
+            get_trtllm_gen_multi_ctas_kv_counter_bytes(
+                max_running_seqs,
+                self._KV_COUNTER_MAX_HEADS,
+                torch.cuda.get_device_properties(device).multi_processor_count,
+            ),
+            dtype=torch.uint8,
+            device=device,
         )
 
     @torch.inference_mode()
@@ -410,8 +435,11 @@ class FlashInferAttentionBackend(QKVAttentionBackend):
         v_cache: torch.Tensor,
         metadata: FlashInferPagedAttentionMetadata,
         softmax_scale: float,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        out = torch.empty_like(q)
+        if out is None:
+            out = torch.empty_like(q)
+        counter = self._kv_counter if q.shape[1] <= self._KV_COUNTER_MAX_HEADS else None
         if metadata.fast_path_rows:
             self._decode_attention(
                 query=q[: metadata.fast_path_tokens],
@@ -428,6 +456,7 @@ class FlashInferAttentionBackend(QKVAttentionBackend):
                 backend="auto",
                 q_len_per_req=metadata.fast_q_len_per_req,
                 uses_shared_paged_kv_idx=True,
+                multi_ctas_kv_counter_buffer=counter,
             )
         context_rows = metadata.batch_size - metadata.fast_path_rows
         if context_rows:
@@ -451,6 +480,7 @@ class FlashInferAttentionBackend(QKVAttentionBackend):
                 enable_pdl=True,
                 uses_shared_paged_kv_idx=True,
                 causal=True,
+                multi_ctas_kv_counter_buffer=counter,
             )
         return out
 

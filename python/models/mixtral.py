@@ -9,11 +9,10 @@ from gllm.distributed.parallel_state import (
     is_dp_attn,
 )
 from gllm.runtime.input_data import InputData
-from gllm.runtime.piecewise_cuda_graph import piecewise_dynamic_tensor
 from gllm.layers.layernorm import RMSNorm
 from gllm.layers.moe import FusedMoE, determine_expert_map
 
-from .qwen2 import Qwen2Attention, Qwen2ForCausalLM, Qwen2Model
+from .qwen2 import Qwen2Attention, Qwen2ForCausalLM, Qwen2Model, run_attention
 from .utils import dp_ep_moe_routed
 from .weight_loader import (
     WeightRule,
@@ -96,8 +95,8 @@ class MixtralDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states, residual = piecewise_dynamic_tensor(
-            lambda x: self.self_attn(input_data, x), hidden_states, residual
+        hidden_states, residual = run_attention(
+            self.self_attn, input_data, hidden_states, residual
         )
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)

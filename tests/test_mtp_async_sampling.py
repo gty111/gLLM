@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from gllm.runtime.device_page_table import DevicePageTables
+
 from gllm.speculative import mtp as mtp_module
 from gllm.speculative.async_state import MtpAsyncCompletion
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
@@ -764,6 +766,7 @@ def _confidence_runner(monkeypatch, mode):
             seq.temperature, seq.top_k = 1.0, 1
         seqs.append(seq)
     runner.input_data.seqs = seqs
+    runner.input_data.page_tables = DevicePageTables(6, 4, torch.device("cuda"))
     runner._sp_host_f = None
     runner._mtp_sample_params = MtpMixin._mtp_sample_params.__get__(runner)
     runner.config = SimpleNamespace(
@@ -963,7 +966,7 @@ def _confidence_async_runner(monkeypatch, mode):
     runner.memory_manager.segment = None
     runner.output_hidden_states = torch.zeros((12, 2), device="cuda")
     runner._mtp_gpu_prep = MtpGpuPrep(
-        max_bs=3, max_blocks=1, bt_width=4, page_size=16,
+        max_bs=3, page_tables=DevicePageTables(6, 1, torch.device("cuda")), bt_width=4, page_size=16,
         uses_mrope=False, device=torch.device("cuda"),
     )
     runner._mtp_gpu_prep_on = True
@@ -2086,13 +2089,14 @@ def _confidence_target_graph_runner(monkeypatch, mode, *, observed, policy=None,
         # captured q window is independently clamped to the tiny vocabulary.
         runner._sparse_kpad_capture = MtpMixin._sparse_kpad_capture
         runner._mtp_gpu_prep = MtpGpuPrep(
-            max_bs=3, max_blocks=4, bt_width=4, page_size=16,
+            max_bs=3, page_tables=DevicePageTables(6, 4, torch.device("cuda")), bt_width=4, page_size=16,
             uses_mrope=False, device=torch.device("cuda"))
         assert runner._mtp_sparse_eligible(seqs) == (mode != "dense"), (
             "fixture logical capacity must retain the intended Draft route")
         for seq in seqs:
             seq.page_table, seq.ssm_num_accepted = [0, 1, 2, 3], 1
-    data = SimpleNamespace(seqs=seqs, num_decodes=3, num_prefills=0)
+    data = SimpleNamespace(seqs=seqs, num_decodes=3, num_prefills=0,
+                           page_tables=runner._mtp_gpu_prep.page_tables)
     runner.input_data = data
     full_hidden = torch.arange(24, device="cuda", dtype=torch.float32).reshape(12, 2)
     indices = torch.empty(12, dtype=torch.int64, device="cuda")
@@ -2130,6 +2134,7 @@ def _confidence_target_graph_runner(monkeypatch, mode, *, observed, policy=None,
         manager.speculative_num_draft_tokens = 3
         manager.recurrent_segment = object()
         data = InputData(True, manager, 64, max_running_seqs=3)
+        runner._mtp_gpu_prep.page_tables = data.page_tables
         runner.input_data = data
         runner._mtp_gpu_prep_batch = MtpMixin._mtp_gpu_prep_batch.__get__(runner)
         runner.embedding_cache = {}
@@ -3288,7 +3293,7 @@ def test_dspark_verify_overlap_chain_real_gpu_metadata_and_two_slots(monkeypatch
     live GPU cohort while the predecessor's immutable slot remains owned.
     No real GDN recurrence, Worker automatic selection or Scheduler is used.
     """
-    from gllm.speculative.gpu_prep import META_CTX, META_X1, META_NUM_ACCEPTED
+    from gllm.runtime.input_kernels import RowField
     runner, seqs, _, observer = _confidence_target_graph_runner(
         monkeypatch, mode, observed=True, draft_graph=True, overlap=True, gpu_target=True)
     state, data = runner._mtp_async_state, runner.input_data
@@ -3340,9 +3345,9 @@ def test_dspark_verify_overlap_chain_real_gpu_metadata_and_two_slots(monkeypatch
                 state.relay_hidden[:3], state.relay_tokens[:3], verify_length=1)
     assert state._busy == [True, True] and state._next_slot == next_slot
     length = second.verify_length
-    torch.testing.assert_close(runner._mtp_gpu_prep._d_meta[:3, META_CTX], expected_ctx, atol=0, rtol=0)
-    torch.testing.assert_close(runner._mtp_gpu_prep._d_meta[:3, META_X1], expected_anchor, atol=0, rtol=0)
-    torch.testing.assert_close(runner._mtp_gpu_prep._d_meta[:3, META_NUM_ACCEPTED], expected_resume, atol=0, rtol=0)
+    torch.testing.assert_close(runner._mtp_gpu_prep.ctx_gpu(3), expected_ctx, atol=0, rtol=0)
+    torch.testing.assert_close(runner._mtp_gpu_prep.x1_gpu(3), expected_anchor, atol=0, rtol=0)
+    torch.testing.assert_close(runner._mtp_gpu_prep._d_rows[:3, RowField.NUM_ACCEPTED], expected_resume, atol=0, rtol=0)
     assert data.positions[:3 * (length + 1)].tolist() == [
         ctx + j for ctx in expected_ctx.tolist() for j in range(length + 1)]
     assert data.tokens[:3 * (length + 1)].reshape(3, length + 1)[:, 0].tolist() == expected_anchor.tolist()

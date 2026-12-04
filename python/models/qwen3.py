@@ -7,7 +7,7 @@ from gllm.layers.layernorm import RMSNorm
 from gllm.layers.linear import QKVParallelLinear, RowParallelLinear
 from gllm.layers.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 
-from .qwen2 import Qwen2DecoderLayer, Qwen2ForCausalLM
+from .qwen2 import Qwen2DecoderLayer, Qwen2ForCausalLM, attention_forward_piecewise
 from .qwen2 import Qwen2MLP as Qwen3MLP
 from .qwen2 import Qwen2Model
 from .utils import extract_rope_config
@@ -94,7 +94,14 @@ class Qwen3Attention(AttentionLayerBase):
         )
 
     def forward(self, input_data: InputData, hidden_states: torch.Tensor):
-        qkv = self.qkv_proj(hidden_states)
+        return self.o_proj(self._core(input_data, self.qkv_proj(hidden_states)))
+
+    def forward_piecewise(self, input_data: InputData, hidden_states, *passthrough):
+        """Projections inside the captured segments; only ``_core`` between."""
+        return attention_forward_piecewise(self, input_data, hidden_states, *passthrough)
+
+    def _core(self, input_data: InputData, qkv: torch.Tensor, out=None):
+        """q/k norm, RoPE and attention: eager under piecewise graphs."""
         if self._use_fused_qk_norm_rope and qkv.dtype == torch.bfloat16:
             # Operates in-place on qkv; layout is [q | k | v] along the last
             # dim, which matches QKVParallelLinear's output. The kernel
@@ -142,9 +149,7 @@ class Qwen3Attention(AttentionLayerBase):
                 self.q_norm.variance_epsilon,
             )
             q, k = self.rotary_emb(input_data.get_position(), q, k)
-        attn_output = self.attn.forward(q, k, v, input_data)
-        output = self.o_proj(attn_output)
-        return output
+        return self.attn.forward(q, k, v, input_data, out=out)
 
 
 class Qwen3DecoderLayer(Qwen2DecoderLayer):

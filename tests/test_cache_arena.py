@@ -14,6 +14,33 @@ def make_arena(num_pages=24, page_bytes=64):
     )
 
 
+def test_startup_expansion_preserves_views_and_only_publishes_mapped_slots():
+    arena = CacheArena(
+        torch.empty(24 * 64, dtype=torch.uint8), 64, committed_bytes=8 * 64,
+    )
+    kv = arena.register_cache(CacheLayout(
+        "kv", (CacheTensorLayout("key", torch.uint8, (64,)),),
+    ))
+    state = arena.register_cache(CacheLayout(
+        "state", (CacheTensorLayout("state", torch.uint8, (128,)),), prefer_high=True,
+    ))
+    arena.allocator.allocate("state", slot=0)
+    arena.allocator.allocate("kv", slot=2)
+    view = kv.tensor("key")
+    assert view.shape == (24, 64)
+    assert kv.num_slots == 8
+    assert arena.allocator.num_free_slots("kv") == 5
+
+    arena.expand_startup_capacity(16 * 64)
+
+    assert kv.tensor("key") is view
+    assert kv.num_slots == 16
+    assert arena.allocator.num_free_slots("kv") == 13
+    assert not arena.allocator.is_free("state", 0)
+    assert not arena.allocator.is_free("kv", 2)
+    assert arena.allocator.allocate("state") == [7]
+
+
 def test_registered_cache_types_reuse_the_same_physical_pages():
     arena = make_arena()
     arena.register_cache_type("kv", 64)

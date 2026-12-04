@@ -9,6 +9,15 @@ original meaning.
 from typing import Dict, Optional
 
 from gllm.tokenizers.chat_messages import normalize_chat_template_messages
+from gllm.tokenizers.deepseek_official import (
+    apply_deepseek_chat_template,
+    load_deepseek_encoder,
+)
+from gllm.tokenizers.deepseek_rust import (
+    encode_prompt,
+    native_tokenizer,
+    render_known_deepseek,
+)
 from gllm.utils import unify_decode
 
 
@@ -37,43 +46,30 @@ class TokenizerMixin:
         template_kwargs = dict(chat_template_kwargs or {})
         if tools:
             template_kwargs["tools"] = tools
+        variant = self._deepseek_encoder_variant
+        native = native_tokenizer(self.model_path, variant, self.tokenizer)
         if chat:
-            deepseek_encoder = None
-            if self._deepseek_encoder_variant is not None:
-                from gllm.tokenizers.deepseek_official import load_deepseek_encoder
-
-                deepseek_encoder = load_deepseek_encoder(
-                    self.model_path, self._deepseek_encoder_variant
-                )
-            use_deepseek = deepseek_encoder is not None and (
-                not self.use_mm or not has_mm
-            )
-            # DeepSeek's encoders take tool arguments as the JSON wire string;
-            # a decoded mapping is rendered differently.
-            normalize_chat_template_messages(messages, tool_arguments=not use_deepseek)
-            # OpenAI-style requests may send ``content: null`` (e.g. an assistant
-            # turn that only carries ``tool_calls``). Many chat templates assume
-            # ``content`` is a str or list and iterate it in the non-string
-            # branch, so a None surfaces as ``TypeError: 'NoneType' object is not
-            # iterable`` mid-render. Normalize null content to "" before render.
+            # Assistant messages that only carry tool calls may have null text.
             for message in messages:
                 if isinstance(message, dict) and message.get("content") is None:
                     message["content"] = ""
-            if use_deepseek:
-                # DeepSeek-V3.2/V4: render with the checkpoint's official encoder
-                # (reference DSML format) instead of a Jinja chat template.
-                from gllm.tokenizers.deepseek_official import (
-                    apply_deepseek_chat_template,
+            if variant is not None and (not self.use_mm or not has_mm):
+                # DeepSeek preserves tool arguments as their JSON wire string.
+                normalize_chat_template_messages(messages, tool_arguments=False)
+                prompt = render_known_deepseek(
+                    self.model_path, variant, messages, template_kwargs,
                 )
-
-                out = apply_deepseek_chat_template(
-                    deepseek_encoder,
-                    messages,
-                    self.tokenizer,
-                    tokenize=True,
-                    **template_kwargs,
-                )
-            elif not self.use_mm or not has_mm:
+                if prompt is None:
+                    encoder = load_deepseek_encoder(self.model_path, variant)
+                    if encoder is not None:
+                        prompt = apply_deepseek_chat_template(
+                            encoder, messages, self.tokenizer, tokenize=False,
+                            **template_kwargs,
+                        )
+                if prompt is not None:
+                    return encode_prompt(self.tokenizer, native, prompt, template_kwargs)
+            normalize_chat_template_messages(messages)
+            if not self.use_mm or not has_mm:
                 out = self.tokenizer.apply_chat_template(
                     messages,
                     add_generation_prompt=True,
@@ -115,6 +111,11 @@ class TokenizerMixin:
                     **template_kwargs,
                 )[0]
         else:
+            if native is not None and isinstance(messages, str):
+                try:
+                    return native.encode(messages, True)
+                except (TypeError, ValueError, OverflowError):
+                    pass
             out = self.tokenizer.encode(messages)
         # transformers >= 5.x ``apply_chat_template`` returns a
         # ``BatchEncoding`` (dict-like) when ``return_dict`` defaults to
@@ -128,4 +129,12 @@ class TokenizerMixin:
         return out
 
     def decode(self, token_ids):
+        native = native_tokenizer(
+            self.model_path, self._deepseek_encoder_variant, self.tokenizer,
+        )
+        if native is not None:
+            try:
+                return native.decode(token_ids, True)
+            except (TypeError, ValueError, OverflowError):
+                pass
         return unify_decode(self.tokenizer, token_ids)

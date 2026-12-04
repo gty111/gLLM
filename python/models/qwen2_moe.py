@@ -13,12 +13,12 @@ from gllm.distributed.parallel_state import (
 )
 
 from gllm.runtime.input_data import InputData
-from gllm.runtime.piecewise_cuda_graph import piecewise_dynamic_tensor
 from gllm.layers.fused_allreduce_norm import defer_reduce, maybe_fused_norm
 from gllm.layers.layernorm import RMSNorm
 from gllm.layers.moe import FusedMoE, SharedExpertRunner, determine_expert_map
 
 from .qwen2 import Qwen2Attention as Qwen2MoeAttention
+from .qwen2 import run_attention
 from .qwen2 import Qwen2ForCausalLM
 from .qwen2 import Qwen2MLP as Qwen2MoeMLP
 from .qwen2 import Qwen2Model
@@ -208,13 +208,8 @@ class Qwen2MoeDecoderLayer(nn.Module):
             hidden_states, residual = maybe_fused_norm(
                 hidden_states, residual, self.input_layernorm, self._fuse_input
             )
-        hidden_states, residual = piecewise_dynamic_tensor(
-            lambda x: self.self_attn(
-                input_data=input_data,
-                hidden_states=x,
-            ),
-            hidden_states,
-            residual,
+        hidden_states, residual = run_attention(
+            self.self_attn, input_data, hidden_states, residual
         )
         hidden_states, residual = maybe_fused_norm(
             hidden_states, residual, self.post_attention_layernorm, self._fuse_attn

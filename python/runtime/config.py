@@ -47,7 +47,7 @@ class EngineConfig:
     assigned_layers: Optional[list] = None
     # Runtime / cache
     overlap_scheduling: bool = True
-    gpu_memory_util: float = 0.9
+    gpu_memory_util: Optional[float] = None
     enable_prefix_caching: bool = True
     page_size: int = 16
     attention_backend: str = "flashinfer"
@@ -103,6 +103,8 @@ class EngineConfig:
         for name in ("pp_size", "tp_size", "dp_size"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
+        if self.gpu_memory_util is not None and not 0 < self.gpu_memory_util <= 1:
+            raise ValueError("gpu_memory_util must be in (0, 1]")
         if self.sleep_idle_timeout < 0:
             raise ValueError("sleep_idle_timeout must be >= 0 (0 disables idle sleep)")
         if self.sleep_idle_timeout > 0 and not self.sleep_mode:

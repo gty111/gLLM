@@ -1,8 +1,4 @@
-from typing import List, Optional, Union
-
-from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
-
-from gllm.utils import unify_decode
+from typing import List, Optional
 
 
 def resolve_output_len(prompt_len: int, output_len: Optional[int], model_max_length: int) -> int:
@@ -169,24 +165,18 @@ class GenerationSequence:
     def append(self, token_id):
         self.token_ids.append(token_id)
 
-    def detokenize_inc(
-        self, tokenizer: Union[PreTrainedTokenizer | PreTrainedTokenizerFast]
-    ):
-        added_space = (
-            " "
-            if " "
-            in unify_decode(
-                tokenizer, self[self.cur_length - 1 : self.cur_length + 1]
-            ).strip()
-            else ""
+    def detokenize_inc(self, tokenizer) -> str:
+        from gllm._offline_tokenizer import decode_delta
+
+        delta = decode_delta(
+            tokenizer,
+            self[self.cur_length - 1 : self.cur_length + 1],
+            self[self.cur_length :],
         )
-        delta_text = unify_decode(tokenizer, self[self.cur_length :])
-        if delta_text.endswith("�"):
+        if delta is None:
             return ""
-        if len(delta_text) > 0 and delta_text[0] != " ":
-            delta_text = added_space + delta_text
         self.cur_length = len(self)
-        return delta_text
+        return delta
 
     @property
     def is_finish(self):

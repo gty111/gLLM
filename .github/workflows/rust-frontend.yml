@@ -47,6 +47,6 @@ jobs:
         with:
           workspaces: rust/frontend
       - name: Clippy
-        run: cargo clippy --release --locked --all-targets -- -D warnings
+        run: cargo clippy --release --locked --all-targets --features python -- -D warnings
       - name: Tests
         run: cargo test --release --locked

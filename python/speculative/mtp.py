@@ -30,7 +30,7 @@ from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
-from gllm.speculative.gpu_prep import META_CTX, META_X1, MTP_DRAFT_POS_OFFSET
+from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import (
     SpeculativeRepetitionPenalty,
     apply_speculative_penalties,
@@ -1194,7 +1194,8 @@ class MtpMixin:
             nd = min(nd, self._mtp_max_batch)
         # Hybrid models run out of recurrent state slots long before the token
         # budget; the arena will be at most this large.
-        budget = int(torch.cuda.mem_get_info()[0] * self.memory_manager.gpu_memory_util)
+        utilization = self.memory_manager.gpu_memory_util
+        budget = int(torch.cuda.mem_get_info()[0] * (1.0 if utilization is None else utilization))
         by_state = self.memory_manager.max_recurrent_requests(budget)
         if by_state is not None:
             nd = min(nd, by_state)
@@ -2339,19 +2340,18 @@ class MtpMixin:
             confidence_out = prepared[:buckets[-1]]
         if confidence_out is not None:
             drafter.draft._validate_confidence_out(
-                gp._d_meta[:buckets[-1], META_X1], confidence_out
+                gp.x1_gpu(buckets[-1]), confidence_out
             )
         self._dspark_draft_confidence_out = confidence_out
         self._dspark_drafts = torch.zeros(
-            (buckets[-1], drafter.num_draft_tokens), dtype=torch.int64, device=gp._d_meta.device
+            (buckets[-1], drafter.num_draft_tokens), dtype=torch.int64, device=gp.device
         )
         self._dspark_draft_graphs = {}
-        gp._d_meta.zero_()
-        gp._d_meta[:, META_CTX] = 1
-        gp._d_meta[:, META_X1] = 1
-        gp._d_pt.fill_(self.memory_manager.dummy_page or 0)
+        block_table = gp.enable_block_table()
+        gp.fill_padding()
+        block_table.fill_(self.memory_manager.dummy_page or 0)
         for bucket in buckets:
-            args = (gp._d_meta[:bucket, META_X1], gp._d_meta[:bucket, META_CTX], gp._d_pt[:bucket])
+            args = (gp.x1_gpu(bucket), gp.ctx_gpu(bucket), block_table[:bucket])
             confidence_args = (
                 {} if confidence_out is None else {"confidence_out": confidence_out[:bucket]}
             )
@@ -2376,11 +2376,12 @@ class MtpMixin:
         """
         gp = self._mtp_gpu_prep
         drafter = self._dspark_drafter
-        dev = gp._d_meta.device
+        dev = gp.device
+        block_table = gp.enable_block_table()
         rows, k = buckets[-1], drafter.num_draft_tokens
         if confidence_out is not None:
             drafter.draft._validate_confidence_out(
-                gp._d_meta[:rows, META_X1], confidence_out
+                gp.x1_gpu(rows), confidence_out
             )
         self._dspark_sampled_confidence_out = confidence_out
         k_pad = min(self._sparse_kpad_capture, self.memory_manager.vocab_size)
@@ -2400,8 +2401,7 @@ class MtpMixin:
                 self._dspark_topp[:bucket], k_pad, record,
             )
             drafts = drafter.propose_with(
-                gp._d_meta[:bucket, META_X1], gp._d_meta[:bucket, META_CTX],
-                gp._d_pt[:bucket], pick,
+                gp.x1_gpu(bucket), gp.ctx_gpu(bucket), block_table[:bucket], pick,
                 **({} if confidence_out is None else {"confidence_out": confidence_out[:bucket]}),
             )
             self._dspark_sampled_drafts[:bucket].copy_(drafts)
@@ -2623,7 +2623,7 @@ class MtpMixin:
                 if confidence_rows:
                     # Snapshot real positions before verify or the next replay
                     # overwrites the shared GPU-prep inputs.
-                    confidence_positions.copy_(gp._d_meta[:nd, META_CTX])
+                    confidence_positions.copy_(gp.ctx_gpu(nd))
                     for row in confidence_rows:
                         row.execution_signature = (
                             "draft_graph", "sparse" if sampled else "greedy",
@@ -2665,11 +2665,13 @@ class MtpMixin:
                     "draft_eager", ("sparse" if sparse else "dense") if sampled else "greedy",
                     None, nd, self._dspark_drafter.num_draft_tokens,
                 )
-        pages = max(len(s.page_table) for s in decode_seqs)
-        table = torch.zeros((nd, pages), dtype=torch.int32)
-        for row, seq in enumerate(decode_seqs):
-            table[row, : len(seq.page_table)] = torch.tensor(seq.page_table, dtype=torch.int32)
-        block_table = table.pin_memory().to(dev, non_blocking=True)
+        # Block table straight from the shared device page tables.
+        tables = self.input_data.page_tables
+        rows, counts = tables.sync(decode_seqs)
+        block_table = torch.empty((nd, int(counts.max())), dtype=torch.int32, device=dev)
+        tables.gather_block_table(
+            torch.from_numpy(rows).to(dev), torch.from_numpy(counts).to(dev), block_table
+        )
         drafter = self._dspark_drafter
         confidence_args = {} if confidence_out is None else {"confidence_out": confidence_out}
         if not sampled:

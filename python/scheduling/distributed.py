@@ -581,6 +581,8 @@ class FollowerSeq:
                 "prompt_logprobs_data",
                 "rep_slot",
                 "rep_filled",
+                # ``DevicePageTables`` row record (follower-local).
+                "_device_page_row",
             ]
         )
     )
