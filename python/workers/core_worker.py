@@ -101,6 +101,21 @@ class _Frontdoor:
         self._worker.log = bool(log)
 
 
+class _CorePages:
+    """Encoder-embedding pages claimed from the core's arena, which owns
+    every page the KV cache could otherwise use."""
+
+    def __init__(self, core, group: int):
+        self._core = core
+        self._group = group
+
+    def allocate(self, name, count):
+        return self._core.allocate_pages(self._group, int(count))
+
+    def free(self, name, pages):
+        self._core.free_pages(self._group, [int(p) for p in pages])
+
+
 class CoreWorker(Worker):
     """Worker whose scheduling decisions come from the Rust engine core.
 
@@ -124,8 +139,6 @@ class CoreWorker(Worker):
         unsupported = []
         if not isinstance(mr, OverlapModelRunner):
             unsupported.append("overlap scheduling off")
-        if self.disagg_config is not None:
-            unsupported.append("encoder disaggregation")
         if unsupported:
             raise NotImplementedError(
                 "--engine-core rust does not support " + ", ".join(unsupported) + " yet"
@@ -239,6 +252,33 @@ class CoreWorker(Worker):
             for name in ("allocate_block", "allocate_block_table", "allocate_snapshot"):
                 if hasattr(seg, name):
                     setattr(seg, name, owned_by_core)
+
+    # ---- encoder disaggregation -----------------------------------------
+
+    def _maybe_init_disagg(self):
+        Worker._maybe_init_disagg(self)
+        if self._disagg_recv is None:
+            return
+        from gllm.disagg.paging import MM_EMBED
+
+        mr = self.model_runner
+        arena = mr.memory_manager.cache_arena
+        span = arena.cache(MM_EMBED).slot_bytes // arena.physical_page_bytes
+        mr.disagg_page_owner = _CorePages(self.core, self.core.register_pages(span))
+
+    def _apply_disagg_events(self, events) -> None:
+        Worker._apply_disagg_events(self, events)
+        if not events:
+            return
+        # A request whose embeddings are still arriving prefills only up to
+        # its first missing one.
+        mr = self.model_runner
+        seq_ids = [seq.seq_id for seq, _ in events.admits]
+        seq_ids += [seq_id for seq_id, *_ in events.emb_ready]
+        for seq_id in dict.fromkeys(seq_ids):
+            seq = self._waiting.get(seq_id)
+            if seq is not None:
+                self.core.set_prefill_limit(seq_id, mr.disagg_prefill_limit(seq))
 
     # ---- frontend -------------------------------------------------------
 
@@ -392,6 +432,8 @@ class CoreWorker(Worker):
                     continue
                 if self.core.request_state(seq_id) is None:
                     del self._waiting[seq_id]
+                    # Embeddings received for it, if any.
+                    self.model_runner.free_follower_state(seq_id)
                 else:
                     kept.append(seq_id)
             self._unplaced = kept

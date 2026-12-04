@@ -632,6 +632,62 @@ def test_pipeline_page_reset_rebuilds_follower_table(monkeypatch):
         assert mirror.page_table == seq.page_table
 
 
+def test_core_worker_encoder_disagg(monkeypatch):
+    """A request admitted before its embeddings landed prefills only up to
+    the first missing one; embedding pages come out of the core's arena."""
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
+    w = _worker(64)
+    mr = w.model_runner
+    limits = {}
+    mr.disagg_register = lambda seq_id, state: limits.__setitem__(seq_id, state)
+    mr.disagg_mark_ready = lambda seq_id, idx, hi, final: limits.__setitem__(
+        seq_id, None if final else hi)
+    mr.disagg_prefill_limit = lambda seq: limits.get(seq.seq_id)
+
+    def events(**kw):
+        base = dict(frees=[], allocs=[], admits=[], emb_ready=[], aborts=[])
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    group = w.core.register_pages(1)
+    owner = core_worker._CorePages(w.core, group)
+    free = w.core.num_free_pages()
+    pages = owner.allocate("mm_embed", 5)
+    assert len(pages) == 5 and w.core.num_free_pages() == free - 5
+    assert owner.allocate("mm_embed", free) is None
+    prompt = list(range(3, 60))
+    seq = GenerationSequence(5, list(prompt), [EOS], 6, temperature=0)
+    w._apply_disagg_events(events(admits=[(seq, 20)]))
+    for _ in range(20):
+        w.core.tick(w)
+        w._publish()
+    assert w.core.request_state(5)[2] == 20 and not w.sent
+    w._apply_disagg_events(events(emb_ready=[(5, 0, 0, 33, False)]))
+    for _ in range(20):
+        w.core.tick(w)
+        w._publish()
+    assert w.core.request_state(5)[2] == 33 and not w.sent
+    w._apply_disagg_events(events(emb_ready=[(5, 0, 0, 57, True)]))
+    while not w.core.idle() or w._launched:
+        w.core.tick(w)
+        w._publish()
+    # The same request without a bound.
+    ref = _worker(64)
+    ref.scheduler.add_new_requests([GenerationSequence(5, list(prompt), [EOS], 6,
+                                                      temperature=0)])
+    while not ref.core.idle() or ref._launched:
+        ref.core.tick(ref)
+        ref._publish()
+
+    def out(worker):
+        return [t for pkg in worker.sent for t in pkg.next_tokens]
+
+    assert out(w) == out(ref) == oracle(prompt, 6)
+    owner.free("mm_embed", pages)
+    assert w.core.num_free_pages() == free
+
+
 class _DpWorld:
     """DP replicas as threads; ``dp_all_gather_meta`` gathers across them."""
 

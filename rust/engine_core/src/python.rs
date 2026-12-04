@@ -194,6 +194,21 @@ impl EngineCore {
         self.core.set_prefill_limit(seq_id, limit);
     }
 
+    /// Register an arena group the runner claims directly (`span` pages per
+    /// slot); returns its id for `allocate_pages` / `free_pages`.
+    fn register_pages(&mut self, span: usize) -> PyResult<usize> {
+        self.core.kv.register_extra(span).map_err(err)
+    }
+
+    /// `count` slots of a registered group, or `None` when the arena is full.
+    fn allocate_pages(&mut self, group: usize, count: usize) -> PyResult<Option<Vec<u32>>> {
+        self.core.kv.alloc_extra(group, count).map_err(err)
+    }
+
+    fn free_pages(&mut self, group: usize, slots: Vec<u32>) -> PyResult<()> {
+        self.core.kv.free_extra(group, slots).map_err(err)
+    }
+
     fn add_aborts(&mut self, ids: Vec<u64>) {
         self.core.add_aborts(ids);
     }

@@ -393,8 +393,11 @@ outputs to the frontend as `IPCPackage`s.
 - DP attention: see "Multi-rank consistency". With pipeline stages, a
   filler step travels to the later stages like a plan, carrying the agreed
   counts and graph bucket, so DP and PP combine with overlap scheduling.
-
-Not yet on the core: encoder disaggregation; the worker refuses it at startup.
+- Encoder disaggregation: embedding pages come out of the core's arena
+  (`register_pages`, `allocate_pages`, `free_pages`), so they compete with KV
+  pages exactly as before. Each admission and embedding arrival updates the
+  request's prefill bound (`set_prefill_limit`). Freed embedding pages are
+  zeroed before they can come back as KV pages.
 
 ## Verification
 

@@ -44,6 +44,8 @@ pub struct KvCache {
     pub num_hit_pages: usize,
     /// State commands for the next launched plan.
     pub ops: Vec<StateOp>,
+    /// Arena groups the runner fills outside the plans (encoder embeddings).
+    extra: Vec<usize>,
 }
 
 impl KvCache {
@@ -86,6 +88,7 @@ impl KvCache {
             num_allocated_pages: 0,
             num_hit_pages: 0,
             ops: Vec::new(),
+            extra: Vec::new(),
         })
     }
 
@@ -117,6 +120,38 @@ impl KvCache {
             _ => 0,
         };
         self.num_pages.min(self.free_slots(self.group) + reclaimable / self.kv_span)
+    }
+
+    // ---- pages outside the plans -----------------------------------------
+
+    /// Register a group of `span`-page slots that the runner claims directly,
+    /// such as encoder embeddings received for a request not yet admitted.
+    /// Its slots compete with KV pages: a claim evicts cached prefix pages
+    /// like a KV allocation does. Returns the group's id.
+    pub fn register_extra(&mut self, span: usize) -> Result<usize> {
+        let group = self.arena.register(span, true)?;
+        self.extra.push(group);
+        Ok(self.extra.len() - 1)
+    }
+
+    fn extra_group(&self, id: usize) -> Result<usize> {
+        match self.extra.get(id) {
+            Some(&g) => Ok(g),
+            None => bail!("unknown extra arena group {id}"),
+        }
+    }
+
+    /// Claim `count` slots of an extra group, or none if the arena cannot
+    /// hold them.
+    pub fn alloc_extra(&mut self, id: usize, count: usize) -> Result<Option<Vec<u32>>> {
+        let group = self.extra_group(id)?;
+        Ok(self.alloc(group, count)?.map(|s| s.into_iter().map(|x| x as u32).collect()))
+    }
+
+    pub fn free_extra(&mut self, id: usize, slots: Vec<u32>) -> Result<()> {
+        let group = self.extra_group(id)?;
+        self.arena.free(group, slots.into_iter().map(|x| x as usize).collect())?;
+        Ok(())
     }
 
     // ---- arena -----------------------------------------------------------
