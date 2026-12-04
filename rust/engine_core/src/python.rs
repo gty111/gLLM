@@ -7,7 +7,7 @@ use crate::sched::{Core, Runner};
 use crate::EngineError;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict, PyTuple};
 
 fn err(e: EngineError) -> PyErr {
     PyRuntimeError::new_err(e.0)
@@ -70,13 +70,74 @@ fn with_runner(
     }
 }
 
+fn le_bytes<'py>(py: Python<'py>, v: &[i64]) -> Bound<'py, PyBytes> {
+    let mut out = Vec::with_capacity(v.len() * 8);
+    for x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    PyBytes::new(py, &out)
+}
+
+/// Columns of a staged row; the runner's `RowField` layout, whose last
+/// three columns only speculative rows use.
+const ROW_W: usize = 8;
+
+/// A one-token step's input, packed for the runner: per row
+/// `[ctx, qlen, start, table row, pages, 0, 0, 0]` and the input ids
+/// (`-(req + 1)` names `last_token[req]`).
+fn staged<'py>(py: Python<'py>, p: &BatchPlan) -> PyResult<Bound<'py, PyTuple>> {
+    let n = p.req.len();
+    let mut meta = Vec::with_capacity(n * ROW_W);
+    let mut ids = Vec::with_capacity(p.tokens.len() + n);
+    let (mut start, mut at) = (0i64, 0usize);
+    for i in 0..n {
+        let qlen = p.qlen[i] as usize;
+        meta.extend_from_slice(&[p.ctx[i] as i64, qlen as i64, start, p.row[i] as i64, p.row_pages[i] as i64, 0, 0, 0]);
+        start += qlen as i64;
+        if p.device_input[i] {
+            ids.push(-(p.req[i] as i64 + 1));
+        } else {
+            ids.extend(p.tokens[at..at + qlen].iter().map(|&t| t as i64));
+            at += qlen;
+        }
+    }
+    // Temperature, top-p (f32) and top-k (i32), each a run of `n`.
+    let mut sampling = Vec::with_capacity(12 * n);
+    for &(t, _, _) in &p.sampling {
+        sampling.extend_from_slice(&t.to_le_bytes());
+    }
+    for &(_, top_p, _) in &p.sampling {
+        sampling.extend_from_slice(&top_p.to_le_bytes());
+    }
+    for &(_, _, k) in &p.sampling {
+        sampling.extend_from_slice(&k.to_le_bytes());
+    }
+    PyTuple::new(py, [le_bytes(py, &meta), le_bytes(py, &ids), PyBytes::new(py, &sampling)])
+}
+
+/// Device page-table writes `[rows..., cols..., pages...]`.
+fn table_writes<'py>(py: Python<'py>, p: &BatchPlan) -> Bound<'py, PyBytes> {
+    let mut table = Vec::with_capacity(3 * p.table_row.len());
+    table.extend(p.table_row.iter().map(|&x| x as i64));
+    table.extend(p.table_col.iter().map(|&x| x as i64));
+    table.extend(p.table_page.iter().map(|&x| x as i64));
+    le_bytes(py, &table)
+}
+
 fn plan_dict<'py>(py: Python<'py>, p: &BatchPlan) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("step", p.step)?;
+    if !p.row.is_empty() && p.decode_width == 1 {
+        d.set_item("staged", staged(py, p)?)?;
+    }
+    if !p.table_row.is_empty() {
+        d.set_item("table_writes", table_writes(py, p))?;
+    }
     d.set_item("num_decode", p.num_decode)?;
     d.set_item("decode_width", p.decode_width)?;
     d.set_item("chain", p.chain)?;
     d.set_item("req", &p.req)?;
+    d.set_item("row", &p.row)?;
     d.set_item("ctx", &p.ctx)?;
     d.set_item("qlen", &p.qlen)?;
     d.set_item("device_input", &p.device_input)?;
@@ -112,7 +173,7 @@ impl EngineCore {
         max_num_batched_tokens, minp, iterp, init_new_token_ratio,
         min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
         spec_max_batch=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1,
-        state_kind="ssm", reserved_pages=Vec::new()))]
+        state_kind="ssm", reserved_pages=Vec::new(), table_rows=0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         page_size: usize,
@@ -136,6 +197,7 @@ impl EngineCore {
         snapshot_stride: usize,
         state_kind: &str,
         reserved_pages: Vec<u32>,
+        table_rows: usize,
     ) -> PyResult<Self> {
         let kind = match state_kind {
             "ssm" => StateKind::Ssm,
@@ -165,12 +227,13 @@ impl EngineCore {
             spec_k,
             spec_max_batch,
             collect_lag,
+            table_rows,
         };
         Ok(Self { core: Core::new(cfg).map_err(err)? })
     }
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, prompt_logprobs=false))]
+        *, hash_prompt=None, prompt_logprobs=false, sampling=(1.0, 1.0, 1)))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -181,8 +244,9 @@ impl EngineCore {
         ignore_eos: bool,
         hash_prompt: Option<Vec<i64>>,
         prompt_logprobs: bool,
+        sampling: (f32, f32, i32),
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, prompt_logprobs };
+        let extras = Extras { hash_prompt, prompt_logprobs, sampling };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)

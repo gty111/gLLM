@@ -28,6 +28,21 @@ class CpuInputMetadataMaterializer:
 
 
 @dataclass(frozen=True)
+class StagedInputMaterializer:
+    """Install a step the engine core already packed (see ``cal_input_staged``)."""
+
+    seqs: List[GenerationSequence]
+    meta: np.ndarray
+    ids: np.ndarray
+    materialization = MetadataMaterialization.CPU
+
+    def materialize_buffers(
+        self, input_data: "InputData", plan: ForwardMetadataPlan
+    ) -> None:
+        input_data._materialize_staged(self.seqs, self.meta, self.ids, plan)
+
+
+@dataclass(frozen=True)
 class PrebuiltCpuMetadataMaterializer:
     """Install scheduler-prebuilt CPU metadata without touching GPU buffers."""
 
@@ -177,6 +192,10 @@ class InputData:
                 )
 
     def prepare_sample(self):
+        staged = getattr(self, "sampling_cpu", None)
+        if staged is not None:
+            self._prepare_staged_sample(staged)
+            return
         self.temperature = async_tensor_h2d(
             [seq.temperature if seq.temperature > 1e-5 else 1 for seq in self.seqs],
             self.memory_manager.dtype,
@@ -206,12 +225,84 @@ class InputData:
         )
         self.needs_repetition_penalty = self.repetition_penalty is not None
 
+    def _prepare_staged_sample(self, staged: bytes) -> None:
+        """Sampling inputs the engine core packed per row: temperature and
+        top-p (f32), then top-k (i32), each a run of ``batch``."""
+        n = len(self.seqs)
+        host = torch.empty(3 * n, dtype=torch.int32, pin_memory=True)
+        host.numpy()[:] = np.frombuffer(staged, dtype=np.int32)
+        dev = host.to("cuda", non_blocking=True)
+        self.temperature = dev[:n].view(torch.float32).to(self.memory_manager.dtype)
+        self.top_p = dev[n:2 * n].view(torch.float32).to(self.memory_manager.dtype)
+        self.top_k = dev[2 * n:]
+        self.repetition_penalty = self.memory_manager.build_repetition_penalty_mask(self.seqs)
+        self.needs_repetition_penalty = self.repetition_penalty is not None
+
     def cal_input(
         self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None
     ):
         """Plan and materialize the ordinary pinned-CPU metadata phase."""
         plan = ForwardMetadataPlan.from_sequences(seqs, num_decodes=num_decodes)
         plan.materialize(self, CpuInputMetadataMaterializer(seqs))
+
+    def cal_input_staged(
+        self, seqs: List[GenerationSequence], staged, *, num_decodes: int
+    ):
+        """Materialize a step from the engine core's packed input: per-row
+        ``RowField`` columns and the input ids, as little-endian int64 bytes.
+        The rows' device page-table writes are already queued."""
+        meta_bytes, ids_bytes, self.sampling_cpu = staged
+        meta = np.frombuffer(meta_bytes, dtype=np.int64).reshape(len(seqs), ROW_W)
+        ids = np.frombuffer(ids_bytes, dtype=np.int64)
+        plan = ForwardMetadataPlan(
+            materialization=MetadataMaterialization.CPU,
+            query_lens=meta[:, RowField.QLEN].tolist(),
+            num_decodes=num_decodes,
+        )
+        plan.materialize(self, StagedInputMaterializer(seqs, meta, ids))
+
+    def _materialize_staged(self, seqs, meta: np.ndarray, ids: np.ndarray, plan) -> None:
+        n = len(seqs)
+        self.seqs = seqs
+        self.embedding_size = 0
+        self.num_mtp_verify_rows = 0
+        self.is_mtp_verify = False
+        self.num_decodes = plan.num_decodes
+        self.num_decode_tokens = plan.num_decodes
+        self.num_prefills = n - plan.num_decodes
+        # One pinned block: the row meta, then the input ids.
+        host = torch.empty(n * ROW_W + ids.shape[0], dtype=torch.int64, pin_memory=True)
+        host_np = host.numpy()
+        host_np[: n * ROW_W] = meta.reshape(-1)
+        host_np[n * ROW_W:] = ids
+        self.row_meta_cpu = host[: n * ROW_W].view(n, ROW_W)
+        self.tokens_cpu = host[n * ROW_W:]
+        self.mrope_positions_cpu = None
+        ctx = meta[:, RowField.CTX].astype(np.int32)
+        qlen = meta[:, RowField.QLEN].astype(np.int32)
+        seq_lens_np = ctx + qlen
+        qsl = torch.empty(n + 1, dtype=torch.int32, pin_memory=True)
+        qsl_np = qsl.numpy()
+        qsl_np[0] = 0
+        np.cumsum(qlen, out=qsl_np[1:])
+        self.seq_lens_cpu = torch.from_numpy(seq_lens_np)
+        self.max_seq_len = int(seq_lens_np.max())
+        self.query_start_loc_cpu = qsl
+        self.max_query_len = int(qlen.max())
+        self.row_ctx_cpu = ctx
+        self.row_qlen_cpu = qlen
+        self.row_table_cpu = meta[:, RowField.TABLE].astype(np.int32)
+        # The core owns the rows: no epoch to revalidate against.
+        self.row_table_epoch = None
+        pages = meta[:, RowField.PAGES].astype(np.int32)
+        self.row_pages_cpu = pages
+        self.block_table_cols = max(1, int(pages.max()))
+        if self.use_recurrent_state:
+            self._cal_recurrent_state_metadata(seqs)
+        if self.use_ssm_cache:
+            self._cal_ssm_metadata(seqs, num_decodes=plan.num_decodes)
+        if self.use_mla:
+            self._cal_mla_metadata(seqs)
 
     def _materialize_cpu_metadata(
         self,
@@ -221,6 +312,8 @@ class InputData:
         assert len(seqs) != 0
         self.seqs = seqs
         self.embedding_size = 0
+        self.row_meta_cpu = None
+        self.sampling_cpu = None
         # Keep legacy model/scheduler accessors as a projection of the plan;
         # they must never independently re-classify the same rows.
         self.num_mtp_verify_rows = plan.num_mtp_verify_rows
@@ -534,19 +627,24 @@ class InputData:
         """Positions, KV slots, seq lens and block table from per-row facts."""
         num_rows = len(self.seqs)
         tables = self.page_tables
-        table_rows = self.row_table_cpu
-        if table_rows is None or self.row_table_epoch != tables.epoch:
-            # No rows yet, or a row was recycled since ``cal_input``.
-            table_rows, _ = tables.sync(self.seqs)
-        else:
+        meta = getattr(self, "row_meta_cpu", None)
+        if meta is not None:
+            # Staged by the engine core, which owns the table rows.
             tables.flush()
-        meta = torch.zeros((num_rows, ROW_W), dtype=torch.int64, device="cpu", pin_memory=True)
-        meta_np = meta.numpy()
-        meta_np[:, RowField.CTX] = self.row_ctx_cpu
-        meta_np[:, RowField.QLEN] = self.row_qlen_cpu
-        meta_np[:, RowField.START] = self.query_start_loc_cpu.numpy()[:-1]
-        meta_np[:, RowField.TABLE] = table_rows
-        meta_np[:, RowField.PAGES] = self.row_pages_cpu
+        else:
+            table_rows = self.row_table_cpu
+            if table_rows is None or self.row_table_epoch != tables.epoch:
+                # No rows yet, or a row was recycled since ``cal_input``.
+                table_rows, _ = tables.sync(self.seqs)
+            else:
+                tables.flush()
+            meta = torch.zeros((num_rows, ROW_W), dtype=torch.int64, device="cpu", pin_memory=True)
+            meta_np = meta.numpy()
+            meta_np[:, RowField.CTX] = self.row_ctx_cpu
+            meta_np[:, RowField.QLEN] = self.row_qlen_cpu
+            meta_np[:, RowField.START] = self.query_start_loc_cpu.numpy()[:-1]
+            meta_np[:, RowField.TABLE] = table_rows
+            meta_np[:, RowField.PAGES] = self.row_pages_cpu
         meta_dev = self._row_meta_dev[:num_rows]
         meta_dev.copy_(meta, non_blocking=True)
         derive_token_metadata(
@@ -757,6 +855,8 @@ class InputData:
     # Attributes copied verbatim from a prebuilt InputData.
     _PREBUILT_COMMON_ATTRS = (
         "seqs",
+        "row_meta_cpu",
+        "sampling_cpu",
         "tokens_cpu",
         "mrope_positions_cpu",
         "row_ctx_cpu",

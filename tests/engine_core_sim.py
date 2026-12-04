@@ -450,6 +450,8 @@ def _plan_record(rows, ops):
     return ([(r[0], r[1], r[2], tuple(r[4]), r[6], tuple(r[7]), r[8]) for r in rows], ops)
 
 
+# Device page-table rows: twice the batch row limit, as the runner sizes it.
+TABLE_ROWS = 16
 LIMITS = dict(maxd=8, maxp=64, max_num_batched_tokens=64, minp=1, iterp=1,
               init_new_token_ratio=0.1, min_new_token_ratio=0.1)
 
@@ -469,7 +471,7 @@ class RustDriver:
         self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
                                schedule_method=method, spec_k=spec_k,
                                spec_max_batch=spec_max_batch, collect_lag=collect_lag(pp),
-                               pp_size=pp,
+                               pp_size=pp, table_rows=TABLE_ROWS,
                                **hybrid, **LIMITS)
         self.gpu = Gpu()
         self.policy = Policy()
@@ -479,6 +481,8 @@ class RustDriver:
         self.seq_of: Dict[int, int] = {}
         self.tables: Dict[int, List[int]] = {}
         self.blocks: Dict[int, tuple] = {}
+        # The runner's device page table, written only by the plans' writes.
+        self.device_table: Dict[int, Dict[int, int]] = {}
 
     def _apply(self, plan):
         for r in plan["released"]:
@@ -503,10 +507,48 @@ class RustDriver:
             for i, r in enumerate(reqs):
                 self.blocks[r] = tuple(blocks[i * w:(i + 1) * w])
 
+    def _check_staging(self, plan):
+        """Device page-table rows and the packed step input agree with the
+        page tables rebuilt from plan deltas."""
+        import numpy as np
+
+        writes = plan.get("table_writes")
+        if writes is not None:
+            rows, cols, pages = np.frombuffer(writes, dtype=np.int64).reshape(3, -1).tolist()
+            for row, col, page in zip(rows, cols, pages):
+                assert 0 <= row < TABLE_ROWS
+                self.device_table.setdefault(row, {})[col] = page
+        rows = plan["row"]
+        assert len(rows) == len(plan["req"]) and len(set(rows)) == len(rows), "rows shared in a step"
+        for row, r in zip(rows, plan["req"]):
+            table = self.tables[r]
+            held = self.device_table.get(row, {})
+            assert [held.get(c) for c in range(len(table))] == table, "stale device page-table row"
+        staged = plan.get("staged")
+        assert (staged is not None) == (plan["decode_width"] == 1)
+        if staged is None:
+            return
+        n = len(rows)
+        meta = np.frombuffer(staged[0], dtype=np.int64).reshape(n, 8).tolist()
+        ids = np.frombuffer(staged[1], dtype=np.int64).tolist()
+        start = at = 0
+        expect = []
+        for i, r in enumerate(plan["req"]):
+            qlen = plan["qlen"][i]
+            assert meta[i] == [plan["ctx"][i], qlen, start, rows[i], len(self.tables[r]), 0, 0, 0]
+            start += qlen
+            if plan["device_input"][i]:
+                expect.append(-(r + 1))
+            else:
+                expect.extend(plan["tokens"][at:at + qlen])
+                at += qlen
+        assert ids == expect, "staged input ids"
+
     # ---- runner ----
 
     def launch(self, plan):
         self._apply(plan)
+        self._check_staging(plan)
         verify_width = plan["decode_width"] > 1
         rows, at = [], 0
         for i, r in enumerate(plan["req"]):

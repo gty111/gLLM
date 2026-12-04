@@ -210,3 +210,95 @@ def test_growth_queued_by_an_unlaunched_view_still_reaches_the_table():
     seq.grow_pages(pool)
     _cpu_view(idata, [seq])            # queues the new pages, never launched
     _check(idata, [seq])               # finds nothing new; must still see them
+
+
+class _CoreRunner:
+    """Runs the engine core's plans through the staged input path and checks
+    the derived device metadata against the page tables the plans imply."""
+
+    def __init__(self, idata, rows):
+        from gllm._engine_core import EngineCore
+
+        self.idata = idata
+        self.core = EngineCore(
+            page_size=PAGE, num_pages=48, prefix_cache=True, maxd=6, maxp=64,
+            max_num_batched_tokens=64, minp=1, iterp=1, init_new_token_ratio=0.7,
+            min_new_token_ratio=0.1, schedule_method="chunked_prefill",
+            table_rows=rows,
+        )
+        idata.page_tables.bind_core()
+        self.seqs = {}
+        self.by_req = {}
+        self.pending = {}
+        self.steps = 0
+
+    def launch(self, plan):
+        from gllm.runtime.input_data import InputData
+
+        for r in plan["released"]:
+            self.by_req.pop(r)
+        for r, sid in plan["admitted"]:
+            self.by_req[r] = self.seqs[sid]
+            self.by_req[r].page_table = []
+        for r in plan["page_reset"]:
+            self.by_req[r].page_table = []
+        at = 0
+        for r, off, n in zip(plan["page_req"], plan["page_offset"], plan["page_count"]):
+            table = self.by_req[r].page_table
+            assert len(table) == off
+            table.extend(plan["pages"][at:at + n])
+            at += n
+        if plan.get("table_writes") is not None:
+            self.idata.page_tables.stage_core_writes(plan["table_writes"])
+        seqs = []
+        for r, row, ctx, qlen in zip(plan["req"], plan["row"], plan["ctx"], plan["qlen"]):
+            seq = self.by_req[r]
+            seq._table_row = row
+            seq.computed_token_num = ctx
+            seq.to_compute_token_num = qlen
+            seqs.append(seq)
+        view = InputData(False, self.idata.memory_manager, 4096)
+        view.cal_input_staged(seqs, plan["staged"], num_decodes=plan["num_decode"])
+        self.idata.set_input_from_prebuilt(view)
+        torch.cuda.synchronize()
+        pos, slots, seq_lens, bt = _reference(seqs)
+        assert self.idata.get_position().tolist() == pos
+        assert self.idata.get_slot_mapping().tolist() == slots
+        assert self.idata.get_seq_lens().tolist() == seq_lens
+        got_bt = self.idata.get_block_table()[:, : bt.shape[1]].cpu().numpy()
+        np.testing.assert_array_equal(got_bt, bt)
+        self.pending[plan["step"]] = [[7] if s else [] for s in plan["samples"]]
+        self.steps += 1
+
+    def collect(self, step):
+        return self.pending.pop(step)
+
+    def speculate(self, seq_ids):
+        return False
+
+    def can_chain(self, seq_ids):
+        return False
+
+
+@pytest.mark.parametrize("rows", [7, 64])
+def test_core_staged_input_matches_page_tables(rows):
+    """Rows assigned (and, with few rows, reclaimed) by the core give the
+    same device metadata as the page tables rebuilt from the plans."""
+    rng = random.Random(rows)
+    idata = _input_data(max_rows=8)
+    runner = _CoreRunner(idata, rows)
+    for sid in range(40):
+        prompt = [rng.randrange(1, 900) for _ in range(rng.randint(1, 90))]
+        if sid % 3 == 0 and sid:
+            prompt = list(runner.seqs[sid - 3].token_ids[:40]) + prompt
+        seq = _Seq(sid, prompt)
+        runner.seqs[sid] = seq
+        runner.core.add_request(sid, prompt, [0], rng.randint(1, 40), True)
+        runner.core.tick(runner)
+    for _ in range(2000):
+        if runner.core.idle() and runner.core.num_live_requests() == 0:
+            break
+        runner.core.tick(runner)
+        runner.core.take_outputs()
+    assert runner.core.num_live_requests() == 0
+    assert runner.steps > 40

@@ -17,6 +17,17 @@ pub struct BatchPlan {
     pub chain: bool,
     /// Request slot of each row.
     pub req: Vec<u32>,
+    /// Device page-table row of each row and the pages it holds (empty
+    /// when the runner owns rows).
+    pub row: Vec<u32>,
+    pub row_pages: Vec<u32>,
+    /// Each row's request sampling inputs (with rows): temperature and
+    /// top-p as `f32` bits, top-k.
+    pub sampling: Vec<(u32, u32, i32)>,
+    /// Device page-table writes before the step: `table[row][col] = page`.
+    pub table_row: Vec<u32>,
+    pub table_col: Vec<u32>,
+    pub table_page: Vec<u32>,
     /// Tokens already in the KV cache.
     pub ctx: Vec<u32>,
     /// Query tokens this step.

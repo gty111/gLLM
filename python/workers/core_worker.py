@@ -174,6 +174,8 @@ class CoreWorker(Worker):
         reserved = [mm.dummy_page] if mm.dummy_page is not None else []
         hybrid = self._init_state(mm)
         pp = get_pp_size()
+        # The core names each running request's device page-table row.
+        tables = getattr(getattr(mr, "input_data", None), "page_tables", None)
         # Pipelines and DP attention never speculate.
         spec_k = (mr.speculative_num_draft_tokens
                   if mr.mtp_enabled and pp == 1 and not self._dp else 0)
@@ -196,8 +198,12 @@ class CoreWorker(Worker):
             collect_lag=mr.overlap_depth,
             spec_k=spec_k,
             spec_max_batch=max(int(getattr(mr, "_mtp_max_batch", 0)), 0),
+            table_rows=tables.capacity if tables is not None else 0,
             **hybrid,
         )
+        if tables is not None:
+            tables.bind_core()
+        self._page_tables = tables
         self._seal_arena(mm)
         # Later stages follow the plans; cursors of what they already know.
         self.payload_builder = DriverPayloadBuilder() if pp > 1 else None
@@ -280,6 +286,12 @@ class CoreWorker(Worker):
             # only in their images never share pages.
             mr._mm_precompute_hash(seq)
             hash_prompt = getattr(seq, "hash_token_ids", None)
+            greedy = seq.temperature == 0
+            sampling = (
+                float(seq.temperature) if seq.temperature > 1e-5 else 1.0,
+                float(seq.top_p),
+                1 if greedy else (seq.top_k if seq.top_k != -1 else mr.memory_manager.vocab_size),
+            )
             self.core.add_request(
                 seq.seq_id,
                 [int(t) for t in seq.token_ids],
@@ -288,6 +300,7 @@ class CoreWorker(Worker):
                 bool(seq.ignore_eos),
                 hash_prompt=None if hash_prompt is None else [int(t) for t in hash_prompt],
                 prompt_logprobs=bool(seq.prompt_logprobs_enabled),
+                sampling=sampling,
             )
 
     def _ready_for_memory_cmd(self) -> bool:
@@ -493,6 +506,9 @@ class CoreWorker(Worker):
                 if width > 1:
                     seq.ssm_block_table = list(run)
                     seq.ssm_num_accepted = 1
+        writes = plan.get("table_writes")
+        if writes is not None:
+            self._page_tables.stage_core_writes(writes)
         self._run_state_ops(plan["state_ops"])
 
     def _run_state_ops(self, ops) -> None:
@@ -541,10 +557,12 @@ class CoreWorker(Worker):
         page_size = self.model_runner.memory_manager.page_size
         seqs = []
         at = 0
-        for i, (req, ctx, qlen, device_input, samples) in enumerate(zip(
-            reqs, plan["ctx"], plan["qlen"], plan["device_input"], plan["samples"],
+        rows = plan["row"] or [None] * len(reqs)
+        for i, (req, row, ctx, qlen, device_input, samples) in enumerate(zip(
+            reqs, rows, plan["ctx"], plan["qlen"], plan["device_input"], plan["samples"],
         )):
             seq = self._by_req[req]
+            seq._table_row = row
             seq.computed_token_num = ctx
             if speculative and i < num_decode:
                 # The runner reads the verify context from the placeholders:
@@ -601,7 +619,11 @@ class CoreWorker(Worker):
         if self._dp:
             counts, padded = self._dp_join(sum(plan["qlen"]), num_decode == len(seqs))
             self._retire_dummies(mr.overlap_depth)
-        input_data.cal_input(seqs, num_decodes=num_decode)
+        staged = plan.get("staged")
+        if staged is not None:
+            input_data.cal_input_staged(seqs, staged, num_decodes=num_decode)
+        else:
+            input_data.cal_input(seqs, num_decodes=num_decode)
         mr.future_map.set_rows(plan["req"], mr.forward_stream)
         mr.prepare_input_cpu(input_data)
         if self.payload_builder is not None:

@@ -12,6 +12,8 @@ import numpy as np
 import torch
 
 REC_ATTR = "_device_page_row"
+# With an engine core, the core names each request's row (``bind_core``).
+CORE_ROW_ATTR = "_table_row"
 
 
 class DevicePageTables:
@@ -50,6 +52,26 @@ class DevicePageTables:
         # Rows with queued entries; rewriting one from column 0 flushes first,
         # since one scatter must not write the same cell twice.
         self._pending_row_set = set()
+        # Rows owned by the engine core: it assigns them and sends each
+        # step's writes; ``_core_writes`` holds those not yet flushed.
+        self.core_owned = False
+        self._core_writes: List[np.ndarray] = []
+
+    def bind_core(self) -> None:
+        """Hand every row to the engine core (after warmup). Sequences that
+        held a row before keep no claim to it."""
+        self.flush()
+        for rec in self.owner[: self.capacity]:
+            if rec is not None:
+                rec[0] = -1
+        self.owner = [None] * (self.capacity + 1)
+        self.epoch += 1
+        self.core_owned = True
+
+    def stage_core_writes(self, writes: bytes) -> None:
+        """Queue one plan's ``table[row][col] = page`` writes, packed as
+        ``[rows..., cols..., pages...]`` int64."""
+        self._core_writes.append(np.frombuffer(writes, dtype=np.int64).reshape(3, -1))
 
     def begin(self) -> None:
         """Start a batch: rows used from here on count as recently used."""
@@ -61,6 +83,8 @@ class DevicePageTables:
         ``taken`` holds the rows already used by this batch; they are never
         recycled for ``seq``.
         """
+        if self.core_owned:
+            return getattr(seq, CORE_ROW_ATTR)
         rec = getattr(seq, REC_ATTR, None)
         if rec is None or self.owner[rec[0]] is not rec:
             rec = [self._alloc(taken), pt, 0]
@@ -85,6 +109,14 @@ class DevicePageTables:
 
     def flush(self) -> None:
         """Write the queued entries into the device table (stream-ordered)."""
+        if self._core_writes:
+            writes = self._core_writes
+            self._core_writes = []
+            packed = writes[0] if len(writes) == 1 else np.concatenate(writes, axis=1)
+            host = torch.empty(packed.shape, dtype=torch.int64, pin_memory=True)
+            host.numpy()[:] = packed
+            delta = host.to(self.table.device, non_blocking=True)
+            self.table[delta[0], delta[1]] = delta[2].to(torch.int32)
         if not self._pending_pages:
             return
         delta = torch.tensor(
@@ -99,6 +131,12 @@ class DevicePageTables:
 
     def sync(self, seqs) -> Tuple[np.ndarray, np.ndarray]:
         """Rows and page counts for ``seqs``, with their growth flushed."""
+        if self.core_owned:
+            rows_np = np.fromiter(
+                (getattr(seq, CORE_ROW_ATTR) for seq in seqs), dtype=np.int32, count=len(seqs))
+            counts = np.fromiter((len(seq.page_table) for seq in seqs), dtype=np.int32, count=len(seqs))
+            self.flush()
+            return rows_np, counts
         self.begin()
         owner = self.owner
         rows: List[int] = []

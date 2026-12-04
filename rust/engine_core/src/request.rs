@@ -34,6 +34,9 @@ pub struct Extras {
     /// Logprobs of every prompt token: the whole prompt is computed, so the
     /// request never starts from a cached prefix.
     pub prompt_logprobs: bool,
+    /// Sampling inputs the runner stages per row: temperature, top-p and
+    /// top-k, already resolved (greedy is temperature 1 with top-k 1).
+    pub sampling: (f32, f32, i32),
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +69,9 @@ pub struct Request {
     /// Page-table delta cursor for plans: pages and epoch already sent.
     pub sent_pages: usize,
     pub sent_epoch: Option<u64>,
+    /// Device page-table row, and how many pages it holds.
+    pub table_row: Option<u32>,
+    pub table_sent: usize,
     /// A launched speculative step holds `pending` output slots whose
     /// length is not known yet; no page is hashed until it completes.
     pub spec_pending: bool,
@@ -112,6 +118,8 @@ impl Request {
             retired: false,
             sent_pages: 0,
             sent_epoch: None,
+            table_row: None,
+            table_sent: 0,
             spec_pending: false,
             launches: 0,
             pending_boundary: None,

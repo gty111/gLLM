@@ -92,6 +92,11 @@ pub struct Core {
     reqs: Vec<Option<Request>>,
     free_slots: Vec<u32>,
     by_seq: HashMap<u64, u32>,
+    /// Unowned device page-table rows, highest first.
+    free_rows: Vec<u32>,
+    /// Per row: the request slot holding it and the last step that used it.
+    row_owner: Vec<Option<u32>>,
+    row_used: Vec<u64>,
 
     prefill: VecDeque<u32>,
     decode: VecDeque<u32>,
@@ -142,6 +147,8 @@ impl Core {
         if cfg.spec_k > 0 && cfg.pp_size > 1 {
             bail!("speculative decoding requires pp_size 1");
         }
+        let table_rows = cfg.table_rows;
+        let free_rows = (0..table_rows as u32).rev().collect();
         Ok(Self {
             new_token_ratio: cfg.init_new_token_ratio,
             min_reserve_pages: cfg.pp_size.max(1),
@@ -150,6 +157,9 @@ impl Core {
             reqs: Vec::new(),
             free_slots: Vec::new(),
             by_seq: HashMap::new(),
+            free_rows,
+            row_owner: vec![None; table_rows],
+            row_used: vec![0; table_rows],
             prefill: VecDeque::new(),
             decode: VecDeque::new(),
             running: VecDeque::new(),
@@ -290,6 +300,11 @@ impl Core {
     /// gives up its slot.
     fn free_pages(&mut self, r: u32) -> Result<()> {
         let mut req = self.reqs[r as usize].take().unwrap();
+        // Steps already launched read the row before any later write to it.
+        if let Some(row) = req.table_row.take() {
+            self.row_owner[row as usize] = None;
+            self.free_rows.push(row);
+        }
         let res = self.kv.free(&mut req);
         self.reqs[r as usize] = Some(req);
         res?;
@@ -1148,6 +1163,7 @@ impl Core {
                 }
                 req.sent_epoch = Some(req.epoch);
                 req.sent_pages = 0;
+                req.table_sent = 0;
             }
             if req.page_table.len() > req.sent_pages {
                 let new = &req.page_table[req.sent_pages..];
@@ -1157,6 +1173,32 @@ impl Core {
                 plan.pages.extend_from_slice(new);
                 req.sent_pages = req.page_table.len();
             }
+            if self.cfg.table_rows > 0 {
+                let row = match req.table_row {
+                    Some(row) => row,
+                    None => {
+                        let row = self.take_row(step)?;
+                        let req = self.reqs[r as usize].as_mut().unwrap();
+                        req.table_row = Some(row);
+                        req.table_sent = 0;
+                        self.row_owner[row as usize] = Some(r);
+                        row
+                    }
+                };
+                self.row_used[row as usize] = step + 1;
+                let req = self.reqs[r as usize].as_mut().unwrap();
+                for (col, &page) in req.page_table.iter().enumerate().skip(req.table_sent) {
+                    plan.table_row.push(row);
+                    plan.table_col.push(col as u32);
+                    plan.table_page.push(page);
+                }
+                req.table_sent = req.page_table.len();
+                plan.row.push(row);
+                plan.row_pages.push(req.page_table.len() as u32);
+                let (t, top_p, k) = req.extras.sampling;
+                plan.sampling.push((t.to_bits(), top_p.to_bits(), k));
+            }
+            let req = self.reqs[r as usize].as_mut().unwrap();
             if !req.state.is_empty() && !req.state_sent {
                 plan.state_req.push(r);
                 plan.state_blocks.extend_from_slice(&req.state);
@@ -1200,6 +1242,26 @@ impl Core {
         // this step.
         plan.state_ops = std::mem::take(&mut self.kv.ops);
         Ok(plan)
+    }
+
+    /// A device page-table row for a request of step `step`: a free one, or
+    /// the least recently used row no row of this step holds. Its owner
+    /// re-sends its pages when it next runs; launched steps read the row
+    /// before the rewrite, which follows them on the device.
+    fn take_row(&mut self, step: u64) -> Result<u32> {
+        if let Some(row) = self.free_rows.pop() {
+            return Ok(row);
+        }
+        let row = (0..self.row_used.len())
+            .filter(|&i| self.row_used[i] != step + 1)
+            .min_by_key(|&i| self.row_used[i])
+            .ok_or_else(|| crate::EngineError(format!("step {step} has more rows than the device page table")))?;
+        if let Some(owner) = self.row_owner[row].take() {
+            if let Some(req) = self.reqs[owner as usize].as_mut() {
+                req.table_row = None;
+            }
+        }
+        Ok(row as u32)
     }
 
     /// Enqueue a plan. Its snapshots hold valid state from then on: anything

@@ -80,6 +80,9 @@ pub struct Config {
     pub spec_max_batch: usize,
     /// Launched steps that may stay uncollected.
     pub collect_lag: usize,
+    /// Rows of the runner's device page table. Each request holding pages
+    /// owns one while it does; 0 leaves rows to the runner.
+    pub table_rows: usize,
 }
 
 impl Config {
