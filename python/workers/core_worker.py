@@ -205,6 +205,14 @@ class CoreWorker(Worker):
         if tables is not None:
             tables.bind_core()
         self._page_tables = tables
+        # The runner reads a request's record (progress, token history) only
+        # through the paths below. Without them a plain step's input is staged
+        # by the core, so most records are left alone between steps.
+        self._records_on_demand = (
+            tables is not None and spec_k == 0 and not mr.mtp_enabled and pp == 1
+            and not self._dp and not hybrid and not mr.use_mm
+            and self.disagg_config is None
+        )
         self._seal_arena(mm)
         # Later stages follow the plans; cursors of what they already know.
         self.payload_builder = DriverPayloadBuilder() if pp > 1 else None
@@ -279,6 +287,14 @@ class CoreWorker(Worker):
         mr = self.model_runner
         for seq in seqs:
             self._waiting[seq.seq_id] = seq
+            # Whether launch and collect keep the record's progress and token
+            # history in step: the repetition penalty, grammars and prompt
+            # logprobs read them.
+            seq._tracked = not self._records_on_demand or bool(
+                seq.structured_output is not None
+                or seq.repetition_penalty != 1.0
+                or seq.prompt_logprobs_enabled
+            )
             # ``token_ids[:_committed]`` are real; placeholder runs follow,
             # one per uncollected sampling row, widths in launch order.
             seq._committed = len(seq.token_ids)
@@ -583,6 +599,12 @@ class CoreWorker(Worker):
             reqs, rows, plan["ctx"], plan["qlen"], plan["device_input"], plan["samples"],
         )):
             seq = self._by_req[req]
+            if not seq._tracked:
+                # The staged input carries the row; the record stays as admitted.
+                if not device_input:
+                    at += qlen
+                seqs.append(seq)
+                continue
             seq._table_row = row
             seq.computed_token_num = ctx
             if speculative and i < num_decode:
@@ -620,7 +642,7 @@ class CoreWorker(Worker):
             entry = self._launch_plain(plan, seqs, num_decode)
         self._check_snapshots_taken(plan["step"])
         for i, seq in enumerate(seqs):
-            if entry.samples[i]:
+            if entry.samples[i] and seq._tracked:
                 n = width if speculative and i < num_decode else 1
                 seq.token_ids.extend([-1] * n)
                 seq._placeholders.append(n)
@@ -641,6 +663,8 @@ class CoreWorker(Worker):
             counts, padded = self._dp_join(sum(plan["qlen"]), num_decode == len(seqs))
             self._retire_dummies(mr.overlap_depth)
         staged = plan.get("staged")
+        if staged is None and self._records_on_demand:
+            raise RuntimeError(f"step {plan['step']} has no staged input")
         if staged is not None:
             input_data.cal_input_staged(seqs, staged, num_decodes=num_decode)
         else:
@@ -736,7 +760,7 @@ class CoreWorker(Worker):
         tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].tolist()
         # One token per sampling row; see ``collect``.
         for seq, token, samples in zip(entry.seqs, tokens, entry.samples):
-            if not samples:
+            if not (samples and seq._tracked):
                 continue
             seq._placeholders.popleft()
             at = seq._committed

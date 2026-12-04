@@ -1225,9 +1225,14 @@ class ModelRunner(
             plan.prepare_attention(backend, input_data)
 
     def check_decode_batch(self):
+        data = self.input_data
+        if getattr(data, "row_meta_cpu", None) is not None:
+            # Staged by the engine core: its partition is authoritative, and a
+            # request's record need not follow its progress.
+            return data.num_prefills == 0
         # Since the scheduler put prefill seqs at the end
         # we only check the last seq
-        return self.input_data.seqs[-1].computed_prompt
+        return data.seqs[-1].computed_prompt
 
     @staticmethod
     def _build_logprob_rows(seqs, logprobs):
