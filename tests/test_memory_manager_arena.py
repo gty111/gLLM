@@ -141,6 +141,35 @@ def test_ssm_segment_consumes_registered_working_and_snapshot_layouts():
     segment.free_block_table(blocks)
 
 
+def test_ssm_reset_blocks_zeroes_only_the_given_blocks():
+    cfg = SSMCacheConfig(
+        num_layers=2, conv_dim=12, conv_kernel=4, num_v_heads=2,
+        head_v_dim=4, head_k_dim=4, dtype=torch.float32,
+        conv_state_dtype=torch.bfloat16,
+    )
+    manager = MemoryManager(
+        0.9, num_layers=2, dtype=torch.bfloat16, page_size=4, kv_head_num=2,
+        kv_head_dim=8, vocab_size=32, ssm_cache_config=cfg,
+    )
+    kv_layout = manager._kv_cache_layout()
+    arena = CacheArena(
+        torch.empty(24 * kv_layout.entry_bytes, dtype=torch.uint8),
+        physical_page_bytes=kv_layout.entry_bytes,
+    )
+    arena.register_cache(kv_layout)
+    working = arena.register_cache(manager._ssm_cache_layout("ssm_state"))
+    snapshot = arena.register_cache(manager._ssm_cache_layout("ssm_snapshot"))
+    segment = SSMSegment(cfg, state_cache=working, snapshot_cache=snapshot)
+    blocks = segment.allocate_block_table(4)
+    segment.conv_state.fill_(1)
+    segment.temporal_state.fill_(2)
+    segment.reset_blocks([blocks[0], blocks[2]])
+    for i, block in enumerate(blocks):
+        zeroed = i in (0, 2)
+        assert bool((segment.conv_state[:, block] == 0).all()) == zeroed
+        assert bool((segment.temporal_state[:, block] == 0).all()) == zeroed
+
+
 def test_dsv4_state_config_packs_variable_compressor_shapes():
     cfg = DeepseekV4StateCacheConfig(
         compress_ratios=[0, 4, 128], head_dim=16, index_head_dim=8

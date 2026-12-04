@@ -519,11 +519,18 @@ class CoreWorker(Worker):
         mr = self.model_runner
         seg = self._state_segment
         with torch.cuda.stream(mr.forward_stream):
+            resets = []
             for src, dst in ops:
                 if src < 0:
-                    seg._reset_block(dst)
-                else:
-                    seg.copy_state("snapshot", src, "working", dst)
+                    resets.append(dst)
+                    continue
+                # A restore may land on a block reset earlier in this step.
+                if resets:
+                    seg.reset_blocks(resets)
+                    resets = []
+                seg.copy_state("snapshot", src, "working", dst)
+            if resets:
+                seg.reset_blocks(resets)
 
     def _reserve_snapshot(self, page: int, n_tokens: int):
         return self._snapshot_by_page.pop(page, None)

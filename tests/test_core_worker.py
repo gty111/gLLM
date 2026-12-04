@@ -83,6 +83,10 @@ class _StateSegment:
     def _reset_block(self, block):
         self.state[block] = S0
 
+    def reset_blocks(self, blocks):
+        for block in blocks:
+            self._reset_block(block)
+
     def copy_state(self, src_kind, src, dst_kind, dst):
         assert (src_kind, dst_kind) == ("snapshot", "working")
         assert src in self.state, f"restore from unwritten snapshot {src}"

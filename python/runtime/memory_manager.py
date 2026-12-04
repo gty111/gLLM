@@ -323,6 +323,11 @@ class RecurrentStateSegment:
     def _reset_block(self, block: int) -> None:
         raise NotImplementedError
 
+    def reset_blocks(self, blocks: list) -> None:
+        """Reset several blocks; subclasses may batch the launches."""
+        for block in blocks:
+            self._reset_block(block)
+
     def _reserve_dummy_slot(self) -> None:
         """Claim slot 0 as the padding sentinel and put it in a defined state."""
         dummy = self.cache_arena.allocator.allocate(self.arena_type, slot=0)
@@ -607,6 +612,19 @@ class SSMSegment(RecurrentStateSegment):
                 _zero()
         else:
             _zero()
+
+    def reset_blocks(self, blocks: list) -> None:
+        """Zero several blocks with one launch per state tensor, on the
+        current stream."""
+        if len(blocks) == 1:
+            self._reset_block(blocks[0])
+            return
+        device = self.temporal_state.device
+        idx = async_tensor_h2d(blocks, torch.int64, device, device.type == "cuda")
+        self.conv_state.index_fill_(1, idx, 0)
+        self.temporal_state.index_fill_(1, idx, 0)
+        for state in self.auxiliary_states.values():
+            state.index_fill_(0, idx, 0)
 
     def allocate_block_table(self, n: int) -> Optional[list]:
         """Borrow ``n`` blocks for a sequence's SSM state block table.
