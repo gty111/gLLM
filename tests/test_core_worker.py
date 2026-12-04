@@ -14,6 +14,7 @@ to be exactly where the runner expects them.
 """
 import contextlib
 import pickle
+import threading
 from collections import deque
 from types import SimpleNamespace
 
@@ -159,6 +160,9 @@ class _Runner:
         self._buf = 0
         self.input_data = None
         self.freed = []
+        # Graph bucket per forward (DP attention), and filler steps run.
+        self.forwards = []
+        self.dummies = 0
 
     def _mm_precompute_hash(self, seq):
         pass
@@ -314,12 +318,27 @@ class _Runner:
                 self.future_map.last[req] = tok
         return tok
 
-    def run_batch_async(self):
+    def create_dummy_seqs(self, size, runtime=False):
+        assert runtime
+        seqs = [GenerationSequence(i, [1, 2], [], output_len=1) for i in range(size)]
+        for seq in seqs:
+            seq.page_table = [self.dummy]
+            seq.prompt_len = seq.computed_token_num = seq.to_compute_token_num = 1
+        return seqs
+
+    def run_batch_async(self, dp_padded_size=None):
         seqs = self.input_data.seqs
         rows = self.future_map.rows
         assert rows is not None and len(rows) == len(seqs)
         self.future_map.rows = None
+        self.forwards.append(dp_padded_size)
         buf = self._buf
+        if rows == [-1]:
+            # A DP filler step: the dummy page, and a sample nobody reads.
+            assert [s.page_table for s in seqs] == [[self.dummy]]
+            self._buf = (buf + 1) % len(self.next_tokens_bufs)
+            self.dummies += 1
+            return _Event(), 1, [], buf, None
         self._buf = (buf + 1) % len(self.next_tokens_bufs)
         # Ordinary input prep reads the host relay; speculative device state
         # must have been materialized first.
@@ -611,6 +630,100 @@ def test_pipeline_page_reset_rebuilds_follower_table(monkeypatch):
         pipe.stage = 0
         mirror = follower.follower_store.get(7)
         assert mirror.page_table == seq.page_table
+
+
+class _DpWorld:
+    """DP replicas as threads; ``dp_all_gather_meta`` gathers across them."""
+
+    def __init__(self, n):
+        self.barrier = threading.Barrier(n, timeout=60)
+        self.slots = [None] * n
+        self.local = threading.local()
+
+    def gather(self, value):
+        self.slots[self.local.rank] = value
+        self.barrier.wait()
+        out = list(self.slots)
+        self.barrier.wait()
+        return out
+
+    def all_gather_meta(self, ntok, is_decode):
+        out = self.gather((ntok, is_decode))
+        return [n for n, _ in out], [d for _, d in out]
+
+
+@pytest.mark.parametrize("pages,seeds", [((400, 400), (0, 1)), ((40, 400), (2, 3)),
+                                         ((400, 60), (4, 5))])
+def test_core_worker_dp_attention(monkeypatch, pages, seeds):
+    """Each replica joins one barrier per tick. One without a step runs a
+    filler on the dummy page while another has work, and every replica
+    replays the same graph bucket."""
+    from gllm.workers import worker as worker_mod
+
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    monkeypatch.setattr(worker_mod, "InputData", _InputData)
+    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
+    monkeypatch.setattr(core_worker, "is_dp_attn", lambda: True)
+    world = _DpWorld(2)
+    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", world.all_gather_meta)
+    replicas = [None, None]
+    errors = []
+
+    def run(rank):
+        world.local.rank = rank
+        # The core stays on the thread that made it.
+        w = replicas[rank] = _worker(pages[rank])
+        w.dp_size = 2
+        w.model_runner.dp_select_bucket = lambda n: n if n <= 4 else None
+        w.recv_ipc_package = lambda: None
+        # Replica 1 gets work late and less of it, so each idles in turn.
+        specs = workload(seeds[rank], num_requests=12 if rank else 24, abort_rate=0.2)
+        arrivals = deque(sorted(specs, key=lambda s: s.arrive + 40 * rank))
+        aborts = {s.seq_id: s.abort for s in specs if s.abort is not None}
+        tick = 0
+        try:
+            while True:
+                new = []
+                while arrivals and arrivals[0].arrive + 40 * rank <= tick:
+                    s = arrivals.popleft()
+                    new.append(GenerationSequence(s.seq_id, list(s.prompt), [EOS],
+                                                  s.output_len, temperature=0))
+                if new:
+                    w.scheduler.add_new_requests(new)
+                due = [sid for sid, t in aborts.items() if t + 40 * rank == tick]
+                if due:
+                    w.scheduler.add_abort_ids(due)
+                w.run_pp0()
+                tick += 1
+                done = not arrivals and w.core.idle() and not w._launched
+                if all(world.gather(done)):
+                    break
+                assert tick < 5000
+            # The sleep-mode probe in ``_check`` runs alone.
+            w._dp = False
+            w.model_runner.lockstep = list(w.model_runner.forwards)
+            _check(w, specs, aborts)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+            world.barrier.abort()
+        finally:
+            replicas[rank] = w.model_runner
+            # The core is dropped on the thread that made it.
+            del w.core
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    a, b = replicas
+    # Lockstep: the same forwards, at the same graph bucket.
+    assert a.lockstep == b.lockstep
+    # Replica 1's requests come late: it idles while replica 0 works.
+    assert b.dummies > 0
+    assert any(p is not None for p in a.lockstep) and None in a.lockstep
 
 
 def _check(w, specs, aborts):

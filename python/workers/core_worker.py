@@ -55,6 +55,7 @@ from gllm.distributed.parallel_state import (
     is_first_pp_rank,
     is_last_pp_rank,
     is_output_rank,
+    set_dp_forward_counts,
 )
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.input_data import InputData
@@ -123,8 +124,6 @@ class CoreWorker(Worker):
         unsupported = []
         if not isinstance(mr, OverlapModelRunner):
             unsupported.append("overlap scheduling off")
-        if is_dp_attn():
-            unsupported.append("DP attention")
         if self.disagg_config is not None:
             unsupported.append("encoder disaggregation")
         if unsupported:
@@ -160,6 +159,9 @@ class CoreWorker(Worker):
 
     def _init_role_state(self):
         self._check_supported()
+        self._dp = is_dp_attn()
+        # Idle DP filler steps on the device, oldest first.
+        self._dummies: deque = deque()
         if not is_first_pp_rank():
             self._init_follower()
             return
@@ -172,8 +174,10 @@ class CoreWorker(Worker):
         reserved = [mm.dummy_page] if mm.dummy_page is not None else []
         hybrid = self._init_state(mm)
         pp = get_pp_size()
-        # The pipeline never speculates, as with the Python scheduler.
-        spec_k = mr.speculative_num_draft_tokens if mr.mtp_enabled and pp == 1 else 0
+        # Pipelines and DP attention never speculate, as with the Python
+        # scheduler.
+        spec_k = (mr.speculative_num_draft_tokens
+                  if mr.mtp_enabled and pp == 1 and not self._dp else 0)
         self.core = EngineCore(
             page_size=mm.page_size,
             num_pages=arena.allocator.num_physical_pages,
@@ -261,9 +265,12 @@ class CoreWorker(Worker):
             )
 
     def _ready_for_memory_cmd(self) -> bool:
-        return (
+        ready = (
             self.core.idle() and not self._launched and self.core.num_live_requests() == 0
         )
+        if ready:
+            self._retire_dummies(0)
+        return ready
 
     def _sleep_memory(self, allocator, tags) -> dict:
         # The first stage's core owns the prefix index for every stage.
@@ -280,8 +287,66 @@ class CoreWorker(Worker):
 
     def run_pp0(self):
         self.recv_ipc_package()
+        self._dp_joined = False
         self.core.tick(self)
+        if self._dp and not self._dp_joined:
+            self._dp_idle_step()
         self._publish()
+
+    # ---- DP attention ---------------------------------------------------
+    #
+    # Each DP replica runs its own core on its own requests, but the MoE
+    # layers run collectives over every replica. Every tick therefore joins
+    # one barrier that gathers each replica's token count: the replica that
+    # launches a step joins it from ``launch``; one that does not joins after
+    # the tick and, if any other replica has work, runs a one-token filler
+    # step whose sample is discarded. The barrier also decides whether the
+    # whole world replays a CUDA graph and at which bucket.
+
+    def _dp_join(self, num_tokens: int, is_decode: bool):
+        self._dp_joined = True
+        return self._dp_forward_barrier(num_tokens, is_decode)
+
+    def _retire_dummies(self, keep: int) -> None:
+        """Filler steps share the runner's output buffers with real steps:
+        settle the oldest so a launch never reuses a buffer in flight."""
+        while self._dummies and len(self._dummies) + self._num_in_flight() > keep:
+            copy_done, _ = self._dummies.popleft()
+            if copy_done is not None:
+                copy_done.synchronize()
+
+    def _num_in_flight(self) -> int:
+        return len(self._launched) if is_first_pp_rank() else len(self._in_flight)
+
+    def _dp_idle_step(self) -> None:
+        barrier = self._dp_join(0, True)
+        if barrier is None:
+            # Nobody has work: no forward anywhere.
+            return
+        counts, padded = barrier
+        mr = self.model_runner
+        self._retire_dummies(mr.overlap_depth)
+        input_data = self._build_dummy_input(1)
+        # Slot 0 of ``last_token`` is never read: the filler samples into it.
+        mr.future_map.set_rows([-1], mr.forward_stream)
+        mr.prepare_input_cpu(input_data)
+        if self.payload_builder is not None:
+            self.comm.send_schedule_payload(SchedulePayload(
+                rows=[-1], dp_counts=counts, dp_padded_size=padded, dp_dummy_size=1,
+            ))
+        mr.prepare_input_gpu()
+        copy_done = self._run_dp(mr, counts, padded)[0]
+        self._dummies.append((copy_done, input_data))
+
+    @staticmethod
+    def _run_dp(mr, counts, padded):
+        if counts is None:
+            return mr.run_batch_async()
+        set_dp_forward_counts(counts)
+        try:
+            return mr.run_batch_async(dp_padded_size=padded)
+        finally:
+            set_dp_forward_counts(None)
 
     def _publish(self) -> None:
         # Slots released after the last launch: no plan may carry them soon.
@@ -504,19 +569,23 @@ class CoreWorker(Worker):
             memory_manager=mr.memory_manager,
             max_seq_length=mr.model_max_length,
         )
+        counts = padded = None
+        if self._dp:
+            counts, padded = self._dp_join(sum(plan["qlen"]), num_decode == len(seqs))
+            self._retire_dummies(mr.overlap_depth)
         input_data.cal_input(seqs, num_decodes=num_decode)
         mr.future_map.set_rows(plan["req"], mr.forward_stream)
         mr.prepare_input_cpu(input_data)
         if self.payload_builder is not None:
-            self._send_plan(plan, seqs)
+            self._send_plan(plan, seqs, counts, padded)
         mr.prepare_input_gpu()
-        copy_done, batch_size, _, buf_idx, lp_k = mr.run_batch_async()
+        copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, counts, padded)
         return _Launched(
             plan["step"], copy_done, batch_size, buf_idx, lp_k, seqs,
             list(plan["samples"]), input_data,
         )
 
-    def _send_plan(self, plan, seqs) -> None:
+    def _send_plan(self, plan, seqs, dp_counts=None, dp_padded_size=None) -> None:
         """Forward the step to the later pipeline stages."""
         mr = self.model_runner
         payload = self.payload_builder.build(
@@ -530,6 +599,8 @@ class CoreWorker(Worker):
         payload.rows = list(plan["req"])
         payload.state_ops = [tuple(op) for op in plan["state_ops"]]
         payload.snapshots = list(plan["snapshot"]) or None
+        payload.dp_counts = dp_counts
+        payload.dp_padded_size = dp_padded_size
         # Later stages do not run the multimodal CPU prep.
         ctx = mr.pending_mm_ctx
         if ctx is not None and mr.uses_mrope:
@@ -691,6 +762,11 @@ class CoreWorker(Worker):
             if seq is not None:
                 mr.memory_manager.free_rep_slot(seq)
             mr.free_follower_state(seq_id)
+        if payload.dp_dummy_size > 0:
+            # An idle DP replica's filler step.
+            self.schedule_queue.append(
+                (self._build_dummy_input(payload.dp_dummy_size), payload))
+            return
         if not seqs:
             return
         input_data = InputData(
@@ -719,7 +795,8 @@ class CoreWorker(Worker):
         self._run_state_ops(payload.state_ops)
         mr.prepare_input_cpu(input_data)
         mr.prepare_input_gpu()
-        copy_done, batch_size, _, buf_idx, lp_k = mr.run_batch_async()
+        copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(
+            mr, payload.dp_counts if self._dp else None, payload.dp_padded_size)
         if is_output_rank() and any(
             seq.logprobs_enabled or seq.prompt_logprobs_enabled for seq in input_data.seqs
         ):

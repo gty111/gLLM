@@ -294,7 +294,12 @@ core keeps that contract:
 - inputs (admits, aborts, completions) are applied in the order the driver
   broadcasts them.
 
-DP attention keeps its per-step barrier outside the core.
+With DP attention every replica runs its own core on its own requests. The
+barrier the MoE collectives need stays in the worker: each tick joins it once,
+from `launch` when the core launches a step, else after the tick, when a
+replica without a step runs a one-token filler on the dummy page if any other
+replica has work. The barrier also picks the CUDA-graph bucket for the whole
+world. DP attention never speculates, as with the Python scheduler.
 
 ## Pipeline parallelism
 
@@ -385,8 +390,11 @@ outputs to the frontend as `IPCPackage`s.
   stage's worker mirrors the plan, runs it and keeps `overlap_depth` steps in
   flight. The pipeline never speculates, as with the Python scheduler.
 
-Not yet on the core: DP attention and encoder disaggregation; the worker
-refuses them at startup.
+- DP attention: see "Multi-rank consistency". With pipeline stages, a
+  filler step travels to the later stages like a plan, carrying the agreed
+  counts and graph bucket, so DP and PP combine with overlap scheduling.
+
+Not yet on the core: encoder disaggregation; the worker refuses it at startup.
 
 ## Verification
 

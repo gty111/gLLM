@@ -150,7 +150,8 @@ class LLM:
         # api server.
         self.disagg_config = config.disagg_config
         self.is_disagg_lm = bool(disagg_config is not None and disagg_config.is_lm)
-        if config.overlap_scheduling and config.pp_size > 1 and config.dp_size > 1:
+        if (config.overlap_scheduling and config.pp_size > 1 and config.dp_size > 1
+                and config.engine_core != "rust"):
             logger.warning(
                 "overlap_scheduling with combined PP+DP-attention is not yet "
                 "supported; disabling overlap"
