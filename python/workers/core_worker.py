@@ -30,6 +30,12 @@ the committed tokens.
 
 Every PP-0 TP rank runs its own core on the same inputs, as with the Python
 scheduler; only the frontend poller sends output.
+
+With pipeline parallelism the first stage forwards each plan to the same TP
+rank of every later stage, as a :class:`SchedulePayload` that also carries
+the plan's request column, state commands and snapshot blocks. Every stage
+keeps a ``LastTokens`` array: the last stage samples into it, and earlier
+stages receive each step's tokens and scatter them by request.
 """
 
 import time
@@ -42,12 +48,20 @@ from logger import logger
 
 from gllm._engine_core import EngineCore
 from gllm.distributed.comm import IPCPackage
-from gllm.distributed.parallel_state import get_pp_size, get_world_size, is_dp_attn
+from gllm.distributed.parallel_state import (
+    get_pp_size,
+    get_world_size,
+    is_dp_attn,
+    is_first_pp_rank,
+    is_last_pp_rank,
+    is_output_rank,
+)
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.input_data import InputData
 from gllm.runtime.model_runner import OverlapModelRunner
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.runtime.sequence import GenerationSequence
+from gllm.scheduling.distributed import DriverPayloadBuilder, SchedulePayload
 from gllm.speculative.output import append_output_row
 from gllm.workers.worker import Worker
 
@@ -87,10 +101,15 @@ class _Frontdoor:
 
 
 class CoreWorker(Worker):
-    """PP-0 worker whose scheduling decisions come from the Rust engine core."""
+    """Worker whose scheduling decisions come from the Rust engine core.
+
+    The first pipeline stage runs the core; a later stage follows its plans.
+    """
 
     def init(self):
         Worker.init(self)
+        if not is_first_pp_rank():
+            return
         logger.info(
             "Rust engine core: %d pages of %d tokens, prefix cache %s",
             self._num_kv_pages, self.model_runner.memory_manager.page_size,
@@ -104,8 +123,6 @@ class CoreWorker(Worker):
         unsupported = []
         if not isinstance(mr, OverlapModelRunner):
             unsupported.append("overlap scheduling off")
-        if get_pp_size() > 1:
-            unsupported.append("pipeline parallelism")
         if is_dp_attn():
             unsupported.append("DP attention")
         if self.disagg_config is not None:
@@ -115,17 +132,13 @@ class CoreWorker(Worker):
                 "--engine-core rust does not support " + ", ".join(unsupported) + " yet"
             )
 
-    def _init_role_state(self):
-        self._check_supported()
-        mr = self.model_runner
-        mm = mr.memory_manager
+    def _init_state(self, mm) -> dict:
+        """Recurrent-state hooks; returns the core's hybrid arguments.
+
+        Recurrent state shares the arena; its blocks are ids into the
+        runner's state tensors, reset and restored as the plan says.
+        """
         arena = mm.cache_arena
-        kv_cache = arena.cache("kv_cache")
-        kv_span = kv_cache.slot_bytes // arena.physical_page_bytes
-        self._num_kv_pages = mm.num_pages
-        reserved = [mm.dummy_page] if mm.dummy_page is not None else []
-        # Recurrent state shares the arena; its blocks are ids into the
-        # runner's state tensors, reset and restored as the plan says.
         hybrid = {}
         self._state_segment = None
         if mm.ssm_segment is not None or mm.dsv4_state_segment is not None:
@@ -139,11 +152,28 @@ class CoreWorker(Worker):
             )
         # Snapshot blocks come from the plan; the runner only writes them.
         self._snapshot_by_page: Optional[dict] = None
-        if hybrid and mr.enable_prefix_caching:
+        if hybrid and self.model_runner.enable_prefix_caching:
             self._snapshot_by_page = {}
             mm.segment.reserve_ssm_snapshot = self._reserve_snapshot
             mm.segment.publish_ssm_snapshot = lambda page, slot: None
-        spec_k = mr.speculative_num_draft_tokens if mr.mtp_enabled else 0
+        return hybrid
+
+    def _init_role_state(self):
+        self._check_supported()
+        if not is_first_pp_rank():
+            self._init_follower()
+            return
+        mr = self.model_runner
+        mm = mr.memory_manager
+        arena = mm.cache_arena
+        kv_cache = arena.cache("kv_cache")
+        kv_span = kv_cache.slot_bytes // arena.physical_page_bytes
+        self._num_kv_pages = mm.num_pages
+        reserved = [mm.dummy_page] if mm.dummy_page is not None else []
+        hybrid = self._init_state(mm)
+        pp = get_pp_size()
+        # The pipeline never speculates, as with the Python scheduler.
+        spec_k = mr.speculative_num_draft_tokens if mr.mtp_enabled and pp == 1 else 0
         self.core = EngineCore(
             page_size=mm.page_size,
             num_pages=arena.allocator.num_physical_pages,
@@ -158,7 +188,7 @@ class CoreWorker(Worker):
             init_new_token_ratio=mr.init_new_token_ratio,
             min_new_token_ratio=mr.min_new_token_ratio,
             schedule_method=self.schedule_method,
-            pp_size=1,
+            pp_size=pp,
             world_size=get_world_size(),
             collect_lag=mr.overlap_depth,
             spec_k=spec_k,
@@ -166,11 +196,16 @@ class CoreWorker(Worker):
             **hybrid,
         )
         self._seal_arena(mm)
+        # Later stages follow the plans; cursors of what they already know.
+        self.payload_builder = DriverPayloadBuilder() if pp > 1 else None
+        self._follower_frees: List[int] = []
         # The scheduler-facing surface ``Worker.recv_ipc_package`` uses.
         self.scheduler = _Frontdoor(self)
         self.log = True
         # Sampled tokens by request slot; replaces the runner's future map.
-        mr.future_map = LastTokens(mr.max_running_seqs, mr.forward_stream.device)
+        mr.future_map = LastTokens(
+            mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
+        )
         self._waiting: Dict[int, GenerationSequence] = {}
         self._by_req: Dict[int, GenerationSequence] = {}
         # Retired before the core named a slot for them.
@@ -231,7 +266,9 @@ class CoreWorker(Worker):
         )
 
     def _sleep_memory(self, allocator, tags) -> dict:
-        if KV_CACHE_TAG in tags and not allocator.is_sleeping(KV_CACHE_TAG):
+        # The first stage's core owns the prefix index for every stage.
+        if (is_first_pp_rank() and KV_CACHE_TAG in tags
+                and not allocator.is_sleeping(KV_CACHE_TAG)):
             # The arena contents are discarded: no prefix may hit them.
             dropped = self.core.drop_cached_contents()
             if dropped:
@@ -249,6 +286,7 @@ class CoreWorker(Worker):
     def _publish(self) -> None:
         # Slots released after the last launch: no plan may carry them soon.
         self._release(self.core.take_released())
+        self._send_frees()
         # One package per collected step, one entry per request in it, as the
         # Python scheduler sends: the frontend retires a finished request at
         # its first entry and drops any later one in the same package.
@@ -321,6 +359,8 @@ class CoreWorker(Worker):
             seq = self._by_req.pop(req)
             # Outputs of the same tick may still name it; dropped on publish.
             self._released.append(seq.seq_id)
+            if self.payload_builder is not None:
+                self._follower_frees.append(seq.seq_id)
             mr.free_follower_state(seq.seq_id)
             mr.memory_manager.free_rep_slot(seq)
             seq._core_req = None
@@ -338,7 +378,10 @@ class CoreWorker(Worker):
             self._by_req[req] = seq
         for req in plan["page_reset"]:
             # A new list: device page-table rows are keyed on its identity.
-            self._by_req[req].page_table = []
+            seq = self._by_req[req]
+            seq.page_table = []
+            # Later stages rebuild their page tables from scratch.
+            seq._cache_epoch += 1
         at = 0
         pages = plan["pages"]
         for req, offset, count in zip(plan["page_req"], plan["page_offset"], plan["page_count"]):
@@ -357,20 +400,41 @@ class CoreWorker(Worker):
                 if width > 1:
                     seq.ssm_block_table = list(run)
                     seq.ssm_num_accepted = 1
-        if plan["state_ops"]:
-            # In order, on the forward stream: after every earlier step, before
-            # this one's forward.
-            mr = self.model_runner
-            seg = self._state_segment
-            with torch.cuda.stream(mr.forward_stream):
-                for src, dst in plan["state_ops"]:
-                    if src < 0:
-                        seg._reset_block(dst)
-                    else:
-                        seg.copy_state("snapshot", src, "working", dst)
+        self._run_state_ops(plan["state_ops"])
+
+    def _run_state_ops(self, ops) -> None:
+        """In order, on the forward stream: after every earlier step, before
+        this one's forward."""
+        if not ops:
+            return
+        mr = self.model_runner
+        seg = self._state_segment
+        with torch.cuda.stream(mr.forward_stream):
+            for src, dst in ops:
+                if src < 0:
+                    seg._reset_block(dst)
+                else:
+                    seg.copy_state("snapshot", src, "working", dst)
 
     def _reserve_snapshot(self, page: int, n_tokens: int):
         return self._snapshot_by_page.pop(page, None)
+
+    def _expect_snapshots(self, seqs, snapshots) -> None:
+        """The blocks the step's input staging will reserve, by page."""
+        if self._snapshot_by_page is None:
+            return
+        page_size = self.model_runner.memory_manager.page_size
+        self._snapshot_by_page = {
+            seq.page_table[seq.seq_len // page_size - 1]: block
+            for seq, block in zip(seqs, snapshots or ())
+            if block >= 0
+        }
+
+    def _check_snapshots_taken(self, step) -> None:
+        if self._snapshot_by_page:
+            raise RuntimeError(
+                f"step {step} took no snapshot at pages {sorted(self._snapshot_by_page)}"
+            )
 
     def launch(self, plan) -> None:
         self._apply(plan)
@@ -416,21 +480,13 @@ class CoreWorker(Worker):
                 end = ctx + qlen
                 seq.prompt_len = end if samples else max(seq.prompt_len, end + 1)
             seqs.append(seq)
-        if self._snapshot_by_page is not None:
-            self._snapshot_by_page = {
-                seqs[i].page_table[(ctx + qlen) // page_size - 1]: block
-                for i, (ctx, qlen, block) in enumerate(
-                    zip(plan["ctx"], plan["qlen"], plan["snapshot"]))
-                if block >= 0
-            }
+        # Only prefill rows take snapshots: their ``seq_len`` is ctx + qlen.
+        self._expect_snapshots(seqs, plan["snapshot"])
         if speculative:
             entry = self._launch_speculative(plan, seqs, num_decode)
         else:
             entry = self._launch_plain(plan, seqs, num_decode)
-        if self._snapshot_by_page:
-            raise RuntimeError(
-                f"step {plan['step']} took no snapshot at pages {sorted(self._snapshot_by_page)}"
-            )
+        self._check_snapshots_taken(plan["step"])
         for i, seq in enumerate(seqs):
             if entry.samples[i]:
                 n = width if speculative and i < num_decode else 1
@@ -451,12 +507,43 @@ class CoreWorker(Worker):
         input_data.cal_input(seqs, num_decodes=num_decode)
         mr.future_map.set_rows(plan["req"], mr.forward_stream)
         mr.prepare_input_cpu(input_data)
+        if self.payload_builder is not None:
+            self._send_plan(plan, seqs)
         mr.prepare_input_gpu()
         copy_done, batch_size, _, buf_idx, lp_k = mr.run_batch_async()
         return _Launched(
             plan["step"], copy_done, batch_size, buf_idx, lp_k, seqs,
             list(plan["samples"]), input_data,
         )
+
+    def _send_plan(self, plan, seqs) -> None:
+        """Forward the step to the later pipeline stages."""
+        mr = self.model_runner
+        payload = self.payload_builder.build(
+            scheduled_seqs=seqs, frees=self._follower_frees, use_mm=mr.use_mm,
+        )
+        self._follower_frees = []
+        for update, seq in zip(payload.updates, seqs):
+            # The record's ``token_ids`` hold placeholders; a device row reads
+            # ``last_token[req]``.
+            update.to_compute_tokens = list(seq.to_compute_tokens)
+        payload.rows = list(plan["req"])
+        payload.state_ops = [tuple(op) for op in plan["state_ops"]]
+        payload.snapshots = list(plan["snapshot"]) or None
+        # Later stages do not run the multimodal CPU prep.
+        ctx = mr.pending_mm_ctx
+        if ctx is not None and mr.uses_mrope:
+            payload.mrope_positions = ctx["mrope_positions"]
+        self.comm.send_schedule_payload(payload)
+
+    def _send_frees(self) -> None:
+        """Releases after the last launch still reach the later stages."""
+        if self.payload_builder is None or not self._follower_frees:
+            return
+        frees, self._follower_frees = self._follower_frees, []
+        for seq_id in frees:
+            self.payload_builder.forget(seq_id)
+        self.comm.send_schedule_payload(SchedulePayload(frees=frees))
 
     def _launch_speculative(self, plan, seqs, num_decode) -> _Launched:
         """A verify step for the decode prefix, with any prefill rows fused."""
@@ -505,7 +592,9 @@ class CoreWorker(Worker):
         mr = self.model_runner
         tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].tolist()
         rows = [[t] if s else [] for t, s in zip(tokens, entry.samples)]
-        if entry.lp_k is not None and self._polls_frontend():
+        if self.payload_builder is not None:
+            self._collect_sidecar(entry)
+        elif entry.lp_k is not None and self._polls_frontend():
             sampled = mr.lp_sampled_bufs[entry.buf_idx][: entry.batch_size].tolist()
             k = entry.lp_k
             if k > 0:
@@ -518,6 +607,27 @@ class CoreWorker(Worker):
                 row = (sampled[i], ids[i][:n], vals[i][:n]) if k > 0 else (sampled[i], [], [])
                 self._logprobs.setdefault(seq.seq_id, deque()).append(row)
         return rows
+
+    def _collect_sidecar(self, entry: _Launched) -> None:
+        """Logprobs of a pipelined step, which the last stage sends."""
+        if not self._polls_frontend() or not any(
+            seq.logprobs_enabled or seq.prompt_logprobs_enabled for seq in entry.seqs
+        ):
+            return
+        sidecar = self.comm.recv_tokens(block=True)
+        if not (isinstance(sidecar, tuple) and len(sidecar) == 3
+                and sidecar[0] == "overlap_logprobs"):
+            raise RuntimeError(f"invalid PP logprobs sidecar: {sidecar!r}")
+        _, logprobs, prompt_logprobs = sidecar
+        for i, seq in enumerate(entry.seqs):
+            if prompt_logprobs and seq.seq_id in prompt_logprobs:
+                seq.prompt_logprobs_data = prompt_logprobs[seq.seq_id]
+            if logprobs is None or not (entry.samples[i] and seq.logprobs_enabled):
+                continue
+            n = seq.num_top_logprobs
+            sampled, ids, vals = logprobs[i]
+            self._logprobs.setdefault(seq.seq_id, deque()).append(
+                (sampled, ids[:n], vals[:n]))
 
     def _collect_speculative(self, entry: _Launched):
         mr = self.model_runner
@@ -551,3 +661,86 @@ class CoreWorker(Worker):
 
     def can_chain(self, seq_ids) -> bool:
         return bool(self.model_runner.mtp_async_can_chain([self._waiting[i] for i in seq_ids]))
+
+    # ---- later pipeline stages ------------------------------------------
+
+    def _init_follower(self) -> None:
+        Worker._init_role_state(self)
+        mr = self.model_runner
+        self._init_state(mr.memory_manager)
+        mr.future_map = LastTokens(
+            mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
+        )
+        # Launched steps, kept until the sampled tokens are copied out.
+        self._in_flight: deque = deque()
+        self._lag = mr.overlap_depth
+
+    def _recv_plan(self) -> None:
+        """Mirror one plan into ``FollowerSeq`` records and stage its input."""
+        payload = self.comm.recv_schedule_payload()
+        if payload is None:
+            return
+        if payload.control_cmd != 0:
+            # Sleep and wake come once stage 0 is idle; settle this stage too.
+            self._retire(0)
+            self._apply_control_cmd(payload.control_cmd, payload.control_data)
+        mr = self.model_runner
+        freed = [self.follower_store.get(sid) for sid in payload.frees]
+        seqs = self.follower_store.apply_payload(payload)
+        for seq_id, seq in zip(payload.frees, freed):
+            if seq is not None:
+                mr.memory_manager.free_rep_slot(seq)
+            mr.free_follower_state(seq_id)
+        if not seqs:
+            return
+        input_data = InputData(
+            use_buffer=False,
+            memory_manager=mr.memory_manager,
+            max_seq_length=mr.model_max_length,
+        )
+        # With pipeline stages the input builder reserves snapshots here,
+        # not when the step launches.
+        self._expect_snapshots(seqs, payload.snapshots)
+        input_data.cal_input(seqs)
+        self._check_snapshots_taken(f"for {[s.seq_id for s in seqs]}")
+        if payload.mrope_positions is not None:
+            input_data.set_mrope_position(payload.mrope_positions)
+        self.schedule_queue.append((input_data, payload))
+
+    def run_other(self):
+        self._recv_plan()
+        if not self.schedule_queue:
+            # Nothing to launch: let the copies of earlier steps finish.
+            self._retire(0)
+            return
+        input_data, payload = self.schedule_queue.popleft()
+        mr = self.model_runner
+        mr.future_map.set_rows(payload.rows, mr.forward_stream)
+        self._run_state_ops(payload.state_ops)
+        mr.prepare_input_cpu(input_data)
+        mr.prepare_input_gpu()
+        copy_done, batch_size, _, buf_idx, lp_k = mr.run_batch_async()
+        if is_output_rank() and any(
+            seq.logprobs_enabled or seq.prompt_logprobs_enabled for seq in input_data.seqs
+        ):
+            # The first stage waits for this per step that asked for them.
+            copy_done.synchronize()
+            logprobs = None
+            if lp_k is not None:
+                sampled = mr.lp_sampled_bufs[buf_idx][:batch_size].tolist()
+                ids = mr.lp_topid_bufs[buf_idx][:batch_size, :lp_k].tolist() if lp_k else None
+                vals = mr.lp_topval_bufs[buf_idx][:batch_size, :lp_k].tolist() if lp_k else None
+                logprobs = [
+                    (sampled[i], ids[i] if ids else [], vals[i] if vals else [])
+                    for i in range(batch_size)
+                ]
+            self.comm.send_tokens(("overlap_logprobs", logprobs, mr.last_prompt_logprobs))
+        self._in_flight.append((copy_done, input_data))
+        self._retire(self._lag)
+
+    def _retire(self, keep: int) -> None:
+        """The last stage reuses an output buffer only after its copy."""
+        while len(self._in_flight) > keep:
+            copy_done, _ = self._in_flight.popleft()
+            if is_last_pp_rank():
+                copy_done.synchronize()

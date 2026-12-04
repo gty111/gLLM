@@ -72,8 +72,8 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
         default="python",
         help=(
             "Scheduler that drives the workers: the Python scheduler (default) "
-            "or the Rust engine core (needs overlap scheduling; one pipeline "
-            "stage, no DP attention, no speculative decoding yet)"
+            "or the Rust engine core (needs overlap scheduling; no DP "
+            "attention or encoder disaggregation yet)"
         ),
     )
     p.add_argument(

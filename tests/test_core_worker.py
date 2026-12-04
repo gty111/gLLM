@@ -13,6 +13,7 @@ predecessor, else from the host relay, which needs the record's placeholders
 to be exactly where the runner expects them.
 """
 import contextlib
+import pickle
 from collections import deque
 from types import SimpleNamespace
 
@@ -33,10 +34,14 @@ from gllm.workers.core_worker import CoreWorker  # noqa: E402
 class _InputData:
     use_ssm_cache = False
 
-    def __init__(self, **_):
+    def __init__(self, memory_manager=None, **_):
         self.seqs = None
+        self.segment = getattr(memory_manager, "segment", None)
 
-    def cal_input(self, seqs, *, num_decodes):
+    def cal_input(self, seqs, *, num_decodes=None):
+        if num_decodes is None:
+            # A later pipeline stage: the records' progress says which rows decode.
+            num_decodes = sum(1 for s in seqs if s.computed_prompt)
         assert all(s.computed_prompt for s in seqs[:num_decodes])
         assert not any(s.computed_prompt for s in seqs[num_decodes:])
         self.seqs = list(seqs)
@@ -47,13 +52,20 @@ class _InputData:
             end = seq.computed_token_num + seq.to_compute_token_num
             if end % PAGE_SIZE == 0:
                 self.candidates.append((i, seq.page_table[end // PAGE_SIZE - 1], end))
+        if core_worker.get_pp_size() > 1:
+            # With pipeline stages the real builder reserves right here.
+            self._reserve(self.segment)
 
     def copy_to_input_buffer(self, segment):
+        self._reserve(segment)
+
+    def _reserve(self, segment):
         reserve = getattr(segment, "reserve_ssm_snapshot", None)
         for i, page, end in self.candidates if reserve is not None else ():
             slot = reserve(page, end)
             if slot is not None:
                 self.ssm_snapshot_write_slot_per_seq_cpu[i] = slot
+        self.candidates = []
 
 
 class _HybridInputData(_InputData):
@@ -257,13 +269,23 @@ class _Runner:
     def _read(self, seq, end):
         return [self.kv[(seq.page_table[p // PAGE_SIZE], p % PAGE_SIZE)] for p in range(end)]
 
-    def _run_row(self, seq, req, i=None, snapshots=None, scatter=True):
-        """Run one row; only the plain sampler scatters into ``LastTokens``."""
-        assert seq.page_table[0] != self.dummy
+    def _resolve(self, seq, req):
         inputs = list(seq.to_compute_tokens)
         if inputs and inputs[0] < 0:
             assert inputs[0] == -(req + 1)
             inputs[0] = self.future_map.last[req]
+        return inputs
+
+    def _run_row(self, seq, req, i=None, snapshots=None, scatter=True, inputs=None,
+                 sample=True):
+        """Run one row; only the plain sampler scatters into ``LastTokens``.
+
+        A pipeline stage before the last one only writes its inputs and
+        state; the last stage takes its inputs as activations.
+        """
+        assert seq.page_table[0] != self.dummy
+        if inputs is None:
+            inputs = self._resolve(seq, req)
         assert len(inputs) == seq.to_compute_token_num
         ctx = seq.computed_token_num
         for j, tok in enumerate(inputs):
@@ -281,6 +303,8 @@ class _Runner:
             snap = int(snapshots[i])
             if snap >= 0:
                 self.ssm.state[snap] = state
+        if not sample:
+            return None
         tok = model(context)
         self.dev_ctx[req] = end
         if end >= seq.prompt_len:
@@ -304,6 +328,150 @@ class _Runner:
         for i, (req, seq) in enumerate(zip(rows, seqs)):
             self.next_tokens_bufs[buf][i] = self._run_row(seq, req, i, snapshots)
         return _Event(), len(seqs), [], buf, None
+
+
+class _Pipe:
+    """Two pipeline stages in one process.
+
+    Stage 0 resolves each row's input (a device row from the tokens fed back
+    to it), writes it into its own KV pages and sends it on as the step's
+    activations. The last stage runs the step from those activations
+    through the page tables it mirrored from the plans, checks that its own
+    ``last_token`` resolution agrees, samples and feeds the tokens back in
+    row order; stage 0 scatters them by request.
+    """
+
+    def __init__(self):
+        self.stage = 0
+        self.payloads = deque()
+        self.acts = deque()
+        self.feedback = deque()
+        self.leader = self.follower = None
+
+    def is_stage(self, stage):
+        return lambda: self.stage == stage
+
+    def send(self, payload):
+        # Through the wire format, as across processes.
+        self.payloads.append(pickle.loads(pickle.dumps(payload)))
+
+    def recv(self):
+        return self.payloads.popleft() if self.payloads else None
+
+    def pump(self):
+        """Run the last stage over every step stage 0 sent activations for."""
+        outer, self.stage = self.stage, 1
+        try:
+            while self.acts:
+                self.follower.run_other()
+        finally:
+            self.stage = outer
+        lead = self.leader.model_runner
+        while self.feedback:
+            rows, tokens = self.feedback.popleft()
+            for req, tok in zip(rows, tokens):
+                lead.future_map.last[req] = tok
+            buf = lead.pending_bufs.popleft()
+            lead.next_tokens_bufs[buf][: len(tokens)] = torch.tensor(tokens)
+
+    def drain_frees(self):
+        outer, self.stage = self.stage, 1
+        try:
+            while self.payloads:
+                self.follower.run_other()
+        finally:
+            self.stage = outer
+
+
+class _PipeEvent:
+    def __init__(self, pipe):
+        self.pipe = pipe
+
+    def synchronize(self):
+        self.pipe.pump()
+
+
+class _FirstStage(_Runner):
+    def __init__(self, pipe, *args, **kw):
+        super().__init__(*args, **kw)
+        self.pipe = pipe
+        self.overlap_depth = 4
+        # ``depth`` uncollected, the one just launched and the one being written.
+        self.next_tokens_bufs = [torch.zeros(64, dtype=torch.long) for _ in range(6)]
+        self.pending_mm_ctx = None
+        self.uses_mrope = False
+        self.pending_bufs = deque()
+
+    def run_batch_async(self):
+        seqs = self.input_data.seqs
+        rows, self.future_map.rows = self.future_map.rows, None
+        assert rows is not None and len(rows) == len(seqs)
+        # ``wait_for_inputs``: a device row's producer has fed back.
+        self.pipe.pump()
+        snapshots = self.input_data.ssm_snapshot_write_slot_per_seq_cpu
+        acts = []
+        for i, (req, seq) in enumerate(zip(rows, seqs)):
+            inputs = self._resolve(seq, req)
+            self._run_row(seq, req, i, snapshots, inputs=inputs, sample=False)
+            acts.append(inputs)
+        self.pipe.acts.append(acts)
+        buf = self._buf
+        self._buf = (buf + 1) % len(self.next_tokens_bufs)
+        self.pending_bufs.append(buf)
+        return _PipeEvent(self.pipe), len(seqs), [], buf, None
+
+
+class _LastStage(_Runner):
+    def __init__(self, pipe, *args, **kw):
+        super().__init__(*args, **kw)
+        self.pipe = pipe
+        self.overlap_depth = 4
+        self.steps = 0
+
+    def run_batch_async(self):
+        seqs = self.input_data.seqs
+        rows, self.future_map.rows = self.future_map.rows, None
+        assert rows is not None and len(rows) == len(seqs)
+        acts = self.pipe.acts.popleft()
+        assert len(acts) == len(seqs)
+        snapshots = self.input_data.ssm_snapshot_write_slot_per_seq_cpu
+        tokens = []
+        for i, (req, seq) in enumerate(zip(rows, seqs)):
+            assert self._resolve(seq, req) == acts[i], f"request {seq.seq_id}: stale input"
+            tok = self._run_row(seq, req, i, snapshots, inputs=acts[i])
+            tokens.append(tok if tok is not None else 0)
+        self.pipe.feedback.append((list(rows), tokens))
+        self.steps += 1
+        return _Event(), len(seqs), [], 0, None
+
+
+def _pipeline(monkeypatch, pages, hybrid):
+    from gllm.workers import worker as worker_mod
+
+    pipe = _Pipe()
+    first, last = pipe.is_stage(0), pipe.is_stage(1)
+    for mod in (core_worker, worker_mod):
+        monkeypatch.setattr(mod, "is_first_pp_rank", first)
+    monkeypatch.setattr(core_worker, "is_last_pp_rank", last)
+    monkeypatch.setattr(core_worker, "is_output_rank", last)
+    monkeypatch.setattr(core_worker, "get_pp_size", lambda: 2)
+    stages = []
+    for stage, cls in ((1, _LastStage), (0, _FirstStage)):
+        pipe.stage = stage
+        w = CoreWorker.__new__(CoreWorker)
+        w.model_runner = cls(pipe, pages, hybrid)
+        w.schedule_method = "chunked_prefill"
+        w.disagg_config = None
+        w.rank = 0 if stage == 0 else 1
+        w.sent = []
+        w.comm = SimpleNamespace(send_output=w.sent.append, send_schedule_payload=pipe.send,
+                                 recv_schedule_payload=pipe.recv)
+        w._init_role_state()
+        w.model_runner.future_map = _LastTokens()
+        stages.append(w)
+    pipe.stage = 0
+    pipe.follower, pipe.leader = stages
+    return pipe
 
 
 def _worker(pages, hybrid=False, spec_k=0):
@@ -381,6 +549,68 @@ def test_core_worker_speculative(monkeypatch, pages, seed):
     mr = w.model_runner
     assert mr.spec_steps > 0 and mr.chained > 0
     assert w.core.num_free_pages() + 1 == pages
+
+
+@pytest.mark.parametrize("hybrid", [False, True], ids=["attn", "hybrid"])
+@pytest.mark.parametrize("pages,seed", [
+    (400, 0), (400, 1), (60, 2), (600, -60),
+    # Long prompts in a tiny cache: preemption, recovery and rejections.
+    (12, 20), (24, 26), (30, 27),
+])
+def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
+    """Plans reach the last stage intact, and its sampled tokens come back
+    to stage 0 by request."""
+    monkeypatch.setattr(core_worker, "InputData",
+                        _HybridInputData if hybrid else _InputData)
+    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    pipe = _pipeline(monkeypatch, pages, hybrid)
+    w = pipe.leader
+    if seed < 0:
+        specs = repeat_workload(-seed)
+    elif pages < 40:
+        specs = workload(seed, num_requests=16, max_prompt=140, max_output=60)
+    else:
+        specs = workload(seed, num_requests=24, abort_rate=0.2)
+    aborts = _run(w, specs)
+    _check(w, specs, aborts)
+    pipe.drain_frees()
+    follower = pipe.follower
+    assert follower.model_runner.steps > 0 and not follower.schedule_queue
+    # Every release reached the later stage.
+    assert follower.follower_store.active_count() == 0
+    if hybrid and seed < 0:
+        assert follower.model_runner.ssm.restores > 0
+
+
+def test_pipeline_page_reset_rebuilds_follower_table(monkeypatch):
+    """A preempted request may come back with at least as many pages as it
+    had (a prefix hit); the later stage must still start a new table."""
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
+    pipe = _pipeline(monkeypatch, 64, False)
+    w, follower = pipe.leader, pipe.follower
+    w.admit([GenerationSequence(7, list(range(3, 40)), [EOS], 4, temperature=0)])
+
+    def plan(**kw):
+        base = dict(step=0, released=[], admitted=[], page_reset=[], page_req=[0],
+                    page_offset=[0], page_count=[], pages=[], state_req=[],
+                    state_blocks=[], state_ops=[], req=[0], snapshot=[])
+        base.update(kw)
+        return base
+
+    seq = w._waiting[7]
+    for p in (plan(admitted=[(0, 7)], page_count=[2], pages=[5, 6]),
+              plan(page_reset=[0], page_count=[3], pages=[9, 10, 11])):
+        w._apply(p)
+        seq.computed_token_num, seq.to_compute_token_num = 0, 16
+        seq.to_compute_tokens = seq.token_ids[:16]
+        w._send_plan(p, [seq])
+        pipe.stage = 1
+        follower._recv_plan()
+        pipe.stage = 0
+        mirror = follower.follower_store.get(7)
+        assert mirror.page_table == seq.page_table
 
 
 def _check(w, specs, aborts):

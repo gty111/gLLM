@@ -1,8 +1,8 @@
 # Rust engine core: scheduling boundary
 
 Status: the core matches the Python scheduler on replay for every model
-family in scope, and drives the workers with `--engine-core rust` on one
-pipeline stage (see "Running the core"). The Python scheduler stays the
+family in scope, and drives the workers with `--engine-core rust`, with or
+without pipeline parallelism (see "Running the core"). The Python scheduler stays the
 default until the remaining configurations run on it.
 
 ## Goal
@@ -298,19 +298,23 @@ DP attention keeps its per-step barrier outside the core.
 
 ## Pipeline parallelism
 
-The plan is already a per-step delta (new requests, page updates, rows,
-releases), so stage 0 forwards the `BatchPlan` itself to the later stages. It
-replaces `DriverPayloadBuilder`, `SeqRegister` / `SeqUpdate` and the follower
-sequence mirror; later stages keep per-request page tables indexed by `req`.
+The core schedules for `pp_size` stages as the Python scheduler does: at most
+`pp_size` steps scheduled ahead, decode requests rotating through `pp_size`
+cohorts, and a step collected `pp_size + 2` launches after it.
 
-Sampled tokens are produced on the last stage and needed on stage 0. The last
-stage sends a step's sampled rows back as it does today. Stage 0 receives them
-on the feedback stream into that step's row buffer, scatters them into
-`last_token[req]` with the step's `req` column, and records one event per
-step. A step that reads pending tokens waits only on the events of the steps
-in its `waits_on` list. The core fills `waits_on` from each decode row's
-`producer`; with one stage it is left empty. Per-step events replace the
-future map's per-slot events.
+Stage 0 forwards each plan to the same TP rank of every later stage as the
+existing `SchedulePayload`, so later stages keep their `FollowerSeq` mirror.
+The payload's row inputs are the plan's (`-(req + 1)` for a device row), and
+it also carries the plan's `req` column, its state commands and its snapshot
+blocks: every stage runs the state commands on its own layers and writes the
+snapshots the plan chose.
+
+Every stage keeps `last_token[req]`. The last stage samples into it and sends
+the step's tokens back in row order as today. An earlier stage receives them
+on the feedback stream, scatters them by the step's `req` column and records
+an event for each slot. A step that reads `last_token[req]` waits on the event
+of that slot, which is the request's newest producer: a request's steps form
+a chain, so a newer scatter cannot land before an older reader ran.
 
 ## Scope
 
@@ -375,8 +379,14 @@ outputs to the frontend as `IPCPackage`s.
   runner records do not wait for another plan. Sleep mode drops the core's
   prefix cache (`drop_cached_contents`) before the arena's memory goes.
 
-Not yet on the core: pipeline parallelism, DP attention and encoder
-disaggregation; the worker refuses them at startup.
+- Pipeline parallelism: stage 0's `launch` sends the plan (see "Pipeline
+  parallelism"), and `collect` takes generation and prompt logprobs from the
+  last stage's per-step side message, as the overlap worker does. A later
+  stage's worker mirrors the plan, runs it and keeps `overlap_depth` steps in
+  flight. The pipeline never speculates, as with the Python scheduler.
+
+Not yet on the core: DP attention and encoder disaggregation; the worker
+refuses them at startup.
 
 ## Verification
 

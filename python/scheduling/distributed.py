@@ -228,6 +228,13 @@ class SchedulePayload:
     dp_counts: Optional[List[int]] = None
     dp_padded_size: Optional[int] = None
     dp_dummy_size: int = 0
+    # Engine-core plans only (``--engine-core rust``): each row's request
+    # slot, which names its ``last_token`` entry; the plan's ordered state
+    # commands (``(src, dst)``, ``src = -1`` resets); and each row's prefix
+    # snapshot block (``-1`` = none).
+    rows: Optional[List[int]] = None
+    state_ops: Optional[List[tuple]] = None
+    snapshots: Optional[List[int]] = None
 
     def is_empty(self) -> bool:
         return (

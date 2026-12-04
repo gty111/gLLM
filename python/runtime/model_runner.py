@@ -57,7 +57,7 @@ from gllm.multimodal.mixin import (  # noqa: F401
 )
 # Re-exported from its historical location for callers and tests.
 from gllm.disagg.runner_mixin import DisaggSeqState as DisaggSeqState  # noqa: F401
-from gllm.runtime.async_runtime import FutureIndices, FutureMap, OverlapRuntime
+from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
 from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.runtime.config import EngineConfig
@@ -1777,9 +1777,7 @@ class OverlapModelRunner(ModelRunner):
         # via ``.cpu().tolist()`` -- that round-trip used to insert a hidden
         # ``cudaStreamSynchronize`` on every batch.
         future_indices = self.future_map.alloc_future_indices(batch_size)
-        future_slot_ids = list(
-            range(future_indices.interval.start, future_indices.interval.stop)
-        )
+        future_slot_ids = self.future_map.slot_ids(future_indices)
 
         # ``prepare_input_gpu`` enqueued all H2D + (VL) embed work immediately
         # before this call on ``forward_stream``. FIFO ordering protects the
@@ -2057,18 +2055,18 @@ class OverlapModelRunner(ModelRunner):
             raise RuntimeError("last PP rank produces rather than receives feedback")
         if not future_slot_ids:
             raise ValueError("PP feedback requires at least one future slot")
-        interval = slice(future_slot_ids[0], future_slot_ids[-1] + 1)
-        future_indices = FutureIndices(interval=interval)
-        future_tokens = self.future_map.token_ids_buf[interval]
         with torch.cuda.stream(self.feedback_stream):
+            future_tokens = self.future_map.feedback_buffer(future_slot_ids)
             recv_pp_tokens_from_last_stage(future_tokens)
+            self.future_map.commit_feedback(future_slot_ids, future_tokens)
             feedback_done = torch.cuda.Event()
             feedback_done.record(self.feedback_stream)
-        self.future_map.mark_ready(future_indices, feedback_done)
+        self.future_map.mark_ready(future_slot_ids, feedback_done)
 
         if is_first_pp_rank():
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(feedback_done)
+                future_tokens.record_stream(self.copy_stream)
                 self._next_tokens_bufs[buf_idx][:batch_size].copy_(
                     future_tokens, non_blocking=True
                 )

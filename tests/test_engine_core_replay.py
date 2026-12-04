@@ -207,3 +207,39 @@ def test_compressor_identical_steps(spec, method, prefix, pages, kind):
     kw = dict(pages=pages, prefix=prefix, method=method, state=1, state_kind="compressor",
               spec_k=spec[0], spec_max_batch=spec[1])
     _assert_identical(run(PyDriver(**kw), specs), run(RustDriver(**kw), specs), specs)
+
+
+@pytest.mark.parametrize("pp", [2, 3])
+@pytest.mark.parametrize("state", [None, 1], ids=["attn", "hybrid"])
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("pages,seed,heavy", [
+    (400, 1, False), (40, 3, False), (24, 4, False), (16, 21, True), (20, 23, True),
+])
+def test_pipeline_identical_steps_and_outputs(pp, state, method, prefix, pages, seed, heavy):
+    """With ``pp`` stages a step stays in flight ``pp + 2`` launches and
+    decode requests rotate through ``pp`` cohorts."""
+    specs = (workload(seed, num_requests=16, max_prompt=140, max_output=60)
+             if heavy else workload(seed))
+    kw = dict(pages=pages, prefix=prefix, method=method, state=state, pp=pp)
+    py = run(PyDriver(**kw), specs)
+    rs = run(RustDriver(**kw), specs)
+    for tick, (a, b) in enumerate(zip(py.plans, rs.plans)):
+        assert a == b, f"tick {tick}"
+    assert len(py.plans) == len(rs.plans)
+    assert py.events == rs.events
+    _check_oracle(rs, specs)
+    assert py.errors == rs.errors
+
+
+@pytest.mark.parametrize("pp", [2, 3])
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("pages,seed", [(400, 11), (24, 13), (400, 35)])
+def test_pipeline_aborts_return_every_page(pp, method, pages, seed):
+    specs = workload(seed, abort_rate=0.4)
+    aborted = {s.seq_id for s in specs if s.abort is not None}
+    driver = RustDriver(pages=pages, prefix=True, method=method, pp=pp)
+    trace = run(driver, specs)
+    _check_oracle(trace, specs, aborted=aborted)
+    assert trace.finished == {s.seq_id for s in specs}
+    assert driver.num_free_pages() == pages

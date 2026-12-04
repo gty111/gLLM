@@ -40,8 +40,11 @@ PAD = 1
 MISSING = 0
 VOCAB = 50_000
 PAGE_SIZE = 16
-# The overlap worker retires a launched step one launch later (PP = 1).
-COLLECT_LAG = 1
+
+def collect_lag(pp):
+    """Launches a step stays uncollected: the runner's ``overlap_depth``."""
+    return 1 if pp == 1 else pp + 2
+
 # Arena pages per KV page and per recurrent-state block.
 KV_SPAN = 1
 STATE_SPAN = 3
@@ -530,9 +533,10 @@ class PyDriver:
     """``OverlapWorker.run_pp0`` around the Python ``OverlapScheduler``."""
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
-                 state_kind="ssm"):
+                 state_kind="ssm", pp=1):
         from gllm.scheduling.scheduler import OverlapScheduler
 
+        self.lag = collect_lag(pp)
         self.ops = []
         self.state = state
         self.mm = _manager(pages, prefix, state=state, state_kind=state_kind, spec_k=spec_k,
@@ -564,7 +568,7 @@ class PyDriver:
 
         self.mm.pre_allocate_page_for_lengths = pre_allocate_page_for_lengths
         self._window_reserved = False
-        self.sched = OverlapScheduler(1, runner, method)
+        self.sched = OverlapScheduler(pp, runner, method)
         self.sched.log = False
         self.sched.preemption_barrier = self.barrier
         self.gpu = Gpu()
@@ -809,7 +813,7 @@ class PyDriver:
                          release_after=list(self.pending_frees))
             self.pending_frees.clear()
             self.in_flight.append(entry)
-            while len(self.in_flight) > COLLECT_LAG:
+            while len(self.in_flight) > self.lag:
                 self._collect(self.in_flight.popleft())
         else:
             self.drain()
@@ -829,7 +833,7 @@ class RustDriver:
     """``EngineCore.tick`` with this object as its runner."""
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
-                 state_kind="ssm"):
+                 state_kind="ssm", pp=1):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
@@ -839,7 +843,8 @@ class RustDriver:
         self.embed = Embedder()
         self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
                                schedule_method=method, spec_k=spec_k,
-                               spec_max_batch=spec_max_batch, collect_lag=COLLECT_LAG,
+                               spec_max_batch=spec_max_batch, collect_lag=collect_lag(pp),
+                               pp_size=pp,
                                **hybrid, **LIMITS)
         self.gpu = Gpu()
         self.policy = Policy()

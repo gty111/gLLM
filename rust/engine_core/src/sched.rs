@@ -277,11 +277,14 @@ impl Core {
     }
 
     /// Nothing scheduled, launched or left to run.
+    /// Nothing to schedule, launched or still to report: a rejection is
+    /// reported by the next tick.
     pub fn idle(&self) -> bool {
         self.running.is_empty()
             && self.num_launched() == 0
             && self.prefill.is_empty()
             && self.decode.is_empty()
+            && self.pending_errors.is_empty()
     }
 
     /// Release a request's pages and recurrent state. A retired request also
