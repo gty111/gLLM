@@ -81,6 +81,9 @@ class _PendingMtpBatch:
     # Sequences logically retired while this batch was already in flight.
     # Their pages can be released only after this completion is ready.
     release_after: list = field(default_factory=list)
+    # Logical width frozen before collecting the predecessor; physical K
+    # remains the runner's capacity and is not the current placeholder count.
+    verify_length: int | None = None
 
 
 @dataclass
@@ -514,30 +517,51 @@ class OverlapWorker(Worker):
         defer_frees_to=None,
     ) -> None:
         """Collect an MTP item after its successor has optionally launched."""
-        committed = self.model_runner.finalize_mtp_async(
-            pending.completion,
-            pending.decode_seqs,
-            materialize_state=materialize_state,
-            materialize_seqs=pending.seqs,
-        )
-        output_ids = getattr(pending.completion, "output_seq_ids", ())
-        if output_ids and tuple(s.seq_id for s in pending.seqs) != output_ids:
-            raise RuntimeError("MTP async completion no longer matches mixed batch")
+        completion = pending.completion
+        observed = bool(getattr(completion, "confidence_rows", ()))
+        try:
+            committed = self.model_runner.finalize_mtp_async(
+                completion,
+                pending.decode_seqs,
+                materialize_state=materialize_state,
+                materialize_seqs=pending.seqs,
+            )
+            output_ids = getattr(completion, "output_seq_ids", ())
+            if output_ids and tuple(s.seq_id for s in pending.seqs) != output_ids:
+                raise RuntimeError("MTP async completion no longer matches mixed batch")
 
-        # These pages were protected because this just-completed batch still
-        # referenced them.  Its completion event is now satisfied, so physical
-        # release is safe before the allocator builds another batch.
-        for seq in pending.release_after:
-            self.model_runner.free(seq)
-        pending.release_after.clear()
+            # These pages were protected because this just-completed batch still
+            # referenced them. Its completion event is now satisfied, so physical
+            # release is safe before the allocator builds another batch.
+            for seq in pending.release_after:
+                self.model_runner.free(seq)
+            pending.release_after.clear()
 
-        ipc_package = self.scheduler.process_mtp_output_finalize(
-            pending.deferred,
-            committed,
-            defer_frees=defer_frees_to,
-        )
-        if ipc_package is not None and self._polls_frontend():
-            self.comm.send_output(ipc_package)
+            ipc_package = self.scheduler.process_mtp_output_finalize(
+                pending.deferred,
+                committed,
+                defer_frees=defer_frees_to,
+            )
+            if ipc_package is not None and self._polls_frontend():
+                self.comm.send_output(ipc_package)
+            if observed:
+                # A normal return from runner finalize is not an output commit.
+                # Use the actual deferred rows after Scheduler retirement, and
+                # exclude an abort already received while its drain is running.
+                abort_ids = getattr(self.scheduler, "abort_ids", ())
+                decode = pending.decode_seqs
+                committed_seqs = [
+                    item.seq for item in pending.deferred or ()
+                    if 0 <= item.batch_idx < len(decode)
+                    and decode[item.batch_idx] is item.seq
+                    and not getattr(item.seq, "_overlap_freed", False)
+                    and item.seq.seq_id not in abort_ids
+                ]
+                completion.publish_confidence(committed_seqs=committed_seqs)
+        except BaseException:
+            if observed:
+                completion.discard_confidence()
+            raise
 
     def _drain_mtp_pending(self) -> None:
         """Drain MTP and materialize only the newest GPU state to the CPU."""
@@ -660,8 +684,16 @@ class OverlapWorker(Worker):
         schedule_seqs = self._filter_prefetched_freed(schedule_seqs)
         return self._partition_mtp_batch(schedule_seqs, plan.decode_ids)
 
-    def _launch_mtp_step(self, batch: _MtpBatch, *, asynchronous):
-        """Enqueue one pure or mixed MTP step on the graph capture stream."""
+    def _launch_mtp_step(self, batch: _MtpBatch, *, asynchronous, verify_length=None):
+        """Enqueue one step; explicit positive L is pure asynchronous DSpark."""
+        if verify_length is not None and (
+            not asynchronous or batch.prefill or not batch.decode
+            or len(batch.seqs) != len(batch.decode)
+            or type(verify_length) is not int
+            or verify_length not in {1, min(3, self.model_runner.speculative_num_draft_tokens),
+                                     self.model_runner.speculative_num_draft_tokens}
+        ):
+            raise ValueError("explicit Verify length requires a pure asynchronous decode batch")
         default_stream = torch.cuda.current_stream()
         forward_stream = self.model_runner.forward_stream
         with torch.cuda.stream(forward_stream):
@@ -673,8 +705,12 @@ class OverlapWorker(Worker):
                     async_publish=asynchronous,
                 )
             elif asynchronous:
-                self.model_runner.prepare_input_mtp(batch.decode)
-                result = self.model_runner.step_once_mtp_async()
+                if verify_length is None:
+                    self.model_runner.prepare_input_mtp(batch.decode)
+                    result = self.model_runner.step_once_mtp_async()
+                else:
+                    result = self.model_runner._dspark_step_async_prefix(
+                        batch.decode, verify_length=verify_length)
             else:
                 if self.model_runner.mtp_prep_eligible(batch.decode):
                     self.model_runner.prepare_input_mtp(batch.decode)
@@ -799,19 +835,99 @@ class OverlapWorker(Worker):
         else:
             self._retire_pending()
 
-    def _launch_mtp_async_batch(self, batch: _MtpBatch) -> None:
+    def _commit_dspark_verify_zero(self, batch, *, decision=None, selection=None):
+        """Transition through the original drain and ordinary output boundary.
+
+        This is a deliberate L=0 transition, not a new per-positive-L drain.
+        Drain may retire scheduled rows: discard an invalidated score rather
+        than applying it to a different cohort or reselecting fresh history.
+        """
+        if batch.prefill or not batch.decode or len(batch.seqs) != len(batch.decode):
+            raise ValueError("Overlap L=0 requires a pure Decode batch")
+        runner = self.model_runner
+        runner._check_dspark_overlap_zero(batch.decode)
+        self._drain_pending()
+        self._drain_mtp_pending()
+        seqs = self._filter_prefetched_freed(batch.seqs)
+        if not seqs:
+            runner._dspark_verify_overlap_state = None
+            runner._dspark_verify_overlap_last_decision = None
+            self._build_prefetched_input()
+            return
+        batch = self._partition_mtp_batch(seqs, {seq.seq_id for seq in batch.decode})
+        if selection is not None and not runner._dspark_verify_overlap_selection_matches(
+            selection, batch.decode
+        ):
+            runner._dspark_verify_overlap_state = None
+            runner._dspark_verify_overlap_last_decision = None
+            if batch.decode:
+                self._launch_mtp_async_batch(
+                    batch, verify_length=runner.speculative_num_draft_tokens)
+            else:
+                self._prefetched_input = self._make_scheduled_input(batch.prefill)
+            return
+        default_stream = torch.cuda.current_stream()
+        forward_stream = runner.forward_stream
+        with torch.cuda.stream(forward_stream):
+            forward_stream.wait_stream(default_stream)
+            tokens = runner._dspark_step_overlap_zero(batch.decode)
+        # Scheduler can free/zero state on the default stream after commit.
+        default_stream.wait_stream(forward_stream)
+        if tokens is None:
+            raise RuntimeError("ordinary DSpark Decode did not produce output")
+        self.scheduler.add_next_tokens(tokens, runner.last_logprobs)
+        package = self.scheduler.process_output()
+        if package is not None and self._polls_frontend():
+            self.comm.send_output(package)
+        self._build_prefetched_input()
+        if selection is not None:
+            runner._commit_dspark_verify_overlap(decision, selection, batch.decode)
+        else:
+            runner._dspark_verify_overlap_state = None
+            runner._dspark_verify_overlap_last_decision = None
+
+    def _launch_mtp_async_batch(self, batch: _MtpBatch, *, verify_length=None) -> None:
         """Launch one batch with gLLM's launch-current/collect-previous cadence.
 
         The successor consumes GPU-resident relay/context/acceptance state. CPU
         placeholder compaction and user output for N happen only after N+1 has
         been enqueued, exactly like the ordinary FutureMap overlap pipeline.
         """
+        # Select before launching N+1 or collecting N. Only already committed
+        # records are available here; the in-flight predecessor is never read
+        # to make the decision. Explicit callers bypass the optional policy.
+        selection = decision = None
+        policy_on = getattr(self.model_runner, "_dspark_verify_overlap_config", None) is not None
+        if policy_on and verify_length is None:
+            if batch.prefill or not batch.decode or len(batch.seqs) != len(batch.decode):
+                self.model_runner._dspark_verify_overlap_configuration()
+                self.model_runner._dspark_verify_overlap_state = None
+                self.model_runner._dspark_verify_overlap_last_decision = None
+            else:
+                decision, selection = self.model_runner._select_dspark_verify_overlap(
+                    batch.decode, pending=bool(self._mtp_pending))
+                verify_length = decision.verify_length
+        if type(verify_length) is int and verify_length == 0:
+            self._commit_dspark_verify_zero(batch, decision=decision, selection=selection)
+            return
+        # None retains the fixed-width route. A selected/explicit positive L
+        # stays frozen across the original drain/rebuild.
+        if verify_length is not None and (
+            type(verify_length) is not int
+            or verify_length not in {1, min(3, self.model_runner.speculative_num_draft_tokens),
+                                     self.model_runner.speculative_num_draft_tokens}
+            or batch.prefill or not batch.decode or len(batch.seqs) != len(batch.decode)
+        ):
+            raise ValueError("explicit Verify length requires a pure asynchronous decode batch")
         decode_ids = {seq.seq_id for seq in batch.decode}
 
         prev = self._mtp_pending[0] if self._mtp_pending else None
         can_chain = bool(
-            prev is not None
-            and self.model_runner.mtp_async_can_chain(batch.decode)
+            prev is not None and (
+                self.model_runner.mtp_async_can_chain(batch.decode) if verify_length is None
+                else self.model_runner._dspark_async_prefix_can_chain(
+                    batch.decode, verify_length=verify_length)
+            )
         )
         if prev is not None and not can_chain:
             # Membership/order changes are explicit drain boundaries. The batch
@@ -820,12 +936,27 @@ class OverlapWorker(Worker):
             self._drain_mtp_pending()
             seqs = self._filter_prefetched_freed(batch.seqs)
             if not seqs:
+                if selection is not None:
+                    self.model_runner._dspark_verify_overlap_state = None
+                    self.model_runner._dspark_verify_overlap_last_decision = None
                 self._build_prefetched_input()
                 return
             batch = self._partition_mtp_batch(seqs, decode_ids)
             if not batch.decode:
+                if selection is not None:
+                    self.model_runner._dspark_verify_overlap_state = None
+                    self.model_runner._dspark_verify_overlap_last_decision = None
                 self._prefetched_input = self._make_scheduled_input(batch.prefill)
                 return
+            if selection is not None and not self.model_runner._dspark_verify_overlap_selection_matches(
+                selection, batch.decode
+            ):
+                # The measured/scored cohort no longer exists. Do not reselect
+                # using freshly drained history under a different cost mode.
+                verify_length = self.model_runner.speculative_num_draft_tokens
+                selection = decision = None
+                self.model_runner._dspark_verify_overlap_state = None
+                self.model_runner._dspark_verify_overlap_last_decision = None
 
         default_stream = torch.cuda.current_stream()
         forward_stream = self.model_runner.forward_stream
@@ -835,12 +966,21 @@ class OverlapWorker(Worker):
                 self.model_runner.mtp_async_remap(batch.decode)
         with torch.profiler.record_function("gllm::mtp_launch_current"):
             completion, _, _ = self._launch_mtp_step(
-                batch, asynchronous=True
+                batch, asynchronous=True,
+                **({} if verify_length is None else {"verify_length": verify_length}),
             )
+        length = getattr(completion, "verify_length", None)
+        if length is None:
+            # Legacy manually constructed completion callers use fixed K.
+            length = self.model_runner.speculative_num_draft_tokens
+        if (type(length) is not int or not 1 <= length <= self.model_runner.speculative_num_draft_tokens
+                or (verify_length is not None and length != verify_length)):
+            raise ValueError("async MTP launch requires a positive frozen Verify length")
         current = _PendingMtpBatch(
             completion=completion,
             seqs=batch.seqs,
             decode_seqs=batch.decode,
+            verify_length=length,
         )
 
         # The launch above is the overlap boundary. Now collect N while N+1 is
@@ -857,13 +997,20 @@ class OverlapWorker(Worker):
 
         current.deferred = self.scheduler.process_mtp_output_deferred(
             decode_rows=len(batch.decode),
-            width=1 + self.model_runner.speculative_num_draft_tokens,
+            width=1 + current.verify_length,
         )
         self._mtp_pending.append(current)
 
         # CPU scheduling/page allocation for the next tick overlaps the current
         # target verify and its async completion copy.
         self._build_prefetched_input()
+        if selection is not None:
+            self.model_runner._commit_dspark_verify_overlap(decision, selection, batch.decode)
+        elif policy_on and verify_length is not None:
+            # A successful explicit override must not leave an older dynamic
+            # hold counter describing a shape that was not just executed.
+            self.model_runner._dspark_verify_overlap_state = None
+            self.model_runner._dspark_verify_overlap_last_decision = None
 
     def run_pp0(self):
         """Per-iter loop run by every PP-0 TP rank.

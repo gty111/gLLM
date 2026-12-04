@@ -396,3 +396,80 @@ def test_runtime_width_python_rejects_removed_mtp_k():
         EngineConfig(model_path="/tmp/target", mtp_k=3)
     with pytest.raises(TypeError, match="mtp_k"):
         LLM(model_path="/tmp/target", mtp_k=3)
+
+
+
+def test_dspark_verify_public_cli_forwards_profile_path():
+    args = _parse(engine_server.build_arg_parser, [
+        "server", "--model-path", "/tmp/target", "--speculative-backend", "dspark",
+        "--dspark-model-path", "/tmp/draft", "--piecewise-cuda-graph", "off",
+        "--dspark-verify-policy-path", "/tmp/verify-profile.json",
+    ])
+    values = cli_args.engine_kwargs(args)
+    assert values["dspark_verify_policy_path"] == "/tmp/verify-profile.json"
+    config = EngineConfig(**values)
+    assert config.overlap_scheduling and not config.disable_cuda_graph
+    assert config.piecewise_cuda_graph is False
+
+
+def test_dspark_verify_public_path_defaults_to_disabled():
+    args = _parse(engine_server.build_arg_parser, ["server", "--model-path", "/tmp/target"])
+    assert cli_args.engine_kwargs(args)["dspark_verify_policy_path"] is None
+    assert EngineConfig(model_path="/tmp/target").dspark_verify_policy_path is None
+
+
+def test_dspark_verify_public_llm_forwards_path_before_runner_construction(monkeypatch):
+    from gllm.engine import llm as module
+    class CapturedConfig(Exception):
+        pass
+    captured = {}
+    def capture(**kwargs):
+        captured.update(kwargs)
+        raise CapturedConfig
+    monkeypatch.setattr(module, "init_logger", lambda: None)
+    monkeypatch.setattr(module, "EngineConfig", capture)
+    with pytest.raises(CapturedConfig):
+        module.LLM.__init__(object(), model_path="/tmp/target",
+                            dspark_verify_policy_path="/tmp/verify-profile.json")
+    assert captured["dspark_verify_policy_path"] == "/tmp/verify-profile.json"
+
+
+@pytest.mark.parametrize("overlap,disabled", [(False, True), (False, False), (True, False)])
+def test_dspark_verify_public_config_is_picklable_and_never_reads_file(monkeypatch, overlap, disabled):
+    import pickle
+    from pathlib import Path
+    def unexpected(*args, **kwargs):
+        raise AssertionError("EngineConfig read a worker-local profile")
+    monkeypatch.setattr(Path, "read_text", unexpected)
+    values = _dspark_engine_options()
+    values.update(dspark_verify_policy_path="/tmp/verify-profile.json",
+                  overlap_scheduling=overlap, disable_cuda_graph=disabled)
+    config = EngineConfig(**values)
+    restored = pickle.loads(pickle.dumps(config))
+    assert dataclasses.asdict(restored) == dataclasses.asdict(config)
+    assert isinstance(restored.dspark_verify_policy_path, str)
+
+
+@pytest.mark.parametrize("path", ["", " ", False, 1, []])
+def test_dspark_verify_public_config_rejects_invalid_path(path):
+    with pytest.raises(ValueError, match="dspark_verify_policy_path"):
+        EngineConfig(**dict(_dspark_engine_options(), dspark_verify_policy_path=path))
+
+
+@pytest.mark.parametrize("backend", [None, "none", "mtp"])
+def test_dspark_verify_public_config_requires_explicit_dspark(backend):
+    with pytest.raises(ValueError, match="requires speculative_backend"):
+        EngineConfig(model_path="/tmp/target", speculative_backend=backend,
+                     dspark_verify_policy_path="/tmp/verify-profile.json")
+
+
+@pytest.mark.parametrize("options,match", [
+    ({"piecewise_cuda_graph": True}, "piecewise_cuda_graph"),
+    ({"piecewise_cuda_graph": None}, "piecewise_cuda_graph"),
+    ({"overlap_scheduling": True, "disable_cuda_graph": True}, "CUDA Graphs"),
+])
+def test_dspark_verify_public_config_rejects_unsupported_execution(options, match):
+    values = dict(_dspark_engine_options(), dspark_verify_policy_path="/tmp/verify-profile.json")
+    values.update(options)
+    with pytest.raises(ValueError, match=match):
+        EngineConfig(**values)

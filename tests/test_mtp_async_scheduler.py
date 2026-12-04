@@ -710,3 +710,282 @@ def test_stale_draft_seed_is_never_a_relay_hit():
     assert not runner.mtp_begin_iter(1, seqs=[seq])
     with pytest.raises(RuntimeError, match="draft seeds"):
         runner._mtp_relay_inputs([seq])
+
+
+def _confidence_commit_worker(*, output_len=32, eos=False, mixed=False):
+    """Actual collect/finalize/Scheduler methods over detached CPU completions."""
+    from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
+    from gllm.speculative.dspark_confidence import DSparkConfidenceObserver
+    from gllm.workers.overlap import _PendingMtpBatch
+
+    trace, sent = [], []
+    observer = DSparkConfidenceObserver("worker-test")
+    seqs = [_decode_seq(7, output_len=output_len), _decode_seq(9)]
+    rows = observer.begin_async(
+        seqs, 3, sampled=False, sparse=False,
+        execution_signature=("draft_graph", 4, "verify_graph", 4),
+    )
+    owner = MtpAsyncBatchState.__new__(MtpAsyncBatchState)
+    owner._busy, owner._slot_generations = [True, False], [1, 0]
+    owner._host = [torch.tensor(
+        [[2, 12, 13, 99 if eos else 20, -1, -1], [2, 12, 23, 30, -1, -1]],
+        device="cpu",
+    )]
+    owner._confidence_host = [(
+        torch.tensor([[0.25, -1., 2.], [1., 2., 3.]], device="cpu"),
+        torch.tensor([[2, 13, 14, 15], [2, 23, 24, 25]], device="cpu"),
+    )]
+    event = SimpleNamespace(synchronize=lambda: trace.append("event"))
+    completion = MtpAsyncCompletion(
+        owner, 0, (7, 9), 2, event, output_seq_ids=(7, 9),
+        generation=1, confidence_rows=rows,
+    )
+    scheduler = _scheduler()
+    scheduler.abort_ids = set()
+    original_runner = scheduler.model_runner
+    runner = MtpMixin()
+    runner.speculative_num_draft_tokens = 3
+    runner.sampler = SimpleNamespace(_structured=SimpleNamespace(
+        finish_speculative=lambda *args: trace.append("grammar"),
+    ))
+    runner.memory_manager = SimpleNamespace(page_size=16)
+    runner.register_decode_page_hash = original_runner.register_decode_page_hash
+    def free(seq):
+        trace.append(("free", seq.seq_id))
+        observer.forget(seq)
+        original_runner.free(seq)
+    runner.free = free
+    def metrics(*args):
+        assert not observer.records  # runner finalize must never publish history
+        trace.append("metrics")
+    runner._record_mtp_metrics = metrics
+    scheduler.model_runner = runner
+    scheduled = list(seqs)
+    if mixed:
+        prefill = GenerationSequence(12, [50, 51], [99], output_len=16,
+                                     temperature=0, top_k=1)
+        prefill.computed_token_num, prefill.to_compute_token_num = 0, 2
+        scheduled.append(prefill)
+        owner._extra_host = [torch.tensor([77], device="cpu")]
+        completion.extra_batch_size = 1
+        completion.output_seq_ids = (7, 9, 12)
+    scheduler.batch_running.append(scheduled)
+    deferred = scheduler.process_mtp_output_deferred(decode_rows=2, width=4)
+    pending = _PendingMtpBatch(
+        completion=completion, seqs=scheduled, decode_seqs=list(seqs), deferred=deferred,
+    )
+    worker = OverlapWorker.__new__(OverlapWorker)
+    worker.model_runner, worker.scheduler = runner, scheduler
+    worker._polls_frontend = lambda: True
+    def send(package):
+        assert not observer.records  # Scheduler and IPC must both finish first
+        trace.append("send")
+        sent.append(package)
+    worker.comm = SimpleNamespace(send_output=send)
+    actual_publish = observer.publish_async
+    def publish(batch, *, committed_seqs):
+        trace.append("publish")
+        return actual_publish(batch, committed_seqs=committed_seqs)
+    observer.publish_async = publish
+    return worker, pending, observer, seqs, trace, sent
+
+
+def test_confidence_overlap_publishes_after_normal_commit_and_ipc():
+    worker, pending, observer, seqs, trace, sent = _confidence_commit_worker()
+    completion = pending.completion
+    completion.read_confidence()  # early grammar read is not a normal commit
+    assert observer.drain() == []
+    worker._collect_mtp_batch(pending, materialize_state=False)
+    records = observer.drain()
+    assert [seq.token_ids[-2:] for seq in seqs] == [[13, 20], [23, 30]]
+    assert [record.request_identity[1] for record in records] == [7, 9]
+    assert [record.accepted_drafts for record in records] == [1, 1]
+    assert records[0].candidates == (13, 14, 15)
+    assert all(record.published_ns >= record.completed_ns for record in records)
+    assert trace.count("event") == 1
+    assert trace.index("grammar") < trace.index("metrics") < trace.index("send") < trace.index("publish")
+    assert len(sent) == 1 and completion.owner._busy == [False, False]
+
+
+def test_confidence_overlap_repeat_finalize_rejects_before_grammar_or_commit():
+    worker, pending, observer, seqs, trace, sent = _confidence_commit_worker()
+    worker._collect_mtp_batch(pending, materialize_state=False)
+    tokens = [list(seq.token_ids) for seq in seqs]
+    before = list(trace)
+    owner = pending.completion.owner
+    owner._slot_generations[0], owner._busy[0] = 2, True
+    with pytest.raises(RuntimeError, match="finalized twice"):
+        worker._collect_mtp_batch(pending, materialize_state=False)
+    assert trace == before and [seq.token_ids for seq in seqs] == tokens
+    assert owner._busy[0] and owner._slot_generations[0] == 2
+    assert len(observer.drain()) == 2 and len(sent) == 1
+
+
+@pytest.mark.parametrize("phase", ["grammar", "metrics", "release", "scheduler", "send", "identity"])
+def test_confidence_overlap_failed_commit_never_publishes(phase):
+    worker, pending, observer, seqs, trace, sent = _confidence_commit_worker()
+    completion = pending.completion
+    completion.read_confidence()
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected " + phase + " failure")
+    if phase == "grammar":
+        worker.model_runner.sampler._structured.finish_speculative = fail
+    elif phase == "metrics":
+        worker.model_runner._record_mtp_metrics = fail
+    elif phase == "release":
+        pending.release_after.append(_decode_seq(33))
+        worker.model_runner.free = fail
+    elif phase == "scheduler":
+        actual = worker.scheduler.process_mtp_output_finalize
+        def commit_then_fail(*args, **kwargs):
+            actual(*args, **kwargs)
+            fail()
+        worker.scheduler.process_mtp_output_finalize = commit_then_fail
+    elif phase == "send":
+        worker.comm.send_output = fail
+    else:
+        completion.output_seq_ids = (99, 9)
+    message = "no longer matches mixed batch" if phase == "identity" else "injected"
+    with pytest.raises(RuntimeError, match=message):
+        worker._collect_mtp_batch(pending, materialize_state=False)
+    assert observer.drain() == [] and observer.stale_records == 2
+    assert all(row.state.latest is None for row in completion.confidence_rows)
+    before = list(trace), [list(seq.token_ids) for seq in seqs]
+    completion.discard_confidence()  # cleanup cannot count/publish twice
+    with pytest.raises(RuntimeError, match="finalized twice"):
+        worker._collect_mtp_batch(pending, materialize_state=False)
+    assert (trace, [seq.token_ids for seq in seqs]) == before
+    assert observer.stale_records == 2
+
+
+@pytest.mark.parametrize("change", [
+    "pending_abort", "epoch", "forgotten", "logical_retired", "budget", "eos", "not_deferred",
+])
+def test_confidence_overlap_invalid_row_does_not_publish_or_block_peer(change):
+    worker, pending, observer, seqs, trace, sent = _confidence_commit_worker(
+        output_len=2 if change == "budget" else 32, eos=change == "eos",
+    )
+    victim, peer = seqs
+    if change == "pending_abort":
+        worker.scheduler.abort_ids.add(victim.seq_id)
+    elif change == "epoch":
+        victim._cache_epoch += 1
+    elif change == "forgotten":
+        observer.forget(victim)
+    elif change == "logical_retired":
+        victim._overlap_freed = True
+    elif change == "not_deferred":
+        pending.deferred = pending.deferred[1:]
+    worker._collect_mtp_batch(pending, materialize_state=False)
+    records = observer.drain()
+    assert [record.request_identity[1] for record in records] == [peer.seq_id]
+    assert peer.token_ids[-2:] == [23, 30] and observer.stale_records == 1
+    assert pending.completion.confidence_batch.records[0].accepted_drafts == 1
+    if change == "budget":
+        assert victim.token_ids == [10, 11, 12, 13]
+    if change in ("budget", "eos"):
+        assert victim._overlap_freed
+
+
+def test_confidence_overlap_empty_deferred_rows_produce_no_history():
+    worker, pending, observer, seqs, trace, sent = _confidence_commit_worker()
+    pending.deferred = None
+    worker._collect_mtp_batch(pending, materialize_state=False)
+    assert observer.drain() == [] and observer.stale_records == 2
+    assert sent == []
+
+
+def test_confidence_overlap_wrong_request_instance_rejects_before_mutation():
+    worker, pending, observer, seqs, trace, sent = _confidence_commit_worker()
+    pending.decode_seqs[0] = _decode_seq(seq_id=seqs[0].seq_id)
+    tokens = [list(seq.token_ids) for seq in seqs]
+    with pytest.raises(RuntimeError, match="request instances"):
+        worker._collect_mtp_batch(pending, materialize_state=False)
+    assert trace == [] and [seq.token_ids for seq in seqs] == tokens
+    assert observer.drain() == [] and observer.stale_records == 2
+    assert pending.completion.owner._busy[0]  # no unsafe release on early failure
+
+
+def test_confidence_overlap_disabled_collection_never_reads_observation_payload():
+    worker, pending, observer, seqs, trace, sent = _confidence_commit_worker()
+    completion = pending.completion
+    completion.confidence_rows = ()
+    completion.owner._confidence_host = None
+    def unexpected(*args, **kwargs):
+        raise AssertionError("disabled collection touched confidence")
+    observer.publish_async = unexpected
+    worker._collect_mtp_batch(pending, materialize_state=False)
+    assert [seq.token_ids[-2:] for seq in seqs] == [[13, 20], [23, 30]]
+    assert completion.confidence_batch is None and not completion._confidence_finalize_started
+    assert observer.drain() == []
+
+
+def test_confidence_overlap_commit_uses_cpu_snapshot_after_slot_reuse():
+    worker, pending, observer, seqs, trace, sent = _confidence_commit_worker()
+    owner = pending.completion.owner
+    actual = worker.scheduler.process_mtp_output_finalize
+    def reuse_then_commit(*args, **kwargs):
+        owner._slot_generations[0], owner._busy[0] = 2, True
+        owner._host[0].fill_(999)
+        for tensor in owner._confidence_host[0]:
+            tensor.fill_(999)
+        return actual(*args, **kwargs)
+    worker.scheduler.process_mtp_output_finalize = reuse_then_commit
+    worker._collect_mtp_batch(pending, materialize_state=False)
+    records = observer.drain()
+    assert seqs[0].token_ids[-2:] == [13, 20]
+    assert records[0].candidates == (13, 14, 15)
+    assert records[0].confidence_logits == (0.25, -1., 2.)
+    assert owner._busy[0] and owner._slot_generations[0] == 2
+
+
+def test_confidence_overlap_mixed_prefill_suffix_gets_no_draft_record():
+    worker, pending, observer, seqs, trace, sent = _confidence_commit_worker(mixed=True)
+    worker._collect_mtp_batch(pending, materialize_state=False)
+    records = observer.drain()
+    assert [record.request_identity[1] for record in records] == [7, 9]
+    assert pending.seqs[-1].token_ids == [50, 51, 77]
+    assert sent[0].act_schedule_ids == [7, 9, 12]
+    assert observer.active_requests == 2
+
+
+def test_dspark_verify_overlap_placeholder_real_scheduler_compacts_changing_widths():
+    """Existing Scheduler contract with real sequence state; no GPU launch."""
+    scheduler = _scheduler()
+    seq = _decode_seq()
+    expected = list(seq.token_ids)
+    for width, tokens in ((2, [20, 21]), (4, [22]), (2, [23])):
+        seq.to_compute_token_num = 1
+        scheduler.batch_running.append([seq])
+        start = len(seq.token_ids)
+        deferred = scheduler.process_mtp_output_deferred(decode_rows=1, width=width)
+        assert deferred[0].start == start and deferred[0].placeholder_width == width
+        assert seq.token_ids[start:] == [-1] * width and seq._mtp_async_pending
+        package = scheduler.process_mtp_output_finalize(deferred, [tokens])
+        expected.extend(tokens)
+        assert seq.token_ids == expected and seq.computed_token_num == len(expected) - 1
+        assert package.next_tokens == [tokens] and not seq._mtp_async_pending
+
+
+def test_dspark_verify_overlap_placeholder_real_scheduler_reorder_keeps_request_rows():
+    scheduler = _scheduler()
+    a, b = _decode_seq(7), _decode_seq(9)
+    expected = {7: list(a.token_ids), 9: list(b.token_ids)}
+    for rows, width, tokens in (
+        ([a, b], 2, [[20, 21], [30]]),
+        ([b, a], 4, [[31, 32, 33, 34], [22]]),
+        ([a, b], 2, [[23], [35, 36]]),
+    ):
+        for seq in rows:
+            seq.to_compute_token_num = 1
+        scheduler.batch_running.append(rows)
+        deferred = scheduler.process_mtp_output_deferred(decode_rows=2, width=width)
+        assert [item.seq.seq_id for item in deferred] == [seq.seq_id for seq in rows]
+        assert [item.placeholder_width for item in deferred] == [width, width]
+        package = scheduler.process_mtp_output_finalize(deferred, tokens)
+        assert package.act_schedule_ids == [seq.seq_id for seq in rows]
+        for seq, emitted in zip(rows, tokens):
+            expected[seq.seq_id].extend(emitted)
+            assert seq.token_ids == expected[seq.seq_id]
+            assert seq.computed_token_num == len(seq.token_ids) - 1
+            assert not seq._mtp_async_pending

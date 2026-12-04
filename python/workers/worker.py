@@ -935,9 +935,41 @@ class Worker(TorchProfilerMixin):
 
     def process_output(self):
         """Finalize this column's batch; only the driver replies to frontend."""
-        ipc_package = self.scheduler.process_output()
-        if ipc_package is not None and self._polls_frontend():
-            self.comm.send_output(ipc_package)
+        pending = getattr(self.model_runner, "_dspark_confidence_sync_pending", None)
+        if pending is None:
+            ipc_package = self.scheduler.process_output()
+            if ipc_package is not None and self._polls_frontend():
+                self.comm.send_output(ipc_package)
+            return
+        # A synchronous TP=PP=DP=1 producer binds its finalized completion,
+        # request objects and exact token-list object to this queue entry.
+        # Clear first: failures/repeated calls must never publish it twice.
+        self.model_runner._dspark_confidence_sync_pending = None
+        completion, seqs, tokens = pending
+        try:
+            batches = self.scheduler.batch_running
+            outputs = self.scheduler.next_tokens_queue
+            if (
+                not completion._confidence_finalize_finished or completion._confidence_settled
+                or not batches or not outputs or outputs[0][0] is not tokens
+                or len(batches[0]) != len(seqs)
+                or any(a is not b for a, b in zip(batches[0], seqs))
+            ):
+                raise RuntimeError("confidence observation does not match the synchronous output queue")
+            ipc_package = self.scheduler.process_output()
+            if ipc_package is not None and self._polls_frontend():
+                self.comm.send_output(ipc_package)
+            committed_ids = set(ipc_package.act_schedule_ids) if ipc_package is not None else set()
+            observed = {id(row.state.owner()) for row in completion.confidence_rows}
+            abort_ids = getattr(self.scheduler, "abort_ids", ())
+            completion.publish_confidence(committed_seqs=[
+                seq for seq in seqs
+                if id(seq) in observed and seq.seq_id in committed_ids and seq.seq_id not in abort_ids
+                and not seq.is_finish and not getattr(seq, "_overlap_freed", False)
+            ])
+        except BaseException:
+            completion.discard_confidence()
+            raise
 
     def _build_schedule_payload(
         self,
@@ -1137,7 +1169,16 @@ class Worker(TorchProfilerMixin):
             return
         schedule_seqs = self.scheduler.schedule_once()
         if len(schedule_seqs) == 0:
+            runner = getattr(self, "model_runner", None)
+            if getattr(runner, "_dspark_verify_graph_config", None) is not None:
+                runner._reset_dspark_verify_graph()
+            elif getattr(runner, "_dspark_verify_eager_config", None) is not None:
+                runner._reset_dspark_verify_eager()
             return
+        verify_config = getattr(self.model_runner, "_dspark_verify_eager_config", None)
+        graph_config = getattr(self.model_runner, "_dspark_verify_graph_config", None)
+        if verify_config is not None and graph_config is not None:
+            raise RuntimeError("synchronous verify policies must be mutually exclusive")
         # Each PP-0 column driver builds its own per-column delta payload
         # (cursors are per-rank). For ``pp_size > 1`` the payload also carries
         # ``mrope_positions`` for VL models, which only get computed inside
@@ -1172,7 +1213,31 @@ class Worker(TorchProfilerMixin):
                 ),
             )
             self.comm.send_schedule_payload(pp_payload)
-        output = self.model_runner.step_once()
+        if verify_config is not None or graph_config is not None:
+            if (
+                _pure_decode and self.model_runner.input_data.num_prefills == 0
+                and self.model_runner.input_data.num_decodes == len(schedule_seqs)
+            ):
+                output = (
+                    self.model_runner._dspark_run_dynamic_graph(schedule_seqs)
+                    if graph_config is not None
+                    else self.model_runner._dspark_run_dynamic_eager(schedule_seqs)
+                )
+            else:
+                # Mixed/prefill steps keep the original path and its Batch;
+                # no previous cohort's minimum-hold debt crosses this boundary.
+                if graph_config is not None:
+                    self.model_runner._reset_dspark_verify_graph()
+                else:
+                    self.model_runner._reset_dspark_verify_eager()
+                plain_decodes = tuple(schedule_seqs[:self.model_runner.input_data.num_decodes])
+                output = self.model_runner.step_once()
+                if plain_decodes:
+                    # Decode rows in a mixed ordinary step also age their old
+                    # history. No Draft record or publication is synthesized.
+                    self.model_runner._dspark_confidence_observer.advance_plain_decode(plain_decodes)
+        else:
+            output = self.model_runner.step_once()
 
         if is_last_pp_rank():
             # ``step_once`` returns a List[int] of sampled tokens on

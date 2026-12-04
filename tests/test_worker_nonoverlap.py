@@ -430,6 +430,9 @@ def test_driver_replies_only_when_polling_frontend(method, polls):
     sent = []
     package = IPCPackage([])
     worker = make_worker(
+        # The real synchronous Worker always owns a runner. No pending
+        # observation keeps this test on the original IPC delivery branch.
+        model_runner=SimpleNamespace(_dspark_confidence_sync_pending=None),
         scheduler=SimpleNamespace(**{method: lambda: package}),
         comm=SimpleNamespace(send_output=sent.append),
     )

@@ -88,6 +88,8 @@ class EngineConfig:
     dspark_model_path: Optional[str] = None
     # None selects the backend default centrally at startup.
     speculative_num_draft_tokens: Optional[int] = None
+    # Explicit worker-local prediction/cost profile; omission keeps fixed Verify.
+    dspark_verify_policy_path: Optional[str] = None
 
     def __post_init__(self):
         # Internal consistency lives here, next to the fields, so entrypoints
@@ -113,6 +115,16 @@ class EngineConfig:
         backend = self.speculative_backend
         if backend not in (None, "none", "mtp", "dspark"):
             raise ValueError(f"Invalid speculative_backend: {backend!r}")
+        path = self.dspark_verify_policy_path
+        if path is not None:
+            if not isinstance(path, str) or not path.strip():
+                raise ValueError("dspark_verify_policy_path must be a nonempty string")
+            if backend != "dspark":
+                raise ValueError("dspark_verify_policy_path requires speculative_backend='dspark'")
+            if self.piecewise_cuda_graph is not False:
+                raise ValueError("dynamic Verify requires piecewise_cuda_graph=False")
+            if self.overlap_scheduling and self.disable_cuda_graph:
+                raise ValueError("dynamic Overlap Verify requires CUDA Graphs")
         count = self.speculative_num_draft_tokens
         if count is not None:
             if type(count) is not int or count < 1:

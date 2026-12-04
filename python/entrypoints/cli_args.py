@@ -293,6 +293,13 @@ def add_mtp_args(p: argparse.ArgumentParser) -> None:
         help="Local standalone Qwen3.8 DSpark checkpoint directory.",
     )
     p.add_argument(
+        "--dspark-verify-policy-path",
+        type=str,
+        default=None,
+        help="Experimental DSpark dynamic Verify prediction/cost profile JSON. "
+        "Omission keeps fixed Verify; requires --piecewise-cuda-graph off.",
+    )
+    p.add_argument(
         "--mtp-enabled",
         type=str,
         default="auto",

@@ -16,6 +16,7 @@ explicit in the worker so the synchronization boundary is easy to audit.
 """
 
 from dataclasses import dataclass, field
+import time
 from typing import List, Sequence as SequenceType, Tuple
 
 import torch
@@ -32,8 +33,27 @@ class MtpAsyncCompletion:
     event: torch.cuda.Event
     output_seq_ids: Tuple[int, ...] = ()
     extra_batch_size: int = 0
+    # Only observation-enabled owners use generations. Cached host values
+    # remain readable after reuse; any fresh slot access/release must match.
+    generation: int | None = None
+    confidence_rows: tuple = ()
+    # Snapshot from publish, independent of the reusable K-sized owner/slots.
+    # None is retained only for legacy manually constructed completion fixtures.
+    _verify_length: int | None = field(default=None, repr=False)
+    confidence_ready_ns: int | None = field(default=None, init=False)
+    _confidence_result: object = field(default=None, init=False, repr=False)
+    confidence_batch: object = field(default=None, init=False, repr=False)
+    _confidence_collected: bool = field(default=False, init=False, repr=False)
+    _confidence_finalize_started: bool = field(default=False, init=False, repr=False)
+    _confidence_finalize_finished: bool = field(default=False, init=False, repr=False)
+    _confidence_settled: bool = field(default=False, init=False, repr=False)
     _result: object = field(default=None, init=False, repr=False)
     _inputs: object = field(default=None, init=False, repr=False)
+
+    @property
+    def verify_length(self) -> int | None:
+        """Read-only logical L; physical record and proposal capacity stay K."""
+        return self._verify_length
 
     def read(self) -> Tuple[List[int], List[List[int]]]:
         """Read acceptance without retiring the scheduler's completion slot.
@@ -45,15 +65,38 @@ class MtpAsyncCompletion:
         """
         if self._result is not None:
             return self._result
+        if self.generation is not None:
+            self.check_pending()
         self.event.synchronize()
         host = self.owner._host[self.slot][: self.batch_size]
         valid = host[:, 0].tolist()
-        self._inputs = host[:, 1].tolist()
+        if self.verify_length is not None and any(
+            not 1 <= count <= self.verify_length + 1 for count in valid
+        ):
+            # Read only after the original completion event. Never clamp a
+            # malformed accepted count or read GPU values on the launch path.
+            raise ValueError("completion output exceeds its frozen Verify length")
+        inputs = host[:, 1].tolist()
         grid = host[:, 2:].tolist()
         committed = [row[:n] for row, n in zip(grid, valid)]
         if self.extra_batch_size:
             extra = self.owner._extra_host[self.slot][: self.extra_batch_size]
             committed.extend([[int(token)] for token in extra.tolist()])
+        confidence = None
+        if self.confidence_rows:
+            scores, metadata = self.owner._confidence_host[self.slot]
+            positions_and_drafts = metadata[:self.batch_size].tolist()
+            confidence = (
+                tuple(row[0] for row in positions_and_drafts),
+                tuple(tuple(row) for row in scores[:self.batch_size].tolist()),
+                tuple(tuple(row[1:]) for row in positions_and_drafts),
+            )
+        # Cache only after all reads succeed. Nothing retained here aliases a
+        # pinned slot that a later generation can overwrite.
+        self._inputs = inputs
+        self._confidence_result = confidence
+        if confidence is not None:
+            self.confidence_ready_ns = time.perf_counter_ns()
         self._result = valid, committed
         return self._result
 
@@ -62,11 +105,99 @@ class MtpAsyncCompletion:
         self.read()
         return self._inputs
 
+    def read_confidence(self):
+        """Return detached (positions, scores, complete proposals), or None.
+
+        This materializes transport data only. It never publishes request
+        history and deliberately preserves read()'s original return value.
+        """
+        if not self.confidence_rows:
+            return None
+        self.read()
+        return self._confidence_result
+
+    def check_pending(self) -> None:
+        """Check ownership before a caller performs fallible finalization."""
+        if self.generation is not None:
+            self.owner._check_slot(self.slot, self.generation)
+
     def collect(self) -> Tuple[List[int], List[List[int]]]:
         """Return the emitted tokens (drafts + bonus), then release the slot."""
+        self.check_pending()
         result = self.read()
-        self.owner._release(self.slot)
+        if self.generation is None:
+            self.owner._release(self.slot)
+        else:
+            self.owner._release(self.slot, self.generation)
+        if self.confidence_rows:
+            self._confidence_collected = True
         return result
+
+
+    def _start_confidence_finalize(self) -> None:
+        """Claim an observed completion before grammar/cache state can change."""
+        if not self.confidence_rows:
+            return
+        if self._confidence_finalize_started or self._confidence_settled:
+            raise RuntimeError("confidence completion finalized twice or discarded")
+        if self.generation is None:
+            raise RuntimeError("confidence completion requires a slot generation")
+        self.check_pending()
+        self._confidence_finalize_started = True
+
+    def _finish_confidence_finalize(self) -> None:
+        """Detach CPU observations after normal runner finalization succeeds.
+
+        collect() already read every payload and released its slot. These
+        cached reads cannot wait on GPU work or access a reused pinned slot.
+        Scheduler/IPC commit still has to succeed before history publication.
+        """
+        if not self.confidence_rows:
+            return
+        if (
+            not self._confidence_finalize_started or not self._confidence_collected
+            or self._confidence_finalize_finished or self._confidence_settled
+        ):
+            raise RuntimeError("confidence completion has no unique successful finalize")
+        positions, scores, proposals = self.read_confidence()
+        valid, committed = self.read()
+        observer = self.confidence_rows[0].observer
+        self.confidence_batch = observer.materialize_async(
+            self.confidence_rows, positions, self.consumed_inputs(), scores,
+            [count - 1 for count in valid], proposals,
+            [row[-1] for row in committed[:self.batch_size]],
+            host_materialized_ns=self.confidence_ready_ns,
+        )
+        self._confidence_finalize_finished = True
+
+    def publish_confidence(self, *, committed_seqs):
+        """Publish once after the worker's normal Scheduler/IPC commit."""
+        if not self.confidence_rows:
+            return ()
+        if self._confidence_settled:
+            raise RuntimeError("confidence completion settled twice")
+        if not self._confidence_finalize_finished or self.confidence_batch is None:
+            raise RuntimeError("confidence history requires successful finalize")
+        try:
+            published = self.confidence_batch.owner.publish_async(
+                self.confidence_batch, committed_seqs=committed_seqs,
+            )
+        except BaseException:
+            self.discard_confidence()
+            raise
+        self._confidence_settled = True
+        return published
+
+    def discard_confidence(self) -> None:
+        """Invalidate host observations without waiting on or releasing GPU work."""
+        if not self.confidence_rows or self._confidence_settled:
+            return
+        self._confidence_settled = True
+        if self.confidence_batch is None:
+            self.confidence_rows[0].observer.discard_async_rows(self.confidence_rows)
+        elif not self.confidence_batch.finalized:
+            self.confidence_batch.owner.discard_async(self.confidence_batch)
+
 
 
 class MtpAsyncBatchState:
@@ -88,7 +219,12 @@ class MtpAsyncBatchState:
         hidden_size: int,
         hidden_dtype: torch.dtype,
         device: torch.device,
+        confidence_dtype: torch.dtype | None = None,
     ) -> None:
+        if confidence_dtype is not None and (
+            k < 1 or not confidence_dtype.is_floating_point
+        ):
+            raise ValueError("confidence transport requires k > 0 and floating scores")
         self.max_batch_size = max_batch_size
         self.k = k
         self.width = 1 + k
@@ -174,6 +310,25 @@ class MtpAsyncBatchState:
         self._busy = [False, False]
         self._next_slot = 0
         self.copy_stream = torch.cuda.Stream(device=device)
+        # Optional payloads share the original two completion slots/event.
+        # No observation tensor or generation storage is allocated by default.
+        self._confidence_dtype = confidence_dtype
+        self._confidence_device = self._confidence_host = None
+        self._slot_generations = None
+        if confidence_dtype is not None:
+            self._slot_generations = [0, 0]
+            score_shape = (max_batch_size, k)
+            meta_shape = (max_batch_size, k + 1)  # actual anchor position | all drafts
+            self._confidence_device = [
+                (torch.empty(score_shape, dtype=confidence_dtype, device=device),
+                 torch.empty(meta_shape, dtype=torch.int64, device=device))
+                for _ in range(2)
+            ]
+            self._confidence_host = [
+                (torch.empty(score_shape, dtype=confidence_dtype, device="cpu", pin_memory=True),
+                 torch.empty(meta_shape, dtype=torch.int64, device="cpu", pin_memory=True))
+                for _ in range(2)
+            ]
 
     def install(
         self,
@@ -306,6 +461,10 @@ class MtpAsyncBatchState:
         new_state_context_lens: torch.Tensor | None = None,
         new_state_tokens: torch.Tensor | None = None,
         new_state_hidden: torch.Tensor | None = None,
+        confidence_logits: torch.Tensor | None = None,
+        confidence_positions: torch.Tensor | None = None,
+        confidence_rows: tuple = (),
+        verify_length: int | None = None,
     ) -> MtpAsyncCompletion:
         """Advance GPU relay/context state and enqueue a nonblocking D2H record."""
         n = self.batch_size
@@ -314,8 +473,54 @@ class MtpAsyncBatchState:
         slot = self._next_slot
         if self._busy[slot]:
             raise RuntimeError("MTP async completion ring overflow")
+        observed = (
+            confidence_logits is not None or confidence_positions is not None
+            or bool(confidence_rows)
+        )
+        length = verify_length
+        if length is None and confidence_rows:
+            length = getattr(confidence_rows[0], "verify_length", None)
+        if length is None:
+            length = self.k
+        if (
+            type(length) is not int or not (0 if self.k == 0 else 1) <= length <= self.k
+            or any(type(row_length) is not int or row_length != length
+                   for row_length in (self.k if getattr(row, "verify_length", None) is None
+                                      else row.verify_length for row in confidence_rows))
+        ):
+            raise ValueError("completion requires one valid frozen Verify length")
+        if length < self.k and drafts.shape != (n, self.k):
+            raise ValueError("variable Verify transport keeps full-K proposals")
+        if observed:
+            # Validate the optional CPU/shape contract before taking a slot or
+            # advancing relay state. No GPU values are read on the launch path.
+            if (
+                self._confidence_device is None
+                or confidence_logits is None or confidence_positions is None
+                or len(confidence_rows) != n
+                or confidence_logits.shape != (n, self.k)
+                or confidence_positions.shape != (n,)
+                or drafts.shape != (n, self.k)
+                or confidence_logits.dtype != self._confidence_dtype
+                or confidence_positions.dtype != torch.int64
+                or confidence_logits.device != self.context_lens.device
+                or confidence_positions.device != self.context_lens.device
+                or drafts.device != self.context_lens.device
+                or tuple(row.request_identity[1] for row in confidence_rows) != self.seq_ids
+            ):
+                raise ValueError("confidence payload does not match the decode cohort")
         self._next_slot = 1 - slot
         self._busy[slot] = True
+        generation = None
+        if self._slot_generations is not None:
+            self._slot_generations[slot] += 1
+            generation = self._slot_generations[slot]
+        if observed:
+            scores, metadata = self._confidence_device[slot]
+            scores[:n].copy_(confidence_logits)
+            # Positions may alias live context_lens: snapshot before add_(valid).
+            metadata[:n, 0].copy_(confidence_positions)
+            metadata[:n, 1:].copy_(drafts)
 
         na = num_accepted_drafts[:n].to(torch.int64)
         valid = na + 1
@@ -387,6 +592,12 @@ class MtpAsyncBatchState:
                 self._extra_host[slot][:ne].copy_(
                     self._extra_device[slot][:ne], non_blocking=True
                 )
+            if observed:
+                score_device, meta_device = self._confidence_device[slot]
+                score_host, meta_host = self._confidence_host[slot]
+                score_host[:n].copy_(score_device[:n], non_blocking=True)
+                meta_host[:n].copy_(meta_device[:n], non_blocking=True)
+            # One event fences both the original completion and observations.
             event.record(self.copy_stream)
         return MtpAsyncCompletion(
             self,
@@ -396,9 +607,21 @@ class MtpAsyncBatchState:
             event,
             output_seq_ids=tuple(int(x) for x in self.seq_ids[:n]) + extra_ids,
             extra_batch_size=ne,
+            generation=generation,
+            confidence_rows=tuple(confidence_rows) if observed else (),
+            _verify_length=length,
         )
 
-    def _release(self, slot: int) -> None:
+    def _check_slot(self, slot: int, generation: int) -> None:
+        if (
+            self._slot_generations is None or slot not in (0, 1)
+            or self._slot_generations[slot] != generation or not self._busy[slot]
+        ):
+            raise RuntimeError("stale MTP async completion generation")
+
+    def _release(self, slot: int, generation: int | None = None) -> None:
+        if self._slot_generations is not None:
+            self._check_slot(slot, generation)
         if not self._busy[slot]:
             raise RuntimeError("MTP async completion slot released twice")
         self._busy[slot] = False

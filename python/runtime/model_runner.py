@@ -986,6 +986,12 @@ class ModelRunner(
         # Bumped once per ``_mtp_decode`` so the GPU prep can memoize its
         # per-step staging across the draft and verify phases.
         self._mtp_prep_epoch = 0
+        self._init_dspark_verify_profile()
+        self._init_dspark_confidence_observation()
+        self._init_dspark_verify_graph_lengths()
+        self._init_dspark_verify_eager()
+        self._init_dspark_verify_graph_policy()
+        self._init_dspark_verify_overlap_policy()
         self.profile_run()
         # Init KV cache at last; only reserve the dummy page when CUDA graphs
         # are actually enabled so we don't waste memory otherwise.
@@ -1366,6 +1372,13 @@ class ModelRunner(
                 # already-emitted uncached token; ``_mtp_decode`` emits the
                 # accepted drafts plus the new bonus.
                 self._last_logprobs = None
+                observer = getattr(self, "_dspark_confidence_observer", None)
+                if (
+                    observer is not None
+                    and getattr(self, "_dspark_confidence_startup_observer", None) is observer
+                    and not self._mtp_async_publish
+                ):
+                    return self._dspark_decode_observed_sync(hidden, x1, seqs)
                 return self._mtp_decode(hidden, x1)
         if dp_padded_size is not None:
             # DP+EP CUDA-graph decode: every group pads to the *same*

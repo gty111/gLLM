@@ -447,7 +447,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             mixed_qkv.view(nseq, qlen, c_in).transpose(1, 2),   # [nseq, dim, T]
             conv_state,
             conv_weights,
-            block_table_2d[:, :qlen],
+            # Resume can name a previous, wider Verify column under GPU chaining.
+            # Keep physical K capacity; qlen only bounds new inputs/writes.
+            block_table_2d,
             num_accepted,
             bias=conv_bias,
             activation=self.activation,

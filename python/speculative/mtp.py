@@ -74,6 +74,656 @@ class MtpVerifyResult:
 class MtpMixin:
     """MTP speculative-decoding methods mixed into ``ModelRunner``."""
 
+    # Private test/research hook, configured before runner initialization.
+    # A static factory takes this runner and returns its worker-lifetime sink.
+    _dspark_confidence_observer_factory = None
+
+    # Optional research configuration, installed before runner initialization.
+    # The factory returns DSparkVerifyEagerConfig, never an implicit predictor.
+    _dspark_verify_config_factory = None
+
+    # Separate from the Eager policy: startup shapes alone do not select L.
+    _dspark_verify_graph_lengths_factory = None
+
+    # Separate opt-in from shape capture; fixed Graph startup stays unchanged.
+    _dspark_verify_graph_config_factory = None
+
+    # Distinct costs/control from synchronous Graph; positive L only.
+    _dspark_verify_overlap_config_factory = None
+
+    def _dspark_verify_factory(self, name):
+        """Resolve worker-local public configuration without changing class hooks."""
+        factories = getattr(self, "_dspark_verify_public_factories", None)
+        return factories.get(name) if factories is not None else getattr(type(self), name, None)
+
+    def _dspark_verify_execution_signature(self):
+        """Bind a profile to loaded checkpoint metadata and the selected device.
+
+        Config/index hashes identify metadata, not every weight byte. The
+        experiment must still freeze checkpoint files and source provenance.
+        Called only for an explicit profile, after device/model selection.
+        """
+        import hashlib
+        from importlib import metadata
+        from pathlib import Path
+
+        def checkpoint(directory):
+            path = Path(directory)
+            config = hashlib.sha256((path / "config.json").read_bytes()).hexdigest()
+            index = path / "model.safetensors.index.json"
+            return config, hashlib.sha256(index.read_bytes()).hexdigest() if index.is_file() else "unindexed"
+
+        target, target_index = checkpoint(self.model_path)
+        draft, draft_index = checkpoint(self.config.dspark_model_path)
+        state = self.memory_manager.ssm_cache_config
+        return {
+            "target_config_sha256": target, "target_index_sha256": target_index,
+            "draft_config_sha256": draft, "draft_index_sha256": draft_index,
+            "torch": str(torch.__version__), "cuda": str(torch.version.cuda),
+            "flashinfer": metadata.version("flashinfer-python"), "triton": metadata.version("triton"),
+            "device": torch.cuda.get_device_name(),
+            "compute_capability": ".".join(map(str, torch.cuda.get_device_capability())),
+            "activation_dtype": str(self.output_hidden_states.dtype),
+            "kv_dtype": str(self.memory_manager.dtype),
+            "ssm_state_dtype": str(state.dtype) if state is not None else "none",
+            "conv_state_dtype": str(state.conv_state_dtype) if state is not None else "none",
+            "attention_backend": self.attention_backend, "page_size": str(self.memory_manager.page_size),
+            "max_running_seqs": str(self.max_running_seqs),
+            "token_budget": str(self.max_num_batched_tokens),
+            "gpu_memory_util": str(self.config.gpu_memory_util),
+            "prefix_caching": str(self.config.enable_prefix_caching),
+            "gpu_prep": str(bool(getattr(self, "_mtp_gpu_prep_on", False))),
+        }
+
+    def _init_dspark_verify_profile(self) -> None:
+        """Load once before observation/profile/arena; absent path is inert.
+
+        EngineConfig crosses spawn with only the path. Profile/predictor/costs
+        and bound callbacks are constructed here in the selected worker. The
+        caller's existing Graph/Overlap flags select one tested startup path.
+        """
+        if getattr(self, "_dspark_verify_profile_frozen", False):
+            raise RuntimeError("public verify profile startup is already frozen")
+        self._dspark_verify_profile_frozen = True
+        self._dspark_verify_profile = None
+        self._dspark_verify_public_factories = None
+        path = getattr(self.config, "dspark_verify_policy_path", None)
+        if path is None:
+            return
+        names = ("_dspark_confidence_observer_factory", "_dspark_verify_config_factory",
+                 "_dspark_verify_graph_lengths_factory", "_dspark_verify_graph_config_factory",
+                 "_dspark_verify_overlap_config_factory")
+        if any(getattr(type(self), name, None) is not None for name in names):
+            raise ValueError("public verify profile conflicts with private startup hooks")
+        if (not getattr(self, "dspark_enabled", False) or not self.mtp_enabled
+                or getattr(self, "_dspark_drafter", None) is None
+                or self.config.piecewise_cuda_graph is not False
+                or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+                or (self.config.overlap_scheduling and self.config.disable_cuda_graph)
+                or getattr(self.memory_manager, "segment", None) is not None):
+            raise ValueError("dynamic verify profile requires fresh single-rank DSpark startup")
+        from uuid import uuid4
+        from gllm.speculative.dspark_confidence import DSparkConfidenceObserver
+        from gllm.speculative.dspark_verify import (
+            DSparkVerifyEagerConfig, DSparkVerifyGraphConfig,
+            DSparkVerifyOverlapConfig, load_dspark_verify_profile,
+        )
+        signature = self._dspark_verify_execution_signature()
+        logger.info("DSpark dynamic Verify execution signature: %s", signature)
+        profile = load_dspark_verify_profile(
+            path, speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+            expected_signature=signature,
+        )
+        if self.config.disable_cuda_graph:
+            modes = {"eager"}
+            config_name = "_dspark_verify_config_factory"
+            config = DSparkVerifyEagerConfig(profile.policy, profile.context_class)
+        else:
+            temperature, top_k, _, _ = profile.sampling_signature
+            sampled = temperature != 0 and top_k != 1
+            sparse = 0 < top_k <= self._sparse_kpad_capture - self._SPARSE_TIE_MARGIN
+            graph_draft = not sampled or sparse
+            if self.config.overlap_scheduling:
+                modes = ({"overlap_graph_draft_start", "overlap_graph_draft_chain", "overlap_graph_draft_drain"}
+                         if graph_draft else {"overlap_graph_start", "overlap_graph_drain"})
+                config_name = "_dspark_verify_overlap_config_factory"
+                config = DSparkVerifyOverlapConfig(profile.policy, profile.context_class, allow_zero=True)
+            else:
+                modes = {"graph_draft" if graph_draft else "graph"}
+                config_name = "_dspark_verify_graph_config_factory"
+                config = DSparkVerifyGraphConfig(profile.policy, profile.context_class, draft_graph=True)
+        if not any(key[1] in modes for key, _ in profile.policy.costs):
+            raise ValueError("verify profile has no cost for the selected execution mode")
+        factories = {
+            "_dspark_confidence_observer_factory": lambda runner: DSparkConfidenceObserver(
+                "dspark-verify-" + uuid4().hex, capacity=max(1024, 2 * runner.max_running_seqs)),
+            config_name: lambda runner: config,
+        }
+        if not self.config.disable_cuda_graph:
+            factories["_dspark_verify_graph_lengths_factory"] = lambda runner: profile.graph_lengths
+        self._dspark_verify_profile = profile
+        self._dspark_verify_public_factories = factories
+
+    def _init_dspark_verify_graph_lengths(self) -> None:
+        """Freeze optional positive Graph widths before profiling and arena.
+
+        No new graph/storage or CUDA queries are made when disabled. Additional
+        graph-pool memory is recorded during capture, after the arena exists;
+        this is not a pre-arena estimate or a general capacity guarantee.
+        """
+        if getattr(self, "_dspark_verify_graph_lengths_frozen", False):
+            raise RuntimeError("verify graph startup is already frozen")
+        self._dspark_verify_graph_lengths_frozen = True
+        self._dspark_verify_startup_lengths = None
+        factory = self._dspark_verify_factory("_dspark_verify_graph_lengths_factory")
+        if factory is None:
+            return
+        if not callable(factory):
+            raise ValueError("verify graph lengths factory must be callable")
+        state = getattr(self, "_mtp_async_state", None)
+        if (
+            not getattr(self, "dspark_enabled", False) or not self.mtp_enabled
+            or getattr(self, "_dspark_drafter", None) is None
+            or self.config.disable_cuda_graph
+            or (self.config.overlap_scheduling and (
+                getattr(self, "_dspark_confidence_observer", None) is None
+                or not getattr(self, "_dspark_confidence_startup_frozen", False)
+                or getattr(self, "_dspark_confidence_startup_observer", None)
+                    is not self._dspark_confidence_observer
+                or state is None or state._confidence_device is None
+                or getattr(self, "_mtp_gpu_prep", None) is None
+                or not getattr(self, "_mtp_gpu_prep_on", False)
+            ))
+            or self.config.piecewise_cuda_graph is not False
+            or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+            or not self._mtp_verify_graph
+            or getattr(self.memory_manager, "segment", None) is not None
+            or getattr(self, "_mtp_async_publish", False)
+            or (state is not None and (any(state._busy) or state.seq_ids))
+            or self._verify_size_to_graph or getattr(self, "_dspark_verify_graphs", None)
+        ):
+            raise ValueError("verify graph shapes require fresh single-rank prepared DSpark startup")
+        lengths = factory(self)
+        k = self.speculative_num_draft_tokens
+        if (
+            not isinstance(lengths, tuple) or not lengths or k not in lengths
+            or any(type(length) is not int or length not in {1, min(3, k), k}
+                   for length in lengths)
+            or len(set(lengths)) != len(lengths)
+        ):
+            raise ValueError("verify graph startup needs unique supported positive lengths including K")
+        self._dspark_verify_startup_lengths = tuple(sorted(lengths))
+        self._dspark_verify_capture_memory = []
+
+    def _dspark_verify_graph_memory(self):
+        """Return (allocated, reserved, device-free, device-total) bytes.
+
+        Allocator counts are process-local; driver free/total include shared
+        device use. These are observations, not a peak or a per-shape bound.
+        """
+        free, total = torch.cuda.mem_get_info()
+        return (
+            int(torch.cuda.memory_allocated()), int(torch.cuda.memory_reserved()),
+            int(free), int(total),
+        )
+
+
+    def _init_dspark_verify_eager(self) -> None:
+        """Freeze the opt-in policy after observation storage, before arena."""
+        if getattr(self, "_dspark_verify_startup_frozen", False):
+            raise RuntimeError("verify policy startup is already frozen")
+        self._dspark_verify_startup_frozen = True
+        self._dspark_verify_eager_config = None
+        self._dspark_verify_eager_state = None
+        self._dspark_verify_last_decision = None
+        factory = self._dspark_verify_factory("_dspark_verify_config_factory")
+        if factory is None:
+            return
+        if not callable(factory):
+            raise ValueError("verify configuration factory must be callable")
+        observer = getattr(self, "_dspark_confidence_observer", None)
+        if (
+            not getattr(self, "dspark_enabled", False) or not self.mtp_enabled
+            or getattr(self, "_dspark_drafter", None) is None
+            or self.config.overlap_scheduling or not self.config.disable_cuda_graph
+            or self.config.piecewise_cuda_graph is not False
+            or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+            or getattr(self, "_mtp_async_publish", False)
+            or observer is None
+            or not getattr(self, "_dspark_confidence_startup_frozen", False)
+            or getattr(self, "_dspark_confidence_startup_observer", None) is not observer
+            or getattr(self.memory_manager, "segment", None) is not None
+            or getattr(self, "_mtp_verify_graph", False)
+            or getattr(self, "_piecewise_runner", None) is not None
+            or getattr(self, "_dspark_draft_graphs", None)
+            or getattr(self, "_dspark_sampled_graphs", None)
+        ):
+            raise ValueError("dynamic verify requires startup-owned observation and strict Eager")
+        from gllm.speculative.dspark_verify import DSparkVerifyEagerConfig
+
+        config = factory(self)
+        if not isinstance(config, DSparkVerifyEagerConfig):
+            raise ValueError("verify factory must return DSparkVerifyEagerConfig")
+        self._dspark_verify_eager_config = config
+        self._dspark_verify_startup_config = config
+        self._dspark_verify_startup_observer = observer
+
+    def _dspark_verify_eager_configuration(self):
+        """Require the exact configuration and observer frozen at startup."""
+        config = getattr(self, "_dspark_verify_eager_config", None)
+        observer = getattr(self, "_dspark_verify_startup_observer", None)
+        if (
+            config is None or not getattr(self, "_dspark_verify_startup_frozen", False)
+            or getattr(self, "_dspark_verify_startup_config", None) is not config
+            or observer is None or getattr(self, "_dspark_confidence_observer", None) is not observer
+        ):
+            raise RuntimeError("verify policy and observer must be frozen before startup")
+        return config
+
+    def _reset_dspark_verify_eager(self) -> None:
+        """Drop only the bounded cohort control, never committed history."""
+        if getattr(self, "_dspark_verify_eager_config", None) is not None:
+            self._dspark_verify_eager_configuration()
+        self._dspark_verify_eager_state = None
+        self._dspark_verify_last_decision = None
+
+    def _dspark_run_dynamic_eager(self, seqs):
+        """Worker entry: select and execute, then remember the executed shape.
+
+        A single weak-owner cohort controls the minimum-hold counter. Reorder,
+        admission, epoch/sampling changes or a different cost class start a
+        fresh cohort. This is execution bookkeeping, not Confidence publication:
+        the existing Worker commit remains the sole history publisher.
+        """
+        import weakref
+
+        config = self._dspark_verify_eager_configuration()
+        seqs = tuple(seqs)
+        self._check_dspark_eager_batch(seqs)
+        context = config.context_class(seqs)
+        if context is not None and (not isinstance(context, str) or not context):
+            raise ValueError("context classifier must return a profile class or None")
+        key = (config.policy.cost_profile_version, "eager", len(seqs), context, len(seqs))
+        signatures = tuple(
+            (seq.seq_id, seq._cache_epoch, seq.temperature, seq.top_k,
+             seq.top_p, seq.repetition_penalty) for seq in seqs
+        )
+        # State: (weak owners, row signatures, cost key, executed L, hold count).
+        previous = self._dspark_verify_eager_state
+        same = (
+            previous is not None and previous[1] == signatures and previous[2] == key
+            and len(previous[0]) == len(seqs)
+            and all(owner() is seq for owner, seq in zip(previous[0], seqs))
+        )
+        current, held = previous[3:] if same else (self.speculative_num_draft_tokens, 0)
+        # Construct weak refs before executing: invalid fixture owners must not
+        # cause an exception after a successful model step.
+        owners = tuple(weakref.ref(seq) for seq in seqs)
+        tokens, decision = self._dspark_step_dynamic_eager(
+            seqs, policy=config.policy, cost_key=key,
+            current_length=current, held_steps=held,
+        )
+        length = decision.verify_length
+        self._dspark_verify_eager_state = (
+            owners, signatures, key, length, held + 1 if same and length == current else 1,
+        )
+        self._dspark_verify_last_decision = decision
+        return tokens
+
+    def _init_dspark_verify_graph_policy(self) -> None:
+        """Freeze optional Graph policy after observation/shapes, before arena."""
+        if getattr(self, "_dspark_verify_graph_policy_frozen", False):
+            raise RuntimeError("Graph verify policy startup is already frozen")
+        self._dspark_verify_graph_policy_frozen = True
+        self._dspark_verify_graph_config = None
+        self._dspark_verify_graph_state = None
+        factory = self._dspark_verify_factory("_dspark_verify_graph_config_factory")
+        if factory is None:
+            return
+        if not callable(factory):
+            raise ValueError("Graph verify configuration factory must be callable")
+        observer = getattr(self, "_dspark_confidence_observer", None)
+        state = getattr(self, "_mtp_async_state", None)
+        lengths = getattr(self, "_dspark_verify_startup_lengths", None)
+        if (
+            not getattr(self, "dspark_enabled", False) or not self.mtp_enabled
+            or getattr(self, "_dspark_drafter", None) is None
+            or self.config.disable_cuda_graph or self.config.overlap_scheduling
+            or self.config.piecewise_cuda_graph is not False
+            or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+            or not getattr(self, "_mtp_verify_graph", False)
+            or getattr(self, "_mtp_draft_graph", False)
+            or getattr(self, "_piecewise_runner", None) is not None
+            or observer is None
+            or not getattr(self, "_dspark_confidence_startup_frozen", False)
+            or getattr(self, "_dspark_confidence_startup_observer", None) is not observer
+            or not getattr(self, "_dspark_verify_graph_lengths_frozen", False)
+            or not isinstance(lengths, tuple) or not lengths
+            or self.speculative_num_draft_tokens not in lengths
+            or any(type(length) is not int or length not in {
+                1, min(3, self.speculative_num_draft_tokens), self.speculative_num_draft_tokens,
+            } for length in lengths)
+            or len(set(lengths)) != len(lengths)
+            or getattr(self, "_dspark_verify_eager_config", None) is not None
+            or self._mtp_async_publish
+            or (state is not None and (any(state._busy) or state.seq_ids))
+            or getattr(self, "_dspark_confidence_sync_pending", None) is not None
+            or getattr(self.memory_manager, "segment", None) is not None
+            or getattr(self, "_verify_size_to_graph", None)
+            or getattr(self, "_dspark_verify_graphs", None)
+            or getattr(self, "_dspark_draft_graphs", None)
+            or getattr(self, "_dspark_sampled_graphs", None)
+        ):
+            raise ValueError("Graph policy requires frozen single-rank synchronous startup before capture")
+        from gllm.speculative.dspark_verify import DSparkVerifyGraphConfig
+
+        config = factory(self)
+        if not isinstance(config, DSparkVerifyGraphConfig):
+            raise ValueError("Graph verify factory must return DSparkVerifyGraphConfig")
+        if config.draft_graph and (
+            getattr(self, "_mtp_gpu_prep", None) is None
+            or not getattr(self, "_mtp_gpu_prep_on", False)
+        ):
+            raise ValueError("Draft Graph policy requires startup GPU preparation")
+        self._dspark_verify_graph_config = config
+        self._dspark_verify_graph_startup_config = config
+        self._dspark_verify_graph_startup_observer = observer
+        self._dspark_verify_graph_policy_lengths = lengths
+
+    def _dspark_verify_graph_configuration(self):
+        """Require the exact policy, sink and length tuple frozen at startup."""
+        config = getattr(self, "_dspark_verify_graph_config", None)
+        observer = getattr(self, "_dspark_verify_graph_startup_observer", None)
+        if (
+            config is None or not getattr(self, "_dspark_verify_graph_policy_frozen", False)
+            or getattr(self, "_dspark_verify_graph_startup_config", None) is not config
+            or observer is None or getattr(self, "_dspark_confidence_observer", None) is not observer
+            or getattr(self, "_dspark_verify_startup_lengths", None)
+                is not getattr(self, "_dspark_verify_graph_policy_lengths", None)
+            or getattr(self, "_dspark_verify_eager_config", None) is not None
+        ):
+            raise RuntimeError("Graph policy, observer and lengths must remain startup-frozen")
+        return config
+
+    def _reset_dspark_verify_graph(self) -> None:
+        """Clear only Graph cohort control; committed Confidence is retained."""
+        if getattr(self, "_dspark_verify_graph_config", None) is not None:
+            self._dspark_verify_graph_configuration()
+        self._dspark_verify_graph_state = None
+        self._dspark_verify_last_decision = None
+
+    def _dspark_run_dynamic_graph(self, seqs):
+        """Worker route with one weak-owner, successfully-executed cohort state."""
+        import weakref
+
+        config = self._dspark_verify_graph_configuration()
+        seqs = tuple(seqs)
+        self._check_dspark_graph_prefix(seqs, self.speculative_num_draft_tokens, observed=True)
+        context = config.context_class(seqs)
+        if context is not None and (not isinstance(context, str) or not context):
+            raise ValueError("context classifier must return a profile class or None")
+        bucket = min(b for b in self._verify_graphs_for_length(self.speculative_num_draft_tokens)
+                     if b >= len(seqs))
+        key = (config.policy.cost_profile_version, self._dspark_verify_graph_mode(seqs),
+               bucket, context, len(seqs))
+        signatures = tuple(
+            (seq.seq_id, seq._cache_epoch, seq.temperature, seq.top_k,
+             seq.top_p, seq.repetition_penalty) for seq in seqs
+        )
+        previous = self._dspark_verify_graph_state
+        same = (
+            previous is not None and previous[1] == signatures and previous[2] == key
+            and len(previous[0]) == len(seqs)
+            and all(owner() is seq for owner, seq in zip(previous[0], seqs))
+        )
+        current, held = previous[3:] if same else (self.speculative_num_draft_tokens, 0)
+        owners = tuple(weakref.ref(seq) for seq in seqs)
+        tokens, decision = self._dspark_step_dynamic_graph(
+            seqs, policy=config.policy, cost_key=key, current_length=current, held_steps=held,
+        )
+        length = decision.verify_length
+        self._dspark_verify_graph_state = (
+            owners, signatures, key, length, held + 1 if same and length == current else 1,
+        )
+        self._dspark_verify_last_decision = decision
+        return tokens
+
+    def _init_dspark_verify_overlap_policy(self) -> None:
+        """Freeze optional Overlap policy before arena/capture; disabled is inert."""
+        if getattr(self, "_dspark_verify_overlap_frozen", False):
+            raise RuntimeError("Overlap verify policy startup is already frozen")
+        self._dspark_verify_overlap_frozen = True
+        self._dspark_verify_overlap_config = None
+        self._dspark_verify_overlap_state = None
+        self._dspark_verify_overlap_last_decision = None
+        factory = self._dspark_verify_factory("_dspark_verify_overlap_config_factory")
+        if factory is None:
+            return
+        if not callable(factory):
+            raise ValueError("Overlap verify factory must be callable")
+        observer = getattr(self, "_dspark_confidence_observer", None)
+        state = getattr(self, "_mtp_async_state", None)
+        lengths = getattr(self, "_dspark_verify_startup_lengths", None)
+        if (
+            not getattr(self, "dspark_enabled", False) or not self.mtp_enabled
+            or getattr(self, "_dspark_drafter", None) is None
+            or not self.config.overlap_scheduling or self.config.disable_cuda_graph
+            or self.config.piecewise_cuda_graph is not False
+            or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+            or observer is None or not getattr(self, "_dspark_confidence_startup_frozen", False)
+            or getattr(self, "_dspark_confidence_startup_observer", None) is not observer
+            or state is None or state._confidence_device is None
+            or any(state._busy) or state.seq_ids
+            or getattr(self, "_mtp_gpu_prep", None) is None or not self._mtp_gpu_prep_on
+            or not getattr(self, "_mtp_verify_graph", False)
+            or getattr(self, "_piecewise_runner", None) is not None
+            or not getattr(self, "_dspark_verify_graph_lengths_frozen", False)
+            or not isinstance(lengths, tuple) or not lengths
+            or self.speculative_num_draft_tokens not in lengths
+            or any(type(length) is not int or length not in {
+                1, min(3, self.speculative_num_draft_tokens), self.speculative_num_draft_tokens,
+            } for length in lengths) or len(set(lengths)) != len(lengths)
+            or getattr(self, "_dspark_verify_eager_config", None) is not None
+            or getattr(self, "_dspark_verify_graph_config", None) is not None
+            or self._mtp_async_publish
+            or getattr(self, "_dspark_confidence_sync_pending", None) is not None
+            or getattr(self.memory_manager, "segment", None) is not None
+            or getattr(self, "_verify_size_to_graph", None)
+            or getattr(self, "_dspark_verify_graphs", None)
+            or getattr(self, "_dspark_draft_graphs", None)
+            or getattr(self, "_dspark_sampled_graphs", None)
+        ):
+            raise ValueError("Overlap policy requires prepared single-rank startup before capture")
+        from gllm.speculative.dspark_verify import DSparkVerifyOverlapConfig
+        config = factory(self)
+        if not isinstance(config, DSparkVerifyOverlapConfig):
+            raise ValueError("Overlap factory must return DSparkVerifyOverlapConfig")
+        self._dspark_verify_overlap_config = config
+        self._dspark_verify_overlap_startup_config = config
+        self._dspark_verify_overlap_startup_observer = observer
+        self._dspark_verify_overlap_lengths = lengths
+
+    def _dspark_verify_overlap_configuration(self):
+        """Reject replacement policy, sink or shapes without reading device values."""
+        config = getattr(self, "_dspark_verify_overlap_config", None)
+        if (
+            config is None or not getattr(self, "_dspark_verify_overlap_frozen", False)
+            or getattr(self, "_dspark_verify_overlap_startup_config", None) is not config
+            or getattr(self, "_dspark_confidence_observer", None) is None
+            or getattr(self, "_dspark_confidence_observer", None)
+                is not getattr(self, "_dspark_verify_overlap_startup_observer", None)
+            or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+            or getattr(self, "_dspark_verify_startup_lengths", None)
+                is not getattr(self, "_dspark_verify_overlap_lengths", None)
+            or not self.config.overlap_scheduling or self.config.disable_cuda_graph
+            or self.config.piecewise_cuda_graph is not False
+            or getattr(self, "_dspark_verify_eager_config", None) is not None
+            or getattr(self, "_dspark_verify_graph_config", None) is not None
+        ):
+            raise RuntimeError("Overlap policy, observer and shapes must remain startup-frozen")
+        return config
+
+    @staticmethod
+    def _dspark_verify_overlap_signatures(seqs):
+        return tuple((seq.seq_id, seq._cache_epoch, seq.temperature, seq.top_k,
+                      seq.top_p, seq.repetition_penalty) for seq in seqs)
+
+    def _select_dspark_verify_overlap(self, seqs, *, pending):
+        """Read committed history before launching or collecting the predecessor.
+
+        Returns a decision plus one weak-owner control snapshot. The Worker
+        installs that control only after normal launch/collect/reservation.
+        No pending Confidence is read, no acceptance copied, no drain added.
+        Full-K Draft remains unchanged for positive L. Optional L=0 must
+        have the same existing ordinary Graph bucket; it never drafts or
+        refreshes Confidence. Costs distinguish start/chain/drain and actual
+        eager/captured Draft. Missing evidence fails closed to fixed K.
+        """
+        import weakref
+        from time import perf_counter_ns
+        from gllm.speculative.dspark_verify import choose_dspark_verify_from_history
+        config = self._dspark_verify_overlap_configuration()
+        seqs = tuple(seqs)
+        if (
+            not seqs or len({id(seq) for seq in seqs}) != len(seqs)
+            or len({seq.seq_id for seq in seqs}) != len(seqs)
+            or any(not seq.computed_prompt or getattr(seq, "_overlap_freed", False)
+                   or getattr(seq, "structured_output", None) is not None for seq in seqs)
+            or not self.mtp_prep_eligible(seqs)
+        ):
+            raise ValueError("Overlap selection requires eligible live pure Decode rows")
+        k, n = self.speculative_num_draft_tokens, len(seqs)
+        bucket = min((b for b in self._verify_graphs_for_length(k) if b >= n), default=None)
+        if bucket is None:
+            raise ValueError("Overlap selection requires a fixed-K Target graph")
+        draft = self._dspark_check_draft_graph_buffers(seqs)
+        cadence = ("chain" if self._dspark_async_prefix_can_chain(seqs, verify_length=k)
+                   else "drain") if pending else "start"
+        mode = "overlap_" + draft + "_" + cadence
+        context = config.context_class(seqs)
+        if context is not None and (not isinstance(context, str) or not context):
+            raise ValueError("context classifier must return a profile class or None")
+        key = (config.policy.cost_profile_version, mode, bucket, context, n)
+        signatures = self._dspark_verify_overlap_signatures(seqs)
+        previous = self._dspark_verify_overlap_state
+        same = (
+            previous is not None and previous[1] == signatures and previous[2] == key
+            and len(previous[0]) == n
+            and all(owner() is seq for owner, seq in zip(previous[0], seqs))
+        )
+        current, held = previous[3:] if same else (k, 0)
+        owners = tuple(weakref.ref(seq) for seq in seqs)
+        allowed = tuple(length for length in sorted({1, min(3, k), k})
+            if length in self._dspark_verify_startup_lengths
+            and min((b for b in self._verify_graphs_for_length(length) if b >= n),
+                    default=None) == bucket)
+        if config.allow_zero and self._dspark_plain_graph_bucket(n) == bucket:
+            allowed = (0,) + allowed
+        sampled = self._mtp_can_sample and any(
+            seq.temperature != 0 and seq.top_k != 1 for seq in seqs)
+        decision = choose_dspark_verify_from_history(
+            self._dspark_confidence_observer, seqs, policy=config.policy,
+            k=k, sampled=sampled, sparse=sampled and self._mtp_sparse_eligible(seqs),
+            cost_key=key, current_length=current, held_steps=held,
+            launch_ns=perf_counter_ns(), execution_mode=mode, allowed_lengths=allowed)
+        selection = (owners, signatures, key, decision.verify_length,
+                     held + 1 if same and decision.verify_length == current else 1)
+        return decision, selection
+
+    def _dspark_verify_overlap_selection_matches(self, selection, seqs):
+        """A drain may retire/replace rows after selection but before launch."""
+        seqs = tuple(seqs)
+        owners, signatures = selection[:2]
+        return (
+            len(owners) == len(seqs)
+            and all(owner() is seq for owner, seq in zip(owners, seqs))
+            and signatures == self._dspark_verify_overlap_signatures(seqs)
+            and not any(getattr(seq, "_overlap_freed", False) for seq in seqs)
+        )
+
+    def _commit_dspark_verify_overlap(self, decision, selection, seqs):
+        """Advance only normally executed cohort control, never Confidence history."""
+        self._dspark_verify_overlap_configuration()
+        if not self._dspark_verify_overlap_selection_matches(selection, seqs):
+            self._dspark_verify_overlap_state = None
+            self._dspark_verify_overlap_last_decision = None
+            return
+        self._dspark_verify_overlap_state = selection
+        self._dspark_verify_overlap_last_decision = decision
+
+    def _init_dspark_confidence_observation(self) -> None:
+        """Freeze optional storage before profile/arena/Graph initialization.
+
+        The same existing two-slot completion state will transport observations.
+        No score buffer, copy stream, or observer is created when the hook is
+        unset. Changing the factory later cannot retrofit captured graphs.
+        Runtime producer and Worker support are separate from this preparation.
+        """
+        if getattr(self, "_dspark_confidence_startup_frozen", False):
+            raise RuntimeError("confidence startup is already frozen")
+        self._dspark_confidence_startup_frozen = True
+        factory = self._dspark_verify_factory("_dspark_confidence_observer_factory")
+        if factory is None:
+            return
+        if not callable(factory):
+            raise ValueError("confidence factory must be callable")
+        drafter = getattr(self, "_dspark_drafter", None)
+        if (
+            not getattr(self, "dspark_enabled", False)
+            or not self.mtp_enabled or drafter is None
+            or self.speculative_num_draft_tokens != drafter.num_draft_tokens
+            or self.speculative_num_draft_tokens < 1
+            or getattr(self.memory_manager, "segment", None) is not None
+            or self._mtp_async_state is not None
+            or getattr(self, "_verify_size_to_graph", None)
+            or getattr(self, "_dspark_draft_graphs", None)
+            or getattr(self, "_dspark_sampled_graphs", None)
+            or getattr(self, "_dspark_confidence_observer", None) is not None
+        ):
+            raise ValueError("confidence observation must be prepared before arena and capture")
+        from gllm.speculative.dspark_confidence import DSparkConfidenceObserver
+
+        observer = factory(self)
+        if not isinstance(observer, DSparkConfidenceObserver):
+            raise ValueError("confidence factory must return a DSparkConfidenceObserver")
+        capacity = max(self.max_running_seqs, 1)
+        k = self.speculative_num_draft_tokens
+        weight = drafter.draft.confidence_head.proj.weight
+        # One scratch output is shared by greedy and sparse graphs on the
+        # producer stream. Per-completion snapshots live in the original ring.
+        scores = torch.empty((capacity, k), dtype=weight.dtype, device=weight.device)
+        positions = torch.empty(capacity, dtype=torch.int64, device=weight.device)
+        state = MtpAsyncBatchState(
+            max_batch_size=capacity, k=k,
+            hidden_size=self.output_hidden_states.shape[-1],
+            hidden_dtype=self.output_hidden_states.dtype, device=weight.device,
+            confidence_dtype=weight.dtype,
+        )
+        self._dspark_confidence_scratch = scores
+        self._dspark_confidence_positions = positions
+        self._mtp_async_state = state
+        self._dspark_confidence_observer = observer
+        self._dspark_confidence_startup_observer = observer
+
+    @torch.inference_mode()
+    def _profile_dspark_confidence(self) -> None:
+        """Exercise the extra score head before arena sizing, without a draw.
+
+        Synthetic normed hidden covers the entire storage capacity, including
+        padded capture rows. This measures additional head allocations, not a
+        full drafter forward or a general arena-capacity guarantee. The existing
+        startup profile retains its dense q/target allocation lifetimes.
+        """
+        scores = getattr(self, "_dspark_confidence_scratch", None)
+        if scores is None:
+            return
+        draft = self._dspark_drafter.draft
+        n, k = scores.shape
+        hidden = scores.new_zeros((n, k, draft.hidden_size))
+        anchors = torch.zeros(n, dtype=torch.int64, device=scores.device)
+        proposals = torch.zeros((n, k), dtype=torch.int64, device=scores.device)
+        scores.copy_(draft._confidence_from_proposals(hidden, anchors, proposals))
+
     def mtp_speculate_batch(self, num_decodes: int) -> bool:
         """Should this step speculate, given the decode batch size?
 
@@ -300,14 +950,16 @@ class MtpMixin:
         spec-decode reporting):
 
         * **draft acceptance rate** = accepted_draft_tokens / drafted_tokens.
-          ``drafted_tokens = num_drafts * k`` (k proposals per draft/step).
+          The denominator sums ``nd * k`` across calls. Here ``k`` is
+          the verified prefix length, which can vary between calls; proposals
+          generated beyond that prefix are not measured by this statistic.
         * **mean acceptance length** = 1 + accepted/num_drafts (the ``1`` is the
           target's bonus token, always emitted; so a value of
           ``k+1`` means every draft accepted).
         * **per-position acceptance rate**[i] = fraction of drafts whose accepted
           length reached position ``i`` (i in ``0..k-1``), i.e.
-          ``count(n_accepted > i) / num_drafts`` -- the standard per-position
-          histogram.
+          accepted counts divided by the number of requests that verified
+          position ``i``. Shorter prefixes do not count as rejections.
 
         ``num_drafts`` counts one draft *per sequence per step* (nd per call).
         Logging is time-based on a 1s window to match gLLM's scheduler status
@@ -319,9 +971,19 @@ class MtpMixin:
         if not hasattr(self, "_mtp_m_drafts"):
             self._mtp_m_drafts = 0  # number of (seq,step) drafts
             self._mtp_m_accepted = 0  # total accepted draft tokens
-            self._mtp_m_pos = [0] * k  # per-position accept counts
+            self._mtp_m_verified = 0
+            self._mtp_m_pos = []  # per-position accept counts
+            self._mtp_m_exposure = []  # requests that verified each position
             self._mtp_m_t0 = _time.time()
+        # Keep capacity across length switches and log-window resets.
+        if k > len(self._mtp_m_pos):
+            extra = k - len(self._mtp_m_pos)
+            self._mtp_m_pos.extend([0] * extra)
+            self._mtp_m_exposure.extend([0] * extra)
         self._mtp_m_drafts += nd
+        self._mtp_m_verified += nd * k
+        for i in range(k):
+            self._mtp_m_exposure[i] += nd
         for na in n_accepted:
             self._mtp_m_accepted += na
             for i in range(na):
@@ -334,11 +996,12 @@ class MtpMixin:
             return
         drafts = self._mtp_m_drafts
         acc = self._mtp_m_accepted
-        drafted_tokens = drafts * k
+        drafted_tokens = self._mtp_m_verified
         rate = 100.0 * acc / drafted_tokens if drafted_tokens else 0.0
         mean_len = 1.0 + acc / drafts if drafts else 1.0
         per_pos = ", ".join(
-            f"{(self._mtp_m_pos[i] / drafts if drafts else 0.0):.3f}" for i in range(k)
+            f"{(count / exposure if exposure else 0.0):.3f}"
+            for count, exposure in zip(self._mtp_m_pos, self._mtp_m_exposure)
         )
         logger.info(
             "MTP metrics: Mean acceptance length: %.2f, Accepted: %d tokens, "
@@ -366,7 +1029,9 @@ class MtpMixin:
         self._mtp_sampling_seen = False
         self._mtp_m_drafts = 0
         self._mtp_m_accepted = 0
-        self._mtp_m_pos = [0] * k
+        self._mtp_m_verified = 0
+        self._mtp_m_pos = [0] * len(self._mtp_m_pos)
+        self._mtp_m_exposure = [0] * len(self._mtp_m_exposure)
         self._mtp_m_t0 = now
 
     # MTP rejection sampling (lossless speculative decoding under sampling)
@@ -558,6 +1223,7 @@ class MtpMixin:
             logits = torch.zeros((nd, width, vocab), dtype=dtype, device=dev)
             q[:, 0].copy_(self._mtp_probs_static(logits[:, 0], *params(nd)))
             del logits
+        self._profile_dspark_confidence()
         yield
         v_logits = torch.zeros((rows, vocab), dtype=dtype, device=dev)
         if q is not None:
@@ -1560,8 +2226,13 @@ class MtpMixin:
         self._dummy_verify_cache_ids = []
 
     @torch.inference_mode()
-    def _capture_verify_graphs(self, memory_pool, stream):
-        """Capture the full MTP-verify forward per decode bucket (init-time).
+    def _capture_verify_graphs(self, memory_pool, stream, *, verify_lengths=None):
+        """Capture fixed-K graphs, or explicit positive DSpark query widths.
+
+        verify_lengths is an internal startup/test hook. It does not enable
+        dynamic dispatch, change Draft K, or relax Graph/Overlap prefix gates.
+        Additional shapes use existing buffers and the supplied graph pool;
+        their startup memory and real-kernel replay still require validation.
 
         The verify forward (target model over the uniform 1+k query per decode
         seq) is 99% of MTP step time and pure eager per-layer launch overhead.
@@ -1571,54 +2242,106 @@ class MtpMixin:
         both graph-safe (the selector reads only static-buffer views; the kernel
         + ``get_mla_metadata`` already run inside the captured decode graph).
         """
-        qlen = 1 + self.speculative_num_draft_tokens
-        # ``capture_sizes`` is expressed in decode requests, while the verify
-        # forward consumes ``bucket * (1+k)`` token rows. Keep verify graphs
-        # within the same hard token capacity used by the scheduler and the
-        # persistent activation buffers. Plain decode/draft graphs can still
-        # retain the larger request buckets because their query length is one.
-        verify_capture_sizes = [
-            bucket
-            for bucket in self.capture_sizes
-            if bucket * qlen <= self.max_num_batched_tokens
-        ]
-        iterator = verify_capture_sizes
-        if get_local_rank() == 0:
-            logger.info(
-                f"Capturing MTP verify CUDA graphs (qlen={qlen}) for bucket sizes: "
-                f"{list(reversed(verify_capture_sizes))}"
-            )
-            iterator = tqdm(
-                verify_capture_sizes,
-                desc="Capturing MTP Verify Graphs",
-                ncols=100,
-            )
-        for bucket in iterator:
-            seqs = self._create_dummy_verify_seqs(bucket, qlen)
-            self.input_data.cal_and_set_input(seqs=seqs)
-            # warm up JIT (DeepGEMM/FlashInfer per-M-bucket) outside capture
-            self.forward()
-            torch.cuda.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(cuda_graph=g, pool=memory_pool, stream=stream):
+        k = self.speculative_num_draft_tokens
+        frozen = getattr(self, "_dspark_verify_startup_lengths", None)
+        if (getattr(self, "_dspark_verify_graph_lengths_frozen", False)
+                and frozen is None and verify_lengths is not None):
+            raise ValueError("cannot enable variable graphs after fixed startup")
+        if frozen is not None:
+            if verify_lengths is not None and tuple(verify_lengths) != frozen:
+                raise ValueError("verify capture cannot replace frozen startup lengths")
+            verify_lengths = frozen
+        lengths = (k,) if verify_lengths is None else tuple(verify_lengths)
+        if verify_lengths is not None:
+            if (
+                not getattr(self, "dspark_enabled", False)
+                or getattr(self, "_dspark_drafter", None) is None
+                or not lengths or k not in lengths
+                or any(type(length) is not int or length not in {1, min(3, k), k}
+                       for length in lengths)
+                or len(set(lengths)) != len(lengths)
+                or self._verify_size_to_graph
+                or getattr(self, "_dspark_verify_graphs", None)
+            ):
+                raise ValueError("explicit DSpark graph lengths require fresh supported positive shapes")
+            self._dspark_verify_graphs = {}
+        for length in lengths:
+            qlen = 1 + length
+            # ``capture_sizes`` is expressed in decode requests, while the verify
+            # forward consumes ``bucket * (1+k)`` token rows. Keep verify graphs
+            # within the same hard token capacity used by the scheduler and the
+            # persistent activation buffers. Plain decode/draft graphs can still
+            # retain the larger request buckets because their query length is one.
+            verify_capture_sizes = [
+                bucket
+                for bucket in self.capture_sizes
+                if bucket * qlen <= self.max_num_batched_tokens
+            ]
+            iterator = verify_capture_sizes
+            if get_local_rank() == 0:
+                logger.info(
+                    f"Capturing MTP verify CUDA graphs (qlen={qlen}) for bucket sizes: "
+                    f"{list(reversed(verify_capture_sizes))}"
+                )
+                iterator = tqdm(
+                    verify_capture_sizes,
+                    desc="Capturing MTP Verify Graphs",
+                    ncols=100,
+                )
+            for bucket in iterator:
+                before = self._dspark_verify_graph_memory() if frozen is not None else None
+                seqs = self._create_dummy_verify_seqs(bucket, qlen)
+                self.input_data.cal_and_set_input(seqs=seqs)
+                # warm up JIT (DeepGEMM/FlashInfer per-M-bucket) outside capture
                 self.forward()
-                self._capture_verify_head_kv(bucket, qlen)
-            self._verify_size_to_graph[bucket] = g
-            self._drop_dummy_verify_cache()
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(cuda_graph=g, pool=memory_pool, stream=stream):
+                    self.forward()
+                    self._capture_verify_head_kv(bucket, qlen)
+                if length == self.speculative_num_draft_tokens:
+                    self._verify_size_to_graph[bucket] = g
+                if verify_lengths is not None:
+                    self._dspark_verify_graphs[(bucket, length)] = g
+                self._drop_dummy_verify_cache()
+                if frozen is not None:
+                    # Startup only: synchronize before observing driver memory.
+                    # This never adds a wait to runtime replay or chaining.
+                    torch.cuda.synchronize()
+                    self._dspark_verify_capture_memory.append((
+                        bucket, length, before, self._dspark_verify_graph_memory(),
+                    ))
 
-    def _capture_dspark_draft_graphs(self, memory_pool, stream):
+    def _capture_dspark_draft_graphs(self, memory_pool, stream, *, confidence_out=None):
         """Capture DSpark ``propose`` per verify bucket over GPU-prep buffers.
 
         Inputs are the staged anchor (``x1``), context length and page table
         of :class:`MtpGpuPrep`, which a chained overlap step overwrites from
         the predecessor's device state, so drafting never touches the host.
         Padding rows (context 1, dummy page) produce discarded proposals.
+        Optional confidence storage is caller-owned [largest bucket, k] and
+        must be allocated/accounted before capture; no runtime enable/recapture.
         """
+        if getattr(self, "_dspark_verify_graph_config", None) is not None:
+            # Width selection never changes Draft's physical K or its capture
+            # buckets. Default research policy keeps eager Draft explicitly.
+            if not self._dspark_verify_graph_configuration().draft_graph:
+                return
         gp = self._mtp_gpu_prep
         drafter = self._dspark_drafter
         buckets = sorted(self._verify_size_to_graph)
         if gp is None or drafter is None or not buckets:
             return
+        prepared = getattr(self, "_dspark_confidence_scratch", None)
+        if prepared is not None:
+            if confidence_out is not None and confidence_out is not prepared:
+                raise ValueError("confidence capture must use the startup-owned scratch")
+            confidence_out = prepared[:buckets[-1]]
+        if confidence_out is not None:
+            drafter.draft._validate_confidence_out(
+                gp._d_meta[:buckets[-1], META_X1], confidence_out
+            )
+        self._dspark_draft_confidence_out = confidence_out
         self._dspark_drafts = torch.zeros(
             (buckets[-1], drafter.num_draft_tokens), dtype=torch.int64, device=gp._d_meta.device
         )
@@ -1629,16 +2352,22 @@ class MtpMixin:
         gp._d_pt.fill_(self.memory_manager.dummy_page or 0)
         for bucket in buckets:
             args = (gp._d_meta[:bucket, META_X1], gp._d_meta[:bucket, META_CTX], gp._d_pt[:bucket])
-            self._dspark_drafts[:bucket].copy_(drafter.propose(*args))  # warm up
+            confidence_args = (
+                {} if confidence_out is None else {"confidence_out": confidence_out[:bucket]}
+            )
+            self._dspark_drafts[:bucket].copy_(drafter.propose(*args, **confidence_args))  # warm up
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(cuda_graph=graph, pool=memory_pool, stream=stream):
-                self._dspark_drafts[:bucket].copy_(drafter.propose(*args))
+                self._dspark_drafts[:bucket].copy_(drafter.propose(*args, **confidence_args))
             self._dspark_draft_graphs[bucket] = graph
         if self._mtp_can_sample:
-            self._capture_dspark_sampled_graphs(memory_pool, stream, buckets)
+            self._capture_dspark_sampled_graphs(
+                memory_pool, stream, buckets,
+                **({} if confidence_out is None else {"confidence_out": confidence_out}),
+            )
 
-    def _capture_dspark_sampled_graphs(self, memory_pool, stream, buckets):
+    def _capture_dspark_sampled_graphs(self, memory_pool, stream, buckets, *, confidence_out=None):
         """Sampled (top-k-sparse) DSpark drafts per bucket, recording ``q``.
 
         Sampling parameters come from static buffers filled per step; draws
@@ -1649,6 +2378,11 @@ class MtpMixin:
         drafter = self._dspark_drafter
         dev = gp._d_meta.device
         rows, k = buckets[-1], drafter.num_draft_tokens
+        if confidence_out is not None:
+            drafter.draft._validate_confidence_out(
+                gp._d_meta[:rows, META_X1], confidence_out
+            )
+        self._dspark_sampled_confidence_out = confidence_out
         k_pad = min(self._sparse_kpad_capture, self.memory_manager.vocab_size)
         self._dspark_temp = torch.ones((rows, 1), dtype=torch.float32, device=dev)
         self._dspark_topk = torch.ones(rows, dtype=torch.int32, device=dev)
@@ -1668,6 +2402,7 @@ class MtpMixin:
             drafts = drafter.propose_with(
                 gp._d_meta[:bucket, META_X1], gp._d_meta[:bucket, META_CTX],
                 gp._d_pt[:bucket], pick,
+                **({} if confidence_out is None else {"confidence_out": confidence_out[:bucket]}),
             )
             self._dspark_sampled_drafts[:bucket].copy_(drafts)
             vals, idx, drawn = (torch.stack(part, dim=1) for part in zip(*record))
@@ -1716,6 +2451,21 @@ class MtpMixin:
             shifted.reshape(-1),
         )
 
+    def _verify_graphs_for_length(self, length):
+        """Return only graphs with the requested query width.
+
+        The legacy dictionary remains K-only, including the buckets consumed
+        by Draft capture. Short Verify shapes must never be replayed as K.
+        """
+        if type(length) is not int or not 1 <= length <= self.speculative_num_draft_tokens:
+            return {}
+        if length == self.speculative_num_draft_tokens:
+            return self._verify_size_to_graph
+        if not getattr(self, "dspark_enabled", False):
+            return {}
+        return {bucket: graph for (bucket, count), graph in
+                getattr(self, "_dspark_verify_graphs", {}).items() if count == length}
+
     @torch.inference_mode()
     def _verify_forward_graph(self, decode_seqs, ctx_lens, x1, drafts, nd, kk):
         """Run the verify forward via a captured graph if the batch fits a bucket.
@@ -1727,10 +2477,9 @@ class MtpMixin:
         bucket fits (caller falls back to eager).
         """
         qlen = 1 + kk
-        if qlen != 1 + self.speculative_num_draft_tokens:
-            return None  # only the captured qlen is supported
+        graphs = self._verify_graphs_for_length(kk)
         bucket = None
-        for b in sorted(self._verify_size_to_graph.keys()):
+        for b in sorted(graphs):
             if b >= nd:
                 bucket = b
                 break
@@ -1777,7 +2526,7 @@ class MtpMixin:
             )
             graph_seqs = list(decode_seqs) + pad_seqs
             self.prepare_input(graph_seqs)
-        self._verify_size_to_graph[bucket].replay()
+        graphs[bucket].replay()
         # Drop the pad dummies' embedding-cache stubs immediately so they can
         # never shadow a real seq id allocated on a later step.
         self._drop_dummy_verify_cache()
@@ -1838,6 +2587,7 @@ class MtpMixin:
     def _dspark_propose(
         self, decode_seqs, ctx_lens, x1_tokens, x1_gpu, x1_is_gpu,
         *, sampled=False, sparse=False, confidence_out=None,
+        confidence_positions=None, confidence_rows=(),
     ):
         """DSpark drafts ``[nd, k]`` on the device for this verify step.
 
@@ -1846,6 +2596,11 @@ class MtpMixin:
         """
         nd = len(decode_seqs)
         dev = x1_gpu.device
+        if confidence_rows and (
+            len(confidence_rows) != nd or confidence_out is None
+            or confidence_positions is None or confidence_positions.shape != (nd,)
+        ):
+            raise ValueError("confidence proposal metadata does not match decode rows")
         if sampled:
             temps, top_ks, top_ps = self._mtp_sample_params(decode_seqs, dev)
             graphs = getattr(self, "_dspark_sampled_graphs", None) if sparse else None
@@ -1853,14 +2608,31 @@ class MtpMixin:
             graphs = getattr(self, "_dspark_draft_graphs", None)
         bucket = min((b for b in graphs or () if b >= nd), default=None)
         if confidence_out is not None and bucket is not None:
-            raise ValueError("Graph confidence observation is not supported")
+            self._dspark_drafter.draft._validate_confidence_out(x1_gpu[:nd], confidence_out)
+            captured_confidence = getattr(
+                self, "_dspark_sampled_confidence_out" if sampled
+                else "_dspark_draft_confidence_out", None,
+            )
+            if captured_confidence is None:
+                raise ValueError("Draft graph did not capture confidence output")
         if bucket is not None:
             # Stages anchor/context/page tables once; the verify graph of the
             # same bucket reuses this staging (memoized per step and bucket).
             gp = self._mtp_gpu_prep_batch(decode_seqs, ctx_lens, x1_tokens, bucket)
             if gp is not None:
+                if confidence_rows:
+                    # Snapshot real positions before verify or the next replay
+                    # overwrites the shared GPU-prep inputs.
+                    confidence_positions.copy_(gp._d_meta[:nd, META_CTX])
+                    for row in confidence_rows:
+                        row.execution_signature = (
+                            "draft_graph", "sparse" if sampled else "greedy",
+                            bucket, nd, self._dspark_drafter.num_draft_tokens,
+                        )
                 if not sampled:
                     graphs[bucket].replay()
+                    if confidence_out is not None:
+                        confidence_out.copy_(captured_confidence[:nd])
                     return self._dspark_drafts[:nd]
                 self._dspark_temp[:nd, 0].copy_(temps.squeeze(1))
                 self._dspark_topk[:nd].copy_(top_ks)
@@ -1870,6 +2642,8 @@ class MtpMixin:
                     self._dspark_topk[nd:bucket].fill_(1)
                     self._dspark_topp[nd:bucket].fill_(1.0)
                 graphs[bucket].replay()
+                if confidence_out is not None:
+                    confidence_out.copy_(captured_confidence[:nd])
                 return self._dspark_sampled_drafts[:nd], self._q_sparse(
                     self._dspark_qv[:nd].clone(), self._dspark_qi[:nd].clone(),
                     self._dspark_qd[:nd].clone(),
@@ -1884,6 +2658,13 @@ class MtpMixin:
             context_lens = torch.tensor(
                 ctx_lens, dtype=torch.int32
             ).to(dev, non_blocking=True)
+        if confidence_rows:
+            confidence_positions.copy_(context_lens)
+            for row in confidence_rows:
+                row.execution_signature = (
+                    "draft_eager", ("sparse" if sparse else "dense") if sampled else "greedy",
+                    None, nd, self._dspark_drafter.num_draft_tokens,
+                )
         pages = max(len(s.page_table) for s in decode_seqs)
         table = torch.zeros((nd, pages), dtype=torch.int32)
         for row, seq in enumerate(decode_seqs):
@@ -2141,13 +2922,15 @@ class MtpMixin:
         kk: int,
         extra_prefill_seqs,
         async_accept: bool,
+        confidence_rows=(),
     ) -> MtpVerifyResult:
         """Verify a draft batch, optionally fused with a ragged prefill suffix."""
+        graphs = self._verify_graphs_for_length(kk) if self._mtp_verify_graph else {}
         if (
             not extra_prefill_seqs
             and self._mtp_verify_graph
-            and self._verify_size_to_graph
-            and nd <= max(self._verify_size_to_graph.keys())
+            and graphs
+            and nd <= max(graphs)
         ):
             with torch.profiler.record_function("gllm::mtp_target_verify_graph"):
                 graph_result = self._verify_forward_graph(
@@ -2156,6 +2939,10 @@ class MtpMixin:
             if graph_result is not None:
                 logits, _, hidden = graph_result
                 # Verify capture includes ``_capture_verify_head_kv``.
+                if confidence_rows:
+                    bucket = min(b for b in graphs if b >= nd)
+                    for row in confidence_rows:
+                        row.execution_signature += ("verify_graph", bucket, nd * (1 + kk), 0)
                 return MtpVerifyResult(logits, hidden, drafts, [])
 
         # A chained mixed batch keeps graph-produced drafts on the GPU. CPU
@@ -2216,10 +3003,21 @@ class MtpMixin:
                 all_hidden = self._piecewise_runner.run(
                     self.input_data, mixed_embeddings
                 )
+            if all_hidden is not None and confidence_rows:
+                bucket = self._piecewise_runner.bucket_for(total_tokens)
+                for row in confidence_rows:
+                    row.execution_signature += (
+                        "verify_piecewise", bucket, total_tokens, len(extra_prefill_seqs),
+                    )
         if all_hidden is None:
             with torch.profiler.record_function("gllm::mtp_target_mixed_eager"):
                 self.forward()
             all_hidden = self.output_hidden_states[:total_tokens]
+            if confidence_rows:
+                for row in confidence_rows:
+                    row.execution_signature += (
+                        "verify_eager", None, total_tokens, len(extra_prefill_seqs),
+                    )
 
         num_verify_tokens = nd * (1 + kk)
         verify_hidden = all_hidden[:num_verify_tokens]
@@ -2333,6 +3131,8 @@ class MtpMixin:
         hidden: torch.Tensor,
         x1_tokens: list,
         extra_prefill_seqs=None,
+        *,
+        verify_length=None,
     ):
         """MTP speculative decode, optionally sharing verify with prefill.
 
@@ -2351,16 +3151,60 @@ class MtpMixin:
         the seqs' real slots; rejected-tail slots are simply overwritten next
         step (seq length only advances by the accepted count).
         """
+        # The optional prefix is an internal synchronous primitive, not a
+        # policy switch. Only the explicit Graph owner may opt into captured
+        # Target shapes. K still sizes Draft/resources; Verify/accept use L.
+        # Reject unsupported layouts before allocation, RNG or request changes.
+        if verify_length is not None and not getattr(self, "_dspark_verify_async_prefix", False):
+            graph_prefix = getattr(self, "_dspark_verify_graph_prefix", False)
+            observed_sync = (
+                getattr(self, "_dspark_confidence_sync_prefix", False)
+                and getattr(self, "_dspark_confidence_observer", None) is not None
+            )
+            if (
+                type(verify_length) is not int
+                or not 1 <= verify_length <= self.speculative_num_draft_tokens
+            ):
+                raise ValueError("Eager DSpark verify prefix must be in [1, K]")
+            if (
+                getattr(self, "_dspark_drafter", None) is None
+                or (self._mtp_async_publish and not observed_sync) or torch.is_tensor(x1_tokens)
+                or extra_prefill_seqs
+                or self.config.overlap_scheduling
+                or (not self.config.disable_cuda_graph and not graph_prefix)
+                or self.config.piecewise_cuda_graph is not False
+                or (getattr(self, "_mtp_verify_graph", False) and not graph_prefix)
+                or getattr(self, "_piecewise_runner", None) is not None
+                or ((getattr(self, "_dspark_draft_graphs", None)
+                     or getattr(self, "_dspark_sampled_graphs", None)) and not (
+                         graph_prefix and getattr(getattr(
+                             self, "_dspark_verify_graph_config", None), "draft_graph", False)
+                     ))
+                or (getattr(self, "_dspark_confidence_observer", None) is not None
+                    and not observed_sync)
+                or any(getattr(s, "structured_output", None) is not None
+                       for s in self.input_data.seqs[:self.input_data.num_decodes])
+            ):
+                raise ValueError("verify prefix requires synchronous DSpark Eager")
         extra_prefill_seqs = list(extra_prefill_seqs or ())
         nd = self.input_data.num_decodes
         k = self.speculative_num_draft_tokens
         mtp = self.model.mtp
         decode_seqs = self.input_data.seqs[:nd]
         observer = getattr(self, "_dspark_confidence_observer", None)
+        async_confidence = (
+            observer is not None and self._mtp_async_publish
+            and getattr(self, "_dspark_confidence_startup_frozen", False)
+        )
         if observer is not None:
-            observer.check_runner(
-                self, mixed=bool(extra_prefill_seqs), gpu_anchor=torch.is_tensor(x1_tokens)
-            )
+            if async_confidence:
+                observer.check_async_runner(
+                    self, decode_seqs, gpu_anchor=torch.is_tensor(x1_tokens)
+                )
+            else:
+                observer.check_runner(
+                    self, mixed=bool(extra_prefill_seqs), gpu_anchor=torch.is_tensor(x1_tokens)
+                )
         dev = hidden.device
         # ``hidden`` is a view into the persistent output_hidden_states buffer;
         # clone so subsequent forwards (draft/verify) can't mutate it underfoot.
@@ -2467,7 +3311,11 @@ class MtpMixin:
         # vocabulary and is independent of this sparse/dense draft choice.
         _sparse = _rej_active and self._mtp_sparse_eligible(decode_seqs)
         confidence_rows = confidence_out = None
-        if observer is not None:
+        confidence_positions = None
+        if async_confidence:
+            confidence_out = self._dspark_confidence_scratch[:nd]
+            confidence_positions = self._dspark_confidence_positions[:nd]
+        elif observer is not None:
             confidence_rows = observer.begin(
                 decode_seqs, ctx_lens, x1, k, sampled=_use_rej, sparse=_sparse
             )
@@ -2485,11 +3333,29 @@ class MtpMixin:
         with torch.profiler.record_function("gllm::mtp_draft_chain"):
             if getattr(self, "_dspark_drafter", None) is not None:
                 drafts = None
-                proposed = self._dspark_propose(
-                    decode_seqs, ctx_lens, x1_tokens, x1_gpu, x1_is_gpu,
-                    sampled=_use_rej, sparse=_sparse,
-                    **({"confidence_out": confidence_out} if observer is not None else {}),
-                )
+                if async_confidence:
+                    # Reserve history availability at the actual Draft launch.
+                    # The executed draft/verify paths fill the signature below;
+                    # no CPU acceptance read or extra drain is needed.
+                    confidence_rows = observer.begin_async(
+                        decode_seqs, k, sampled=_use_rej, sparse=_sparse,
+                        execution_signature=("pending_draft",),
+                        **({} if verify_length is None else {"verify_length": verify_length}),
+                    )
+                try:
+                    proposed = self._dspark_propose(
+                        decode_seqs, ctx_lens, x1_tokens, x1_gpu, x1_is_gpu,
+                        sampled=_use_rej, sparse=_sparse,
+                        **({"confidence_out": confidence_out} if observer is not None else {}),
+                        **({"confidence_positions": confidence_positions,
+                            "confidence_rows": confidence_rows} if async_confidence else {}),
+                    )
+                except BaseException:
+                    if async_confidence:
+                        observer.discard_async_rows(confidence_rows)
+                    if async_confidence or verify_length is not None:
+                        restore()
+                    raise
                 if _use_rej:
                     self._drafts_gpu, q_dists = proposed
                 else:
@@ -2541,8 +3407,31 @@ class MtpMixin:
                 )
         restore()
 
+        # Observation transports all K proposals through the startup-owned ring,
+        # while Target/acceptance below consume only L. No extra buffer or copy.
+        confidence_proposals = self._drafts_gpu if async_confidence else None
+
+        # Preserve the proposal distribution actually used for all K draws.
+        # Views select positions, never vocabulary IDs or a newly normalized q.
+        # Discarded suffix draws still consume RNG; acceptance draws use only L.
+        if verify_length is not None:
+            if self._drafts_gpu is not None:
+                self._drafts_gpu = self._drafts_gpu[:, :verify_length]
+            if drafts is not None:
+                drafts = [row[:verify_length] for row in drafts]
+            if q_dists is not None:
+                q_dists = MtpQDist(
+                    **{name: (None if value is None else value[:, :verify_length])
+                       for name, value in (
+                           ("dense", q_dists.dense), ("vals", q_dists.vals),
+                           ("idx", q_dists.idx), ("drawn", q_dists.drawn),
+                       )}
+                )
+
         # --- 2. Verify: one base forward over [x1, d1..dk] per seq. ---
         kk = (k if drafts is None else len(drafts[0])) if nd else 0
+        if verify_length is not None:
+            kk = verify_length
         structured_inputs = None
         if any(getattr(s, "structured_output", None) is not None for s in decode_seqs):
             dg = self._drafts_gpu
@@ -2553,17 +3442,36 @@ class MtpMixin:
             structured_inputs = self.sampler._structured.stage_speculative_inputs(
                 contexts, x1_gpu, dg, stream=getattr(self, "copy_stream", None)
             )
-        verify = self._mtp_verify_target(
-            decode_seqs=decode_seqs,
-            ctx_lens=ctx_lens,
-            x1_tokens=x1_tokens,
-            x1=x1,
-            drafts=drafts,
-            nd=nd,
-            kk=kk,
-            extra_prefill_seqs=extra_prefill_seqs,
-            async_accept=_async_accept,
-        )
+        try:
+            verify = self._mtp_verify_target(
+                decode_seqs=decode_seqs,
+                ctx_lens=ctx_lens,
+                x1_tokens=x1_tokens,
+                x1=x1,
+                drafts=drafts,
+                nd=nd,
+                kk=kk,
+                extra_prefill_seqs=extra_prefill_seqs,
+                async_accept=_async_accept,
+                **({"confidence_rows": confidence_rows} if async_confidence else {}),
+            )
+        except BaseException:
+            if async_confidence:
+                observer.discard_async_rows(confidence_rows)
+            if async_confidence or verify_length is not None:
+                restore()
+            raise
+        if async_confidence and any(
+            len(row.execution_signature) != 9
+            or row.execution_signature[0] not in ("draft_graph", "draft_eager")
+            or row.execution_signature[5] not in (
+                "verify_graph", "verify_piecewise", "verify_eager",
+            )
+            for row in confidence_rows
+        ):
+            observer.discard_async_rows(confidence_rows)
+            restore()
+            raise RuntimeError("confidence completion is missing its actual execution path")
         v_logits = verify.logits
         v_hidden = verify.hidden
         drafts = verify.drafts
@@ -2765,30 +3673,49 @@ class MtpMixin:
                     x1_gpu,
                     hidden,
                 )
-            with torch.profiler.record_function("gllm::mtp_accept_publish"):
-                completion = state.publish(
-                    current_x1=x1_gpu,
-                    drafts=(
-                        drafts_gpu
-                        if drafts_gpu is not None
-                        else torch.empty((nd, 0), dtype=torch.int64, device=dev)
-                    ),
-                    num_accepted_drafts=na_gpu,
-                    next_bonus=next_bonus,
-                    next_hidden=bonus_hidden_all,
-                    producer_stream=torch.cuda.current_stream(),
-                    extra_tokens=prefill_tokens_gpu,
-                    extra_seq_ids=tuple(s.seq_id for s in extra_prefill_seqs),
-                    new_state_seq_ids=new_state_seq_ids,
-                    new_state_context_lens=new_state_context_lens,
-                    new_state_tokens=new_state_tokens,
-                    new_state_hidden=new_state_hidden,
-                )
+            try:
+                with torch.profiler.record_function("gllm::mtp_accept_publish"):
+                    completion = state.publish(
+                        current_x1=x1_gpu,
+                        drafts=(
+                            confidence_proposals if async_confidence else (
+                                drafts_gpu
+                                if drafts_gpu is not None
+                                else torch.empty((nd, 0), dtype=torch.int64, device=dev)
+                            )
+                        ),
+                        num_accepted_drafts=na_gpu,
+                        next_bonus=next_bonus,
+                        next_hidden=bonus_hidden_all,
+                        producer_stream=torch.cuda.current_stream(),
+                        extra_tokens=prefill_tokens_gpu,
+                        extra_seq_ids=tuple(s.seq_id for s in extra_prefill_seqs),
+                        new_state_seq_ids=new_state_seq_ids,
+                        new_state_context_lens=new_state_context_lens,
+                        new_state_tokens=new_state_tokens,
+                        new_state_hidden=new_state_hidden,
+                        **({
+                            "confidence_logits": confidence_out,
+                            "confidence_positions": confidence_positions,
+                            "confidence_rows": confidence_rows,
+                        } if async_confidence else {}),
+                    )
+            except BaseException:
+                if async_confidence:
+                    observer.discard_async_rows(confidence_rows)
+                    restore()
+                raise
             # All speculative GenerationSequence mutations are host bookkeeping only;
             # restore them now.  The completion event orders the later CPU
             # finalize after verify/accept and the D2H record.
-            if structured_active:
-                self.sampler._structured.record_speculative(structured_active, completion)
+            try:
+                if structured_active:
+                    self.sampler._structured.record_speculative(structured_active, completion)
+            except BaseException:
+                if async_confidence:
+                    completion.discard_confidence()
+                    restore()
+                raise
             restore()
             return completion
 
@@ -2866,6 +3793,519 @@ class MtpMixin:
             )
         return results + prefill_tokens
 
+    def _dspark_verify_graph_mode(self, seqs):
+        """Identify the actual full-K Draft route for Graph cost isolation.
+
+        Greedy/sparse captured Draft outputs alias startup Confidence scratch.
+        Dense proposal sampling still runs eagerly. Captured buffers stay
+        K-wide even when Target verifies a shorter prefix.
+        """
+        config = getattr(self, "_dspark_verify_graph_config", None)
+        if config is None or not self._dspark_verify_graph_configuration().draft_graph:
+            return "graph"
+        return self._dspark_check_draft_graph_buffers(seqs)
+
+    def _dspark_check_draft_graph_buffers(self, seqs):
+        """Validate the actual optional Draft replay using host metadata only."""
+        if getattr(self, "_mtp_gpu_prep", None) is None or not self._mtp_gpu_prep_on:
+            raise ValueError("Draft Graph policy lost its GPU preparation")
+        sampled = self._mtp_can_sample and any(
+            seq.temperature != 0 and seq.top_k != 1 for seq in seqs)
+        if sampled and not self._mtp_sparse_eligible(seqs):
+            return "graph"  # existing dense-q eager fallback, not a Draft graph
+        graphs = getattr(self, "_dspark_sampled_graphs" if sampled else "_dspark_draft_graphs", {})
+        n, k = len(seqs), self.speculative_num_draft_tokens
+        bucket = min((b for b in graphs if b >= n), default=None)
+        target_bucket = min((b for b in self._verify_graphs_for_length(k) if b >= n), default=None)
+        scores = getattr(self, "_dspark_sampled_confidence_out" if sampled
+                         else "_dspark_draft_confidence_out", None)
+        scratch = getattr(self, "_dspark_confidence_scratch", None)
+        if (
+            bucket is None or bucket != target_bucket or scores is None or scratch is None
+            or scores.ndim != 2 or scores.shape[0] < bucket or scores.shape[1] != k
+            or scores.dtype != scratch.dtype or scores.device != scratch.device
+            or scores.data_ptr() != scratch.data_ptr()
+        ):
+            raise ValueError("Draft Graph confidence/bucket must match frozen K storage")
+        return "graph_draft"
+
+    def _check_dspark_graph_prefix(self, seqs, verify_length, *, observed):
+        """Validate a settled synchronous Graph owner before any Draft work.
+
+        Observed prefixes additionally require the startup-frozen sink and
+        length set. Existing completion transport owns all optional copies;
+        this guard never reads device values or changes request state.
+        """
+        seqs = tuple(seqs)
+        state = getattr(self, "_mtp_async_state", None)
+        config = getattr(self, "_dspark_verify_graph_config", None)
+        draft_graph = observed and config is not None and config.draft_graph
+        if (
+            type(verify_length) is not int
+            or verify_length not in {1, min(3, self.speculative_num_draft_tokens),
+                                     self.speculative_num_draft_tokens}
+            or not getattr(self, "dspark_enabled", False) or not self.mtp_enabled
+            or getattr(self, "_dspark_drafter", None) is None
+            or self.config.overlap_scheduling or self.config.disable_cuda_graph
+            or self.config.piecewise_cuda_graph is not False
+            or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+            or not getattr(self, "_mtp_verify_graph", False)
+            or getattr(self, "_piecewise_runner", None) is not None
+            or self._mtp_async_publish
+            or (observed != (getattr(self, "_dspark_confidence_observer", None) is not None))
+            or (observed and (
+                not getattr(self, "_dspark_confidence_startup_frozen", False)
+                or getattr(self, "_dspark_confidence_startup_observer", None)
+                    is not self._dspark_confidence_observer
+                or not getattr(self, "_dspark_verify_graph_lengths_frozen", False)
+                or verify_length not in (getattr(self, "_dspark_verify_startup_lengths", None) or ())
+            ))
+            or getattr(self, "_dspark_confidence_sync_pending", None) is not None
+            or getattr(self, "_dspark_verify_graph_prefix", False)
+            or ((getattr(self, "_dspark_draft_graphs", None)
+                 or getattr(self, "_dspark_sampled_graphs", None)) and not draft_graph)
+            or (state is not None and (any(state._busy) or state.seq_ids))
+            or not seqs or len(self.input_data.seqs) != len(seqs)
+            or self.input_data.num_decodes != len(seqs)
+            or any(a is not b for a, b in zip(self.input_data.seqs, seqs))
+            or len({id(seq) for seq in seqs}) != len(seqs)
+            or len({seq.seq_id for seq in seqs}) != len(seqs)
+            or any(not getattr(seq, "computed_prompt", False)
+                   or getattr(seq, "structured_output", None) is not None
+                   or getattr(seq, "_overlap_freed", False) for seq in seqs)
+            or getattr(self.input_data, "num_prefills", 0)
+            or not any(bucket >= len(seqs) for bucket in self._verify_graphs_for_length(verify_length))
+        ):
+            raise ValueError("explicit Target Graph prefix requires settled supported synchronous DSpark")
+
+        if draft_graph:
+            self._dspark_verify_graph_mode(seqs)
+
+    def _dspark_decode_graph_prefix(self, hidden, x1_tokens, *, verify_length):
+        """Explicit synchronous Target-Graph prefix, without observation/policy.
+
+        Draft remains eager K; the already-captured Target graph verifies L.
+        This internal entry does not enable Worker/CLI routing or Overlap.
+        Reject missing shapes and unsettled owners before proposal/RNG work.
+        The caller retains the ordinary speculation/context eligibility gates.
+        """
+        if torch.is_tensor(x1_tokens):
+            raise ValueError("explicit Target Graph prefix requires host anchors")
+        self._check_dspark_graph_prefix(
+            self.input_data.seqs[:self.input_data.num_decodes], verify_length, observed=False,
+        )
+        self._dspark_verify_graph_prefix = True
+        try:
+            return self._mtp_decode(hidden, x1_tokens, verify_length=verify_length)
+        finally:
+            self._dspark_verify_graph_prefix = False
+
+    def _check_dspark_eager_batch(self, seqs):
+        """Check synchronous ownership before decision callbacks or execution."""
+        state = getattr(self, "_mtp_async_state", None)
+        observer = getattr(self, "_dspark_confidence_observer", None)
+        if (
+            not self.mtp_enabled or not getattr(self, "dspark_enabled", False)
+            or getattr(self, "_dspark_drafter", None) is None
+            or self.config.overlap_scheduling or not self.config.disable_cuda_graph
+            or self.config.piecewise_cuda_graph is not False
+            or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+            or self._mtp_async_publish
+            or (observer is not None and (
+                not getattr(self, "_dspark_confidence_startup_frozen", False)
+                or getattr(self, "_dspark_confidence_startup_observer", None) is not observer
+            ))
+            or getattr(self, "_mtp_verify_graph", False)
+            or getattr(self, "_piecewise_runner", None) is not None
+            or getattr(self, "_dspark_draft_graphs", None)
+            or getattr(self, "_dspark_sampled_graphs", None)
+            or getattr(self, "_dspark_confidence_sync_pending", None) is not None
+            or getattr(self, "_dspark_confidence_sync_prefix", False)
+            or (state is not None and (any(state._busy) or state.seq_ids))
+            or not seqs or len({id(seq) for seq in seqs}) != len(seqs)
+            or len({seq.seq_id for seq in seqs}) != len(seqs)
+            or any(not seq.computed_prompt or getattr(seq, "_overlap_freed", False)
+                   or getattr(seq, "structured_output", None) is not None for seq in seqs)
+        ):
+            raise ValueError("explicit DSpark length requires settled pure-decode Eager ownership")
+        return observer
+
+    def _dspark_step_dynamic_eager(
+        self, seqs, *, policy, cost_key, current_length, held_steps,
+    ):
+        """Select from committed history, then execute through existing Eager paths.
+
+        Returns (tokens, decision) only after successful execution. The caller
+        owns current_length/held_steps and updates them on success; this method
+        never caches a speculative switch or modifies a supplied policy.
+        No public enable flag or Worker routing is added by this entry point.
+        """
+        from time import perf_counter_ns
+        from gllm.speculative.dspark_verify import (
+            DSparkVerifyDecision, choose_dspark_verify_from_history,
+        )
+        if (
+            type(current_length) is not int
+            or not 0 <= current_length <= self.speculative_num_draft_tokens
+            or type(held_steps) is not int or held_steps < 0
+        ):
+            raise ValueError("invalid Eager verify control state")
+        seqs = tuple(seqs)
+        observer = self._check_dspark_eager_batch(seqs)
+        # Preserve existing admission/context/relay/logprob gates. Fixed K is a
+        # policy fallback, not permission to bypass runtime eligibility.
+        if not (
+            self.mtp_speculate_batch(len(seqs)) and self.mtp_sampling_compatible(seqs)
+            and self.mtp_context_compatible(seqs) and self.mtp_relay_ready(seqs)
+        ):
+            decision = DSparkVerifyDecision(0, "ineligible_speculation")
+        else:
+            sampled = self._mtp_can_sample and any(
+                s.temperature != 0 and s.top_k != 1 for s in seqs
+            )
+            sparse = sampled and self._mtp_sparse_eligible(seqs)
+            decision = choose_dspark_verify_from_history(
+                observer, seqs, policy=policy, k=self.speculative_num_draft_tokens,
+                sampled=sampled, sparse=sparse, cost_key=cost_key,
+                current_length=current_length, held_steps=held_steps,
+                launch_ns=perf_counter_ns(),
+            )
+        tokens = self._dspark_step_eager(seqs, verify_length=decision.verify_length)
+        return tokens, decision
+
+    def _dspark_step_plain_decode(self, seqs, observer):
+        """Reuse ordinary preparation/sampling and age history without a Draft."""
+        previous = self._mtp_spec_decision
+        self._mtp_spec_decision = (len(seqs), False)
+        try:
+            self.prepare_input(list(seqs))
+            result = self.step_once()
+        finally:
+            self._mtp_spec_decision = previous
+        if observer is not None:
+            observer.advance_plain_decode(seqs)
+        return result
+
+    def _dspark_plain_graph_bucket(self, batch_size):
+        """Match ordinary step_once's host bucket search, without preparation.
+
+        Ordinary Decode iterates capture_sizes and keeps the LAST fitting
+        bucket; do not assume the container's ordering. Only an existing graph
+        can justify a Graph L=0 cost. Missing shapes remain unscored.
+        """
+        bucket = None
+        for size in getattr(self, "capture_sizes", ()):
+            if type(size) is int and size >= batch_size:
+                bucket = size
+        graph = getattr(self, "size_to_graph", {}).get(bucket)
+        return bucket if graph is not None else None
+
+    def _dspark_step_dynamic_graph(
+        self, seqs, *, policy, cost_key, current_length, held_steps,
+    ):
+        """Select a supported L from committed history, then execute its path.
+
+        This synchronous internal primitive owns no cohort counter or public
+        enable flag. The caller commits control state only after success.
+        All eligible candidates must use the same actual physical bucket;
+        absent or differently bucketed shapes are not scored as Graph work.
+        L=0 uses the original ordinary step, never a zero-width Draft/Verify.
+        It is scored only when ordinary replay uses the same physical bucket.
+        It ages history without refreshing Confidence; expiry restores fixed K.
+        Positive L preserves full-K Draft, using its registered actual mode.
+        """
+        from time import perf_counter_ns
+        from gllm.speculative.dspark_verify import (
+            DSparkVerifyDecision, choose_dspark_verify_from_history,
+        )
+        k = self.speculative_num_draft_tokens
+        if (type(current_length) is not int or not 0 <= current_length <= k
+                or type(held_steps) is not int or held_steps < 0):
+            raise ValueError("invalid Graph verify control state")
+        seqs = tuple(seqs)
+        self._check_dspark_graph_prefix(seqs, k, observed=True)
+        observer = self._dspark_confidence_observer
+        if not (
+            self.mtp_speculate_batch(len(seqs)) and self.mtp_sampling_compatible(seqs)
+            and self.mtp_context_compatible(seqs) and self.mtp_relay_ready(seqs)
+        ):
+            return (self._dspark_step_plain_decode(seqs, observer),
+                    DSparkVerifyDecision(0, "ineligible_speculation"))
+        n = len(seqs)
+        bucket = min(b for b in self._verify_graphs_for_length(k) if b >= n)
+        allowed = tuple(length for length in sorted({1, min(3, k), k})
+            if length in self._dspark_verify_startup_lengths
+            and min((b for b in self._verify_graphs_for_length(length) if b >= n),
+                    default=None) == bucket)
+        if self._dspark_plain_graph_bucket(n) == bucket:
+            allowed = (0,) + allowed
+        mode = self._dspark_verify_graph_mode(seqs)
+        # A key from another mode, bucket or logical batch must never select
+        # using an Eager cost or a differently padded Graph's measurements.
+        if (not isinstance(cost_key, tuple) or len(cost_key) != 5
+                or cost_key[1] != mode or type(cost_key[2]) is not int
+                or cost_key[2] != bucket or type(cost_key[4]) is not int
+                or cost_key[4] != n):
+            decision = DSparkVerifyDecision(k, "cost_context_mismatch")
+        else:
+            sampled = self._mtp_can_sample and any(
+                seq.temperature != 0 and seq.top_k != 1 for seq in seqs)
+            decision = choose_dspark_verify_from_history(
+                observer, seqs, policy=policy, k=k, sampled=sampled,
+                sparse=sampled and self._mtp_sparse_eligible(seqs),
+                cost_key=cost_key, current_length=current_length,
+                held_steps=held_steps, launch_ns=perf_counter_ns(),
+                execution_mode=mode, allowed_lengths=allowed,
+            )
+        if decision.verify_length == 0:
+            return self._dspark_step_plain_decode(seqs, observer), decision
+        x1, hidden = self._mtp_relay_inputs(seqs)
+        self.prepare_input_mtp(list(seqs))
+        tokens = self._dspark_decode_observed_sync(
+            hidden, x1, seqs, verify_length=decision.verify_length)
+        return tokens, decision
+
+    def _dspark_step_eager(self, seqs, *, verify_length):
+        """Execute an explicit uniform L through existing synchronous paths.
+
+        This is not the confidence policy. L=0 rebuilds full ordinary input:
+        Worker may have installed only deferred-MTP bookkeeping. The ordinary
+        step still performs its normal sampler, draft KV sync and relay seed.
+        No zero-width Draft/Verify or confidence record is synthesized.
+        """
+        seqs = tuple(seqs)
+        if (type(verify_length) is not int
+                or not 0 <= verify_length <= self.speculative_num_draft_tokens):
+            raise ValueError("DSpark Eager verify length must be in [0, K]")
+        observer = self._check_dspark_eager_batch(seqs)
+        if verify_length == 0:
+            return self._dspark_step_plain_decode(seqs, observer)
+        if not (
+            self.mtp_speculate_batch(len(seqs)) and self.mtp_sampling_compatible(seqs)
+            and self.mtp_context_compatible(seqs) and self.mtp_relay_ready(seqs)
+        ):
+            raise ValueError("positive DSpark length requires existing speculative eligibility")
+        x1, hidden = self._mtp_relay_inputs(seqs)
+        self.prepare_input_mtp(list(seqs))
+        if observer is not None:
+            return self._dspark_decode_observed_sync(hidden, x1, seqs, verify_length=verify_length)
+        return self._mtp_decode(hidden, x1, verify_length=verify_length)
+
+    def _dspark_decode_observed_sync(self, hidden, x1, seqs, *, verify_length=None):
+        """Collect through the existing ring, deferring history to Worker commit.
+
+        Only a startup-enabled, single-rank synchronous runner enters here.
+        Finalization materializes its GPU relay/GDN mirrors at the synchronous
+        output boundary. Overlap keeps its original chaining/collect order.
+        """
+        if (
+            self.config.overlap_scheduling or self._mtp_async_publish
+            or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+            or getattr(self, "_dspark_confidence_sync_pending", None) is not None
+            or getattr(self, "_dspark_confidence_sync_prefix", False)
+            or getattr(self, "_dspark_confidence_startup_observer", None) is None
+            or self._dspark_confidence_startup_observer is not self._dspark_confidence_observer
+        ):
+            raise RuntimeError("synchronous confidence requires prepared single-rank output ownership")
+        seqs = tuple(seqs)
+        completion = None
+        prefix = verify_length is not None
+        graph_prefix = prefix and not getattr(self.config, "disable_cuda_graph", True)
+        if graph_prefix:
+            if torch.is_tensor(x1):
+                raise ValueError("observed Target Graph prefix requires host anchors")
+            self._check_dspark_graph_prefix(seqs, verify_length, observed=True)
+        if prefix:
+            state = getattr(self, "_mtp_async_state", None)
+            if state is not None and any(state._busy):
+                raise RuntimeError("synchronous verify prefix has pending completion slots")
+            # This scope identifies the synchronous owner even though transport
+            # uses async publication internally. It never enables overlap.
+            self._dspark_confidence_sync_prefix = True
+            if graph_prefix:
+                self._dspark_verify_graph_prefix = True
+        self._mtp_async_publish = True
+        try:
+            completion = self._mtp_decode(
+                hidden, x1, **({} if not prefix else {"verify_length": verify_length}),
+            )
+            if not isinstance(completion, MtpAsyncCompletion):
+                raise RuntimeError("synchronous confidence did not produce an async completion")
+            tokens = self.finalize_mtp_async(completion, seqs, materialize_state=True)
+            # Keep the exact list object returned to Scheduler.add_next_tokens;
+            # history remains unavailable until Worker.process_output succeeds.
+            self._dspark_confidence_sync_pending = (completion, seqs, tokens)
+            return tokens
+        except BaseException:
+            if isinstance(completion, MtpAsyncCompletion):
+                completion.discard_confidence()
+            raise
+        finally:
+            self._mtp_async_publish = False
+            if prefix:
+                del self._dspark_confidence_sync_prefix
+            if graph_prefix:
+                self._dspark_verify_graph_prefix = False
+
+    def _dspark_async_prefix_can_chain(self, seqs, *, verify_length):
+        """Host-only eligibility for a positive-L GPU successor.
+
+        Retain the original cohort/Draft Graph/GPU-prep gates. The selected
+        Target L must use that same physical bucket: staging is memoized by
+        (step, bucket), and the full-K Draft reads the predecessor's context,
+        anchor and GDN resume column before Verify. Dense eager Draft keeps
+        the existing drain fallback. This query never remaps or collects.
+        """
+        k = self.speculative_num_draft_tokens
+        if (
+            type(verify_length) is not int or verify_length not in {1, min(3, k), k}
+            or not getattr(self, "_dspark_verify_graph_lengths_frozen", False)
+            or verify_length not in (getattr(self, "_dspark_verify_startup_lengths", None) or ())
+            or not seqs or not self.mtp_async_can_chain(seqs)
+        ):
+            return False
+        n = len(seqs)
+        target = min((b for b in self._verify_graphs_for_length(verify_length) if b >= n),
+                     default=None)
+        draft = min((b for b in self._verify_size_to_graph if b >= n), default=None)
+        return target is not None and target == draft
+
+    def _dspark_decode_async_prefix(self, hidden, x1_tokens, *, verify_length):
+        """Enqueue an explicit positive L from a host boundary or GPU relay.
+
+        A GPU successor must already be remapped by the original Overlap
+        caller and pass the existing chaining gates. Both anchors must alias
+        that cohort's live relay; an arbitrary tensor cannot stand in for its
+        context/GDN state. At most one earlier completion may own a slot.
+        The caller retains speculation/context eligibility and normal
+        launch-current/collect-previous order. No collect, history publication,
+        synchronization or new drain is introduced here. Draft remains full K.
+        """
+        seqs = tuple(self.input_data.seqs[:self.input_data.num_decodes])
+        state = getattr(self, "_mtp_async_state", None)
+        observer = getattr(self, "_dspark_confidence_observer", None)
+        k = self.speculative_num_draft_tokens
+        gpu_anchor = torch.is_tensor(x1_tokens)
+        if (
+            type(verify_length) is not int or verify_length not in {1, min(3, k), k}
+            or not getattr(self, "dspark_enabled", False) or not self.mtp_enabled
+            or getattr(self, "_dspark_drafter", None) is None
+            or not self.config.overlap_scheduling or self.config.disable_cuda_graph
+            or self.config.piecewise_cuda_graph is not False
+            or any(getattr(self.config, name, 1) != 1 for name in ("tp_size", "pp_size", "dp_size"))
+            or not getattr(self, "_mtp_verify_graph", False)
+            or getattr(self, "_piecewise_runner", None) is not None
+            or self._mtp_async_publish
+            or getattr(self, "_dspark_verify_async_prefix", False)
+            or getattr(self, "_dspark_verify_graph_prefix", False)
+            or getattr(self, "_dspark_confidence_sync_prefix", False)
+            or getattr(self, "_dspark_confidence_sync_pending", None) is not None
+            or getattr(self, "_dspark_verify_graph_config", None) is not None
+            or getattr(self, "_dspark_verify_eager_config", None) is not None
+            or observer is None or not getattr(self, "_dspark_confidence_startup_frozen", False)
+            or getattr(self, "_dspark_confidence_startup_observer", None) is not observer
+            or state is None or state.k != k
+            or (not gpu_anchor and (any(state._busy) or state.seq_ids))
+            or not getattr(self, "_dspark_verify_graph_lengths_frozen", False)
+            or verify_length not in (getattr(self, "_dspark_verify_startup_lengths", None) or ())
+            or not seqs or len(self.input_data.seqs) != len(seqs)
+            or len({id(seq) for seq in seqs}) != len(seqs)
+            or len({seq.seq_id for seq in seqs}) != len(seqs)
+            or any(not getattr(seq, "computed_prompt", False)
+                   or getattr(seq, "structured_output", None) is not None
+                   or getattr(seq, "_overlap_freed", False) for seq in seqs)
+            or getattr(self.input_data, "num_prefills", 0)
+            or len(x1_tokens) != len(seqs)
+            or not any(b >= len(seqs) for b in self._verify_graphs_for_length(verify_length))
+        ):
+            raise ValueError("async Verify prefix requires a settled prepared Overlap batch")
+        if gpu_anchor:
+            n = len(seqs)
+            if (
+                not state.matches([seq.seq_id for seq in seqs])
+                or sum(state._busy) > 1 or state._busy[state._next_slot]
+                or not self._dspark_async_prefix_can_chain(seqs, verify_length=verify_length)
+                or x1_tokens.shape != (n,) or x1_tokens.dtype != state.relay_tokens.dtype
+                or x1_tokens.device != state.relay_tokens.device
+                or x1_tokens.stride() != state.relay_tokens[:n].stride()
+                or x1_tokens.data_ptr() != state.relay_tokens.data_ptr()
+                or not torch.is_tensor(hidden) or hidden.shape != state.relay_hidden[:n].shape
+                or hidden.dtype != state.relay_hidden.dtype or hidden.device != state.relay_hidden.device
+                or hidden.stride() != state.relay_hidden[:n].stride()
+                or hidden.data_ptr() != state.relay_hidden.data_ptr()
+            ):
+                raise ValueError("async Verify successor requires the remapped live GPU relay")
+        self._dspark_check_draft_graph_buffers(seqs)
+        self._mtp_async_publish = True
+        self._dspark_verify_async_prefix = True
+        try:
+            completion = self._mtp_decode(hidden, x1_tokens, verify_length=verify_length)
+            if not isinstance(completion, MtpAsyncCompletion):
+                raise RuntimeError("async Verify prefix did not return a completion")
+            return completion
+        finally:
+            self._mtp_async_publish = False
+            self._dspark_verify_async_prefix = False
+
+    def _check_dspark_overlap_zero(self, seqs):
+        """Validate L=0's actual ordinary Graph before any boundary drain."""
+        config = self._dspark_verify_overlap_configuration()
+        seqs = tuple(seqs)
+        n, k = len(seqs), self.speculative_num_draft_tokens
+        target_bucket = min((b for b in self._verify_graphs_for_length(k) if b >= n), default=None)
+        if (
+            not config.allow_zero or not n
+            or len({id(seq) for seq in seqs}) != n
+            or len({seq.seq_id for seq in seqs}) != n
+            or any(not seq.computed_prompt or getattr(seq, "_overlap_freed", False)
+                   or getattr(seq, "structured_output", None) is not None for seq in seqs)
+            or self._mtp_async_publish
+            or getattr(self, "_dspark_confidence_sync_pending", None) is not None
+            or getattr(self, "_dspark_verify_async_prefix", False)
+            or target_bucket is None or self._dspark_plain_graph_bucket(n) != target_bucket
+        ):
+            raise ValueError("Overlap L=0 requires an enabled compatible ordinary Graph")
+        return self._dspark_confidence_observer
+
+    def _dspark_step_overlap_zero(self, seqs):
+        """Use ordinary Decode only after live GPU state is materialized.
+
+        No zero-width draft/acceptance record or confidence copy is produced.
+        The existing helper counts this successful Decode without refreshing
+        history. The original Worker commits its one-token output and handles
+        EOS/budget/IPC; model/sampler/KV/relay logic is unchanged.
+        """
+        observer = self._check_dspark_overlap_zero(seqs)
+        state = self._mtp_async_state
+        if state is not None and (any(state._busy) or state.seq_ids):
+            raise ValueError("Overlap L=0 must settle GPU ownership before ordinary Decode")
+        return self._dspark_step_plain_decode(seqs, observer)
+
+    def _dspark_step_async_prefix(self, seqs, *, verify_length):
+        """Run an explicit positive L through the original Overlap boundary.
+
+        This is not a policy selector. Preserve existing sampling, batch,
+        context and relay eligibility before minimal input preparation.
+        A chained cohort has already been remapped by the Worker; otherwise
+        only a fully settled host relay may enter the prefix primitive.
+        """
+        k = self.speculative_num_draft_tokens
+        if (
+            type(verify_length) is not int or verify_length not in {1, min(3, k), k}
+            or not seqs or any(not seq.computed_prompt for seq in seqs)
+            or not self.mtp_prep_eligible(seqs)
+        ):
+            raise ValueError("explicit Overlap Verify requires an eligible positive-L batch")
+        state = self._mtp_async_state
+        if state is not None and state.matches([seq.seq_id for seq in seqs]):
+            n = len(seqs)
+            x1, hidden = state.relay_tokens[:n], state.relay_hidden[:n]
+        else:
+            x1, hidden = self._mtp_relay_inputs(seqs)
+        self.prepare_input_mtp(seqs)
+        self._last_logprobs = None
+        return self._dspark_decode_async_prefix(hidden, x1, verify_length=verify_length)
+
     def step_once_mtp_async(self) -> MtpAsyncCompletion:
         """Enqueue a greedy or sampled MTP step with deferred host output.
 
@@ -2942,6 +4382,15 @@ class MtpMixin:
         checkpoint.  The latest completion is materialized only when the MTP
         pipeline drains or changes cohort.
         """
+        confidence_rows = getattr(completion, "confidence_rows", ())
+        if confidence_rows:
+            completion._start_confidence_finalize()
+            if (
+                len(confidence_rows) != len(seqs)
+                or tuple(s.seq_id for s in seqs) != completion.seq_ids
+                or any(row.state.owner() is not seq for row, seq in zip(confidence_rows, seqs))
+            ):
+                raise RuntimeError("confidence completion no longer matches request instances")
         if self.sampler._structured is not None:
             self.sampler._structured.finish_speculative(seqs, completion)
         valid, committed = completion.collect()
@@ -2978,7 +4427,19 @@ class MtpMixin:
             # Invalidate it so a later async run starts from the CPU column-0
             # view installed above instead of mixing the two conventions.
             state.reset()
-        self._record_mtp_metrics(len(seqs), self.speculative_num_draft_tokens, [v - 1 for v in valid])
+        # The completion owns this launch's L; the ring remains sized by K.
+        verify_length = getattr(completion, "verify_length", None)
+        if verify_length is None:
+            # Compatibility for callers constructing a completion by hand.
+            verify_length = (
+                getattr(confidence_rows[0], "verify_length", None) if confidence_rows else None
+            )
+        self._record_mtp_metrics(
+            len(seqs), self.speculative_num_draft_tokens if verify_length is None else verify_length,
+            [v - 1 for v in valid],
+        )
+        if confidence_rows:
+            completion._finish_confidence_finalize()
         return committed
 
 

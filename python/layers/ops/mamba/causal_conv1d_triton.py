@@ -999,6 +999,7 @@ def _causal_conv1d_update_paged_kernel(
     batch: int,
     dim: tl.constexpr,
     seqlen: tl.constexpr,
+    table_width: tl.constexpr,
     stride_x_seq: tl.constexpr,
     stride_x_dim: tl.constexpr,
     stride_x_token: tl.constexpr,
@@ -1033,7 +1034,9 @@ def _causal_conv1d_update_paged_kernel(
 
     accepted = tl.load(num_accepted_tokens_ptr + idx_seq).to(tl.int32)
     source_col = tl.maximum(accepted - 1, 0)
-    source_col = tl.minimum(source_col, seqlen - 1)
+    # The predecessor may have accepted more tokens than this query verifies.
+    # Read its physical checkpoint; seqlen only controls destination writes.
+    source_col = tl.minimum(source_col, table_width - 1)
     source_block = tl.load(
         block_table_ptr
         + idx_seq * stride_table_seq
@@ -1224,6 +1227,7 @@ def causal_conv1d_update_paged(
         batch,
         dim,
         seqlen,
+        block_table.shape[1],
         x.stride(0),
         x.stride(1),
         x.stride(2),

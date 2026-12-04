@@ -89,6 +89,7 @@ class LLM:
         sleep_mode=True,
         sleep_idle_timeout=0.0,
         sleep_idle_level=1,
+        dspark_verify_policy_path=None,
     ):
         init_logger()
         # Single configuration object handed to the model runner and the
@@ -131,6 +132,7 @@ class LLM:
             speculative_backend=speculative_backend,
             dspark_model_path=dspark_model_path,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
+            dspark_verify_policy_path=dspark_verify_policy_path,
             mtp_enabled=mtp_enabled,
             mtp_max_batch=mtp_max_batch,
             ssm_snapshot_stride_tokens=ssm_snapshot_stride_tokens,
