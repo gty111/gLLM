@@ -6,7 +6,7 @@ Python owner maps or per-slot metadata mirrors.
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from gllm._cache_arena import ArenaCore
+from gllm._engine_core import ArenaCore
 
 
 @dataclass

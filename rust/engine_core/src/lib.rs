@@ -5,6 +5,7 @@
 //! [`plan::BatchPlan`] and collects the committed tokens of earlier steps.
 //! See `docs/rust_engine_core.md`.
 
+pub mod arena;
 pub mod config;
 pub mod kv;
 pub mod plan;
@@ -14,6 +15,8 @@ pub mod wire;
 
 #[cfg(feature = "python")]
 mod python;
+#[cfg(feature = "python")]
+mod python_arena;
 
 /// A broken invariant or an impossible request; never a normal outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,8 +30,8 @@ impl std::fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-impl From<cache_arena_core::ArenaError> for EngineError {
-    fn from(e: cache_arena_core::ArenaError) -> Self {
+impl From<arena::ArenaError> for EngineError {
+    fn from(e: arena::ArenaError) -> Self {
         EngineError(e.to_string())
     }
 }

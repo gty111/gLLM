@@ -1,15 +1,16 @@
 //! Cache-arena ownership and prefix-index metadata.
 //!
-//! Pure Rust so both the Python extension (`rust/cache_arena`) and the engine
-//! core can drive the same allocator. CPU metadata only: no tensors, no CUDA.
+//! The engine core drives the allocator; the runner's arena layout uses the
+//! same one through the `ArenaCore` Python class. CPU metadata only: no
+//! tensors, no CUDA.
 
-pub mod arena;
+pub mod alloc;
 pub mod prefix;
 
-pub use arena::ArenaCore;
+pub use alloc::ArenaCore;
 pub use prefix::PrefixCore;
 
-/// Error kinds mirror the Python exceptions the extension raises.
+/// Error kinds mirror the Python exceptions the bindings raise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArenaError {
     Index(&'static str),

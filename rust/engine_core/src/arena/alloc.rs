@@ -1,5 +1,5 @@
 //! CPU-only aligned cache ownership. No tensor/device operations or unsafe code.
-use crate::{ArenaError, Result};
+use super::{ArenaError, Result};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 

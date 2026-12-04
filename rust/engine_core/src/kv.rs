@@ -3,7 +3,7 @@
 use crate::config::{Config, StateKind};
 use crate::request::Request;
 use crate::{bail, Result};
-use cache_arena_core::{ArenaCore, PrefixCore};
+use crate::arena::{ArenaCore, PrefixCore};
 
 /// A recurrent-state command the runner applies, in order, before the
 /// forward of the plan that carries it.

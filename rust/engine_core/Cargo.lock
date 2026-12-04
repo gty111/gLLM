@@ -3,14 +3,9 @@
 version = 4
 
 [[package]]
-name = "gllm-cache-arena-core"
-version = "0.1.0"
-
-[[package]]
 name = "gllm-engine-core"
 version = "0.1.0"
 dependencies = [
- "gllm-cache-arena-core",
  "pyo3",
 ]
 

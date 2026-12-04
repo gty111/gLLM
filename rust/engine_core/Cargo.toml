@@ -13,7 +13,6 @@ crate-type = ["rlib", "cdylib"]
 python = ["dep:pyo3"]
 
 [dependencies]
-cache-arena-core = { package = "gllm-cache-arena-core", path = "../cache_arena_core" }
 pyo3 = { version = "0.29.3", features = ["abi3-py39"], optional = true }
 
 [profile.release]

@@ -90,15 +90,15 @@ CPU layout arithmetic; it adds no device synchronization to request processing.
 
 ## Prefix cache metadata
 
-The prefix index lives in the Rust engine core (`rust/engine_core`), which
-uses `cache_arena_core::PrefixCore` directly: lookup and arena retain run in
+The prefix index lives in the Rust engine core (`rust/engine_core`), next to
+the allocator in its `arena` module (`arena::PrefixCore`): lookup and arena retain run in
 one native operation, hit pages are pinned before any recurrent state or
 snapshot is allocated, and a page enters the index only once a launched step
-wrote its last slot. Python holds no prefix metadata; the `_cache_arena`
-extension exposes only the arena allocator. Hash keys follow the multimodal
+wrote its last slot. Python holds no prefix metadata; the `gllm._engine_core.ArenaCore` class
+exposes only the arena allocator. Hash keys follow the multimodal
 content-derived ids in `GenerationSequence.hash_token_ids`.
 
 ```sh
 pytest -q tests/test_prefix_cache_reuse.py tests/test_ssm_snapshot_publication.py
-cargo test --manifest-path rust/cache_arena_core/Cargo.toml
+cargo test --manifest-path rust/engine_core/Cargo.toml
 ```

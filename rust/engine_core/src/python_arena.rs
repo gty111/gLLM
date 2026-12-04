@@ -1,5 +1,6 @@
-//! Python bindings for the cache-arena metadata in `cache_arena_core`.
-use cache_arena_core::ArenaError;
+//! Python bindings for the cache-arena metadata in [`crate::arena`]:
+//! `gllm._engine_core.ArenaCore`.
+use crate::arena::ArenaError;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
@@ -12,20 +13,20 @@ pub(crate) fn py_err(e: ArenaError) -> PyErr {
 }
 
 /// Wraps a core result as a Python one.
-pub(crate) fn py<T>(r: cache_arena_core::Result<T>) -> PyResult<T> {
+pub(crate) fn py<T>(r: crate::arena::Result<T>) -> PyResult<T> {
     r.map_err(py_err)
 }
 
-#[pyclass(name = "ArenaCore")]
+#[pyclass(name = "ArenaCore", module = "gllm._engine_core")]
 pub struct ArenaCore {
-    inner: cache_arena_core::ArenaCore,
+    inner: crate::arena::ArenaCore,
 }
 
 #[pymethods]
 impl ArenaCore {
     #[new]
     fn new(pages: usize) -> PyResult<Self> {
-        Ok(Self { inner: py(cache_arena_core::ArenaCore::new(pages))? })
+        Ok(Self { inner: py(crate::arena::ArenaCore::new(pages))? })
     }
     fn register(&mut self, span: usize, high: bool) -> PyResult<usize> {
         py(self.inner.register(span, high))
@@ -104,10 +105,4 @@ impl ArenaCore {
     fn claimed_slots(&self) -> Vec<usize> {
         self.inner.claimed_slots()
     }
-}
-
-#[pymodule]
-fn _cache_arena(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<ArenaCore>()?;
-    Ok(())
 }

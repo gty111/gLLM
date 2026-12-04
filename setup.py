@@ -91,14 +91,6 @@ setup(
     },
     rust_extensions=[
         RustExtension(
-            "gllm._cache_arena",
-            path="rust/cache_arena/Cargo.toml",
-            binding=Binding.PyO3,
-            features=["pyo3/extension-module"],
-            py_limited_api=True,
-            debug=False,
-        ),
-        RustExtension(
             "gllm._engine_core",
             path="rust/engine_core/Cargo.toml",
             binding=Binding.PyO3,

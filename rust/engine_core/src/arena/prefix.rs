@@ -1,6 +1,6 @@
 //! Prefix metadata only. Tensor writes and arena ownership remain with their owners.
-use crate::arena::ArenaCore;
-use crate::{ArenaError, Result};
+use super::alloc::ArenaCore;
+use super::{ArenaError, Result};
 use std::collections::HashMap;
 
 #[derive(Default)]
