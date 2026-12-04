@@ -563,11 +563,6 @@ class ModelRunner(
     # noted) and read only afterwards.
 
     @property
-    def last_logprobs(self):
-        """Per-batch-row generation logprobs from the latest ``step_once``."""
-        return self._last_logprobs
-
-    @property
     def last_prompt_logprobs(self):
         """Prompt logprobs that finished prefill on the latest forward."""
         return self._last_prompt_logprobs
@@ -896,7 +891,7 @@ class ModelRunner(
                 piecewise_capture_sizes,
             )
         self._mtp_relay: Dict[int, tuple] = {}
-        # Set only while OverlapWorker launches a greedy MTP step.  The accept
+        # Set only while the worker launches a greedy MTP step.  The accept
         # path publishes its fixed-width result into this GPU/pinned-host ring
         # instead of synchronizing on ``Tensor.cpu()`` in the launch call.
         self._mtp_async_state: Optional[MtpAsyncBatchState] = None
@@ -1492,20 +1487,6 @@ class ModelRunner(
             self.output_residual[:num_cal_tokens],
         )
 
-    def register_decode_page_hash(self, seq: GenerationSequence, pos: int) -> None:
-        """Register the prefix-cache page hash for a decode boundary the seq
-        just completed with a *real* (finalized) token at ``seq.token_ids[pos]``.
-
-        Called from the scheduler's output-finalization hooks
-        (``Scheduler.process_output`` after appending the real token, and
-        ``OverlapScheduler.process_output_finalize`` after overwriting the
-        placeholder). Keeping the trigger here -- rather than inside
-        ``MemoryManager.pre_allocate_page`` -- guarantees the hash is only ever
-        computed over real tokens, never an unfinalized overlap placeholder.
-        No-op for caches without prefix support.
-        """
-        self.memory_manager.register_decode_boundary(seq, pos)
-
     def free(self, seq: GenerationSequence):
         # A relay hidden owns a full hidden-size GPU tensor.  Drop it immediately
         # when the request finishes instead of waiting for another MTP iteration
@@ -1566,17 +1547,12 @@ class OverlapModelRunner(ModelRunner):
         super().capture_graph(stream=self.forward_stream)
 
     # Read-only facades over the overlap-only state built by
-    # ``_init_overlap_buffers`` during ``init``; consumed by OverlapWorker.
+    # ``_init_overlap_buffers`` during ``init``; consumed by the worker.
 
     @property
     def overlap_depth(self) -> int:
         """How many launched batches may stay un-retired."""
         return self._overlap_depth
-
-    @property
-    def num_output_bufs(self) -> int:
-        """Pinned staging slots for sampled tokens / logprobs."""
-        return self._num_output_bufs
 
     @property
     def next_tokens_bufs(self):

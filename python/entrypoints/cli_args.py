@@ -56,26 +56,6 @@ def add_dist_args(p: argparse.ArgumentParser, *, tp_help: str = None) -> None:
 
 def add_runtime_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
-        "--overlap-scheduling",
-        dest="overlap_scheduling",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "CPU/GPU overlap scheduling with FutureMap (default: on; supports "
-            "TP and PP; combined PP+DP-attention currently falls back)"
-        ),
-    )
-    p.add_argument(
-        "--engine-core",
-        dest="engine_core",
-        choices=("python", "rust"),
-        default="python",
-        help=(
-            "Scheduler that drives the workers: the Python scheduler (default) "
-            "or the Rust engine core (needs overlap scheduling)"
-        ),
-    )
-    p.add_argument(
         "--gpu-memory-util",
         type=float,
         help="Additional upper bound for KV cache as a fraction of post-profile "

@@ -46,10 +46,6 @@ class EngineConfig:
     use_ep: bool = True
     assigned_layers: Optional[list] = None
     # Runtime / cache
-    overlap_scheduling: bool = True
-    # Which scheduler drives the workers: the Python one, or the Rust engine
-    # core (``gllm._engine_core``), which needs overlap scheduling.
-    engine_core: str = "python"
     gpu_memory_util: Optional[float] = None
     enable_prefix_caching: bool = True
     page_size: int = 16
@@ -101,10 +97,6 @@ class EngineConfig:
             raise ValueError(
                 f"launch_mode={self.launch_mode!r} requires --ranks (worker_ranks)"
             )
-        if self.engine_core not in ("python", "rust"):
-            raise ValueError(f"Invalid engine_core: {self.engine_core!r}")
-        if self.engine_core == "rust" and not self.overlap_scheduling:
-            raise ValueError("engine_core='rust' requires overlap scheduling")
         for name in ("pp_size", "tp_size", "dp_size"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")

@@ -531,7 +531,6 @@ def _run(w, specs):
 @pytest.mark.parametrize("pages,seed", [(400, 0), (400, 1), (40, 2), (40, 3)])
 def test_core_worker_outputs_match_oracle(monkeypatch, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _InputData)
-    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
     w = _worker(pages)
     specs = workload(seed, num_requests=24, abort_rate=0.2)
     aborts = _run(w, specs)
@@ -544,7 +543,6 @@ def test_core_worker_hybrid_state(monkeypatch, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _HybridInputData)
     # State commands are enqueued on the forward stream; there is none here.
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
-    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
     w = _worker(pages, hybrid=True)
     specs = repeat_workload(-seed) if seed < 0 else workload(seed, num_requests=24,
                                                              abort_rate=0.2)
@@ -557,7 +555,6 @@ def test_core_worker_hybrid_state(monkeypatch, pages, seed):
 @pytest.mark.parametrize("pages,seed", [(400, 0), (400, 1), (60, 2), (60, 3)])
 def test_core_worker_speculative(monkeypatch, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _InputData)
-    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     w = _worker(pages, spec_k=2)
@@ -581,7 +578,6 @@ def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
     to stage 0 by request."""
     monkeypatch.setattr(core_worker, "InputData",
                         _HybridInputData if hybrid else _InputData)
-    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
     pipe = _pipeline(monkeypatch, pages, hybrid)
     w = pipe.leader
@@ -606,7 +602,6 @@ def test_pipeline_page_reset_rebuilds_follower_table(monkeypatch):
     """A preempted request may come back with at least as many pages as it
     had (a prefix hit); the later stage must still start a new table."""
     monkeypatch.setattr(core_worker, "InputData", _InputData)
-    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
     pipe = _pipeline(monkeypatch, 64, False)
     w, follower = pipe.leader, pipe.follower
     w.admit([GenerationSequence(7, list(range(3, 40)), [EOS], 4, temperature=0)])
@@ -636,7 +631,6 @@ def test_core_worker_encoder_disagg(monkeypatch):
     """A request admitted before its embeddings landed prefills only up to
     the first missing one; embedding pages come out of the core's arena."""
     monkeypatch.setattr(core_worker, "InputData", _InputData)
-    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
     w = _worker(64)
     mr = w.model_runner
     limits = {}
@@ -718,7 +712,6 @@ def test_core_worker_dp_attention(monkeypatch, pages, seeds):
 
     monkeypatch.setattr(core_worker, "InputData", _InputData)
     monkeypatch.setattr(worker_mod, "InputData", _InputData)
-    monkeypatch.setattr(core_worker, "OverlapModelRunner", _Runner)
     monkeypatch.setattr(core_worker, "is_dp_attn", lambda: True)
     world = _DpWorld(2)
     monkeypatch.setattr(worker_mod, "dp_all_gather_meta", world.all_gather_meta)

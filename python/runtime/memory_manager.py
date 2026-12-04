@@ -1825,9 +1825,6 @@ class MemoryManager:
     def get_memory_util(self):
         return self.segment.get_memory_util()
 
-    def get_memory_free(self):
-        return self.get_num_free_pages() / self.num_pages
-
 
 _PREFIX_CANARY_LEN = 8
 
@@ -2199,11 +2196,6 @@ class PrefixMemoryManager(MemoryManager):
                 self.segment._release_snapshot_for(page)
         return len(retained)
 
-    def get_cache_hit_rate(self):
-        if self.num_allocated_pages == 0:
-            return 0.0
-        return round(100 * self.num_hit_pages / self.num_allocated_pages, 2)
-
 
 class PrefixSegment(Segment):
     """Paged KV segment with hash-keyed prefix cache and optional SSM
@@ -2259,9 +2251,6 @@ class PrefixSegment(Segment):
 
     # An indexed native view for PP payloads; no full-capacity table copy.
     snapshot_slots = property(lambda self: self._prefix)
-
-    def mirror_ssm_snapshot_slots(self, pages, slots) -> None:
-        self._prefix.mirror_snapshots(pages, slots)
 
     def evict_arena_slot(self, page_num: int) -> None:
         self._prefix.assert_evictable(page_num)

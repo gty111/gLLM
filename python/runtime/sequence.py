@@ -129,12 +129,6 @@ class GenerationSequence:
         # and its variable-width accept finalize.  Prefix-cache allocation must
         # not hash the temporary ``-1`` token placeholders in that interval.
         self._mtp_async_pending: bool = False
-        # Launched steps that include this request, and the position of a
-        # committed token that closes a page but is not yet in the KV cache.
-        # That page enters the prefix index only once a launched step writes
-        # the token (see ``Scheduler.note_launched``).
-        self._launches: int = 0
-        self._pending_boundary: Optional[int] = None
         # Persistent per-seq slot in the repetition-penalty mask pool
         # (``MemoryManager._rep_pool``). ``None`` means no slot yet / the seq
         # has ``repetition_penalty == 1.0`` and needs none. ``rep_filled`` is
@@ -213,7 +207,6 @@ class GenerationSequence:
         self.ssm_block_table = None
         self.ssm_num_accepted = 1
         self._mtp_async_pending = False
-        self._pending_boundary = None
 
     @property
     def computed_prompt(self):

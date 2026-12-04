@@ -1,12 +1,13 @@
 """The Rust engine core against recorded reference traces.
 
-The traces were recorded from the Python scheduler on the same requests
-(``tests/record_engine_core_golden.py``). Without aborts the core must pick
-the recorded steps (rows, context, query length, page ids, verify rows and,
-for hybrid models, state blocks, snapshots and state commands) and emit the
-recorded outputs, with and without speculative decoding. With aborts every
-request must keep a prefix of its oracle. Either way every completed request
-must reproduce its greedy oracle, and every page must come back.
+The traces were recorded from the Python scheduler the core replaced, on the
+same requests (``tests/record_engine_core_golden.py``). Without aborts the
+core must pick the recorded steps (rows, context, query length, page ids,
+verify rows and, for hybrid models, state blocks, snapshots and state
+commands) and emit the recorded outputs, with and without speculative
+decoding. With aborts every request must keep a prefix of its oracle. Either
+way every completed request must reproduce its greedy oracle, and every page
+must come back.
 """
 import pytest
 

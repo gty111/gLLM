@@ -205,29 +205,6 @@ class MtpMixin:
             for s in seqs
         )
 
-    def mtp_prep_eligible(self, seqs: List[GenerationSequence]) -> bool:
-        """True when :meth:`step_once` owns all input prep for an MTP step.
-
-        A speculative step builds its own draft/verify inputs on the GPU, so
-        the ordinary scheduler-side one-token decode prep would be thrown away
-        and callers can install only the batch bookkeeping via
-        :meth:`prepare_input_mtp`. A batch with any seq lacking a draft seed
-        runs as plain decode instead, which records the seed.
-        """
-        if not self.mtp_sampling_compatible(seqs):
-            return False
-        if not (self.mtp_enabled and not is_dp_attn() and is_last_pp_rank()):
-            return False
-        if not seqs or not seqs[-1].computed_prompt:
-            return False  # prefill / mixed batch
-        if not self.mtp_speculate_batch(len(seqs)):
-            return False  # batch too large to profit from speculation
-        if not self.mtp_context_compatible(seqs):
-            return False  # fixed-width verify would overrun a request limit
-        if not self.mtp_relay_ready(seqs):
-            return False  # plain decode first records the missing draft seed
-        return True
-
     def prepare_input_mtp(self, seqs: List[GenerationSequence]) -> None:
         """Minimal prep for a fused MTP step: batch bookkeeping only.
 

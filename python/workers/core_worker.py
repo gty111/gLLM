@@ -1,4 +1,4 @@
-"""Worker driven by the Rust engine core (``--engine-core rust``).
+"""Worker driven by the Rust engine core.
 
 The core (``gllm._engine_core.EngineCore``) owns request queues, cache pages
 and the launch/collect cadence of overlap scheduling. Each ``tick`` it calls
@@ -22,14 +22,13 @@ token is written back to ``LastTokens`` for a plain step that may follow.
 Runner records are the frontend's ``GenerationSequence`` objects. They keep
 what the model needs per request (sampling parameters, structured-output and
 repetition-penalty state, prompt logprobs); their progress fields are
-overwritten from each plan and never decide anything. Their ``token_ids``
-follow the Python scheduler's discipline, which the speculative runner reads:
-launching a sampling row appends placeholders (the verify window for a
+overwritten from each plan and never decide anything. The speculative
+runner reads their ``token_ids``, which follow one discipline: launching a sampling row appends placeholders (the verify window for a
 speculative row, else one), and collecting it replaces the oldest ones with
 the committed tokens.
 
-Every PP-0 TP rank runs its own core on the same inputs, as with the Python
-scheduler; only the frontend poller sends output.
+Every PP-0 TP rank runs its own core on the same inputs, so the ranks of a
+stage stay in lockstep; only the frontend poller sends output.
 
 With pipeline parallelism the first stage forwards each plan to the same TP
 rank of every later stage, as a :class:`SchedulePayload` that also carries
@@ -59,7 +58,6 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.input_data import InputData
-from gllm.runtime.model_runner import OverlapModelRunner
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.runtime.sequence import GenerationSequence
 from gllm.scheduling.distributed import DriverPayloadBuilder, SchedulePayload
@@ -134,16 +132,6 @@ class CoreWorker(Worker):
 
     # ---- construction ---------------------------------------------------
 
-    def _check_supported(self) -> None:
-        mr = self.model_runner
-        unsupported = []
-        if not isinstance(mr, OverlapModelRunner):
-            unsupported.append("overlap scheduling off")
-        if unsupported:
-            raise NotImplementedError(
-                "--engine-core rust does not support " + ", ".join(unsupported) + " yet"
-            )
-
     def _init_state(self, mm) -> dict:
         """Recurrent-state hooks; returns the core's hybrid arguments.
 
@@ -171,7 +159,6 @@ class CoreWorker(Worker):
         return hybrid
 
     def _init_role_state(self):
-        self._check_supported()
         self._dp = is_dp_attn()
         # Idle DP filler steps on the device, oldest first.
         self._dummies: deque = deque()
@@ -187,8 +174,7 @@ class CoreWorker(Worker):
         reserved = [mm.dummy_page] if mm.dummy_page is not None else []
         hybrid = self._init_state(mm)
         pp = get_pp_size()
-        # Pipelines and DP attention never speculate, as with the Python
-        # scheduler.
+        # Pipelines and DP attention never speculate.
         spec_k = (mr.speculative_num_draft_tokens
                   if mr.mtp_enabled and pp == 1 and not self._dp else 0)
         self.core = EngineCore(
@@ -392,9 +378,9 @@ class CoreWorker(Worker):
         # Slots released after the last launch: no plan may carry them soon.
         self._release(self.core.take_released())
         self._send_frees()
-        # One package per collected step, one entry per request in it, as the
-        # Python scheduler sends: the frontend retires a finished request at
-        # its first entry and drops any later one in the same package.
+        # One package per collected step, one entry per request in it: the
+        # frontend retires a finished request at its first entry and drops any
+        # later one in the same package.
         packages = []
         for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
             pkg = IPCPackage([])

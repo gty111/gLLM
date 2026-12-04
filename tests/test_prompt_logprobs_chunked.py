@@ -1,7 +1,5 @@
 from types import SimpleNamespace
 
-import pytest
-
 import torch
 
 import gllm.runtime.model_runner as model_runner_module
@@ -62,40 +60,3 @@ def test_prompt_logprobs_project_bounded_rows_and_match_one_shot(monkeypatch):
     assert set(runner._last_prompt_logprobs) == {1, 2}
 
 
-def test_next_prefill_chunk_shares_prompt_logprobs_with_the_running_chunk():
-    from gllm.runtime.sequence import GenerationSequence
-    from gllm.scheduling.scheduler import copy_for_next_prefill_chunk
-
-    seq = GenerationSequence(7, list(range(10)), [], 4, False, 1.0, 1.0, -1, 1.0, None, False, 0, True, 2)
-    seq.to_compute_token_num = 4
-    nxt = copy_for_next_prefill_chunk(seq)
-    # The scheduled chunk runs after the copy is taken and fills its rows.
-    seq.prompt_logprobs_data[1] = (1, -0.5, [1], [-0.5])
-    assert nxt.prompt_logprobs_data is seq.prompt_logprobs_data
-    assert len(nxt.prompt_logprobs_data) == 10
-    assert nxt.token_ids is not seq.token_ids
-
-    plain = GenerationSequence(8, list(range(10)), [], 4, False, 1.0, 1.0, -1, 1.0, None, False, 0, False, 0)
-    assert copy_for_next_prefill_chunk(plain).prompt_logprobs_data is None
-
-
-@pytest.mark.parametrize("scored", [False, True])
-def test_prompt_logprob_requests_skip_prefix_cache_hits(
-    prefix_manager, populate, make_seq, make_scheduler, scored
-):
-    mm, _, _ = prefix_manager(pages=12)
-    cached = make_seq(0, 64)
-    populate(mm.segment, cached)
-    mm.segment.free_many(cached.page_table)
-    s = make_scheduler(mm)
-    request = make_seq(1, 64)
-    request.prompt_logprobs_enabled = scored
-    s.add_new_requests([request])
-    assert s.schedule_once() == [request]
-    if scored:
-        # Every position needs a hidden state for its prompt logprob.
-        assert request.computed_token_num == 0
-        assert request.to_compute_token_num == 64
-    else:
-        # Full hit: only the last token is recomputed.
-        assert request.to_compute_token_num == 1

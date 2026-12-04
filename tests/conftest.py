@@ -49,50 +49,6 @@ def _prefix_manager(pages=128):
     return manager, arena, cache
 
 
-def _make_scheduler(manager, method='chunked_prefill'):
-    """A Scheduler over `manager` with the standard fake model runner."""
-    from gllm.scheduling.scheduler import Scheduler
-
-    manager._rep_pool = None
-    manager._pending_ssm_restores = {}
-    freed = []
-
-    def free(seq):
-        freed.append(seq.seq_id)
-        manager.free(seq)
-
-    runner = SimpleNamespace(
-        memory_manager=manager, maxd=8, maxp=128, max_num_batched_tokens=128,
-        minp=1, iterp=1, page_size=16, init_new_token_ratio=0.1,
-        min_new_token_ratio=0.1, mtp_enabled=False, free=free,
-        _mm_precompute_hash=lambda seq: None, disagg_prefill_limit=lambda seq: None,
-        register_decode_page_hash=manager.register_decode_boundary,
-    )
-    scheduler = Scheduler(1, runner, method)
-    scheduler.log = False
-    scheduler.freed = freed
-    return scheduler
-
-
-def _stalled_requests(*, method="chunked_prefill", count=2, pages_each=5):
-    """A scheduler whose decoding requests jointly exhaust the page pool."""
-    from gllm.runtime.sequence import GenerationSequence
-
-    mm, _, _ = _prefix_manager(pages=count * pages_each)
-    s = _make_scheduler(mm, method)
-    requests = []
-    for sid in range(1, count + 1):
-        request = GenerationSequence(sid, [sid] * 128, [], output_len=3)
-        request.page_table = [
-            mm.segment.allocate(request, end)
-            for end in range(16, pages_each * 16 + 1, 16)
-        ]
-        request.computed_token_num = pages_each * 16
-        requests.append(request)
-    s.add_new_requests(requests)
-    return s, requests
-
-
 def _make_mm_runner(uses_mrope, tuple_output):
     """A ModelRunner stub whose embedding table is a known arange weight."""
     import torch
@@ -140,16 +96,6 @@ def populate():
 @pytest.fixture
 def prefix_manager():
     return _prefix_manager
-
-
-@pytest.fixture
-def make_scheduler():
-    return _make_scheduler
-
-
-@pytest.fixture
-def stalled_requests():
-    return _stalled_requests
 
 
 @pytest.fixture

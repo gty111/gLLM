@@ -228,10 +228,10 @@ class SchedulePayload:
     dp_counts: Optional[List[int]] = None
     dp_padded_size: Optional[int] = None
     dp_dummy_size: int = 0
-    # Engine-core plans only (``--engine-core rust``): each row's request
-    # slot, which names its ``last_token`` entry; the plan's ordered state
-    # commands (``(src, dst)``, ``src = -1`` resets); and each row's prefix
-    # snapshot block (``-1`` = none).
+    # Engine-core plans: each row's request slot, which names its
+    # ``last_token`` entry; the plan's ordered state commands (``(src, dst)``,
+    # ``src = -1`` resets); and each row's prefix snapshot block (``-1`` =
+    # none).
     rows: Optional[List[int]] = None
     state_ops: Optional[List[tuple]] = None
     snapshots: Optional[List[int]] = None
@@ -342,7 +342,7 @@ def _get_structured_output_history(seq, ctx):
 _REGISTER_FIELDS = (
     _SeqField("seq_id"),
     # ``list(...)``: detach from the driver's ``token_ids``, which keeps
-    # mutating (``seq.append`` / placeholder rewrites in ``OverlapScheduler``).
+    # mutating (placeholder rewrites by the worker).
     _SeqField("prompt_token_ids", put=_SKIP,  # seeds the gated token_ids mirror
               get=lambda seq, ctx: list(seq.token_ids[: seq.prompt_len])),
     _SeqField("prompt_len"),

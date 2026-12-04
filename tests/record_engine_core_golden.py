@@ -1,12 +1,11 @@
 """Record the replay tests' reference traces (``engine_core_golden.json.gz``).
 
-usage: PYTHONPATH=tests python tests/record_engine_core_golden.py [driver]
+usage: PYTHONPATH=tests python tests/record_engine_core_golden.py
 
-Runs every replay test that compares against a reference with ``driver``
-(``rust`` by default, or ``python`` while the Python scheduler existed)
-recording its trace, then checks the core against what was recorded. Record
-again only when a change to the core's steps is intended, and review the
-replay diff that motivated it.
+The traces were first recorded from the Python scheduler the core replaced.
+Running this records them again from the core itself, which blesses its
+current steps: do it only for an intended change in scheduling, after
+reviewing the replay failures that motivated it.
 """
 import sys
 from pathlib import Path
@@ -19,10 +18,7 @@ TESTS = Path(__file__).with_name("test_engine_core_replay.py")
 
 
 def main() -> int:
-    driver = sys.argv[1] if len(sys.argv) > 1 else "rust"
-    sim.RECORD = {"rust": sim.RustDriver, "python": getattr(sim, "PyDriver", None)}[driver]
-    if sim.RECORD is None:
-        raise SystemExit(f"no {driver} driver")
+    sim.RECORD = sim.RustDriver
     code = pytest.main(["-q", "-p", "no:cacheprovider", str(TESTS)])
     if code != 0:
         return int(code)

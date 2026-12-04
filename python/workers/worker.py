@@ -1,40 +1,14 @@
-"""Per-rank worker driver loops (non-overlap path).
+"""What every worker rank does besides scheduling.
 
-Distributed scheduler design (v2)
-=================================
-
-Every PP=0 TP rank is now a *column driver*: it owns a real
-:class:`Scheduler`, NCCL-broadcasts new front-end work to its peers
-on the same PP stage, and only ships the resulting
-:class:`SchedulePayload` over zmq to *its own column's* PP-other
-followers (column ``k`` = ranks ``{k, tp_size+k, 2*tp_size+k, ...}``).
-
-The motivation is the same as the overlap path's: the old design
-had rank 0 as the sole scheduler and pushed a delta payload to every
-TP follower over zmq each iteration. That broadcast was the dominant
-source of inter-rank skew in TP=4 decode (~1.7 ms / iter on H100),
-and even after the delta refactor still ate 50-200 us of wire
-bookkeeping per iter. Moving the scheduler onto each column driver
-keeps determinism (FIFO IDAllocator + identical broadcast input)
-and removes both costs from the critical path.
-
-PP>1 specifics
---------------
-
-* Tokens still flow ``output_rank -> rank 0`` over the existing single
-  PULL socket; rank 0 then NCCL-broadcasts the list to its PP=0 TP
-  peers via :meth:`zmqComm.broadcast_tokens_to_tp` so each column's
-  scheduler can ``add_next_tokens`` independently.
-* PP-other ranks (``pp_rank > 0``) keep the :class:`FollowerSeqStore`
-  mirror; they receive ``SchedulePayload`` deltas from their column's
-  PP=0 TP=k driver.
-* Sampling: every last-PP TP rank computes logits + samples in
-  :meth:`ModelRunner.step_once`, but only the ``output_rank`` token
-  list is shipped back. The other last-PP TP ranks do redundant
-  sampling work that the design tolerates.
+The engine core (:mod:`gllm.workers.core_worker`) schedules; this base class
+brings up the rank (distributed groups, the model runner, the frontend
+sockets), receives frontend input and fans it out to the TP peers, runs
+control commands (profiler, sleep mode) and hosts encoder disaggregation's
+LM-side state. Every PP-0 TP rank runs the same loop on the same input, so
+the ranks of a stage stay in lockstep; later pipeline stages follow the
+plans their column's first-stage rank sends them.
 """
 
-import dataclasses
 import logging
 import os
 import sys
@@ -50,35 +24,22 @@ from gllm.distributed import wire
 from gllm.distributed.comm import IPCPackage, zmqComm
 from gllm.distributed.parallel_state import (
     dp_all_gather_meta,
-    get_last_pp_rank,
-    get_next_pp_rank,
     get_pp_group,
     get_pp_size,
     get_rank,
     get_tp_group,
     get_tp_rank,
     get_tp_size,
-    get_world_size,
     init_dist,
     is_dp_attn,
     is_first_pp_rank,
-    is_last_pp_rank,
-    is_output_rank,
-    recv_pp_data,
-    send_pp_data,
-    set_dp_forward_counts,
 )
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.input_data import InputData
 from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
-from gllm.scheduling.distributed import (
-    DriverPayloadBuilder,
-    FollowerSeqStore,
-    SchedulePayload,
-)
-from gllm.scheduling.scheduler import Scheduler
+from gllm.scheduling.distributed import FollowerSeqStore
 
 
 # Sleep mode, requested by the front end.
@@ -380,41 +341,18 @@ class Worker(TorchProfilerMixin):
             self.scheduler.add_abort_ids(events.aborts)
 
     def _init_role_state(self):
-        """Build per-rank scheduler / follower-store state.
+        """A later pipeline stage mirrors its column's plans.
 
-        Every PP=0 TP rank gets a :class:`Scheduler` + a
-        :class:`DriverPayloadBuilder` (one builder per column; cursors
-        are independent of other columns'). PP-other ranks get a
-        :class:`FollowerSeqStore` mirroring their column's PP=0
-        driver, plus a queue of pre-built :class:`InputData`. The
-        old design constructed this only on rank 0 and relied on a
-        rank-0-centric zmq broadcast; the new column-driver design
-        means every PP=0 TP rank looks like rank 0 here, and PP-other
-        ranks pull from their column's driver instead of from rank 0.
+        :class:`FollowerSeqStore` keeps one record per request the first
+        stage scheduled; VL models need ``seq.token_ids`` on the follower for
+        every prefill (see its docstring).
         """
         if is_first_pp_rank():
-            self.scheduler = Scheduler(
-                self.pp_size,
-                self.model_runner,
-                self.schedule_method,
-            )
-            # One DriverPayloadBuilder per column. We do NOT share a
-            # single builder across columns -- each column has its own
-            # zmq fanout and its own ``_pending_follower_frees``
-            # accumulator, so the cursors must be per-rank.
-            self.payload_builder = DriverPayloadBuilder()
-        else:
-            # Per-rank state mirror. Replaces the stateless "rebuild
-            # InputData from a freshly-pickled GenerationSequence list every iter"
-            # pattern with an incremental delta application.
-            # VL models need ``seq.token_ids`` on the follower for *every*
-            # prefill seq (even text-only ones) because ``_mm_prepare_cpu``'s
-            # ``MRotaryEmbedding.get_input_positions`` + ``torch.isin`` paths
-            # read it unconditionally; see :class:`FollowerSeq` docstring.
-            self.follower_store = FollowerSeqStore(
-                mm_needs_token_ids=self.model_runner.use_mm,
-            )
-            self.schedule_queue = deque()
+            return
+        self.follower_store = FollowerSeqStore(
+            mm_needs_token_ids=self.model_runner.use_mm,
+        )
+        self.schedule_queue = deque()
 
     def _build_dummy_input(self, size: int = 1) -> InputData:
         """Build a throwaway ``size``-token decode batch for an idle DP group.
@@ -432,147 +370,6 @@ class Worker(TorchProfilerMixin):
         )
         dummy.cal_input(seqs)
         return dummy
-
-    def recv_schedule_payload(self) -> None:
-        """Poll for one :class:`SchedulePayload`, apply it, queue InputData.
-
-        Non-blocking single recv. The follower-store apply is a few dict
-        ops + a list comprehension; the heavy work (``cal_input``)
-        happens here on the main thread, identical to the pre-refactor
-        path. We deliberately apply frees *after* materializing the
-        batch so a payload that frees a seq it also schedules (currently
-        impossible, defensively handled) does the right thing.
-        """
-        payload = self.comm.recv_schedule_payload()
-        if payload is None:
-            return
-
-        if payload.control_cmd != 0:
-            self._apply_control_cmd(payload.control_cmd, payload.control_data)
-
-        freed_seqs = [self.follower_store.get(sid) for sid in payload.frees]
-        seqs = self.follower_store.apply_payload(payload)
-
-        # Hybrid/SSM (GDN) under PP>1: mirror the driver's per-page snapshot-slot
-        # assignments into this stage's ``page2ssm_snapshot`` so its local
-        # ``_cal_ssm_metadata`` picks the same snapshot WRITE targets. Keyed by
-        # physical page id; re-minted pages arrive again with a fresh slot.
-        self._mirror_ssm_snapshot_slots(payload)
-
-        # Clean up follower-local caches (VL ``embedding_cache``) for
-        # seqs the driver just freed.  Important to do this *after*
-        # ``apply_payload`` so we use the same eviction order rank-0
-        # used (free-after-update => mirror is in the post-batch
-        # state).
-        if payload.frees:
-            for sid, freed_seq in zip(payload.frees, freed_seqs):
-                if freed_seq is not None:
-                    self.model_runner.memory_manager.free_rep_slot(freed_seq)
-                self.model_runner.free_follower_state(sid)
-
-        # DP+PP: an idle DP group's filler microbatch carries no real seqs. Build
-        # a dummy input of the agreed size so this stage still joins the MoE
-        # collective; its sampled output is discarded (never sent to the driver).
-        if payload.dp_dummy_size > 0:
-            input_data = self._build_dummy_input(payload.dp_dummy_size)
-            input_data.dp_counts = payload.dp_counts
-            input_data.dp_padded_size = payload.dp_padded_size
-            input_data.dp_dummy = True
-            self.schedule_queue.append(input_data)
-            return
-
-        if not seqs:
-            return
-
-        input_data = InputData(
-            use_buffer=False,
-            memory_manager=self.model_runner.memory_manager,
-            max_seq_length=self.model_runner.model_max_length,
-        )
-        input_data.cal_input(seqs)
-        if payload.mrope_positions is not None:
-            input_data.set_mrope_position(payload.mrope_positions)
-        # DP+PP: replay the driver's agreed per-group counts + graph bucket so
-        # this stage's MoE gather matches the rest of the world without a barrier.
-        input_data.dp_counts = payload.dp_counts
-        input_data.dp_padded_size = payload.dp_padded_size
-        input_data.dp_dummy = False
-        self.schedule_queue.append(input_data)
-
-    def _mirror_ssm_snapshot_slots(self, payload) -> None:
-        """Replicate the driver's page->snapshot-slot map on this PP follower.
-
-        No-op unless the segment supports prefix snapshots. Mirror native slot
-        assignments for ``_cal_ssm_metadata`` write targets. The follower does
-        not infer snapshot validity; restore decisions arrive from the driver.
-        """
-        seg = getattr(self.model_runner.memory_manager, "segment", None)
-        mirror = getattr(seg, "mirror_ssm_snapshot_slots", None)
-        if mirror is None:
-            return
-        for upd in payload.updates:
-            if upd.new_page_snap_slots:
-                mirror(upd.new_page_ids, upd.new_page_snap_slots)
-
-    def _apply_ssm_restores(self, seqs) -> None:
-        """Replay driver prefix-cache-hit restores on this stage's GDN arena view.
-
-        Each PP stage owns a different slice of the GDN layers, so the
-        snapshot->working ``copy_state`` the driver ran on rank-0 must be redone
-        here for this stage's local layers before the seq's forward reads its
-        working slot. Same default stream as the forward => correctly ordered
-        after the earlier prefill that wrote the snapshot.
-        """
-        ssm_segment = getattr(self.model_runner.memory_manager, "ssm_segment", None)
-        if ssm_segment is None:
-            return
-        for seq in seqs:
-            src = getattr(seq, "ssm_restore_src_slot", None)
-            if src is not None and seq.recurrent_state_slot is not None:
-                ssm_segment.copy_state(
-                    "snapshot", src, "working", seq.recurrent_state_slot
-                )
-
-    def forward_pp(self):
-        if len(self.schedule_queue) != 0:
-            input_data: InputData = self.schedule_queue.popleft()
-            recv_pp_data(
-                get_last_pp_rank(),
-                input_data.tokens_cpu.shape[0],
-                self.model_runner.input_hidden_states,
-                self.model_runner.input_residual,
-                self.ret_residual,
-            )
-            self.model_runner.prepare_input(input_data=input_data)
-            # Hybrid/SSM prefix-cache-hit restores for this stage's GDN layers,
-            # issued before the forward reads the working slots.
-            self._apply_ssm_restores(input_data.seqs)
-            # DP+PP: this stage replays the driver's agreed per-group counts +
-            # graph bucket (no local barrier); publish them so the MoE gather is
-            # sized identically across the stage's DP groups.
-            dp = is_dp_attn()
-            dp_padded_size = None
-            if dp:
-                set_dp_forward_counts(getattr(input_data, "dp_counts", None))
-                dp_padded_size = getattr(input_data, "dp_padded_size", None)
-            try:
-                output = self.model_runner.step_once(dp_padded_size=dp_padded_size)
-            finally:
-                if dp:
-                    set_dp_forward_counts(None)
-            if is_output_rank():
-                # Idle-group dummies produce no real tokens: don't return them to
-                # the driver (its scheduler only tracks real in-flight batches).
-                if not (dp and getattr(input_data, "dp_dummy", False)):
-                    self.comm.send_tokens(
-                        (
-                            output,
-                            self.model_runner.last_logprobs,
-                            self.model_runner.last_prompt_logprobs,
-                        )
-                    )
-            elif not is_last_pp_rank():
-                send_pp_data(output, get_next_pp_rank())
 
     def _polls_frontend(self) -> bool:
         """Whether this rank talks to the frontend (polls requests / sends output).
@@ -813,14 +610,7 @@ class Worker(TorchProfilerMixin):
 
     def _ready_for_memory_cmd(self) -> bool:
         """True when no request state remains on this column driver."""
-        s = self.scheduler
-        return not (
-            s.seqs_to_prefill
-            or s.seqs_to_decode
-            or s.batch_running
-            or s.next_tokens_queue
-            or s._blocked_prefills
-        )
+        raise NotImplementedError
 
     def _maybe_run_memory_cmd(self) -> None:
         pending = self._pending_memory_cmd
@@ -891,90 +681,6 @@ class Worker(TorchProfilerMixin):
             ack.update(bytes=nbytes, seconds=elapsed)
         return ack
 
-    def recv_next_tokens(self):
-        """Pull tokens off the output_rank => rank 0 socket and broadcast.
-
-        For PP=1 the broadcast is a no-op: the sample tokens are
-        already shared across the TP group inside ``run_batch_async``
-        / ``step_once`` (every TP rank runs the sampler with the same
-        all-reduced logits). For PP>1 only the ``output_rank`` (last
-        PP, TP=0) samples and ships the int list back to rank 0; we
-        then NCCL-fan it out to every PP=0 TP rank so each column
-        driver's scheduler can ``add_next_tokens`` independently.
-        """
-        if get_pp_size() == 1:
-            return
-
-        next_tokens: Optional[List[int]] = None
-        logprobs = None
-        prompt_logprobs = None
-        # The column driver that owns the token PULL socket. Non-DP: global
-        # rank 0. DP+PP: each DP group's PP=0 TP=0 owns its own per-group token
-        # leg (``token_path_dp{d}``); ``_polls_frontend`` is exactly that rank.
-        if self._polls_frontend():
-            recv = self.comm.recv_tokens()
-            if recv is not None:
-                # Output rank always ships ``(tokens, gen_logprobs,
-                # prompt_logprobs)`` under PP>1.
-                next_tokens, logprobs, prompt_logprobs = recv
-
-        if get_tp_size() > 1:
-            # Only the tokens need TP-fanout (every column driver runs its own
-            # scheduler); logprobs live only on the poller, which is the sole
-            # rank that forwards the IPC package to the frontend.
-            next_tokens = self.comm.broadcast_tokens_to_tp(next_tokens)
-
-        if next_tokens is not None:
-            self.scheduler.add_next_tokens(next_tokens, logprobs, prompt_logprobs)
-
-    def check_abort_seqs(self):
-        """Process aborts on every column driver; only the driver replies."""
-        ipc_package = self.scheduler.check_abort_seqs()
-        if ipc_package is not None and self._polls_frontend():
-            self.comm.send_output(ipc_package)
-
-    def process_output(self):
-        """Finalize this column's batch; only the driver replies to frontend."""
-        ipc_package = self.scheduler.process_output()
-        if ipc_package is not None and self._polls_frontend():
-            self.comm.send_output(ipc_package)
-
-    def _build_schedule_payload(
-        self,
-        schedule_seqs: List,
-    ) -> Optional[SchedulePayload]:
-        """Build the per-column delta payload for this scheduling iteration.
-
-        Each column driver maintains its own ``payload_builder``
-        cursors (``_known``, ``_last_pages_len``) and its scheduler's
-        ``_pending_follower_frees`` accumulator -- the column drivers
-        run identical schedules, but the payloads are still local
-        objects pickled by independent zmq sender threads. Returns
-        ``None`` for ``world_size == 1`` (single-rank shortcut).
-        """
-        if get_world_size() <= 1:
-            return None
-        # Hybrid/SSM (GDN) models under PP>1: ship the driver's per-page SSM
-        # snapshot-slot assignments (so followers pick the same snapshot WRITE
-        # targets) and this iteration's prefix-cache-hit restores (so followers
-        # replay the snapshot->working ``copy_state`` on their own GDN layers).
-        # ``None`` / empty for non-hybrid or non-prefix-cache runs.
-        ssm_page2snap = None
-        ssm_restores = None
-        mm = self.model_runner.memory_manager
-        if getattr(mm, "ssm_segment", None) is not None and get_pp_size() > 1:
-            seg = getattr(mm, "segment", None)
-            ssm_page2snap = getattr(seg, "snapshot_slots", None)
-            ssm_restores = mm.consume_pending_ssm_restores()
-        return self.payload_builder.build(
-            scheduled_seqs=schedule_seqs,
-            frees=self.scheduler.consume_pending_follower_frees(),
-            mrope_positions=None,
-            use_mm=self.model_runner.use_mm,
-            ssm_page2snap=ssm_page2snap,
-            ssm_restores=ssm_restores,
-        )
-
     def _dp_forward_barrier(self, real_ntok: int, is_decode: bool):
         """Cross-DP lockstep barrier: agree on who runs + the graph decision.
 
@@ -1020,225 +726,13 @@ class Worker(TorchProfilerMixin):
         )
         return counts_to_publish, padded_size
 
-    def _dp_prepare_and_barrier(self, schedule_seqs):
-        """Schedule-side half of the DP lockstep, shared by PP=1 and PP>1.
-
-        Measures the local batch (idle groups report 0 tokens / decode so they
-        don't veto the graph path), runs the cross-DP barrier, and pads an idle
-        local group with a 1-token dummy so all kernels see >=1 token. Returns
-        ``(real_ntok, counts_to_publish, padded_size)``, or ``None`` when every
-        group is idle and the caller must skip the forward in unison.
-        """
-        real_ntok = 0
-        # Idle groups have no batch; treat them as decode so they don't veto the
-        # graph path (their 1-token dummy is a decode step).
-        is_decode = True
-        if schedule_seqs:
-            self.model_runner.prepare_input(schedule_seqs)
-            real_ntok = int(self.model_runner.input_data.tokens_cpu.shape[0])
-            is_decode = self.model_runner.check_decode_batch()
-
-        # Unconditional per-iter barrier: agree on who runs and whether the whole
-        # world can take the graph path this step.
-        barrier = self._dp_forward_barrier(real_ntok, is_decode)
-        if barrier is None:
-            return None
-        counts_to_publish, padded_size = barrier
-
-        # Idle replicas pad to a 1-token dummy so all kernels see >=1 token.
-        if real_ntok == 0:
-            dummy_seqs = self.model_runner.create_dummy_seqs(1, runtime=True)
-            self.model_runner.prepare_input(dummy_seqs)
-        return real_ntok, counts_to_publish, padded_size
-
-    def _schedule_forward_dp(self):
-        """DP-attention + EP scheduling step (lockstep across replicas).
-
-        Runs the cross-DP barrier (:meth:`_dp_forward_barrier`), pads an idle
-        local group with a 1-token dummy whose sampled token is discarded, and
-        forwards. TP token fan-out within a DP group is unchanged.
-        """
-        schedule_seqs = self.scheduler.schedule_once()
-        prepared = self._dp_prepare_and_barrier(schedule_seqs)
-        if prepared is None:
-            return
-        real_ntok, counts_to_publish, padded_size = prepared
-
-        set_dp_forward_counts(counts_to_publish)
-        try:
-            output = self.model_runner.step_once(dp_padded_size=padded_size)
-        finally:
-            set_dp_forward_counts(None)
-        self.scheduler.note_launched(schedule_seqs)
-
-        # Within a DP group (tp_size > 1) the sampled tokens must match across
-        # TP ranks; random samplers aren't TP-identical, so broadcast from the
-        # group's output rank (tp_rank == 0) -- exactly as the non-DP TP path
-        # does. Every TP rank in the group runs an identical schedule, so they
-        # all consume the tokens (or all skip, for an idle group).
-        next_tokens = output
-        # PP=1: the output rank (this group's tp0, == the frontend poller) holds
-        # the logprobs locally; other TP ranks' scheduler output is discarded.
-        logprobs = self.model_runner.last_logprobs if is_output_rank() else None
-        if get_tp_size() > 1:
-            next_tokens = self.comm.broadcast_tokens_to_tp(
-                next_tokens if is_output_rank() else None
-            )
-        # Only a group with real work consumes the sampled tokens; the idle
-        # dummy's output is discarded.
-        if real_ntok > 0 and next_tokens is not None:
-            self.scheduler.add_next_tokens(next_tokens, logprobs)
-
-    def _schedule_forward_dp_pp(self):
-        """PP=0 driver step for PP + DP-attention + EP.
-
-        Same cross-DP barrier as :meth:`_schedule_forward_dp` (agree on who runs
-        + whether the world can take the graph path), but this is PP=0 so the
-        forward emits *hidden states* (not tokens). The agreed per-group counts +
-        graph bucket ride the :class:`SchedulePayload` to this column's PP-other
-        stages, which replay them without re-running the barrier. Sampled tokens
-        come back later from the group's last stage via :meth:`recv_next_tokens`.
-        """
-        schedule_seqs = self.scheduler.schedule_once()
-        prepared = self._dp_prepare_and_barrier(schedule_seqs)
-        if prepared is None:
-            return
-        real_ntok, counts_to_publish, padded_size = prepared
-
-        # Ship this column's schedule delta (real work) or a dummy marker to the
-        # PP-other stages, piggybacking the agreed DP counts + graph bucket.
-        if real_ntok > 0:
-            payload = self._build_schedule_payload(schedule_seqs)
-        else:
-            payload = SchedulePayload()
-        if payload is not None:
-            payload = dataclasses.replace(
-                payload,
-                mrope_positions=self.model_runner.input_data.mrope_positions_cpu,
-                dp_counts=counts_to_publish,
-                dp_padded_size=padded_size,
-                dp_dummy_size=(1 if real_ntok == 0 else 0),
-            )
-            self.comm.send_schedule_payload(payload)
-
-        set_dp_forward_counts(counts_to_publish)
-        try:
-            output = self.model_runner.step_once(dp_padded_size=padded_size)
-        finally:
-            set_dp_forward_counts(None)
-        self.scheduler.note_launched(schedule_seqs)
-        # PP=0 is never the last stage: forward hidden states downstream.
-        send_pp_data(output, get_next_pp_rank())
-
-    def schedule_forward(self):
-        if is_dp_attn():
-            if get_pp_size() > 1:
-                self._schedule_forward_dp_pp()
-            else:
-                self._schedule_forward_dp()
-            return
-        schedule_seqs = self.scheduler.schedule_once()
-        if len(schedule_seqs) == 0:
-            return
-        # Each PP-0 column driver builds its own per-column delta payload
-        # (cursors are per-rank). For ``pp_size > 1`` the payload also carries
-        # ``mrope_positions`` for VL models, which only get computed inside
-        # ``prepare_input``, so the send to PP-other followers must happen
-        # *after* local input prep. For ``pp_size == 1``
-        # ``send_schedule_payload`` is an inline no-op since this column has no
-        # PP-other followers.
-        payload = self._build_schedule_payload(schedule_seqs)
-        # One authoritative call: decides whether this iteration speculates
-        # (cached for the gate sites in prep / ``step_once``) and times the
-        # previous decode iteration for the adaptive gate.
-        _pure_decode = bool(schedule_seqs) and schedule_seqs[-1].computed_prompt
-        self.model_runner.mtp_begin_iter(
-            len(schedule_seqs) if _pure_decode else None,
-            seqs=schedule_seqs if _pure_decode else None,
-        )
-        # See ``ModelRunner.mtp_prep_eligible``: an MTP step throws
-        # this prep's per-token arrays away, so skip building them. The predicate
-        # is False under PP>1 (fused needs the last PP rank), so the mrope
-        # payload below is unaffected.
-        if self.model_runner.mtp_prep_eligible(schedule_seqs):
-            self.model_runner.prepare_input_mtp(schedule_seqs)
-        else:
-            self.model_runner.prepare_input(schedule_seqs)
-        if payload is not None and get_pp_size() > 1:
-            # Subsequent PP stages don't run ``_mm_prepare_cpu``,
-            # so we ship the m-rope positions we just built.
-            pp_payload = dataclasses.replace(
-                payload,
-                mrope_positions=(
-                    self.model_runner.input_data.mrope_positions_cpu
-                ),
-            )
-            self.comm.send_schedule_payload(pp_payload)
-        output = self.model_runner.step_once()
-        self.scheduler.note_launched(schedule_seqs)
-
-        if is_last_pp_rank():
-            # ``step_once`` returns a List[int] of sampled tokens on
-            # every last-PP TP rank.
-            next_tokens = output
-            # Generation logprobs (if any) are computed on the output rank in
-            # ``step_once`` and stashed on the runner as a per-batch-row list.
-            logprobs = (
-                self.model_runner.last_logprobs if is_output_rank() else None
-            )
-            if get_pp_size() == 1:
-                # PP=1: every TP rank is also a column driver and
-                # needs these tokens for ``add_next_tokens``. Random
-                # samplers (top_k != 1, multinomial) are not
-                # guaranteed to produce TP-identical tokens, so we
-                # broadcast from output_rank within the TP group --
-                # OverlapModelRunner does this on the GPU side, but
-                # the eager non-overlap path doesn't, so we do it
-                # explicitly here. For greedy decoding the broadcast
-                # is harmless (~10us / iter).
-                # MTP spec-decode returns per-seq token LISTS and runs
-                # identically (greedy) on every TP rank, so the int-list
-                # broadcast neither applies nor is needed -- skip it.
-                is_mtp = bool(next_tokens) and isinstance(next_tokens[0], list)
-                if get_tp_size() > 1 and not is_mtp:
-                    next_tokens = self.comm.broadcast_tokens_to_tp(
-                        next_tokens if is_output_rank() else None
-                    )
-                if next_tokens is not None:
-                    self.scheduler.add_next_tokens(next_tokens, logprobs)
-            elif is_output_rank():
-                # PP>1: only output_rank's tokens flow back to
-                # rank 0 via the existing token zmq pair; the other
-                # column drivers pick them up in next iter's
-                # ``recv_next_tokens`` (which NCCL-fans them out
-                # across the PP-0 TP group). Generation + prompt logprobs ride
-                # the same socket so rank 0 can attach them in
-                # ``process_output``.
-                self.comm.send_tokens(
-                    (
-                        next_tokens,
-                        logprobs,
-                        self.model_runner.last_prompt_logprobs,
-                    )
-                )
-            # last-PP TP>0 ranks for PP>1: discard ``next_tokens``;
-            # they don't drive a scheduler.
-        else:
-            send_pp_data(output, get_next_pp_rank())
-
     def run_pp0(self):
-        """Per-iter loop run by every PP=0 TP rank."""
-        self.check_abort_seqs()
-        # ``recv_ipc_package`` also drives the disagg coordinator (TP0) and
-        # applies its fanned-out ADMIT / EMB_READY events on every column.
-        self.recv_ipc_package()
-        self.recv_next_tokens()
-        self.schedule_forward()
-        self.process_output()
+        """One iteration of a first-stage rank."""
+        raise NotImplementedError
 
     def run_other(self):
-        self.recv_schedule_payload()
-        self.forward_pp()
+        """One iteration of a later pipeline stage."""
+        raise NotImplementedError
 
     def handle_keyboardInterrupt(self):
         # Same rationale as ``handle_exception``: on shutdown do not call the

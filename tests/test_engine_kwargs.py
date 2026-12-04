@@ -66,7 +66,7 @@ def _dspark_engine_options():
     return dict(
         model_path="/tmp/target", speculative_backend="dspark",
         dspark_model_path="/tmp/draft", maxd=1, maxp=16,
-        overlap_scheduling=False, enable_prefix_caching=False,
+        enable_prefix_caching=False,
         disable_cuda_graph=True, piecewise_cuda_graph=False,
         attention_backend="fa3",
     )
@@ -110,12 +110,12 @@ def test_explicit_backend_resolves_head_construction(backend, enabled, layers, e
 
 
 def test_dspark_accepts_the_default_serving_features():
-    """DSpark runs on the shared MTP pipeline: graphs, overlap, prefix cache."""
+    """DSpark runs on the shared MTP pipeline: graphs and prefix cache."""
     config = EngineConfig(
         model_path="/tmp/target", speculative_backend="dspark",
         dspark_model_path="/tmp/draft", attention_backend="flashinfer",
     )
-    assert config.overlap_scheduling and config.enable_prefix_caching
+    assert config.enable_prefix_caching
     assert not config.disable_cuda_graph and config.piecewise_cuda_graph
 
 

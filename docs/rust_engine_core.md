@@ -1,9 +1,8 @@
 # Rust engine core: scheduling boundary
 
-Status: the core matches the Python scheduler on replay for every model
-family in scope, and drives the workers with `--engine-core rust`, with or
-without pipeline parallelism (see "Running the core"). The Python scheduler stays the
-default until the remaining configurations run on it.
+Status: the core schedules every configuration; the Python scheduler it
+replaced is gone. Its steps live on as recorded replay traces (see
+"Verification").
 
 ## Goal
 
@@ -299,11 +298,11 @@ barrier the MoE collectives need stays in the worker: each tick joins it once,
 from `launch` when the core launches a step, else after the tick, when a
 replica without a step runs a one-token filler on the dummy page if any other
 replica has work. The barrier also picks the CUDA-graph bucket for the whole
-world. DP attention never speculates, as with the Python scheduler.
+world. DP attention never speculates.
 
 ## Pipeline parallelism
 
-The core schedules for `pp_size` stages as the Python scheduler does: at most
+The core schedules for `pp_size` stages: at most
 `pp_size` steps scheduled ahead, decode requests rotating through `pp_size`
 cohorts, and a step collected `pp_size + 2` launches after it.
 
@@ -323,8 +322,7 @@ a chain, so a newer scatter cannot land before an older reader ran.
 
 ## Scope
 
-The core replaces the Python scheduler for every model family; the Python
-scheduler is removed once all of them run on the core.
+The core schedules every model family the engine serves.
 
 - Attention-only models, with and without prefix caching.
 - `chunked_prefill`, `split_pd` and `token_throttling`, including the adaptive
@@ -348,8 +346,7 @@ scheduler is removed once all of them run on the core.
 
 ## Running the core
 
-`--engine-core rust` (default `python`) replaces the Python scheduler on
-every PP-0 TP rank with `gllm.workers.core_worker.CoreWorker`. The worker is
+Every PP-0 TP rank runs `gllm.workers.core_worker.CoreWorker`. The worker is
 the core's runner: each loop iteration it hands frontend admissions and
 aborts to the core, calls `EngineCore.tick(worker)`, and forwards the core's
 outputs to the frontend as `IPCPackage`s.
@@ -376,8 +373,7 @@ outputs to the frontend as `IPCPackage`s.
   `decode_width > 1` launches through the MTP entry points, fused with its
   prefill rows; it is collected while its successor runs, and its last
   committed tokens are written back to `last_token[req]` for a plain step
-  that may follow. Records keep the Python scheduler's placeholder
-  discipline in `token_ids` (the verify window per speculative row, one per
+  that may follow. Records keep a placeholder discipline in `token_ids` (the verify window per speculative row, one per
   plain sampling row), because the speculative runner reads the verify
   context and the host relay from it.
 - Slots released after the last launch are taken with `take_released()` so
@@ -388,7 +384,7 @@ outputs to the frontend as `IPCPackage`s.
   parallelism"), and `collect` takes generation and prompt logprobs from the
   last stage's per-step side message, as the overlap worker does. A later
   stage's worker mirrors the plan, runs it and keeps `overlap_depth` steps in
-  flight. The pipeline never speculates, as with the Python scheduler.
+  flight. The pipeline never speculates.
 
 - DP attention: see "Multi-rank consistency". With pipeline stages, a
   filler step travels to the later stages like a plan, carrying the agreed
@@ -401,12 +397,15 @@ outputs to the frontend as `IPCPackage`s.
 
 ## Verification
 
-1. **Replay.** Record a trace from the Python scheduler: admits, aborts and
-   completions with the plan each tick produced. Replay the same events into
-   the Rust core and compare each plan (rows, `ctx`, `qlen`, page updates),
-   each output event, preemption victims and released pages. Page ids are
-   compared exactly: both sides drive the same arena code in the same order.
-2. **Live parity.** Greedy outputs with the Rust core must be bit-identical to
-   the Python scheduler on the existing parity configurations.
+1. **Replay.** `tests/engine_core_golden.json.gz` holds, per replay
+   configuration, the plan of every tick, every output event and every error
+   the Python scheduler produced before it was removed. The core must
+   reproduce them exactly (rows, `ctx`, `qlen`, page ids, state blocks and
+   commands), page ids included: both drove the same arena code in the same
+   order. `tests/record_engine_core_golden.py` records them again from the
+   core, for an intended change in scheduling only.
+2. **Live parity.** Greedy outputs with the core matched the Python scheduler
+   on the parity configurations, within the run-to-run noise of hybrid and
+   speculative models.
 3. **Performance.** Scheduling CPU time per step, GPU idle time between steps
    and TPOT at several concurrencies, A/B inside one job.

@@ -1,9 +1,8 @@
 //! Admission, chunked prefill, decode, speculation, preemption and
 //! retirement.
 //!
-//! Decisions match the Python `Scheduler` / `OverlapScheduler` and the
-//! overlap worker's tick step for step, so the two can be compared on the
-//! same request stream.
+//! Decisions reproduce, step for step, the Python scheduler this core
+//! replaced; the replay tests hold its recorded traces.
 
 use crate::config::{Config, ScheduleMethod};
 use crate::kv::KvCache;
