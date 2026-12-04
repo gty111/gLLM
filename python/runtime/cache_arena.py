@@ -13,8 +13,8 @@ unpinned metadata when another type claims overlapping bytes.
 """
 
 from dataclasses import dataclass
-from math import gcd, lcm
-from typing import Dict, Iterable, Optional, Tuple
+from math import ceil, gcd, lcm
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import torch
 
@@ -106,13 +106,66 @@ def select_physical_page_bytes(
     layouts = tuple(layouts)
     if not layouts or min_page_bytes <= 0:
         raise ValueError("cache layouts and a positive minimum page size are required")
-    alignment = lcm(16, *(
-        get_dtype_bytes(tensor.dtype)
-        for layout in layouts for tensor in layout.tensors
-    ))
+    alignment = layout_alignment(layouts)
     common = gcd(*(layout.entry_bytes for layout in layouts))
     floor = _align_up(min_page_bytes, alignment)
     return common if common >= floor else floor
+
+
+def layout_alignment(layouts: Iterable[CacheLayout]) -> int:
+    """The scalar alignment every physical page must keep."""
+    return lcm(16, *(
+        get_dtype_bytes(tensor.dtype)
+        for layout in layouts for tensor in layout.tensors
+    ))
+
+
+def common_page_grid(
+    entries_by_rank: List[Dict[str, int]],
+    alignment: int,
+    rank: int,
+    *,
+    reference: str = "kv_cache",
+    min_page_bytes: int = 1024,
+) -> Tuple[int, Dict[str, int]]:
+    """One slot grid for ranks whose caches differ in size.
+
+    Cache ids are chosen once (by the scheduler on the first pipeline stage)
+    and used on every stage, whose layers, and so cache entry sizes, differ.
+    A slot id names the same physical pages on every rank only if each cache
+    spans the same number of physical pages everywhere. Each cache takes the
+    largest size relative to ``reference`` over the ranks, so a rank pads the
+    caches that are relatively smaller on it; each rank then picks the
+    smallest page that fits its own entries. Returns this rank's physical
+    page size and padded entry size per cache.
+    """
+    names = list(entries_by_rank[0])
+    if any(list(entries) != names for entries in entries_by_rank):
+        raise ValueError(f"ranks register different caches: {entries_by_rank}")
+    floor = _align_up(min_page_bytes, alignment)
+
+    def natural_page(entries):
+        common = gcd(*entries.values())
+        common = _align_up(common, alignment) if common % alignment else common
+        return common if common >= floor else floor
+
+    # The finest grain any rank would use on its own for the reference cache.
+    spans = {reference: max(
+        ceil(entries[reference] / natural_page(entries)) for entries in entries_by_rank
+    )}
+    for name in names:
+        if name == reference:
+            continue
+        # Exact rational maximum of entry / reference over the ranks.
+        num, den = max(
+            ((entries[name], entries[reference]) for entries in entries_by_rank),
+            key=lambda pair: pair[0] / pair[1],
+        )
+        spans[name] = max(1, -(-spans[reference] * num // den))
+    entries = entries_by_rank[rank]
+    page = max(ceil(entries[name] / spans[name]) for name in names)
+    page = max(_align_up(page, alignment), floor)
+    return page, {name: spans[name] * page for name in names}
 
 
 class RegisteredCache:
@@ -223,13 +276,20 @@ class CacheArena:
         for name, cache in self._registered_caches.items():
             cache.cache_type = allocator.cache_type(name)
 
-    def register_cache(self, layout: CacheLayout) -> RegisteredCache:
-        """Register a multi-bank cache and materialize all of its views."""
+    def register_cache(
+        self, layout: CacheLayout, *, entry_bytes: Optional[int] = None
+    ) -> RegisteredCache:
+        """Register a multi-bank cache and materialize all of its views.
+
+        ``entry_bytes`` pads each entry past the layout's own size.
+        """
         if layout.name in self._registered_caches:
             raise ValueError(f"arena cache {layout.name!r} already exists")
+        if entry_bytes is not None and entry_bytes < layout.entry_bytes:
+            raise ValueError((layout.name, entry_bytes, layout.entry_bytes))
         cache_type = self.register_cache_type(
             layout.name,
-            layout.entry_bytes,
+            layout.entry_bytes if entry_bytes is None else entry_bytes,
             prefer_high=layout.prefer_high,
         )
         cache = RegisteredCache(self, layout, cache_type)

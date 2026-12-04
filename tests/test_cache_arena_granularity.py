@@ -8,6 +8,7 @@ from gllm.runtime.cache_arena import (
     CacheArena,
     CacheLayout,
     CacheTensorLayout,
+    common_page_grid,
     select_physical_page_bytes,
 )
 from gllm.runtime.memory_manager import MemoryManager, SSMCacheConfig
@@ -131,6 +132,10 @@ def test_manager_init_uses_layout_grain_and_gathers_logical_kv_slots(monkeypatch
         monkeypatch.setattr(module.dist, "get_world_size", lambda: 2)
 
         def gather(result, local):
+            if isinstance(local, tuple):
+                # Both ranks have the same caches: each keeps its own grain.
+                result[:] = [local, local]
+                return
             assert local == 64  # Not 128 physical pages.
             result[:] = [64, 48]
 
@@ -203,3 +208,52 @@ def test_manager_rejects_budget_below_one_padded_kv_slot(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", unexpected_context)
     with pytest.raises(RuntimeError, match="not enough GPU memory"):
         manager.init()
+
+
+def _stage_entries(attn_layers, gdn_layers):
+    # Per-layer sizes of a small hybrid model; stages own different layers.
+    return {"kv_cache": attn_layers * 32768, "ssm_state": gdn_layers * 1056768,
+            "ssm_snapshot": gdn_layers * 1056768}
+
+
+@pytest.mark.parametrize("stages", [
+    [(3, 9), (4, 8)],
+    [(4, 8), (3, 9)],
+    [(1, 11), (5, 7), (6, 0 + 6)],
+    [(6, 18), (6, 18)],
+])
+def test_pipeline_stages_share_one_slot_grid(stages):
+    """A slot id names the same physical pages on every stage: each cache
+    spans the same number of pages, and every entry still fits."""
+    entries = [_stage_entries(a, g) for a, g in stages]
+    grids = [common_page_grid(entries, 16, rank) for rank in range(len(stages))]
+    spans = [{name: padded[name] // page for name in padded} for page, padded in grids]
+    assert all(s == spans[0] for s in spans)
+    for (page, padded), own in zip(grids, entries):
+        assert page % 16 == 0 and page >= 1024
+        for name, size in own.items():
+            assert padded[name] % page == 0 and padded[name] >= size
+            # No more padding than the cache's largest relative size needs,
+            # plus rounding: a page, and the alignment of each page.
+            ratio = max(e[name] / e["kv_cache"] for e in entries)
+            pages = padded[name] // page
+            assert padded[name] <= ratio * own["kv_cache"] * (1 + 1e-9) + page + 16 * pages
+
+
+def test_pipeline_slot_grid_registers_identical_spans():
+    entries = [_stage_entries(3, 9), _stage_entries(4, 8)]
+    types = []
+    for rank in range(2):
+        page, padded = common_page_grid(entries, 16, rank)
+        arena = CacheArena(torch.empty(64 * padded["kv_cache"], dtype=torch.uint8), page)
+        for name, size in entries[rank].items():
+            arena.register_cache(byte_layout(name, size), entry_bytes=padded[name])
+        types.append({name: arena.allocator.cache_type(name).pages_per_slot
+                      for name in entries[rank]}
+                     | {"pages": arena.allocator.num_physical_pages})
+    assert types[0] == types[1]
+
+
+def test_pipeline_slot_grid_refuses_different_caches():
+    with pytest.raises(ValueError, match="different caches"):
+        common_page_grid([{"kv_cache": 1024}, {"kv_cache": 1024, "ssm_state": 4096}], 16, 0)

@@ -1,5 +1,6 @@
 from collections import deque
 from dataclasses import dataclass, field
+from math import lcm
 from typing import Dict, List, Optional, Tuple, Union
 
 import torch
@@ -13,6 +14,8 @@ from gllm.runtime.cache_arena import (
     CacheLayout,
     CacheTensorLayout,
     RegisteredCache,
+    common_page_grid,
+    layout_alignment,
     select_physical_page_bytes,
 )
 from gllm.runtime.sequence import GenerationSequence
@@ -1062,10 +1065,10 @@ class MemoryManager:
     ):
         """Allocate one arena and register every persistent model cache."""
         layouts = self._cache_layouts()
-        physical_page_bytes = select_physical_page_bytes(layouts.values())
+        physical_page_bytes, padded = self._agree_page_grid(layouts)
         kv_layout = layouts["kv_cache"]
         free_mem, _ = torch.cuda.mem_get_info()
-        kv_page_bytes = kv_layout.entry_bytes
+        kv_page_bytes = padded.get("kv_cache", kv_layout.entry_bytes)
         kv_slot_bytes = (
             (kv_page_bytes + physical_page_bytes - 1) // physical_page_bytes
             * physical_page_bytes
@@ -1110,7 +1113,10 @@ class MemoryManager:
         )
         # The same immutable layouts drive grain selection and registration.
         # New persistent groups must be declared in _cache_layouts as well.
-        caches = {name: arena.register_cache(layout) for name, layout in layouts.items()}
+        caches = {
+            name: arena.register_cache(layout, entry_bytes=padded.get(name))
+            for name, layout in layouts.items()
+        }
         kv_cache = caches["kv_cache"]
         self.cache_arena = arena
         self.num_pages = kv_cache.num_slots
@@ -1198,6 +1204,38 @@ class MemoryManager:
         self.kv_cache_dtype = "auto"
         self.k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
         self.v_scale = self.k_scale
+
+    @staticmethod
+    def _agree_page_grid(layouts) -> Tuple[int, Dict[str, int]]:
+        """This rank's physical page size and any padded entry sizes.
+
+        Every rank uses the slot ids the first pipeline stage chose, so a
+        slot must name the same physical pages on every rank. Ranks with
+        identical caches (one stage, or TP within a stage) keep their own
+        grain; pipeline stages whose layers differ share one slot grid.
+        """
+        natural = select_physical_page_bytes(layouts.values())
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            return natural, {}
+        local = ({name: layout.entry_bytes for name, layout in layouts.items()},
+                 layout_alignment(layouts.values()))
+        gathered = [None for _ in range(dist.get_world_size())]
+        dist.all_gather_object(gathered, local)
+        if all(entries == local[0] for entries, _ in gathered):
+            return natural, {}
+        alignment = lcm(*(align for _, align in gathered))
+        page, padded = common_page_grid(
+            [entries for entries, _ in gathered], alignment, dist.get_rank()
+        )
+        logger.info(
+            "Cache arena slot grid shared across pipeline stages: physical page "
+            "%.2f KB, %s", page / 1024,
+            ", ".join(
+                f"{name} {padded[name] // page} pages ({layouts[name].entry_bytes} -> "
+                f"{padded[name]} bytes)" for name in padded
+            ),
+        )
+        return page, padded
 
     @staticmethod
     def _common_slots(local: int, *, reduce=min) -> int:
