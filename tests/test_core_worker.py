@@ -131,7 +131,7 @@ class _Runner:
         self.memory_manager = SimpleNamespace(
             cache_arena=arena, num_pages=pages, page_size=PAGE_SIZE, dummy_page=self.dummy,
             free_rep_slot=lambda seq: None, ssm_segment=self.ssm, dsv4_state_segment=None,
-            segment=SimpleNamespace(ssm_snapshot_stride=1),
+            segment=SimpleNamespace(), ssm_snapshot_stride=1,
         )
         self.mtp_enabled = spec_k > 0
         self.speculative_num_draft_tokens = spec_k

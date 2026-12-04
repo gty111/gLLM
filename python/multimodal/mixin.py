@@ -535,13 +535,13 @@ class MmMixin:
         return input_ids_cpu, is_multimodal_cpu
 
     def _mm_precompute_hash(self, seq: GenerationSequence) -> None:
-        """Pre-build ``seq.hash_token_ids`` before the scheduler's prefix
+        """Pre-build ``seq.hash_token_ids`` before the engine core's prefix
         cache lookup, so distinct multimodal items don't collide on the
         raw ``<|image_pad|>`` placeholder id.
 
-        The scheduler calls ``pre_allocate_computed_page`` for every new
-        seq *before* ``_mm_prepare_cpu`` runs. The prefix-cache hash reads
-        ``seq.hash_token_ids`` when present and otherwise falls back to
+        A request is admitted to the core (which looks up its prefix)
+        *before* ``_mm_prepare_cpu`` runs. The core hashes
+        ``seq.hash_token_ids`` when present and otherwise
         ``seq.token_ids``; without this hook the fallback makes every
         image-bearing request share the same placeholder ids at the image
         span, so a second request would silently reuse the first request's
@@ -641,8 +641,8 @@ class MmMixin:
 
         Each contiguous run of multimodal placeholders is replaced by a
         single ``pad_id`` derived from the next item's content hash, so the
-        downstream :class:`PrefixSegment` key naturally diverges between
-        prompts whose only difference is the image content. Mirrors
+        engine core's prefix-cache key naturally diverges between prompts
+        whose only difference is the image content. Mirrors
         sglang's ``pad_input_tokens`` trick adapted to gllm's flat-page
         cache layout.
         """

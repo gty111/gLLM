@@ -10,7 +10,6 @@ from gllm.runtime.memory_manager import (
     DeepseekV4StateCacheConfig,
     DeepseekV4StateSegment,
     MemoryManager,
-    PrefixSegment,
     SSMSegment,
     SSMCacheConfig,
     Segment,

@@ -148,7 +148,7 @@ class CoreWorker(Worker):
             hybrid = dict(
                 state_kind="ssm" if ssm else "compressor",
                 state_span=state_cache.slot_bytes // arena.physical_page_bytes,
-                snapshot_stride=getattr(mm.segment, "ssm_snapshot_stride", 1),
+                snapshot_stride=mm.ssm_snapshot_stride,
             )
         # Snapshot blocks come from the plan; the runner only writes them.
         self._snapshot_by_page: Optional[dict] = None

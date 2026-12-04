@@ -179,19 +179,6 @@ class SeqUpdate:
     # GDN forward resumes from the same column. ``None`` for non-MTP seqs.
     ssm_block_table: Optional[List[int]] = None
     ssm_num_accepted: int = 1
-    # Hybrid/SSM + prefix caching under PP>1 only: the snapshot arena slot id
-    # assigned to each page in ``new_page_ids`` (``-1`` = no snapshot slot).
-    # The follower mirrors these into its own ``page2ssm_snapshot`` table so its
-    # ``_cal_ssm_metadata`` picks the same snapshot WRITE targets the driver
-    # does. Parallel to ``new_page_ids``; ``None`` when there is nothing to
-    # mirror (non-hybrid, no prefix cache, or no new pages).
-    new_page_snap_slots: Optional[List[int]] = None
-    # Hybrid/SSM + prefix caching under PP>1 only: when a prefix-cache hit
-    # restored recurrent state on the driver, the snapshot arena slot to copy
-    # into this seq's working slot BEFORE its next forward. The follower
-    # replays the identical ``copy_state`` on its own GDN-layer arena view. A
-    # one-shot per-iteration signal (``None`` on every other iteration).
-    ssm_restore_src_slot: Optional[int] = None
     # Preemption moves the prefill boundary past already-generated tokens.
     prompt_len: Optional[int] = None
     # Only the final re-prefill chunk ships committed outputs for grammar
@@ -267,20 +254,15 @@ _NO_SEED = object()  # ``seed`` marker: ``FollowerSeq`` does not seed the attr
 
 
 class _BuildCtx:
-    """Per-``build`` scratch handed to field getters: the call parameters
-    (``use_mm``, ``ssm_restores``) plus the per-seq page-delta results
-    (``new_page_ids`` / ``page_table_reset`` / ``new_page_snap_slots``) that
-    several ``SeqUpdate`` getters consume. The page delta itself is computed
+    """Per-``build`` scratch handed to field getters: the call parameter
+    ``use_mm`` plus the per-seq page-delta results (``new_page_ids`` /
+    ``page_table_reset``) that several ``SeqUpdate`` getters consume. The page delta itself is computed
     by ``build``'s cursor logic *before* the generic update loop runs."""
 
-    __slots__ = (
-        "use_mm", "ssm_restores", "new_page_ids", "page_table_reset",
-        "new_page_snap_slots",
-    )
+    __slots__ = ("use_mm", "new_page_ids", "page_table_reset")
 
-    def __init__(self, use_mm: bool, ssm_restores):
+    def __init__(self, use_mm: bool):
         self.use_mm = use_mm
-        self.ssm_restores = ssm_restores
 
 
 class _SeqField:
@@ -385,13 +367,6 @@ _UPDATE_FIELDS = (
     _SeqField("recurrent_state_slot", seed=None),
     _SeqField("ssm_block_table", seed=None),
     _SeqField("ssm_num_accepted", seed=1),
-    # Read off the ``SeqUpdate`` by the worker's ``_mirror_ssm_snapshot_slots``;
-    # the mirror itself stores nothing.
-    _SeqField("new_page_snap_slots", put=_SKIP,
-              get=lambda seq, ctx: ctx.new_page_snap_slots),
-    _SeqField("ssm_restore_src_slot", seed=None,
-              get=lambda seq, ctx: (ctx.ssm_restores.get(seq.seq_id)
-                                    if ctx.ssm_restores else None)),
     _SeqField("prompt_len", put=_put_prompt_len_update),  # register seeds it
     _SeqField("structured_output_history", seed=None,
               get=_get_structured_output_history),
@@ -420,7 +395,7 @@ def _validate_field_table() -> None:
     # extend this set (and that handling) when adding one.
     assert skipped == {
         "prompt_token_ids", "needs_token_id_accumulation", "seq_id",
-        "new_page_ids", "page_table_reset", "new_page_snap_slots",
+        "new_page_ids", "page_table_reset",
     }, f"unexpected _SKIP fields: {skipped}"
 
 
@@ -462,8 +437,6 @@ class DriverPayloadBuilder:
         control_cmd: int = 0,
         control_data: Any = None,
         use_mm: bool = False,
-        ssm_page2snap: Optional[List[Optional[int]]] = None,
-        ssm_restores: Optional[Dict[int, int]] = None,
     ) -> SchedulePayload:
         """Snapshot ``scheduled_seqs`` into a payload + update cursors.
 
@@ -477,7 +450,7 @@ class DriverPayloadBuilder:
         """
         registers: List[SeqRegister] = []
         updates: List[SeqUpdate] = []
-        ctx = _BuildCtx(use_mm=use_mm, ssm_restores=ssm_restores)
+        ctx = _BuildCtx(use_mm=use_mm)
 
         for seq in scheduled_seqs:
             sid = seq.seq_id
@@ -512,21 +485,8 @@ class DriverPayloadBuilder:
             self._last_pages_len[sid] = cur_n
             self._last_cache_epoch[sid] = cache_epoch
 
-            # Mirror the snapshot-slot assignment for each newly shipped page so
-            # the follower's ``_cal_ssm_metadata`` picks the same SSM snapshot
-            # WRITE targets. ``page2ssm_snapshot`` is keyed by physical page id;
-            # a re-minted page is re-shipped with its fresh slot, so followers
-            # stay in sync without tracking frees. ``-1`` encodes "no slot".
-            new_page_snap_slots: Optional[List[int]] = None
-            if ssm_page2snap is not None and new_page_ids:
-                new_page_snap_slots = [
-                    s if (s := ssm_page2snap[p]) is not None else -1
-                    for p in new_page_ids
-                ]
-
             ctx.new_page_ids = new_page_ids
             ctx.page_table_reset = page_table_reset
-            ctx.new_page_snap_slots = new_page_snap_slots
             updates.append(
                 SeqUpdate(
                     **{spec.name: spec.get(seq, ctx) for spec in _UPDATE_FIELDS}

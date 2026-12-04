@@ -569,13 +569,9 @@ class Worker(TorchProfilerMixin):
         """Release this rank's memory for ``tags``; returns bytes per tag."""
         # Fail on host memory before anything below changes state.
         allocator.prepare_sleep(tags)
-        if sleep_mode.KV_CACHE_TAG in tags and not allocator.is_sleeping(sleep_mode.KV_CACHE_TAG):
-            # The arena contents are discarded: no prefix may hit them.
-            dropped = self.model_runner.memory_manager.drop_cached_contents()
-            if dropped:
-                logger.info("Sleep mode: dropped %d cached prefix pages", dropped)
-            if self._disagg_recv is not None:
-                self._disagg_recv.release_arena()
+        if (sleep_mode.KV_CACHE_TAG in tags and not allocator.is_sleeping(sleep_mode.KV_CACHE_TAG)
+                and self._disagg_recv is not None):
+            self._disagg_recv.release_arena()
         # The default pool's cached blocks (activations) stay reserved, so a
         # forward after wake cannot fail on memory taken while asleep.
         return allocator.sleep(tags)

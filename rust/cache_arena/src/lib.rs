@@ -1,6 +1,4 @@
 //! Python bindings for the cache-arena metadata in `cache_arena_core`.
-mod prefix;
-
 use cache_arena_core::ArenaError;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -20,7 +18,7 @@ pub(crate) fn py<T>(r: cache_arena_core::Result<T>) -> PyResult<T> {
 
 #[pyclass(name = "ArenaCore")]
 pub struct ArenaCore {
-    pub(crate) inner: cache_arena_core::ArenaCore,
+    inner: cache_arena_core::ArenaCore,
 }
 
 #[pymethods]
@@ -111,7 +109,5 @@ impl ArenaCore {
 #[pymodule]
 fn _cache_arena(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ArenaCore>()?;
-    m.add_class::<prefix::PrefixCore>()?;
-    m.add_class::<prefix::PrefixHashes>()?;
     Ok(())
 }

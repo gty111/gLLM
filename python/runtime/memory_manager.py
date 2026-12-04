@@ -1,13 +1,12 @@
 from collections import deque
 from dataclasses import dataclass, field
 from math import lcm
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 from logger import logger
 
-from gllm._cache_arena import PrefixCore, PrefixHashes
 from gllm.distributed.parallel_state import get_pp_size
 from gllm.runtime.cache_arena import (
     CacheArena,
@@ -637,8 +636,7 @@ class SSMSegment(RecurrentStateSegment):
         self.cache_arena.allocator.free(self.arena_type, real_blocks)
 
     def allocate_snapshot(self) -> Optional[int]:
-        # PrefixSegment owns same-type replacement and protects live readers
-        # and pending writes. This low-level allocation only uses free extents.
+        # Only free extents; the engine core decides which snapshots to keep.
         blocks = self.cache_arena.allocator.allocate(self.snapshot_arena_type, 1)
         if blocks is None:
             return None
@@ -926,14 +924,6 @@ class Segment:
         rows = cfg.compressed_rows_per_page(self.page_size, ratio)
         return cache[slots // rows, slots % rows]
 
-    def get_memory_util(self):
-        """Percent of the shared arena unavailable for pressure reclamation."""
-        allocator = self.id_allocator.arena.allocator
-        return round(
-            100 * allocator.num_non_reclaimable_physical_pages
-            / allocator.num_physical_pages, 2
-        )
-
 
 class MemoryManager:
     def __init__(
@@ -971,8 +961,8 @@ class MemoryManager:
             dsv4_kv_cache_config: V4 raw/compressed/index paged-cache banks.
             ssm_snapshot_stride_tokens: token granularity of recurrent-state
                 prefix caching, rounded down to whole KV pages (see
-                ``PrefixSegment.ssm_snapshot_stride``). Smaller = finer restore
-                points but more reclaimable arena entries per prompt.
+                :attr:`ssm_snapshot_stride`). Smaller = finer restore points
+                but more reclaimable arena entries per prompt.
         """
         self.gpu_memory_util = gpu_memory_util
         self.num_layers = num_layers
@@ -998,15 +988,14 @@ class MemoryManager:
         # Draft-chain length (speculative_num_draft_tokens); a running seq borrows up to this many
         # transient checkpoint blocks during an MTP verify step (0 = MTP off).
         self.speculative_num_draft_tokens = speculative_num_draft_tokens
-        # Recurrent-state prefix-cache granularity, in TOKENS. Converted to
-        # whole pages and installed on the segment by
-        # ``PrefixMemoryManager.init``; ignored without prefix caching.
+        # Recurrent-state prefix-cache granularity, in TOKENS; the engine
+        # core takes it in whole pages (``ssm_snapshot_stride``).
         self.ssm_snapshot_stride_tokens = ssm_snapshot_stride_tokens
         # Populated by :meth:`init`; ``None`` when the model is not hybrid.
         self.ssm_segment: Optional[SSMSegment] = None
         self.dsv4_state_segment: Optional[DeepseekV4StateSegment] = None
         self.cache_arena: Optional[CacheArena] = None
-        self.segment: Union[Segment, PrefixSegment] = None
+        self.segment: Optional[Segment] = None
 
         # Lazily allocated on the first batch that actually uses a non-1.0
         # ``repetition_penalty`` (so workloads that never set one pay nothing,
@@ -1046,21 +1035,8 @@ class MemoryManager:
             or self.dsv4_state_cache_config is not None
         )
 
-    def consume_pending_ssm_restores(self) -> Dict[int, int]:
-        """No SSM prefix caching without prefix metadata (base manager)."""
-        return {}
-
-    def drop_cached_contents(self) -> int:
-        """Forget every cache entry whose contents outlive a request.
-
-        Called before the arena's physical memory is discarded (sleep mode),
-        with no request running. The base manager retains nothing once all
-        requests are freed. Returns the number of dropped KV pages.
-        """
-        return 0
-
     def init(
-        self, segment_cls=Segment, reserve_dummy_page: bool = False,
+        self, reserve_dummy_page: bool = False,
         *, auto_cache: bool = False, warmup_kv_pages: int = 1,
     ):
         """Allocate one arena and register every persistent model cache."""
@@ -1120,7 +1096,7 @@ class MemoryManager:
         kv_cache = caches["kv_cache"]
         self.cache_arena = arena
         self.num_pages = kv_cache.num_slots
-        self.segment = segment_cls(
+        self.segment = Segment(
             self.num_layers,
             self.page_size,
             self.kv_head_num,
@@ -1201,6 +1177,16 @@ class MemoryManager:
                 usable_dsv4_slots,
             )
 
+        # Recurrent-state caching granularity in pages: only page boundaries
+        # can carry a snapshot, so the stride rounds down with a floor of one.
+        stride_tokens = int(self.ssm_snapshot_stride_tokens)
+        if self.ssm_segment is not None and stride_tokens < self.page_size:
+            logger.warning(
+                "ssm_snapshot_stride_tokens=%d is below page_size=%d; clamping to one page.",
+                stride_tokens, self.page_size,
+            )
+        self.ssm_snapshot_stride = max(1, stride_tokens // self.page_size)
+
         self.kv_cache_dtype = "auto"
         self.k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
         self.v_scale = self.k_scale
@@ -1270,8 +1256,6 @@ class MemoryManager:
         allocator.extend_cache(arena.backing, size)
         arena.expand_startup_capacity(size)
         self.num_pages = self.segment.num_pages = slots
-        if isinstance(self.segment, PrefixSegment):
-            self.segment._prefix = PrefixCore(slots)
         if self.recurrent_segment is not None:
             segment = self.recurrent_segment
             segment.num_blocks = arena.cache(segment.arena_type).num_slots
@@ -1580,9 +1564,9 @@ class MemoryManager:
             self.v_scale,
         )
 
-    def pre_allocate_page(self, seqs: List[GenerationSequence], cacheable: bool = True):
-        # Base manager has no prefix cache; ``cacheable`` is accepted for a
-        # uniform signature with ``PrefixMemoryManager`` and ignored.
+    def pre_allocate_page(self, seqs: List[GenerationSequence]):
+        """Grow page tables to ``seq_len``; only before the engine core
+        seals the arena (warmup and graph capture)."""
         for seq in seqs:
             num_page = (seq.seq_len + self.page_size - 1) // self.page_size - len(
                 seq.page_table
@@ -1608,10 +1592,6 @@ class MemoryManager:
             )
             for _ in range(num_page):
                 seq.page_table.append(self.segment.allocate())
-
-    def register_decode_boundary(self, seq: GenerationSequence, pos: int) -> None:
-        """No-op without a prefix cache; overridden by ``PrefixMemoryManager``."""
-        return
 
     def free(self, seq: GenerationSequence):
         self.segment.free_many(seq.page_table)
@@ -1822,569 +1802,3 @@ class MemoryManager:
     def get_num_free_pages(self):
         return self.segment.get_num_free_pages()
 
-    def get_memory_util(self):
-        return self.segment.get_memory_util()
-
-
-_PREFIX_CANARY_LEN = 8
-
-
-def _hash_source(seq: GenerationSequence, n_tokens: Optional[int] = None) -> List[int]:
-    """Pick the token list used for prefix-cache hashing.
-
-    ``hash_token_ids`` (set by the multimodal pipeline) wins over the raw
-    ``token_ids`` so two VL prompts with the same ``<|image_pad|>``
-    placeholders but distinct images do not collide.
-    """
-    hi = getattr(seq, "hash_token_ids", None)
-    if hi is None:
-        return seq.token_ids
-    # The multimodal view initially contains only the content-hashed prompt.
-    # Decode mutates token_ids directly (including overlap placeholders), so
-    # extend lazily only through the finalized boundary requested by the caller.
-    # Preserve the image-derived prompt IDs and the native hash source identity.
-    end = len(seq.token_ids) if n_tokens is None else n_tokens
-    if len(hi) < end:
-        if len(hi) < seq.raw_prompt_len or end > len(seq.token_ids):
-            raise ValueError("Incomplete multimodal prefix hash source")
-        tail = seq.token_ids[len(hi):end]
-        if any(token < 0 for token in tail):
-            raise ValueError("Cannot hash unfinalized decode tokens")
-        hi.extend(tail)
-    return hi
-
-
-def _maybe_invalidate_seq_hash_cache(seq: GenerationSequence, src: List[int]) -> None:
-    """Drop the per-seq incremental hash cache if its source list changed.
-
-    The hash source is normally stable for the lifetime of a request --
-    text-only seqs use ``token_ids`` (decode only appends past the cached
-    page boundaries) and VL seqs set ``hash_token_ids`` once before the
-    first ``pre_allocate_computed_page``. The check below is a cheap
-    safety net for the edge case where the MM pipeline rewrites
-    ``hash_token_ids`` after some pages have already been hashed.
-    """
-    hashes = seq._page_hashes
-    if hashes is None or not hashes.matches_source(src):
-        seq._page_hashes = PrefixHashes(src)
-        seq._canary_cache = None
-
-
-def _ensure_page_hash(seq: GenerationSequence, page_size: int, page_idx: int) -> int:
-    """Return the chained hash for the first ``(page_idx+1)*page_size`` tokens.
-
-    Each new page mixes the previous chain hash with the tuple of token
-    ids in this page, so extending the chain by one page costs O(page_size)
-    instead of O(prefix_len). The chained hash is reproducible across
-    requests: any two seqs sharing identical first ``k*page_size`` tokens
-    produce identical native hash chains.
-    """
-    src = _hash_source(seq, (page_idx + 1) * page_size)
-    _maybe_invalidate_seq_hash_cache(seq, src)
-    return _page_hash_from_source(src, seq._page_hashes, page_size, page_idx)
-
-
-def _page_hash_from_source(
-    src: List[int], cache: PrefixHashes, page_size: int, page_idx: int
-) -> int:
-    """Extend the hash chain after the caller has validated its source."""
-    return cache.page_hash(src, page_size, page_idx)
-
-
-def _ensure_canary(seq: GenerationSequence) -> tuple:
-    """Return the first ``_PREFIX_CANARY_LEN`` ids as a tuple, cached on ``seq``.
-
-    Used as a hash-collision sanity check on lookups. Mirrors the original
-    ``key[:8]`` canary semantics, which were the first 8 ids of the
-    *prefix tuple* (and therefore identical for every page boundary of a
-    single seq), but built without rebuilding the full prefix tuple each
-    call.
-    """
-    src = _hash_source(seq, 0)
-    _maybe_invalidate_seq_hash_cache(seq, src)
-    c = seq._canary_cache
-    if c is None or len(c) < _PREFIX_CANARY_LEN:
-        # A prompt shorter than the canary grows by decoding; caching its
-        # short canary would key every later page on a prefix no other
-        # request's canary matches.
-        c = tuple(src[:_PREFIX_CANARY_LEN])
-        seq._canary_cache = c
-    return c
-
-
-class PrefixMemoryManager(MemoryManager):
-    """KV-page-granular prefix cache with optional SSM snapshot integration.
-
-    The cache key is the chained per-page hash built lazily on each
-    ``GenerationSequence`` via ``_ensure_page_hash``: extending the chain by one page
-    is O(page_size) instead of O(prefix_len), which keeps long-context
-    prefill from spending most of its CPU in tuple/hash construction.
-    Multimodal disambiguation is preserved because the hash chain reads
-    from ``hash_token_ids`` (set by the MM pipeline) when present, falling
-    back to ``token_ids`` otherwise. When the underlying ``MemoryManager``
-    was constructed with an SSM cache config, every cached page also
-    carries an optional SSM snapshot slot that holds the conv+temporal
-    state captured at that page boundary by the GDN layer. A cache hit
-    copies the snapshot back into the requesting sequence's working slot
-    before the new forward runs.
-    """
-
-    def init(
-        self, reserve_dummy_page: bool = False,
-        *, auto_cache: bool = False, warmup_kv_pages: int = 1,
-    ):
-        super().init(
-            segment_cls=PrefixSegment, reserve_dummy_page=reserve_dummy_page,
-            auto_cache=auto_cache, warmup_kv_pages=warmup_kv_pages,
-        )
-        self.segment.ssm_segment = self.ssm_segment
-        self.cache_arena.allocator.set_evictor(
-            "kv_cache", self.segment.evict_arena_slot
-        )
-        if self.ssm_segment is not None:
-            self.cache_arena.allocator.set_reclaimer(
-                "ssm_snapshot", self.segment.reclaim_one_ssm_snapshot,
-                self.segment.num_reclaimable_ssm_snapshots,
-            )
-        # Recurrent-state caching granularity for this run. Rounded DOWN to
-        # whole pages (only page boundaries can carry a snapshot) with a floor
-        # of one page. A request below ``page_size`` therefore degrades to
-        # per-page snapshots, which increases state-copy work and arena churn.
-        stride_tokens = int(self.ssm_snapshot_stride_tokens)
-        if stride_tokens < self.page_size:
-            logger.warning(
-                "ssm_snapshot_stride_tokens=%d is below page_size=%d; clamping to "
-                "one page. Recurrent-state caching may materialize a reclaimable "
-                "snapshot every %d prompt tokens.",
-                stride_tokens,
-                self.page_size,
-                self.page_size,
-            )
-        self.segment.ssm_snapshot_stride = max(1, stride_tokens // self.page_size)
-        if self.ssm_segment is not None:
-            logger.info(
-                "SSM snapshot stride: %d tokens (%d pages)",
-                self.segment.ssm_snapshot_stride * self.page_size,
-                self.segment.ssm_snapshot_stride,
-            )
-
-        self.num_allocated_pages = 0
-        self.num_hit_pages = 0
-
-        # PP>1 only: SSM snapshot restores performed this scheduling iteration,
-        # keyed by seq_id -> snapshot arena slot. Each PP follower owns a
-        # *different* slice of the GDN layers on its own GPU, so the restore
-        # (snapshot->working ``copy_state``) the driver runs on rank-0's views
-        # must be replayed on every stage. The driver records the restores here
-        # and the payload builder ships them; ``consume`` clears the buffer so
-        # each is shipped exactly once.
-        self._pending_ssm_restores: Dict[int, int] = {}
-        # PP followers may restore after the driver prepares another batch.
-        # Keep their source protected until request teardown (PP has no local
-        # completion event covering every stage's copy).
-        self._ssm_restore_pins: Dict[int, int] = {}
-
-    def free(self, seq: GenerationSequence):
-        page = getattr(self, "_ssm_restore_pins", {}).pop(seq.seq_id, None)
-        if page is not None:
-            self.segment.unpin_ssm_snapshot(page)
-        getattr(self, "_pending_ssm_restores", {}).pop(seq.seq_id, None)
-        super().free(seq)
-
-    def pre_allocate_computed_page(self, seqs: List[GenerationSequence]):
-        for seq in seqs:
-            assert len(seq.page_table) == 0
-            num_page = (len(seq) + self.page_size - 1) // self.page_size
-            if not seq.computed_prompt:
-                self.num_allocated_pages += num_page
-            pages = self.segment.retain_computed_prefix(seq)
-            seq.page_table.extend(pages)
-            seq.computed_token_num += len(pages) * self.page_size
-            self.num_hit_pages += len(pages)
-        for seq in seqs:
-            self._finalize_prefix_cache_hit(seq)
-
-    def _finalize_prefix_cache_hit(self, seq: GenerationSequence) -> None:
-        """Post-process a prefix-cache lookup so forward work remains on the prompt.
-
-        After a **full** hit (``computed_token_num == len(seq)``) every prompt
-        token is marked computed and the batch builder would schedule zero
-        tokens -- ``compute_logits`` then sees an empty hidden tensor. We must
-        leave at least one token to forward so the last hidden state is
-        available for the first decode sample:
-
-        * **Full-attention**: roll back 1 token. Re-running it is safe (KV
-          rewrite is idempotent).
-        * **Hybrid SSM (GDN)**: roll back one *page*, restore the recurrent
-          state from the previous boundary snapshot, and recompute the tail.
-          A 1-token rollback would apply the last token's recurrence twice
-          and corrupt SSM state.
-
-        On **partial** hits hybrid models still copy the deepest hit snapshot
-        into the working slot; full-attention models need no change.
-        """
-        if seq.computed_token_num == 0:
-            return
-
-        if self.dsv4_state_segment is not None:
-            # V4 compressor windows are not yet stored in prefix metadata.
-            # Reusing KV while pretending the rolling compressor state exists
-            # would corrupt every later compressed boundary, so recompute the
-            # prompt from position zero.  The already-pinned KV pages remain a
-            # valid allocation target and are overwritten idempotently.
-            hit_pages = seq.computed_token_num // self.page_size
-            seq.computed_token_num = 0
-            self.num_hit_pages = max(0, self.num_hit_pages - hit_pages)
-            return
-
-        is_hybrid = self.ssm_segment is not None
-        full_hit = seq.computed_token_num >= len(seq)
-        # KNOWN RESIDUAL (MTP): a draft head sharing these pages stores a
-        # SHIFTED entry -- position ``p`` holds
-        # ``(target_hidden[p], embed(token[p+1]))``, so exactly one reused
-        # head entry was written for someone else's continuation. Handing a
-        # token back would repair it, but on a hybrid model
-        # ``computed_token_num`` is pinned to an SSM *snapshot* boundary:
-        # giving back one page discards a whole ``ssm_snapshot_stride_tokens``
-        # window. Measured -36% output throughput for +0.01 acceptance
-        # length, so the stale entry is deliberately kept.
-        if is_hybrid:
-            if full_hit:
-                seq.computed_token_num -= self.page_size
-                self.num_hit_pages -= 1
-            self._restore_ssm_working_state(seq)
-        elif full_hit:
-            seq.computed_token_num = len(seq) - 1
-
-    def _restore_ssm_working_state(self, seq: GenerationSequence) -> None:
-        """Copy the deepest *filled* SSM snapshot at/below ``computed_token_num``.
-
-        Cached KV pages stay in ``page_table`` and are recomputed in place by
-        the upcoming forward (idempotent for full-attention KV). We never
-        free/pop pages here -- a sibling request in the same batch may share
-        them.
-        """
-        while seq.computed_token_num > 0:
-            boundary_page = seq.page_table[seq.computed_token_num // self.page_size - 1]
-            snap_slot = self._valid_snapshot_slot(boundary_page)
-            if snap_slot is not None:
-                self.segment.pin_ssm_snapshot(boundary_page)
-                keep_pinned = False
-                try:
-                    if not self.allocate_recurrent_slot(seq):
-                        # The source must survive allocation's pressure reclaim.
-                        hit_pages = seq.computed_token_num // self.page_size
-                        seq.computed_token_num = 0
-                        self.num_hit_pages = max(0, self.num_hit_pages - hit_pages)
-                        return
-                    self.ssm_segment.copy_state(
-                        "snapshot", snap_slot, "working", seq.recurrent_state_slot
-                    )
-                    if get_pp_size() > 1:
-                        self._pending_ssm_restores[seq.seq_id] = snap_slot
-                        self._ssm_restore_pins[seq.seq_id] = boundary_page
-                        keep_pinned = True
-                finally:
-                    if not keep_pinned:
-                        # Copy/reset/write operations share the forward stream;
-                        # enqueue ordering protects the bytes without a sync.
-                        self.segment.unpin_ssm_snapshot(boundary_page)
-                return
-            seq.computed_token_num -= self.page_size
-            self.num_hit_pages -= 1
-        # No usable boundary snapshot: scheduler allocates a fresh (zeroed)
-        # working slot and the seq recomputes the whole prompt from h_0.
-
-    def register_decode_boundary(self, seq: GenerationSequence, pos: int) -> None:
-        """Register the prefix-cache hash for the page completed by the real
-        token now at ``seq.token_ids[pos]`` (no-op unless ``pos`` lands on a
-        page boundary).
-
-        This is the decode-stage counterpart to the prefill-time cacheable
-        ``allocate(seq, n_tokens)``. It is intentionally **decoupled from
-        page allocation** (``pre_allocate_page``) and driven instead from the
-        scheduler's output-finalization hooks (``process_output`` /
-        ``process_output_finalize`` via ``ModelRunner.register_decode_page_hash``)
-        so it only ever runs once ``token_ids[pos]`` holds the *real* sampled
-        token. Under overlap scheduling the freshly scheduled decode token is a
-        negative placeholder until finalized; registering at allocation time
-        would hash the placeholder id and poison the cache.
-        """
-        n = pos + 1
-        if n % self.page_size != 0:
-            return
-        page_idx = n // self.page_size - 1
-        # The seq may have been preempted (page_table reset to []) between the
-        # forward that filled this page and finalize; only register a live page.
-        if 0 <= page_idx < len(seq.page_table):
-            self.segment.update(seq, n, seq.page_table[page_idx])
-
-    def pre_allocate_page(self, seqs: List[GenerationSequence], cacheable: bool = True):
-        """Grow each seq's page table to cover its current ``seq_len``.
-
-        ``cacheable`` (default True) registers a prefix-cache hash for any page
-        that closes a complete ``page_size`` boundary, so a later seq sharing
-        that prefix can hit it. MTP draft/verify must pass ``cacheable=False``:
-        those calls run over SPECULATIVE token_ids (unverified drafts) that are
-        mostly rejected, so hashing them would poison ``hash2page`` with entries
-        keyed on tokens that never get committed -- a sibling seq could then hit
-        a stale mapping and corrupt the page ref-count (double-free). The real
-        hash is registered later over committed tokens via
-        ``register_decode_boundary`` (from the scheduler's finalize hook).
-
-        A page is registered only by the step that writes its last slot: a
-        later chunk may never run (cancellation, preemption), and a hit on a
-        partly written page would read slots nobody filled. A prefill chunk
-        therefore also registers the earlier page it completes.
-        """
-        for seq in seqs:
-            seq_cacheable = cacheable and not getattr(seq, "_mtp_async_pending", False)
-            len_page_table = len(seq.page_table)
-            if seq_cacheable and not seq.computed_prompt:
-                first = seq.computed_token_num // self.page_size + 1
-                last = min(seq.seq_len // self.page_size, len_page_table)
-                for n_pages in range(first, last + 1):
-                    self.segment.update(
-                        seq, n_pages * self.page_size, seq.page_table[n_pages - 1]
-                    )
-            num_page = (
-                seq.seq_len + self.page_size - 1
-            ) // self.page_size - len_page_table
-            for i in range(len_page_table, len_page_table + num_page):
-                if seq_cacheable and (i + 1) * self.page_size <= seq.seq_len:
-                    page_num = self.segment.allocate(seq, (i + 1) * self.page_size)
-                else:
-                    page_num = self.segment.allocate()
-                seq.page_table.append(page_num)
-
-    def consume_pending_ssm_restores(self) -> Dict[int, int]:
-        """Return and clear this iteration's SSM snapshot restores (PP>1).
-
-        Called by the driver's payload builder so each prefix-cache-hit restore
-        is shipped to the PP followers exactly once. Empty (cheap) on PP=1 and
-        for every non-hit iteration.
-        """
-        if not self._pending_ssm_restores:
-            return {}
-        restores = self._pending_ssm_restores
-        self._pending_ssm_restores = {}
-        return restores
-
-    def _valid_snapshot_slot(self, page_num: int) -> Optional[int]:
-        """Return the snapshot slot for ``page_num`` only if it was actually
-        *written* (filled), else ``None``. A reserved-but-unfilled slot holds
-        zeros and must never be restored onto a non-empty prefix."""
-        return self.segment._prefix.valid_snapshot(page_num)
-
-    def drop_cached_contents(self) -> int:
-        """Evict every retained prefix page and its recurrent-state snapshot.
-
-        Requires an idle engine: a referenced or pinned page would raise in
-        ``evict_arena_slot``. Afterwards the arena holds no retained slot and
-        the prefix index is empty, so no later request can hit a page whose
-        memory was discarded.
-        """
-        allocator = self.cache_arena.allocator
-        name = self.segment.id_allocator.cache_type
-        retained = sorted(allocator.cache_type(name).retained_slots)
-        for page in retained:
-            self.segment.evict_arena_slot(page)
-        allocator.discard_cached(name, retained)
-        # Snapshots attached to pages that were not retained (defensive).
-        for page, snap in enumerate(self.segment._prefix.snapshots()):
-            if snap is not None:
-                self.segment._release_snapshot_for(page)
-        return len(retained)
-
-
-class PrefixSegment(Segment):
-    """Paged KV segment with hash-keyed prefix cache and optional SSM
-    snapshot pointers.
-
-    The cache key for a page is produced by the module-level
-    ``_ensure_page_hash(seq, page_size, page_idx)`` which incrementally
-    chains a per-page hash on the ``GenerationSequence`` itself; for VL the
-    sequence's ``hash_token_ids`` view feeds the chain so identical-text +
-    different-image prompts no longer collide.
-
-    Collision safety: ``hash2page`` maps Python's tuple-hash to a page; on
-    lookup we additionally compare the canary (first 8 ids of the cached
-    prefix) before declaring a hit. Without the canary, the previous
-    implementation could silently share KV across two distinct prefixes
-    whose ``hash()`` happened to match.
-
-    SSM extension: every cached page may reference a snapshot entry in the
-    partner :class:`SSMSegment`. The entry is borrowed lazily only when a
-    prefill forward reaches an eligible page boundary, and remains reclaimable
-    under arena pressure. On a cache hit the snapshot is copied back into the
-    requesting sequence's working entry.
-    """
-
-    # Set by :class:`PrefixMemoryManager.init`.
-    ssm_segment: Optional[SSMSegment] = None
-
-    # Recurrent-state caching granularity, in PAGES: only page boundaries at a
-    # multiple of this stride can hold a cached state. Installed by
-    # :meth:`PrefixMemoryManager.init` from ``--ssm-snapshot-stride-tokens``;
-    # the value here is only a floor for a segment built outside that path.
-    #
-    # Only boundaries that a prefill chunk actually reaches are materialized;
-    # reserving entries at allocation time would leave most of them unwritten.
-    # A coarse stride reduces state-copy traffic and metadata. It is not a
-    # capacity partition: every materialized snapshot freely borrows an arena
-    # extent and remains pressure-reclaimable.
-    ssm_snapshot_stride: int = 1
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._prefix = PrefixCore(self.num_pages)
-
-    # Read-only diagnostic snapshots. Ownership lives exclusively in Rust.
-    hash2page = property(lambda self: self._prefix.index())
-    page_ref_num = property(lambda self: self._prefix.refs())
-    page2hash = property(lambda self: self._prefix.hashes())
-    page2canary = property(lambda self: self._prefix.canaries())
-    page2ssm_snapshot = property(lambda self: self._prefix.snapshots())
-    page2ssm_snapshot_valid = property(lambda self: self._prefix.validity())
-    _ssm_snapshot_lru = property(lambda self: dict.fromkeys(self._prefix.lru()))
-    _ssm_snapshot_pins = property(lambda self: self._prefix.pins())
-
-    # An indexed native view for PP payloads; no full-capacity table copy.
-    snapshot_slots = property(lambda self: self._prefix)
-
-    def evict_arena_slot(self, page_num: int) -> None:
-        self._prefix.assert_evictable(page_num)
-        self._release_snapshot_for(page_num)
-        self._prefix.evict(page_num)
-
-    def reclaim_one_ssm_snapshot(self) -> bool:
-        page = self._prefix.oldest_snapshot()
-        if page is None:
-            return False
-        self._release_snapshot_for(page)
-        return True
-
-    def num_reclaimable_ssm_snapshots(self) -> int:
-        return self._prefix.reclaimable()
-
-    def pin_ssm_snapshot(self, page_num: int) -> None:
-        self._prefix.pin(page_num)
-
-    def unpin_ssm_snapshot(self, page_num: int) -> None:
-        self._prefix.unpin(page_num)
-
-    def publish_ssm_snapshot(self, page_num: int, slot: int) -> None:
-        self._prefix.publish(page_num, slot)
-
-    def update(self, seq: GenerationSequence, n_tokens: int, page_num: int) -> None:
-        """Register a hash for ``page_num`` after its KV was filled in decode."""
-        page_idx = n_tokens // self.page_size - 1
-        page_hash = _ensure_page_hash(seq, self.page_size, page_idx)
-        self._prefix.register(page_num, page_hash, _ensure_canary(seq), False)
-
-    def retain_computed_prefix(self, seq: GenerationSequence) -> List[int]:
-        """Scan lazily in Rust, then pin all hits before any arena reuse."""
-        src = _hash_source(seq)
-        _maybe_invalidate_seq_hash_cache(seq, src)
-        return self.id_allocator.arena.allocator.retain_prefix(
-            self.id_allocator.cache_type, self._prefix,
-            src, seq._page_hashes, self.page_size,
-            len(seq) // self.page_size, _ensure_canary(seq),
-        )
-
-    def has_computed(self, seq: GenerationSequence, n_tokens: int) -> Optional[int]:
-        """Look up a cached page. Returns the page id or ``None`` on miss.
-
-        Performs a canary equality check so two distinct prefixes that happen
-        to share a Python ``hash()`` value never silently alias.
-        """
-        page_idx = n_tokens // self.page_size - 1
-        page_hash = _ensure_page_hash(seq, self.page_size, page_idx)
-        page_num = self._prefix.lookup(page_hash, _ensure_canary(seq))
-        if page_num is None:
-            return None
-        self.id_allocator.allocate(page_num)
-        self._prefix.retain([page_num])
-        return page_num
-
-    def allocate(
-        self, seq: Optional[GenerationSequence] = None, n_tokens: Optional[int] = None
-    ):
-        """Allocate a page; optionally register a prefix hash for it.
-
-        Signature is overloaded:
-
-        * ``allocate()`` — non-cacheable allocation (the trailing partial
-          page during prefill or any decode page that hasn't crossed a
-          boundary yet). Returns a fresh page id without hash registration.
-        * ``allocate(seq, n_tokens)`` — cacheable allocation: the caller
-          guarantees the new page contains the prefix ``seq[:n_tokens]``,
-          so we hash it and register the mapping.
-        """
-        page_hash = None
-        key_canary: Optional[tuple] = None
-        if seq is not None and n_tokens is not None:
-            page_idx = n_tokens // self.page_size - 1
-            page_hash = _ensure_page_hash(seq, self.page_size, page_idx)
-            key_canary = _ensure_canary(seq)
-
-        page_num = self.id_allocator.allocate()
-        # The arena callback invalidates the old tenant before returning.
-        self._release_snapshot_for(page_num)
-        self._prefix.evict(page_num)
-        if page_hash is not None:
-            self._prefix.register(page_num, page_hash, key_canary, True)
-        self._prefix.retain([page_num])
-        return page_num
-
-    def free(self, page_num: int) -> None:
-        self.free_many([page_num])
-
-    def free_many(self, page_nums) -> None:
-        """Drop references and classify retention order in one native batch."""
-        self.id_allocator.arena.allocator.release_prefix(
-            self.id_allocator.cache_type, self._prefix, page_nums,
-        )
-
-    def reserve_ssm_snapshot(self, page_num: int, n_tokens: int) -> Optional[int]:
-        """Lazily borrow a cached-state entry for ``page_num``, or ``None``.
-
-        Called from the *write* path (``InputData._cal_ssm_metadata``) for the
-        boundary a prefill chunk just landed on, so an entry is only ever taken
-        for a boundary that will actually hold a state. Returns ``None`` when:
-
-        * the boundary is not on the coarse ``ssm_snapshot_stride`` grid,
-        * the page is not cacheable (nothing could ever hit it), or
-        * no arena extent is available even after evicting older, unpinned
-          snapshots. Pending writes and restore sources are protected; all
-          other snapshots can serve newer boundaries or KV/working-state
-          pressure without a fixed watermark or reserved sub-pool.
-        """
-        if self.ssm_segment is None:
-            return None
-        if n_tokens <= 0 or n_tokens % (self.ssm_snapshot_stride * self.page_size):
-            return None
-        if not self._prefix.cacheable(page_num):
-            return None
-        slot = self._prefix.prepare_snapshot(page_num)
-        if slot is not None:
-            return slot
-        slot = self.ssm_segment.allocate_snapshot()
-        while slot is None and self.reclaim_one_ssm_snapshot():
-            slot = self.ssm_segment.allocate_snapshot()
-        if slot is None:
-            return None
-        self._prefix.set_snapshot(page_num, slot)
-        # Pending writes are owned but not reclaimable. Publication adds the
-        # entry to the LRU; a later row cannot steal this batch's write target.
-        return slot
-
-    def _release_snapshot_for(self, page_num: int) -> None:
-        if self.ssm_segment is None:
-            return
-        snap_slot = self._prefix.snapshot(page_num)
-        if snap_slot is not None:
-            self._prefix.can_release_snapshot(page_num)
-            # Enqueue tensor reset before making the extent available for reuse.
-            self.ssm_segment.free_snapshot(snap_slot)
-        self._prefix.set_snapshot(page_num, None)

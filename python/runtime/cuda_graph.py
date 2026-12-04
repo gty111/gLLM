@@ -220,7 +220,7 @@ class CudaGraphMixin:
                 seq.prompt_len = bucket
                 seq.computed_token_num = 0
                 seq.to_compute_token_num = bucket
-                self.memory_manager.pre_allocate_page([seq], cacheable=False)
+                self.memory_manager.pre_allocate_page([seq])
                 self.memory_manager.allocate_recurrent_slot(seq)
                 try:
                     # Dynamic Attention/SSM boundaries are not executed while

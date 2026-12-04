@@ -130,10 +130,9 @@ class InputData:
                 )
                 # Snapshot arena slot the GDN layer should write into AT
                 # END OF THIS FORWARD for each seq, or -1 to skip. Populated
-                # by ``_cal_ssm_metadata`` from ``PrefixSegment.
-                # page2ssm_snapshot`` whenever the seq's prefill ends
-                # exactly on a page boundary and that page owns a snapshot
-                # slot. Decode steps never snapshot — they would only
+                # by ``_cal_ssm_metadata`` from the snapshot blocks the
+                # engine core's plan named, for prefill rows that end
+                # exactly on a page boundary. Decode steps never snapshot — they would only
                 # produce duplicate states with the working slot.
                 self.ssm_snapshot_write_slot_per_seq = torch.full(
                     (max_running_seqs,), -1, dtype=torch.int32, device=device
@@ -354,14 +353,14 @@ class InputData:
 
         * ``has_initial_state_per_seq[i]`` = True when ``computed_token_num >
           0``. This covers both chunked-prefill continuation and prefix-cache
-          hits where ``PrefixMemoryManager`` already copied the snapshot back
-          into the working slot.
+          hits whose snapshot the plan's state ops already copied into the
+          working slot.
         * ``ssm_snapshot_write_slot_per_seq[i]`` = snapshot arena slot id to
           which the GDN layer should copy this seq's working state at the
           end of this forward, or -1 if no snapshot is wanted. Populated
           only for prefill rows whose chunk ends exactly on a page boundary
-          and whose ``PrefixSegment`` reserved a snapshot slot for that
-          page (i.e. enable_prefix_caching=True + the page is cacheable).
+          and for which the segment's ``reserve_ssm_snapshot`` hook (the
+          engine core's plan, with prefix caching on) returns a block.
         """
         bs = len(seqs)
         has_init = np.empty(bs, dtype=np.bool_)
@@ -369,11 +368,10 @@ class InputData:
         snapshot_candidates = []
         snapshot_pending = []
 
-        # Pull the snapshot pointer table once; ``PrefixSegment`` is the
-        # only Segment subclass that owns ``page2ssm_snapshot``. The
-        # ``segment`` attribute is created lazily by
+        # The engine core installs ``reserve_ssm_snapshot`` on the segment
+        # when prefix caching is on. The segment itself is created lazily by
         # :meth:`MemoryManager.init`, so during the pre-init profile run
-        # we may not have it yet — fall back to ``None`` (no snapshots).
+        # there may be none yet — fall back to ``None`` (no snapshots).
         segment = getattr(self.memory_manager, "segment", None)
         reserve = getattr(segment, "reserve_ssm_snapshot", None)
         page_size = self.memory_manager.page_size

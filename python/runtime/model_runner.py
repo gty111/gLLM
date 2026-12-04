@@ -64,7 +64,7 @@ from gllm.runtime.config import EngineConfig
 from gllm.runtime.cuda_graph import CudaGraphMixin
 from gllm.runtime.input_data import InputData
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
-from gllm.runtime.memory_manager import MemoryManager, PrefixMemoryManager
+from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
     ModelLoader, load_dspark_draft, propagate_serving_config,
 )
@@ -680,9 +680,6 @@ class ModelRunner(
         dsv4_kv_cache_config = getattr(
             self.model, "dsv4_kv_cache_config", None
         )
-        memory_manager_cls = (
-            PrefixMemoryManager if self.enable_prefix_caching else MemoryManager
-        )
         kv_num_layers = getattr(self.model, "num_kv_layers", self.model.num_layers)
         if self._dspark_drafter is not None:
             kv_num_layers += self._dspark_drafter.num_kv_layers
@@ -691,7 +688,7 @@ class ModelRunner(
         if not auto_cache and self.gpu_memory_util is None:
             self.gpu_memory_util = 0.9
             logger.info("Automatic CUDA cache arena unavailable; using gpu-memory-util=0.9")
-        self.memory_manager = memory_manager_cls(
+        self.memory_manager = MemoryManager(
             gpu_memory_util=self.gpu_memory_util,
             num_layers=kv_num_layers,
             dtype=self.model_loader.dtype,
@@ -718,8 +715,8 @@ class ModelRunner(
             # DSA MLA latent cache precision: FP8-packed only when explicitly
             # requested (drives SM90 sparse decode); default bf16 + dense decode.
             mla_cache_fp8=(self.mla_cache_dtype == "fp8"),
-            # Recurrent-state prefix-cache granularity (tokens). Rounded to
-            # whole pages by ``PrefixMemoryManager.init``.
+            # Recurrent-state prefix-cache granularity (tokens), rounded to
+            # whole pages for the engine core.
             ssm_snapshot_stride_tokens=self.ssm_snapshot_stride_tokens,
             # Extra GDN checkpoint entries beyond rolling state. DSpark uses
             # the shared proposal count without enabling an MTP head.
@@ -1487,28 +1484,13 @@ class ModelRunner(
             self.output_residual[:num_cal_tokens],
         )
 
-    def free(self, seq: GenerationSequence):
-        # A relay hidden owns a full hidden-size GPU tensor.  Drop it immediately
-        # when the request finishes instead of waiting for another MTP iteration
-        # to replace the relay map (which may never happen when the batch ends).
-        self._mtp_relay.pop(seq.seq_id, None)
-        self.memory_manager.free(seq)
-        if self.use_mm and is_first_pp_rank():
-            self.embedding_cache.pop(seq.seq_id, None)
-            self._disagg_free(seq.seq_id)
     def free_follower_state(self, seq_id: int) -> None:
-        """Drop per-seq cache on a TP/PP follower; does **not** touch pages.
+        """Drop a released request's per-seq runner state; pages and state
+        blocks belong to the engine core.
 
-        KV-page allocation is centralized on rank-0 (the only place that
-        runs the scheduler / memory manager), so followers must not
-        re-free pages -- doing so would push the page back into the
-        ID allocator while rank-0 still considers it allocated, and
-        the next ``pre_allocate_page`` would happily re-hand it to a
-        different seq mid-flight.
-
-        Followers *do* need to release the ``embedding_cache`` row on free
-        (VL only, first PP rank only) -- otherwise each finished VL request
-        leaks a multimodal-embedding tensor.
+        Releases the MTP relay hidden and, for VL on the first PP rank, the
+        ``embedding_cache`` row (otherwise each finished VL request leaks a
+        multimodal-embedding tensor).
         """
         self._mtp_relay.pop(seq_id, None)
         if self.use_mm and is_first_pp_rank():
@@ -2050,15 +2032,3 @@ class OverlapModelRunner(ModelRunner):
             copy_done.record(self.copy_stream)
             return copy_done
         return feedback_done
-
-    @torch.inference_mode()
-    def step_collect_async(
-        self,
-        copy_done: torch.cuda.Event,
-        batch_size: int,
-        buf_idx: int,
-    ) -> Union[list[int], Tuple[torch.Tensor, torch.Tensor]]:
-        copy_done.synchronize()
-        if is_output_rank():
-            return self._next_tokens_bufs[buf_idx][:batch_size].tolist()
-        return None

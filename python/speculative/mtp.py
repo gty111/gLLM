@@ -2157,7 +2157,7 @@ class MtpMixin:
             seq.to_compute_tokens = [x1[i]] + drafts[i]
             seq._mtp_verify = True
 
-        self.memory_manager.pre_allocate_page(decode_seqs, cacheable=False)
+        self.memory_manager.pre_allocate_page(decode_seqs)
         verify_and_prefill = list(decode_seqs) + extra_prefill_seqs
         self.prepare_input(verify_and_prefill)
         if mixed_gpu_prep is not None:
