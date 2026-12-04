@@ -10,6 +10,7 @@ import hashlib
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 from attr import dataclass
 from transformers.image_utils import load_images
@@ -210,58 +211,25 @@ class MmMixin:
         batch_positions: List[torch.Tensor] = []
         prefill_works: List[Dict] = []
         num_decode_tokens = 0
-        in_decode = True
 
-        for index, seq in enumerate(seqs):
-            # Eager MTP shifts positions inside the completed prompt at its
-            # first draft step. Its explicit plan still owns a decode row.
-            is_decode = seq.computed_prompt if num_decodes is None else index < num_decodes
-            if is_decode:
-                # Decode token: positions only; embed is deferred to fixup.
-                # The scheduler places decode seqs before prefill seqs, so
-                # the contiguous decode block always sits at the front.
-                assert in_decode, (
-                    "scheduler invariant violated: decode seqs must precede "
-                    "prefill seqs within a batch"
-                )
-                if self.uses_mrope:
-                    # mrope (Qwen-VL): decode positions are extrapolated from
-                    # the prefill-time ``mrope_position_delta`` stashed in the
-                    # embedding cache, so the entry must exist here.
-                    embedding_info = self.embedding_cache.get(seq.seq_id)
-                    if embedding_info is None:
-                        # Runtime dummy seq (e.g. DP idle-group padding): never
-                        # passed admission, so it has no cache entry -- the same
-                        # KeyError hazard the Kimi branch below documents. The
-                        # dummy's output rows are discarded, so any well-formed
-                        # positions (3 mrope rows) are fine.
-                        p = seq.computed_token_num
-                        batch_positions.append(torch.tensor([[p]] * 3, device="cpu"))
-                    else:
-                        position = MRotaryEmbedding.get_next_input_positions(
-                            embedding_info.mrope_position_delta,
-                            seq.computed_token_num,
-                            seq.seq_len,
-                        )
-                        batch_positions.append(torch.tensor(position, device="cpu"))
-                else:
-                    # Kimi: plain 1-D positions. These are discarded by the
-                    # caller (``set_mrope_position`` is skipped for Kimi; the
-                    # real positions come from ``cal_and_set_input``), but we
-                    # still append a correctly-shaped tensor to keep the
-                    # downstream ``torch.concat`` happy. We deliberately do NOT
-                    # read ``embedding_cache`` here: a Kimi decode seq does not
-                    # need its prefill embedding (positions are a plain
-                    # ``arange`` and the row is re-embedded by the decode fixup),
-                    # and a text-only prompt may never have created an entry --
-                    # touching it would raise ``KeyError`` and crash the engine.
-                    batch_positions.append(
-                        torch.arange(seq.computed_token_num, seq.seq_len, device="cpu")
-                    )
-                num_decode_tokens += seq.to_compute_token_num
-                continue
+        if num_decodes is None:
+            num_decodes = 0
+            while num_decodes < len(seqs) and seqs[num_decodes].computed_prompt:
+                num_decodes += 1
+            # The scheduler places decode seqs before prefill seqs, so the
+            # contiguous decode block always sits at the front.
+            assert not any(seq.computed_prompt for seq in seqs[num_decodes:]), (
+                "scheduler invariant violated: decode seqs must precede "
+                "prefill seqs within a batch"
+            )
+        if num_decodes:
+            # Decode tokens: positions only; embed is deferred to fixup.
+            decode_positions, num_decode_tokens = self._mm_decode_positions(
+                seqs[:num_decodes]
+            )
+            batch_positions.append(decode_positions)
 
-            in_decode = False
+        for seq in seqs[num_decodes:]:
             if seq.seq_id in self.disagg_embeds:
                 # Encoder-disaggregation overlap: this seq was
                 # admitted before all its visual embeddings landed. Embed only
@@ -418,6 +386,39 @@ class MmMixin:
             "mrope_positions": mrope_positions,
             "num_decode_tokens": num_decode_tokens,
         }
+
+    def _mm_decode_positions(self, seqs: List[GenerationSequence]):
+        """Positions for a block of decode seqs, built in one pass.
+
+        mrope (Qwen-VL) extrapolates from the prefill-time
+        ``mrope_position_delta`` in the embedding cache; every one of the three
+        rows is the text position plus that delta. A runtime dummy seq (e.g.
+        DP idle-group padding) never passed admission and has no cache entry;
+        its output rows are discarded, so delta 0 is fine. Kimi uses plain
+        positions, discarded by the caller, and must not touch the embedding
+        cache: a text-only prompt may never have created an entry.
+        """
+        n = len(seqs)
+        starts = np.empty(n, dtype=np.int64)
+        counts = np.empty(n, dtype=np.int64)
+        for i, seq in enumerate(seqs):
+            starts[i] = seq.computed_token_num
+            counts[i] = seq.seq_len - seq.computed_token_num
+        if self.uses_mrope:
+            cache = self.embedding_cache
+            for i, seq in enumerate(seqs):
+                info = cache.get(seq.seq_id)
+                if info is not None:
+                    starts[i] += info.mrope_position_delta
+        total = int(counts.sum())
+        num_decode_tokens = sum(seq.to_compute_token_num for seq in seqs)
+        # positions[t] = start[row(t)] + (t - first token of row(t))
+        offsets = np.cumsum(counts) - counts
+        positions = np.arange(total, dtype=np.int64) + np.repeat(starts - offsets, counts)
+        positions = torch.from_numpy(positions)
+        if self.uses_mrope:
+            positions = positions.unsqueeze(0).expand(3, -1)
+        return positions, num_decode_tokens
 
     def _mm_run_processor(
         self, seq: GenerationSequence
