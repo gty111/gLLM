@@ -1,3 +1,4 @@
+from gllm.distributed.wire import decode_output
 import json
 from types import SimpleNamespace
 
@@ -39,7 +40,8 @@ def test_driver_refuses_requests_whose_constraint_does_not_compile(monkeypatch):
     sent = []
     w = worker_mod.Worker.__new__(worker_mod.Worker)
     w.model_runner = SimpleNamespace(tokenizer=None, model_loader=SimpleNamespace(vocab_size=10))
-    w.comm = SimpleNamespace(send_output=sent.append)
+    w.comm = SimpleNamespace(send_output=sent.append,
+                             send_output_bytes=lambda d: sent.append(decode_output(d)))
     ok, bad, plain = _seq(1, StructuredOutput("{}")), _seq(2, StructuredOutput("bad")), _seq(3, None)
     assert w._refuse_invalid_requests([ok, bad, plain]) == [ok, plain]
     (pkg,) = sent

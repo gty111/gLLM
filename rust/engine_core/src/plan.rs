@@ -77,6 +77,8 @@ pub struct Output {
     pub free_ids: Vec<u64>,
     /// Terminal errors, keyed by request.
     pub errors: Vec<(u64, String)>,
+    /// Some row belongs to a request whose outputs the worker completes.
+    pub host: bool,
 }
 
 impl Output {

@@ -10,6 +10,7 @@ pub mod kv;
 pub mod plan;
 pub mod request;
 pub mod sched;
+pub mod wire;
 
 #[cfg(feature = "python")]
 mod python;

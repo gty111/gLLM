@@ -41,8 +41,15 @@ impl Runner for PyRunner<'_, '_> {
         self.call(r, "launch").map(|_| ())
     }
 
+    /// The runner returns a list of rows, or for a one-token step a flat
+    /// list with one token per row.
     fn collect(&mut self, step: u64) -> crate::Result<Vec<Vec<i32>>> {
-        let r = self.obj.call_method1("collect", (step,)).and_then(|v| v.extract());
+        let r = self.obj.call_method1("collect", (step,)).and_then(|v| {
+            match v.extract::<Vec<i32>>() {
+                Ok(flat) => Ok(flat.into_iter().map(|t| vec![t]).collect()),
+                Err(_) => v.extract(),
+            }
+        });
         self.call(r, "collect")
     }
 
@@ -233,7 +240,7 @@ impl EngineCore {
     }
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, prompt_logprobs=false, sampling=(1.0, 1.0, 1)))]
+        *, hash_prompt=None, prompt_logprobs=false, sampling=(1.0, 1.0, 1), host_output=false))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -245,8 +252,9 @@ impl EngineCore {
         hash_prompt: Option<Vec<i64>>,
         prompt_logprobs: bool,
         sampling: (f32, f32, i32),
+        host_output: bool,
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, prompt_logprobs, sampling };
+        let extras = Extras { hash_prompt, prompt_logprobs, sampling, host_output };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -299,6 +307,25 @@ impl EngineCore {
             .collect()
     }
 
+    /// Outputs since the last call, one entry per package. A package the
+    /// core can encode is `(bytes, free_ids)`, ready for the front end;
+    /// one naming a `host_output` request is
+    /// `(None, seq_ids, tokens, free_ids, errors)` for the worker to complete.
+    fn take_output_packages<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+        self.core
+            .take_outputs()
+            .into_iter()
+            .map(|o| {
+                if o.host {
+                    (py.None(), o.seq_ids, o.tokens, o.free_ids, o.errors).into_pyobject(py)
+                } else {
+                    let data = PyBytes::new(py, &crate::wire::encode_output(&o));
+                    (data, o.free_ids).into_pyobject(py)
+                }
+            })
+            .collect()
+    }
+
     /// Forget the prefix cache (its memory is about to be discarded); only
     /// on an idle core. Returns the number of pages dropped.
     fn drop_cached_contents(&mut self) -> PyResult<usize> {
@@ -339,8 +366,22 @@ impl EngineCore {
     }
 }
 
+/// The front-end message for one package without per-token extras.
+#[pyfunction]
+fn encode_output<'py>(
+    py: Python<'py>,
+    seq_ids: Vec<u64>,
+    tokens: Vec<Vec<i32>>,
+    free_ids: Vec<u64>,
+    errors: Vec<(u64, String)>,
+) -> Bound<'py, PyBytes> {
+    let out = crate::plan::Output { seq_ids, tokens, free_ids, errors, host: false };
+    PyBytes::new(py, &crate::wire::encode_output(&out))
+}
+
 #[pymodule]
 fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EngineCore>()?;
+    m.add_function(wrap_pyfunction!(encode_output, m)?)?;
     Ok(())
 }

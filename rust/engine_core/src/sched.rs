@@ -451,6 +451,7 @@ impl Core {
             let computed_prompt = req.computed_prompt();
             let eos = !req.ignore_eos && req.finish_tokens.contains(&tok);
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
+            out.host |= computed_prompt && req.extras.host_output;
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
@@ -518,6 +519,7 @@ impl Core {
             let finished = computed_prompt
                 && ((!req.ignore_eos && req.finish_tokens.contains(&row[kept - 1]))
                     || req.generated() >= req.output_len);
+            out.host |= computed_prompt && req.extras.host_output;
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {

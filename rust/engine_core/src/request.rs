@@ -37,6 +37,9 @@ pub struct Extras {
     /// Sampling inputs the runner stages per row: temperature, top-p and
     /// top-k, already resolved (greedy is temperature 1 with top-k 1).
     pub sampling: (f32, f32, i32),
+    /// The worker attaches per-token data (logprobs) to this request's
+    /// outputs, so a package that names it is not encoded by the core.
+    pub host_output: bool,
 }
 
 #[derive(Debug, Clone)]

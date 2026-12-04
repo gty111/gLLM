@@ -1,3 +1,4 @@
+from gllm.distributed.wire import decode_output
 """``CoreWorker`` as the engine core's runner, on a CPU stand-in for the model.
 
 The fake runner executes each launched step at once: it writes the row's
@@ -487,7 +488,8 @@ def _pipeline(monkeypatch, pages, hybrid):
         w.disagg_config = None
         w.rank = 0 if stage == 0 else 1
         w.sent = []
-        w.comm = SimpleNamespace(send_output=w.sent.append, send_schedule_payload=pipe.send,
+        w.comm = SimpleNamespace(send_output=w.sent.append,
+                             send_output_bytes=lambda d, s=w.sent: s.append(decode_output(d)), send_schedule_payload=pipe.send,
                                  recv_schedule_payload=pipe.recv)
         w._init_role_state()
         w.model_runner.future_map = _LastTokens()
@@ -504,7 +506,8 @@ def _worker(pages, hybrid=False, spec_k=0):
     w.disagg_config = None
     w.rank = 0
     w.sent = []
-    w.comm = SimpleNamespace(send_output=w.sent.append)
+    w.comm = SimpleNamespace(send_output=w.sent.append,
+                             send_output_bytes=lambda d, s=w.sent: s.append(decode_output(d)))
     w._init_role_state()
     w.model_runner.future_map = _LastTokens()
     return w

@@ -6,7 +6,7 @@ import torch
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.mtp import MtpMixin
-from gllm.speculative.output import append_output_row, output_prefix_length
+from gllm.speculative.output import append_output_row
 
 
 def _decode_seq(seq_id=1, output_len=32):
@@ -22,31 +22,6 @@ def _decode_seq(seq_id=1, output_len=32):
     seq.computed_token_num = 2
     seq.to_compute_token_num = 1
     return seq
-
-
-@pytest.mark.parametrize("tokens,remaining,finish_tokens,ignore_eos,expected", [
-    ([20, 99, 98, 21], 4, [99, 98], False, 2),
-    ([20, 99, 98, 21], 3, [99, 98], True, 3),
-    ([20, 21, 99], 2, [99], False, 2),
-    ([99, 20], 2, [99], False, 1),
-    ([20, 99], 1, [99], False, 1),
-    ([20, 21], 8, [], False, 2),
-    ([], 5, [99], False, 0),
-    ([99], 0, [99], False, 0),
-    ([20, 99], -1, [99], False, 0),
-], ids=[
-    "first-of-multiple-eos", "ignore-eos", "eos-after-budget", "first-token-eos",
-    "one-token-budget", "short-row", "empty-row", "zero-budget", "negative-budget",
-])
-def test_output_prefix_length_limits_visible_tokens(
-    tokens, remaining, finish_tokens, ignore_eos, expected
-):
-    before = list(tokens), list(finish_tokens)
-    assert output_prefix_length(
-        tokens, remaining_tokens=remaining,
-        finish_tokens=finish_tokens, ignore_eos=ignore_eos,
-    ) == expected
-    assert (tokens, finish_tokens) == before
 
 
 @pytest.mark.parametrize("tokens", [20, [20, 21]])

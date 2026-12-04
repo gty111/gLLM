@@ -1,28 +1,5 @@
 """Host-side output rules shared by ordinary and speculative decoding."""
 
-from typing import Collection, Sequence
-
-
-def output_prefix_length(
-    tokens: Sequence[int],
-    *,
-    remaining_tokens: int,
-    finish_tokens: Collection[int],
-    ignore_eos: bool,
-) -> int:
-    """Count the visible prefix, including the first EOS within the budget.
-
-    Tokens must already be on the host. This function does not mutate request
-    state or decide whether an already launched completion may retain a token
-    after its nominal budget is exhausted; callers supply that effective budget.
-    """
-    count = min(len(tokens), max(0, remaining_tokens))
-    if not ignore_eos:
-        for index in range(count):
-            if int(tokens[index]) in finish_tokens:
-                return index + 1
-    return count
-
 
 def append_output_row(
     ipc_package, seq, tokens, *, logprobs=None, prompt_logprobs=None
