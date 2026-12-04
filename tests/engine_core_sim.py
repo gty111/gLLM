@@ -28,9 +28,14 @@ keys on. With encoder disaggregation an image's embedding arrives late, and
 a prefill that runs past ``Spec.gates``' current limit reads a missing
 embedding.
 """
+import dataclasses
+import gzip
+import hashlib
+import json
 import random
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Optional
 
@@ -371,6 +376,53 @@ class Trace:
             self.outputs.setdefault(sid, []).extend(toks)
         self.finished.update(free_ids)
         self.errors.update(errors)
+
+
+# ---- recorded reference traces ------------------------------------------
+#
+# The steps the core must take for each replay configuration, recorded from
+# a reference driver. ``tests/record_engine_core_golden.py`` rewrites them.
+
+GOLDEN = Path(__file__).with_name("engine_core_golden.json.gz")
+# While recording: the driver class whose traces become the reference.
+RECORD = None
+_golden: Optional[dict] = None
+
+
+def _golden_key(kw, specs) -> str:
+    raw = json.dumps([sorted(kw.items()), [dataclasses.astuple(s) for s in specs]])
+    return hashlib.sha1(raw.encode()).hexdigest()
+
+
+def normal(trace) -> dict:
+    """A trace as stored: plans, events and errors with JSON's types."""
+    return json.loads(json.dumps(
+        {"plans": trace.plans, "events": trace.events, "errors": sorted(trace.errors)}))
+
+
+def reference(kw, specs) -> dict:
+    """The recorded trace of driver arguments ``kw`` on ``specs``."""
+    global _golden
+    key = _golden_key(kw, specs)
+    if RECORD is not None:
+        if _golden is None:
+            _golden = {}
+        _golden[key] = normal(run(RECORD(**kw), specs))
+        return _golden[key]
+    if _golden is None:
+        with gzip.open(GOLDEN, "rt") as f:
+            _golden = json.load(f)
+    if key not in _golden:
+        raise KeyError(f"no recorded trace for {sorted(kw.items())}; "
+                       "run tests/record_engine_core_golden.py")
+    return _golden[key]
+
+
+def save_reference() -> int:
+    """Write every trace recorded in this process; returns how many."""
+    with gzip.GzipFile(GOLDEN, "wb", compresslevel=9, mtime=0) as f:
+        f.write(json.dumps(_golden, sort_keys=True, separators=(",", ":")).encode())
+    return len(_golden)
 
 
 def run(driver, specs, max_ticks=5000) -> Trace:

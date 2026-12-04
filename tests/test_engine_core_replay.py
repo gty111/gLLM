@@ -1,17 +1,18 @@
-"""The Rust engine core against the Python scheduler on the same requests.
+"""The Rust engine core against recorded reference traces.
 
-Without aborts both must pick identical steps (rows, context, query length,
-page ids, verify rows and, for hybrid models, state blocks, snapshots and
-state commands) and emit identical outputs, with and without speculative
-decoding. With aborts only the core runs; every request must
-keep a prefix of its oracle. Either way every completed request must
-reproduce its greedy oracle, and every page must come back.
+The traces were recorded from the Python scheduler on the same requests
+(``tests/record_engine_core_golden.py``). Without aborts the core must pick
+the recorded steps (rows, context, query length, page ids, verify rows and,
+for hybrid models, state blocks, snapshots and state commands) and emit the
+recorded outputs, with and without speculative decoding. With aborts every
+request must keep a prefix of its oracle. Either way every completed request
+must reproduce its greedy oracle, and every page must come back.
 """
 import pytest
 
 from engine_core_sim import (
-    PyDriver, RustDriver, followup_workload, mm_workload, oracle, repeat_workload, run,
-    workload,
+    RustDriver, followup_workload, mm_workload, normal, oracle, reference, repeat_workload,
+    run, workload,
 )
 
 METHODS = ["chunked_prefill", "split_pd", "token_throttling"]
@@ -31,6 +32,17 @@ def _check_oracle(trace, specs, *, aborted=()):
             assert got == want, spec.seq_id
 
 
+def _assert_identical(ref, rs, specs):
+    """The core took the recorded steps and emitted the recorded outputs."""
+    got = normal(rs)
+    for tick, (a, b) in enumerate(zip(ref["plans"], got["plans"])):
+        assert a == b, f"tick {tick}"
+    assert len(ref["plans"]) == len(got["plans"])
+    assert ref["events"] == got["events"]
+    _check_oracle(rs, specs)
+    assert ref["errors"] == got["errors"]
+
+
 @pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("prefix", [False, True])
@@ -45,14 +57,8 @@ def test_identical_steps_and_outputs(spec, method, prefix, pages, seed, heavy):
              if heavy else workload(seed))
     kw = dict(pages=pages, prefix=prefix, method=method,
               spec_k=spec[0], spec_max_batch=spec[1])
-    py = run(PyDriver(**kw), specs)
     rs = run(RustDriver(**kw), specs)
-    for tick, (a, b) in enumerate(zip(py.plans, rs.plans)):
-        assert a == b, f"tick {tick}"
-    assert len(py.plans) == len(rs.plans)
-    assert py.events == rs.events
-    _check_oracle(rs, specs)
-    assert py.errors == rs.errors
+    _assert_identical(reference(kw, specs), rs, specs)
 
 
 @pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
@@ -82,12 +88,8 @@ def test_later_turns_hit_only_written_pages(spec, method, pages, seed):
     specs = followup_workload(seed) if seed >= 0 else repeat_workload(-seed)
     kw = dict(pages=pages, prefix=True, method=method,
               spec_k=spec[0], spec_max_batch=spec[1])
-    py = run(PyDriver(**kw), specs)
     rs = run(RustDriver(**kw), specs)
-    assert py.plans == rs.plans
-    assert py.events == rs.events
-    _check_oracle(rs, specs)
-    assert rs.errors == py.errors
+    _assert_identical(reference(kw, specs), rs, specs)
 
 
 # Snapshot stride in pages; one stride page also covers requests below it.
@@ -111,14 +113,8 @@ def test_hybrid_identical_steps_and_outputs(stride, spec, method, prefix, pages,
              if heavy else workload(seed))
     kw = dict(pages=pages, prefix=prefix, method=method, state=stride,
               spec_k=spec[0], spec_max_batch=spec[1])
-    py = run(PyDriver(**kw), specs)
     rs = run(RustDriver(**kw), specs)
-    for tick, (a, b) in enumerate(zip(py.plans, rs.plans)):
-        assert a == b, f"tick {tick}"
-    assert len(py.plans) == len(rs.plans)
-    assert py.events == rs.events
-    _check_oracle(rs, specs)
-    assert py.errors == rs.errors
+    _assert_identical(reference(kw, specs), rs, specs)
 
 
 @pytest.mark.parametrize("stride", HYBRID, ids=lambda s: f"stride{s}")
@@ -132,12 +128,8 @@ def test_hybrid_later_turns_restore_snapshots(stride, spec, method, pages, seed)
     specs = followup_workload(seed) if seed >= 0 else repeat_workload(-seed)
     kw = dict(pages=pages, prefix=True, method=method, state=stride,
               spec_k=spec[0], spec_max_batch=spec[1])
-    py = run(PyDriver(**kw), specs)
     rs = run(RustDriver(**kw), specs)
-    assert py.plans == rs.plans
-    assert py.events == rs.events
-    _check_oracle(rs, specs)
-    assert rs.errors == py.errors
+    _assert_identical(reference(kw, specs), rs, specs)
     if pages >= 400:
         # A small cache reclaims snapshots before the later turn arrives.
         assert any(src >= 0 for _, ops in rs.plans for src, _ in ops)
@@ -161,15 +153,6 @@ def test_hybrid_aborts_return_every_page(stride, spec, method, prefix, pages, se
     assert driver.num_free_pages() == free
 
 
-def _assert_identical(py, rs, specs):
-    for tick, (a, b) in enumerate(zip(py.plans, rs.plans)):
-        assert a == b, f"tick {tick}"
-    assert len(py.plans) == len(rs.plans)
-    assert py.events == rs.events
-    _check_oracle(rs, specs)
-    assert py.errors == rs.errors
-
-
 @pytest.mark.parametrize("state", [None, 1], ids=["attn", "ssm"])
 @pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
 @pytest.mark.parametrize("method", METHODS)
@@ -184,7 +167,7 @@ def test_multimodal_identical_steps(state, spec, method, prefix, pages, seed, di
     specs = mm_workload(seed, disagg_rate=disagg)
     kw = dict(pages=pages, prefix=prefix, method=method, state=state,
               spec_k=spec[0], spec_max_batch=spec[1])
-    _assert_identical(run(PyDriver(**kw), specs), run(RustDriver(**kw), specs), specs)
+    _assert_identical(reference(kw, specs), run(RustDriver(**kw), specs), specs)
 
 
 @pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
@@ -206,7 +189,7 @@ def test_compressor_identical_steps(spec, method, prefix, pages, kind):
     }[kind]()
     kw = dict(pages=pages, prefix=prefix, method=method, state=1, state_kind="compressor",
               spec_k=spec[0], spec_max_batch=spec[1])
-    _assert_identical(run(PyDriver(**kw), specs), run(RustDriver(**kw), specs), specs)
+    _assert_identical(reference(kw, specs), run(RustDriver(**kw), specs), specs)
 
 
 @pytest.mark.parametrize("pp", [2, 3])
@@ -222,14 +205,8 @@ def test_pipeline_identical_steps_and_outputs(pp, state, method, prefix, pages, 
     specs = (workload(seed, num_requests=16, max_prompt=140, max_output=60)
              if heavy else workload(seed))
     kw = dict(pages=pages, prefix=prefix, method=method, state=state, pp=pp)
-    py = run(PyDriver(**kw), specs)
     rs = run(RustDriver(**kw), specs)
-    for tick, (a, b) in enumerate(zip(py.plans, rs.plans)):
-        assert a == b, f"tick {tick}"
-    assert len(py.plans) == len(rs.plans)
-    assert py.events == rs.events
-    _check_oracle(rs, specs)
-    assert py.errors == rs.errors
+    _assert_identical(reference(kw, specs), rs, specs)
 
 
 @pytest.mark.parametrize("pp", [2, 3])
