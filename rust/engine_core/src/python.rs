@@ -2,7 +2,7 @@
 
 use crate::config::{Config, ScheduleMethod, StateConfig, StateKind};
 use crate::request::Extras;
-use crate::plan::BatchPlan;
+use crate::plan::{BatchPlan, Collected, LogprobRow, PromptLogprob};
 use crate::sched::{Core, Runner};
 use crate::EngineError;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -43,14 +43,32 @@ impl Runner for PyRunner<'_, '_> {
         self.call(r, "launch").map(|_| ())
     }
 
-    /// The runner returns a list of rows, or for a one-token step a flat
-    /// list with one token per row.
-    fn collect(&mut self, step: u64) -> crate::Result<Vec<Vec<i32>>> {
-        let r = self.obj.call_method1("collect", (step,)).and_then(|v| {
+    /// The runner returns its rows: a list of rows, or for a one-token step
+    /// a flat list with one token per row. With logprobs it returns
+    /// `(rows, logprobs, prompt)`: per row `None` or `(logprob, top ids, top
+    /// logprobs)`, and `[(row, prompt logprobs), ...]`.
+    fn collect(&mut self, step: u64) -> crate::Result<Collected> {
+        fn rows(v: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<i32>>> {
             match v.extract::<Vec<i32>>() {
                 Ok(flat) => Ok(flat.into_iter().map(|t| vec![t]).collect()),
                 Err(_) => v.extract(),
             }
+        }
+        let r = self.obj.call_method1("collect", (step,)).and_then(|v| {
+            let Ok(parts) = v.cast::<PyTuple>() else {
+                return Ok(Collected::tokens(rows(&v)?));
+            };
+            let (r, logprobs, prompt): (Bound<'_, PyAny>, Vec<Option<LogprobRow>>, Vec<(usize, Vec<PromptLogprob>)>) =
+                parts.extract()?;
+            let rows = rows(&r)?;
+            let mut by_row = vec![None; if prompt.is_empty() { 0 } else { rows.len() }];
+            for (i, p) in prompt {
+                if i >= by_row.len() {
+                    return Err(PyValueError::new_err(format!("prompt logprobs for row {i} of {}", rows.len())));
+                }
+                by_row[i] = Some(p);
+            }
+            Ok(Collected { rows, logprobs, prompt: by_row })
         });
         self.call(r, "collect")
     }
@@ -146,7 +164,7 @@ impl EngineCore {
     }
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, prompt_logprobs=false, sampling=(1.0, 1.0, 1), host_output=false))]
+        *, hash_prompt=None, prompt_logprobs=false, sampling=(1.0, 1.0, 1)))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -158,9 +176,8 @@ impl EngineCore {
         hash_prompt: Option<Vec<i64>>,
         prompt_logprobs: bool,
         sampling: (f32, f32, i32),
-        host_output: bool,
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, prompt_logprobs, sampling, host_output };
+        let extras = Extras { hash_prompt, prompt_logprobs, sampling };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -213,22 +230,13 @@ impl EngineCore {
             .collect()
     }
 
-    /// Outputs since the last call, one entry per package. A package the
-    /// core can encode is `(bytes, free_ids)`, ready for the front end;
-    /// one naming a `host_output` request is
-    /// `(None, seq_ids, tokens, free_ids, errors)` for the worker to complete.
-    fn take_output_packages<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+    /// Outputs since the last call, one `(bytes, free_ids)` per package:
+    /// the front-end message and the requests it retires.
+    fn take_output_packages<'py>(&mut self, py: Python<'py>) -> Vec<(Bound<'py, PyBytes>, Vec<u64>)> {
         self.core
             .take_outputs()
             .into_iter()
-            .map(|o| {
-                if o.host {
-                    (py.None(), o.seq_ids, o.tokens, o.free_ids, o.errors).into_pyobject(py)
-                } else {
-                    let data = PyBytes::new(py, &crate::wire::encode_output(&o));
-                    (data, o.free_ids).into_pyobject(py)
-                }
-            })
+            .map(|o| (PyBytes::new(py, &crate::wire::encode_output(&o)), o.free_ids))
             .collect()
     }
 
@@ -272,16 +280,21 @@ impl EngineCore {
     }
 }
 
-/// The front-end message for one package without per-token extras.
+/// The front-end message for one package, as the core encodes it.
 #[pyfunction]
+#[pyo3(signature = (seq_ids, tokens, free_ids, errors, logprobs=Vec::new(), prompt_logprobs=Vec::new()))]
 fn encode_output<'py>(
     py: Python<'py>,
     seq_ids: Vec<u64>,
     tokens: Vec<Vec<i32>>,
     free_ids: Vec<u64>,
     errors: Vec<(u64, String)>,
+    logprobs: Vec<Option<LogprobRow>>,
+    prompt_logprobs: Vec<(u64, Vec<PromptLogprob>)>,
 ) -> Bound<'py, PyBytes> {
-    let out = crate::plan::Output { seq_ids, tokens, free_ids, errors, host: false };
+    let out = crate::plan::Output {
+        seq_ids, tokens, free_ids, errors, logprobs, prompt_logprobs, ..Default::default()
+    };
     PyBytes::new(py, &crate::wire::encode_output(&out))
 }
 

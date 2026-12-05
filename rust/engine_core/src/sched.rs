@@ -6,7 +6,7 @@
 
 use crate::config::{Config, ScheduleMethod};
 use crate::kv::KvCache;
-use crate::plan::{BatchPlan, Output};
+use crate::plan::{BatchPlan, Collected, Output};
 use crate::request::{Extras, Request};
 use crate::{bail, Result};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -64,8 +64,9 @@ pub trait Runner {
     /// Enqueue a step. Steps execute in launch order.
     fn launch(&mut self, plan: &BatchPlan) -> Result<()>;
     /// Output of the oldest uncollected step, waiting for it if needed: per
-    /// row the committed tokens (empty for a row that samples nothing).
-    fn collect(&mut self, step: u64) -> Result<Vec<Vec<i32>>>;
+    /// row the committed tokens (empty for a row that samples nothing) and
+    /// any logprobs the row's request asked for.
+    fn collect(&mut self, step: u64) -> Result<Collected>;
     /// Whether the decode rows `seq_ids` speculate this step. Asked only
     /// when the core reserved the verify window for them.
     fn speculate(&mut self, seq_ids: &[u64]) -> Result<bool>;
@@ -421,7 +422,8 @@ impl Core {
     /// Collect the oldest one-token step.
     fn collect(&mut self, rn: &mut dyn Runner) -> Result<()> {
         let launched = self.in_flight.pop_front().expect("a launched step");
-        let rows = rn.collect(launched.step)?;
+        let mut got = rn.collect(launched.step)?;
+        let rows = std::mem::take(&mut got.rows);
         if rows.len() < launched.rows.len() {
             bail!("step {} returned {} of {} rows", launched.step, rows.len(), launched.rows.len());
         }
@@ -451,12 +453,10 @@ impl Core {
             let computed_prompt = req.computed_prompt();
             let eos = !req.ignore_eos && req.finish_tokens.contains(&tok);
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
-            out.host |= computed_prompt && req.extras.host_output;
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.seq_ids.push(d.seq_id);
-                out.tokens.push(vec![tok]);
+                out.push_row(d.seq_id, vec![tok], got.take_extras(d.idx));
                 if eos || at_max {
                     self.retire(d.req, &mut out, Release::NextLaunch)?;
                 }
@@ -476,7 +476,8 @@ impl Core {
         mut defer: Option<&mut Vec<u32>>,
         rn: &mut dyn Runner,
     ) -> Result<()> {
-        let rows = rn.collect(launched.step)?;
+        let mut got = rn.collect(launched.step)?;
+        let rows = std::mem::take(&mut got.rows);
         for r in launched.release_after {
             self.free_pages(r)?;
         }
@@ -519,12 +520,10 @@ impl Core {
             let finished = computed_prompt
                 && ((!req.ignore_eos && req.finish_tokens.contains(&row[kept - 1]))
                     || req.generated() >= req.output_len);
-            out.host |= computed_prompt && req.extras.host_output;
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.seq_ids.push(d.seq_id);
-                out.tokens.push(row[..kept].to_vec());
+                out.push_row(d.seq_id, row[..kept].to_vec(), got.take_extras(d.idx));
             }
             if finished {
                 let release = match defer.as_deref_mut() {

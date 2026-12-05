@@ -6,7 +6,6 @@ import torch
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.mtp import MtpMixin
-from gllm.speculative.output import append_output_row
 
 
 def _decode_seq(seq_id=1, output_len=32):
@@ -22,41 +21,6 @@ def _decode_seq(seq_id=1, output_len=32):
     seq.computed_token_num = 2
     seq.to_compute_token_num = 1
     return seq
-
-
-@pytest.mark.parametrize("tokens", [20, [20, 21]])
-def test_output_row_preserves_shape_and_sends_local_prompt_once(tokens):
-    from gllm.distributed.comm import IPCPackage
-
-    seq = _decode_seq()
-    seq.prompt_logprobs_enabled = True
-    seq.prompt_logprobs_data = [None, (11, -0.1, [], [])]
-    before = list(seq.token_ids), seq.computed_token_num, seq._cache_epoch
-    package = IPCPackage([])
-    append_output_row(package, seq, tokens, logprobs=(-0.2, [], []))
-    assert package.act_schedule_ids == [seq.seq_id]
-    assert package.next_tokens == [tokens]
-    assert package.logprobs == [(-0.2, [], [])]
-    assert package.prompt_logprobs == {seq.seq_id: seq.prompt_logprobs_data}
-    assert seq._prompt_logprobs_sent
-
-    second = IPCPackage([])
-    append_output_row(second, seq, tokens)
-    assert not second.prompt_logprobs and second.logprobs == [None]
-    assert before == (seq.token_ids, seq.computed_token_num, seq._cache_epoch)
-
-
-@pytest.mark.parametrize("value", [None, [(11, -0.5, [], [])]])
-def test_output_row_preserves_explicit_follower_prompt_entry(value):
-    from gllm.distributed.comm import IPCPackage
-
-    seq = _decode_seq()
-    seq.prompt_logprobs_enabled = True
-    seq.prompt_logprobs_data = [(11, -0.1, [], [])]
-    package = IPCPackage([])
-    append_output_row(package, seq, [20], prompt_logprobs={seq.seq_id: value})
-    assert package.prompt_logprobs == {seq.seq_id: value}
-    assert not seq._prompt_logprobs_sent
 
 
 def test_mtp_verify_rows_form_a_contiguous_mixed_batch_prefix():

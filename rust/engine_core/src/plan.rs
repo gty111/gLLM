@@ -67,8 +67,40 @@ impl BatchPlan {
     }
 }
 
+/// A sampled token's logprob, then the ids and logprobs of the top tokens.
+pub type LogprobRow = (f64, Vec<u32>, Vec<f64>);
+/// A prompt position: its token, the token's logprob, then the ids and
+/// logprobs of the top tokens. The first position has none.
+pub type PromptLogprob = Option<(u32, f64, Vec<u32>, Vec<f64>)>;
+
+/// What the runner returns for a launched step, per row.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Collected {
+    /// The committed tokens (empty for a row that samples nothing).
+    pub rows: Vec<Vec<i32>>,
+    /// The sampled token's logprobs, for rows that asked; may be empty.
+    pub logprobs: Vec<Option<LogprobRow>>,
+    /// The whole prompt's logprobs, for rows that completed a prompt that
+    /// asked for them; may be empty.
+    pub prompt: Vec<Option<Vec<PromptLogprob>>>,
+}
+
+impl Collected {
+    pub fn tokens(rows: Vec<Vec<i32>>) -> Self {
+        Collected { rows, ..Default::default() }
+    }
+
+    /// Row `i`'s per-token extras, moved out.
+    pub fn take_extras(&mut self, i: usize) -> (Option<LogprobRow>, Option<Vec<PromptLogprob>>) {
+        (
+            self.logprobs.get_mut(i).and_then(Option::take),
+            self.prompt.get_mut(i).and_then(Option::take),
+        )
+    }
+}
+
 /// Client-visible results, in the order they were produced.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Output {
     /// Requests that produced tokens, with the tokens of each.
     pub seq_ids: Vec<u64>,
@@ -77,11 +109,32 @@ pub struct Output {
     pub free_ids: Vec<u64>,
     /// Terminal errors, keyed by request.
     pub errors: Vec<(u64, String)>,
-    /// Some row belongs to a request whose outputs the worker completes.
-    pub host: bool,
+    /// Per row of `seq_ids`, the sampled token's logprobs; shorter when the
+    /// last rows have none.
+    pub logprobs: Vec<Option<LogprobRow>>,
+    /// Whole-prompt logprobs, each sent with the request's first token.
+    pub prompt_logprobs: Vec<(u64, Vec<PromptLogprob>)>,
 }
 
 impl Output {
+    /// One request's committed tokens with their extras.
+    pub fn push_row(
+        &mut self,
+        seq_id: u64,
+        tokens: Vec<i32>,
+        (logprobs, prompt): (Option<LogprobRow>, Option<Vec<PromptLogprob>>),
+    ) {
+        if logprobs.is_some() {
+            self.logprobs.resize(self.seq_ids.len(), None);
+            self.logprobs.push(logprobs);
+        }
+        if let Some(prompt) = prompt {
+            self.prompt_logprobs.push((seq_id, prompt));
+        }
+        self.seq_ids.push(seq_id);
+        self.tokens.push(tokens);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.seq_ids.is_empty() && self.free_ids.is_empty() && self.errors.is_empty()
     }

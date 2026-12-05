@@ -3,8 +3,10 @@
 //! The layout is the msgpack array the Python `wire.Output` struct encodes:
 //! `[seq_ids, tokens, logprobs, prompt_logprobs, finished, errors,
 //! control_ack, error_codes]`. A row of one token is a scalar, a row of
-//! several a list. The core encodes only packages without per-token
-//! extras: every logprob is nil and the maps are empty.
+//! several a list. A row's logprobs are nil or `[logprob, [top ids], [top
+//! logprobs]]`; `prompt_logprobs` maps a request to one entry per prompt
+//! position, nil or `[token, logprob, [top ids], [top logprobs]]`. Floats
+//! are doubles, as Python encodes them.
 
 use crate::plan::Output;
 
@@ -82,6 +84,22 @@ fn str(buf: &mut Vec<u8>, s: &str) {
 
 const NIL: u8 = 0xc0;
 
+fn float(buf: &mut Vec<u8>, v: f64) {
+    buf.push(0xcb);
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+fn top(buf: &mut Vec<u8>, ids: &[u32], vals: &[f64]) {
+    array(buf, ids.len());
+    for &id in ids {
+        uint(buf, id as u64);
+    }
+    array(buf, vals.len());
+    for &v in vals {
+        float(buf, v);
+    }
+}
+
 /// `out` as the front end reads it.
 pub fn encode_output(out: &Output) -> Vec<u8> {
     let mut buf = Vec::with_capacity(16 + 8 * out.seq_ids.len());
@@ -102,8 +120,33 @@ pub fn encode_output(out: &Output) -> Vec<u8> {
         }
     }
     array(&mut buf, out.seq_ids.len());
-    buf.resize(buf.len() + out.seq_ids.len(), NIL);
-    map(&mut buf, 0);
+    for row in &out.logprobs {
+        match row {
+            None => buf.push(NIL),
+            Some((v, ids, vals)) => {
+                array(&mut buf, 3);
+                float(&mut buf, *v);
+                top(&mut buf, ids, vals);
+            }
+        }
+    }
+    buf.resize(buf.len() + out.seq_ids.len().saturating_sub(out.logprobs.len()), NIL);
+    map(&mut buf, out.prompt_logprobs.len());
+    for (id, entries) in &out.prompt_logprobs {
+        uint(&mut buf, *id);
+        array(&mut buf, entries.len());
+        for e in entries {
+            match e {
+                None => buf.push(NIL),
+                Some((tok, v, ids, vals)) => {
+                    array(&mut buf, 4);
+                    uint(&mut buf, *tok as u64);
+                    float(&mut buf, *v);
+                    top(&mut buf, ids, vals);
+                }
+            }
+        }
+    }
     array(&mut buf, out.free_ids.len());
     for &id in &out.free_ids {
         uint(&mut buf, id);
@@ -129,7 +172,7 @@ mod tests {
             tokens: vec![vec![5], vec![70000, -1]],
             free_ids: vec![300],
             errors: vec![(9, "x".into())],
-            host: false,
+            ..Default::default()
         };
         let want: Vec<u8> = vec![
             0x98, 0x92, 0x01, 0xcd, 0x01, 0x2c, 0x92, 0x05, 0x92, 0xce, 0x00, 0x01, 0x11,

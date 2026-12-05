@@ -46,8 +46,6 @@ import torch
 from logger import logger
 
 from gllm._engine_core import EngineCore
-from gllm.distributed import wire
-from gllm.distributed.comm import IPCPackage
 from gllm.distributed.parallel_state import (
     get_pp_size,
     get_world_size,
@@ -67,7 +65,6 @@ from gllm.scheduling.distributed import (
     build_register,
     structured_output_history,
 )
-from gllm.speculative.output import append_output_row
 from gllm.workers.worker import Worker
 
 
@@ -239,8 +236,6 @@ class CoreWorker(Worker):
         self._launched: deque = deque()
         # Pinned and device copies of the plans in flight.
         self._staging = PlanStaging(mr.forward_stream.device)
-        # Generation logprobs collected but not yet attached to an output.
-        self._logprobs: Dict[int, deque] = {}
         self._log_time = 0.0
 
     @staticmethod
@@ -326,8 +321,6 @@ class CoreWorker(Worker):
                 hash_prompt=None if hash_prompt is None else [int(t) for t in hash_prompt],
                 prompt_logprobs=bool(seq.prompt_logprobs_enabled),
                 sampling=sampling,
-                # Its output rows carry logprobs the worker attaches.
-                host_output=bool(seq.logprobs_enabled or seq.prompt_logprobs_enabled),
             )
 
     def _ready_for_memory_cmd(self) -> bool:
@@ -420,34 +413,11 @@ class CoreWorker(Worker):
         self._send_frees()
         # One package per collected step, one entry per request in it: the
         # frontend retires a finished request at its first entry and drops any
-        # later one in the same package. The core encodes a package unless a
-        # request in it takes logprobs.
+        # later one in the same package.
         packages = []
-        for package in self.core.take_output_packages():
-            if package[0] is not None:
-                data, free_ids = package
-                packages.append(data)
-                self._forget(free_ids)
-                continue
-            _, seq_ids, tokens, free_ids, errors = package
-            pkg = IPCPackage([])
-            for seq_id, row in zip(seq_ids, tokens):
-                seq = self._waiting.get(seq_id)
-                if seq is None:
-                    continue
-                pending = self._logprobs.get(seq_id)
-                if len(row) == 1:
-                    logprobs = pending.popleft() if pending else None
-                    append_output_row(pkg, seq, row[0], logprobs=logprobs)
-                else:
-                    # Speculative rows carry no generation logprobs.
-                    append_output_row(pkg, seq, list(row))
-            for seq_id, message in errors:
-                pkg.request_errors[seq_id] = message
-            pkg.free_ids.extend(free_ids)
+        for data, free_ids in self.core.take_output_packages():
+            packages.append(data)
             self._forget(free_ids)
-            if pkg.act_schedule_ids or pkg.free_ids:
-                packages.append(wire.encode_output(pkg))
         for seq_id in self._released:
             self._waiting.pop(seq_id, None)
         self._released.clear()
@@ -473,9 +443,9 @@ class CoreWorker(Worker):
             self._log_stats()
 
     def _forget(self, free_ids) -> None:
-        """Requests the core retired: drop their pending logprobs."""
+        """Requests the core retired before it placed them are dropped once
+        the core no longer knows them."""
         for seq_id in free_ids:
-            self._logprobs.pop(seq_id, None)
             seq = self._waiting.get(seq_id)
             if seq is not None and getattr(seq, "_core_req", None) is None:
                 self._unplaced.append(seq_id)
@@ -760,6 +730,7 @@ class CoreWorker(Worker):
         if entry.completion is None:
             return self._collect_plain(entry)
         rows = self._collect_speculative(entry)
+        prompt = self._prompt_logprobs(entry)
         # The runner's token history (repetition penalty, grammar rebuild
         # after preemption, the verify context) follows every sample; the
         # core decides which ones reach the client.
@@ -774,7 +745,8 @@ class CoreWorker(Worker):
                 raise RuntimeError(f"request {seq.seq_id}: placeholders moved before collect")
             seq.token_ids[at:at + n] = row
             seq._committed = at + len(row)
-        return rows
+        # Speculative rows carry no generation logprobs.
+        return (rows, [], prompt) if prompt else rows
 
     def _collect_plain(self, entry: _Launched):
         entry.copy_done.synchronize()
@@ -790,33 +762,58 @@ class CoreWorker(Worker):
                 raise RuntimeError(f"request {seq.seq_id}: placeholders moved before collect")
             seq.token_ids[at] = token
             seq._committed = at + 1
+        if not self._polls_frontend():
+            return tokens
         if self._pipelined:
-            self._collect_sidecar(entry)
-        elif entry.lp_k is not None and self._polls_frontend():
-            sampled = mr.lp_sampled_bufs[entry.buf_idx][: entry.batch_size].tolist()
-            k = entry.lp_k
-            if k > 0:
-                ids = mr.lp_topid_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
-                vals = mr.lp_topval_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
-            for i, seq in enumerate(entry.seqs):
-                if not (entry.samples[i] and seq.logprobs_enabled):
-                    continue
-                n = seq.num_top_logprobs
-                row = (sampled[i], ids[i][:n], vals[i][:n]) if k > 0 else (sampled[i], [], [])
-                self._logprobs.setdefault(seq.seq_id, deque()).append(row)
-        return tokens
+            logprobs = self._collect_sidecar(entry)
+        else:
+            logprobs = self._logprob_rows(entry)
+        prompt = self._prompt_logprobs(entry)
+        if logprobs is None and not prompt:
+            return tokens
+        return tokens, logprobs or [], prompt
 
-    def _collect_sidecar(self, entry: _Launched) -> None:
-        """Logprobs of a pipelined step, which the last stage sends."""
-        if not self._polls_frontend() or not any(
-            seq.logprobs_enabled or seq.prompt_logprobs_enabled for seq in entry.seqs
-        ):
-            return
+    def _logprob_rows(self, entry: _Launched):
+        """Per row, the sampled token's logprobs for a request that asked."""
+        if entry.lp_k is None:
+            return None
+        mr = self.model_runner
+        sampled = mr.lp_sampled_bufs[entry.buf_idx][: entry.batch_size].tolist()
+        k = entry.lp_k
+        if k > 0:
+            ids = mr.lp_topid_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
+            vals = mr.lp_topval_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
+        rows = [None] * len(entry.seqs)
+        for i, seq in enumerate(entry.seqs):
+            if not (entry.samples[i] and seq.logprobs_enabled):
+                continue
+            n = seq.num_top_logprobs
+            rows[i] = (sampled[i], ids[i][:n], vals[i][:n]) if k > 0 else (sampled[i], [], [])
+        return rows
+
+    @staticmethod
+    def _prompt_logprobs(entry: _Launched) -> list:
+        """``(row, logprobs)`` of each prompt the step completed, once per
+        request: the core sends them with the row's token."""
+        out = []
+        for i, seq in enumerate(entry.seqs):
+            if (entry.samples[i] and seq.prompt_logprobs_enabled
+                    and not seq._prompt_logprobs_sent and seq.prompt_logprobs_data is not None):
+                out.append((i, seq.prompt_logprobs_data))
+                seq._prompt_logprobs_sent = True
+        return out
+
+    def _collect_sidecar(self, entry: _Launched):
+        """Logprobs of a pipelined step, which the last stage sends: per row
+        as ``_logprob_rows``, after the prompt logprobs reach the records."""
+        if not any(seq.logprobs_enabled or seq.prompt_logprobs_enabled for seq in entry.seqs):
+            return None
         sidecar = self.comm.recv_tokens(block=True)
         if not (isinstance(sidecar, tuple) and len(sidecar) == 3
                 and sidecar[0] == "overlap_logprobs"):
             raise RuntimeError(f"invalid PP logprobs sidecar: {sidecar!r}")
         _, logprobs, prompt_logprobs = sidecar
+        rows = [None] * len(entry.seqs)
         for i, seq in enumerate(entry.seqs):
             if prompt_logprobs and seq.seq_id in prompt_logprobs:
                 seq.prompt_logprobs_data = prompt_logprobs[seq.seq_id]
@@ -824,8 +821,8 @@ class CoreWorker(Worker):
                 continue
             n = seq.num_top_logprobs
             sampled, ids, vals = logprobs[i]
-            self._logprobs.setdefault(seq.seq_id, deque()).append(
-                (sampled, ids[:n], vals[:n]))
+            rows[i] = (sampled, ids[:n], vals[:n])
+        return rows
 
     def _collect_speculative(self, entry: _Launched):
         mr = self.model_runner
