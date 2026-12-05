@@ -1041,7 +1041,7 @@ class MemoryManager:
         A model is GDN/Mamba *or* DeepSeek-V4, never both, so at most one of
         these is ever constructed. Everything that only needs the request ->
         slot lifecycle (the scheduler's admission gate, ``InputData``'s per-seq
-        slot buffer, ``SeqUpdate``) goes through this handle; only code that
+        slot buffer, the engine core) goes through this handle; only code that
         touches GDN's own tensors reaches for ``ssm_segment``.
         """
         return self.ssm_segment or self.dsv4_state_segment

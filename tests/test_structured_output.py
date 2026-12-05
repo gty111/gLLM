@@ -238,10 +238,10 @@ def test_reasoning_cannot_finish_before_answer(backend):
 
 
 def test_follower_spec_roundtrip():
-    from gllm.scheduling.distributed import DriverPayloadBuilder, FollowerSeq
+    from gllm.scheduling.distributed import FollowerSeq, build_register
 
     a = seq()
-    reg = DriverPayloadBuilder().build([a], []).registers[0]
+    reg = build_register(a)
     follower = FollowerSeq(pickle.loads(pickle.dumps(reg)))
     assert follower.structured_output == a.structured_output
     import weakref
@@ -453,12 +453,22 @@ def test_async_completion_remap_keeps_per_request_row_identity(backend):
 @pytest.mark.parametrize("chunk_end", [1, 4])
 @pytest.mark.parametrize("thinking", [False, True])
 def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower, chunk_end, thinking):
-    from gllm.scheduling.distributed import DriverPayloadBuilder, FollowerSeqStore
+    from gllm.scheduling.distributed import (
+        FollowerSeqStore, build_register, structured_output_history,
+    )
 
     spec = so.StructuredOutput(so.normalize_format(fmt()), 129, 130, thinking)
     s = seq(spec)
-    builder, store = DriverPayloadBuilder(), FollowerSeqStore()
-    mirror = store.apply_payload(builder.build([s], []))[0]
+    mirror = FollowerSeqStore().register(pickle.loads(pickle.dumps(build_register(s))))
+
+    def follow(record):
+        """What a later stage learns of ``record``'s next planned row."""
+        history = structured_output_history(record)
+        ctx, qlen = record.computed_token_num, record.to_compute_token_num
+        mirror.advance(ctx, qlen, list(record.token_ids[ctx:ctx + qlen]))
+        mirror.prompt_len = record.prompt_len
+        mirror.structured_output_history = pickle.loads(pickle.dumps(history))
+        return history
     prefix = ([ord('x'), 130] if thinking else []) + list(map(ord, '{"answer":'))
     for token in prefix:
         emit(backend, [s], [token])
@@ -466,10 +476,9 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     s.preempt()
     s.to_compute_token_num = chunk_end
     if follower:
-        payload = pickle.loads(pickle.dumps(builder.build([s], [])))
-        assert payload.updates[0].structured_output_history is None
-        current = store.apply_payload(payload)[0]
-        assert current is mirror and current.token_ids is None
+        assert follow(s) is None
+        current = mirror
+        assert current.token_ids is None
         assert current.prompt_len == s.prompt_len
     else:
         current = s
@@ -482,11 +491,10 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     resumed.computed_token_num = chunk_end
     resumed.to_compute_token_num = resumed.prompt_len - chunk_end
     if follower:
-        payload = builder.build([resumed], [])
-        snapshot = payload.updates[0].structured_output_history
+        snapshot = follow(resumed)
         assert snapshot == prefix
         assert snapshot is not resumed.token_ids
-        current = store.apply_payload(pickle.loads(pickle.dumps(payload)))[0]
+        current = mirror
     else:
         current = resumed
     logits = torch.zeros(1, 131)
@@ -503,9 +511,8 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     resumed.to_compute_token_num = 1
     resumed.token_ids.append(ord('4'))
     if follower:
-        payload = builder.build([resumed], [])
-        assert payload.updates[0].structured_output_history is None
-        current = store.apply_payload(payload)[0]
+        assert follow(resumed) is None
+        current = mirror
     else:
         current = resumed
     emit(backend, [current], [ord('2')])

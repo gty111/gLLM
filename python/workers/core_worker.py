@@ -62,7 +62,11 @@ from gllm.runtime.core_plan import PlanStaging
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.runtime.sequence import GenerationSequence
-from gllm.scheduling.distributed import DriverPayloadBuilder, SchedulePayload
+from gllm.scheduling.distributed import (
+    SchedulePayload,
+    build_register,
+    structured_output_history,
+)
 from gllm.speculative.output import append_output_row
 from gllm.workers.worker import Worker
 
@@ -215,8 +219,9 @@ class CoreWorker(Worker):
             and self.disagg_config is None
         )
         self._seal_arena(mm)
-        # Later stages follow the plans; cursors of what they already know.
-        self.payload_builder = DriverPayloadBuilder() if pp > 1 else None
+        # Later stages follow the plans.
+        self._pipelined = pp > 1
+        # Released between plans: the later stages learn of them by seq_id.
         self._follower_frees: List[int] = []
         # The scheduler-facing surface ``Worker.recv_ipc_package`` uses.
         self.scheduler = _Frontdoor(self)
@@ -391,9 +396,9 @@ class CoreWorker(Worker):
         # Slot 0 of ``last_token`` is never read: the filler samples into it.
         mr.future_map.set_rows([-1], mr.forward_stream)
         mr.prepare_input_cpu(input_data)
-        if self.payload_builder is not None:
+        if self._pipelined:
             self.comm.send_schedule_payload(SchedulePayload(
-                rows=[-1], dp_counts=counts, dp_padded_size=padded, dp_dummy_size=1,
+                dp_counts=counts, dp_padded_size=padded, dp_dummy_size=1,
             ))
         mr.prepare_input_gpu()
         copy_done = self._run_dp(mr, counts, padded)[0]
@@ -411,7 +416,7 @@ class CoreWorker(Worker):
 
     def _publish(self) -> None:
         # Slots released after the last launch: no plan may carry them soon.
-        self._release(self.core.take_released())
+        self._release(self.core.take_released(), between_plans=True)
         self._send_frees()
         # One package per collected step, one entry per request in it: the
         # frontend retires a finished request at its first entry and drops any
@@ -492,13 +497,14 @@ class CoreWorker(Worker):
 
     # ---- runner protocol (called by EngineCore.tick) ---------------------
 
-    def _release(self, reqs) -> None:
+    def _release(self, reqs, between_plans: bool = False) -> None:
         mr = self.model_runner
         for req in reqs:
             seq = self._by_req.pop(req)
             # Outputs of the same tick may still name it; dropped on publish.
             self._released.append(seq.seq_id)
-            if self.payload_builder is not None:
+            if between_plans and self._pipelined:
+                # A plan's own releases reach the later stages with it.
                 self._follower_frees.append(seq.seq_id)
             mr.free_follower_state(seq.seq_id)
             mr.memory_manager.free_rep_slot(seq)
@@ -687,7 +693,7 @@ class CoreWorker(Worker):
             input_data.cal_input(seqs, num_decodes=num_decode)
             mr.future_map.set_rows(reqs, mr.forward_stream)
         mr.prepare_input_cpu(input_data)
-        if self.payload_builder is not None:
+        if self._pipelined:
             self._send_plan(plan, seqs, counts, padded)
         mr.prepare_input_gpu()
         copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, counts, padded)
@@ -699,19 +705,21 @@ class CoreWorker(Worker):
     def _send_plan(self, plan, seqs, dp_counts=None, dp_padded_size=None) -> None:
         """Forward the step to the later pipeline stages."""
         mr = self.model_runner
-        payload = self.payload_builder.build(
-            scheduled_seqs=seqs, frees=self._follower_frees, use_mm=mr.use_mm,
+        histories = {}
+        for seq in seqs:
+            history = structured_output_history(seq)
+            if history is not None:
+                histories[seq.seq_id] = history
+        frees, self._follower_frees = self._follower_frees, []
+        payload = SchedulePayload(
+            plan=plan.words.tobytes(),
+            registers=[build_register(self._waiting[seq_id], mr.use_mm)
+                       for _, seq_id in plan["admitted"]],
+            histories=histories or None,
+            frees=frees,
+            dp_counts=dp_counts,
+            dp_padded_size=dp_padded_size,
         )
-        self._follower_frees = []
-        for update, seq in zip(payload.updates, seqs):
-            # The record's ``token_ids`` hold placeholders; a device row reads
-            # ``last_token[req]``.
-            update.to_compute_tokens = list(seq.to_compute_tokens)
-        payload.rows = list(plan["req"])
-        payload.state_ops = [tuple(op) for op in plan["state_ops"]]
-        payload.snapshots = list(plan["snapshot"]) or None
-        payload.dp_counts = dp_counts
-        payload.dp_padded_size = dp_padded_size
         # Later stages do not run the multimodal CPU prep.
         ctx = mr.pending_mm_ctx
         if ctx is not None and mr.uses_mrope:
@@ -719,12 +727,10 @@ class CoreWorker(Worker):
         self.comm.send_schedule_payload(payload)
 
     def _send_frees(self) -> None:
-        """Releases after the last launch still reach the later stages."""
-        if self.payload_builder is None or not self._follower_frees:
+        """Releases between plans still reach the later stages."""
+        if not self._follower_frees:
             return
         frees, self._follower_frees = self._follower_frees, []
-        for seq_id in frees:
-            self.payload_builder.forget(seq_id)
         self.comm.send_schedule_payload(SchedulePayload(frees=frees))
 
     def _launch_speculative(self, plan, seqs, num_decode) -> _Launched:
@@ -784,7 +790,7 @@ class CoreWorker(Worker):
                 raise RuntimeError(f"request {seq.seq_id}: placeholders moved before collect")
             seq.token_ids[at] = token
             seq._committed = at + 1
-        if self.payload_builder is not None:
+        if self._pipelined:
             self._collect_sidecar(entry)
         elif entry.lp_k is not None and self._polls_frontend():
             sampled = mr.lp_sampled_bufs[entry.buf_idx][: entry.batch_size].tolist()
@@ -863,57 +869,146 @@ class CoreWorker(Worker):
         mr.future_map = LastTokens(
             mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
         )
+        # Rows of the device page table are the first stage's core's.
+        tables = getattr(getattr(mr, "input_data", None), "page_tables", None)
+        if tables is not None:
+            tables.bind_core()
+        self._page_tables = tables
+        self._by_req: Dict[int, object] = {}
+        self._staging = PlanStaging(mr.forward_stream.device)
         # Launched steps, kept until the sampled tokens are copied out.
         self._in_flight: deque = deque()
         self._lag = mr.overlap_depth
 
-    def _recv_plan(self) -> None:
-        """Mirror one plan into ``FollowerSeq`` records and stage its input."""
+    def _recv_plan(self):
+        """Apply one payload; return the step it carries as ``(seqs, plan,
+        payload)`` (``seqs`` is the input of a DP filler step), if any."""
         payload = self.comm.recv_schedule_payload()
         if payload is None:
-            return
+            return None
         if payload.control_cmd != 0:
             # Sleep and wake come once stage 0 is idle; settle this stage too.
             self._retire(0)
             self._apply_control_cmd(payload.control_cmd, payload.control_data)
-        mr = self.model_runner
-        freed = [self.follower_store.get(sid) for sid in payload.frees]
-        seqs = self.follower_store.apply_payload(payload)
-        for seq_id, seq in zip(payload.frees, freed):
-            if seq is not None:
-                mr.memory_manager.free_rep_slot(seq)
-            mr.free_follower_state(seq_id)
+        for seq_id in payload.frees:
+            self._drop(seq_id)
         if payload.dp_dummy_size > 0:
             # An idle DP replica's filler step.
-            self.schedule_queue.append(
-                (self._build_dummy_input(payload.dp_dummy_size), payload))
-            return
-        if not seqs:
-            return
+            return self._build_dummy_input(payload.dp_dummy_size), None, payload
+        if payload.plan is None:
+            return None
+        plan = self._staging.load(payload.plan)
+        return self._follow(plan, payload), plan, payload
+
+    def _drop(self, seq_id: int) -> None:
+        mr = self.model_runner
+        seq = self.follower_store.evict(seq_id)
+        if seq is not None:
+            if self._by_req.get(seq._req) is seq:
+                del self._by_req[seq._req]
+            mr.memory_manager.free_rep_slot(seq)
+        mr.free_follower_state(seq_id)
+
+    def _follow(self, plan, payload) -> list:
+        """The plan's deltas, applied to this stage's records as ``_apply``
+        and ``launch`` apply them on the first stage."""
+        by_req = self._by_req
+        for req in plan.view("released").tolist():
+            self._drop(by_req[req].seq_id)
+        for reg in payload.registers:
+            self.follower_store.register(reg)
+        for req, seq_id in plan["admitted"]:
+            seq = self.follower_store.get(seq_id)
+            seq._req = req
+            by_req[req] = seq
+        for req in plan.view("page_reset").tolist():
+            by_req[req].page_table = []
+        at = 0
+        pages = plan.view("pages").tolist()
+        for req, offset, count in zip(plan.view("page_req").tolist(),
+                                      plan.view("page_offset").tolist(),
+                                      plan.view("page_count").tolist()):
+            table = by_req[req].page_table
+            if len(table) != offset:
+                raise RuntimeError(f"page delta for req {req} at {offset}, table has {len(table)}")
+            table.extend(pages[at:at + count])
+            at += count
+        reqs, blocks = plan["state_req"], plan["state_blocks"]
+        if reqs:
+            width = len(blocks) // len(reqs)
+            for i, req in enumerate(reqs):
+                seq = by_req[req]
+                run = blocks[i * width:(i + 1) * width]
+                seq.recurrent_state_slot = run[0]
+                if width > 1:
+                    seq.ssm_block_table = list(run)
+                    seq.ssm_num_accepted = 1
+        reqs = plan.view("req").tolist()
+        seqs = [by_req[req] for req in reqs]
+        histories = payload.histories or {}
+        tokens = plan.view("tokens")
+        num_decode = plan.num_decode
+        rows = plan["row"] or [None] * len(reqs)
+        at = 0
+        for i, (seq, req, row, ctx, qlen, device_input, samples) in enumerate(zip(
+            seqs, reqs, rows, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
+            plan.view("device_input").tolist(), plan.view("samples").tolist(),
+        )):
+            seq._table_row = row
+            if device_input:
+                inputs = [-(req + 1)]
+            else:
+                inputs = tokens[at:at + qlen].tolist()
+                at += qlen
+            seq.advance(ctx, qlen, inputs)
+            if i >= num_decode:
+                end = ctx + qlen
+                seq.prompt_len = end if samples else max(seq.prompt_len, end + 1)
+            seq.structured_output_history = histories.get(seq.seq_id)
+        return seqs
+
+    def _stage_follower(self, seqs, plan, payload) -> InputData:
+        mr = self.model_runner
+        if plan.view("state_ops").shape[0]:
+            self._run_state_ops(plan["state_ops"])
         input_data = InputData(
             use_buffer=False,
             memory_manager=mr.memory_manager,
             max_seq_length=mr.model_max_length,
         )
-        # With pipeline stages the input builder reserves snapshots here,
-        # not when the step launches.
-        self._expect_snapshots(seqs, payload.snapshots)
-        input_data.cal_input(seqs)
-        self._check_snapshots_taken(f"for {[s.seq_id for s in seqs]}")
+        self._expect_snapshots(seqs, plan["snapshot"])
+        reqs = plan.view("req").tolist()
+        if plan.staged:
+            step = self._staging.upload(plan, mr.forward_stream)
+            if step.writes is not None:
+                with torch.cuda.stream(mr.forward_stream):
+                    self._page_tables.apply_device_writes(step.writes)
+            input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
+            mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
+        else:
+            writes = plan.table_writes
+            if writes is not None:
+                self._page_tables.stage_core_writes(writes)
+            input_data.cal_input(seqs, num_decodes=plan.num_decode)
+            mr.future_map.set_rows(reqs, mr.forward_stream)
+        self._check_snapshots_taken(plan.step)
         if payload.mrope_positions is not None:
             input_data.set_mrope_position(payload.mrope_positions)
-        self.schedule_queue.append((input_data, payload))
+        return input_data
 
     def run_other(self):
-        self._recv_plan()
-        if not self.schedule_queue:
+        step = self._recv_plan()
+        if step is None:
             # Nothing to launch: let the copies of earlier steps finish.
             self._retire(0)
             return
-        input_data, payload = self.schedule_queue.popleft()
+        seqs, plan, payload = step
         mr = self.model_runner
-        mr.future_map.set_rows(payload.rows, mr.forward_stream)
-        self._run_state_ops(payload.state_ops)
+        if plan is None:
+            input_data = seqs
+            mr.future_map.set_rows([-1], mr.forward_stream)
+        else:
+            input_data = self._stage_follower(seqs, plan, payload)
         mr.prepare_input_cpu(input_data)
         mr.prepare_input_gpu()
         copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(

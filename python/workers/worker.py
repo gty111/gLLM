@@ -13,7 +13,6 @@ import logging
 import os
 import sys
 import traceback
-from collections import deque
 from typing import List, Optional, Union
 
 import torch
@@ -344,18 +343,14 @@ class Worker(TorchProfilerMixin):
             self.scheduler.add_abort_ids(events.aborts)
 
     def _init_role_state(self):
-        """A later pipeline stage mirrors its column's plans.
-
-        :class:`FollowerSeqStore` keeps one record per request the first
-        stage scheduled; VL models need ``seq.token_ids`` on the follower for
-        every prefill (see its docstring).
-        """
+        """A later pipeline stage keeps one :class:`FollowerSeqStore` record
+        per request the first stage admitted; VL models need
+        ``seq.token_ids`` on the follower for every prefill."""
         if is_first_pp_rank():
             return
         self.follower_store = FollowerSeqStore(
             mm_needs_token_ids=self.model_runner.use_mm,
         )
-        self.schedule_queue = deque()
 
     def _build_dummy_input(self, size: int = 1) -> InputData:
         """Build a throwaway ``size``-token decode batch for an idle DP group.
