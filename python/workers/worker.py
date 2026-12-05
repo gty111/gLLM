@@ -33,6 +33,7 @@ from gllm.distributed.parallel_state import (
     init_dist,
     is_dp_attn,
     is_first_pp_rank,
+    warmup_pp_communicators,
 )
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.input_data import InputData
@@ -194,6 +195,8 @@ class Worker(TorchProfilerMixin):
                 world_size=self.tp_size,
             )
 
+        # Before the model runner sizes the cache from the free memory.
+        warmup_pp_communicators()
         self.model_runner.init(self.mp_load_progress)
         self.hidden_size = self.model_runner.hidden_size
         self.ret_residual = self.model_runner.model.ret_residual
