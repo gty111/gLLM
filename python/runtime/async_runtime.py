@@ -211,6 +211,14 @@ class LastTokens:
             host = torch.tensor(self._row_slots, dtype=torch.int64, pin_memory=True)
             self._rows = host.to(self.device, non_blocking=True)
 
+    def set_rows_device(self, reqs, slots: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        """:meth:`set_rows` with the rows' slots (``req + 1``) already on
+        the device."""
+        with torch.cuda.stream(stream):
+            self._fit(reqs)
+        self._row_slots = [r + 1 for r in reqs]
+        self._rows = slots
+
     def _fit(self, reqs) -> None:
         """Grow on the current stream, ordered against the feedback stream:
         scatters already enqueued land in the old array before it is copied,

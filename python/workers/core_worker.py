@@ -58,6 +58,7 @@ from gllm.distributed.parallel_state import (
     set_dp_forward_counts,
 )
 from gllm.runtime.async_runtime import LastTokens
+from gllm.runtime.core_plan import PlanStaging
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.runtime.sequence import GenerationSequence
@@ -231,6 +232,8 @@ class CoreWorker(Worker):
         # Released since the last publish.
         self._released: List[int] = []
         self._launched: deque = deque()
+        # Pinned and device copies of the plans in flight.
+        self._staging = PlanStaging(mr.forward_stream.device)
         # Generation logprobs collected but not yet attached to an output.
         self._logprobs: Dict[int, deque] = {}
         self._log_time = 0.0
@@ -536,10 +539,12 @@ class CoreWorker(Worker):
                 if width > 1:
                     seq.ssm_block_table = list(run)
                     seq.ssm_num_accepted = 1
-        writes = plan.get("table_writes")
-        if writes is not None:
+        writes = plan.table_writes
+        if writes is not None and not plan.staged:
+            # A staged step uploads its writes with the rest of its input.
             self._page_tables.stage_core_writes(writes)
-        self._run_state_ops(plan["state_ops"])
+        if plan.view("state_ops").shape[0]:
+            self._run_state_ops(plan["state_ops"])
 
     def _run_state_ops(self, ops) -> None:
         """In order, on the forward stream: after every earlier step, before
@@ -582,28 +587,34 @@ class CoreWorker(Worker):
                 f"step {step} took no snapshot at pages {sorted(self._snapshot_by_page)}"
             )
 
-    def launch(self, plan) -> None:
+    def launch(self, data) -> None:
+        plan = self._staging.load(data)
         self._apply(plan)
-        reqs = plan["req"]
+        reqs = plan.view("req").tolist()
         if not reqs:
-            raise RuntimeError(f"engine core launched empty step {plan['step']}")
-        num_decode = plan["num_decode"]
-        width = plan["decode_width"]
+            raise RuntimeError(f"engine core launched empty step {plan.step}")
+        num_decode = plan.num_decode
+        width = plan.decode_width
         speculative = width > 1
-        tokens = plan["tokens"]
+        by_req = self._by_req
+        seqs = [by_req[req] for req in reqs]
+        if self._records_on_demand and not any(seq._tracked for seq in seqs):
+            # The staged input carries every row; the records stay as admitted.
+            entry = self._launch_plain(plan, seqs, num_decode, reqs)
+            self._launched.append(entry)
+            return
+        tokens = plan.view("tokens")
         page_size = self.model_runner.memory_manager.page_size
-        seqs = []
         at = 0
         rows = plan["row"] or [None] * len(reqs)
-        for i, (req, row, ctx, qlen, device_input, samples) in enumerate(zip(
-            reqs, rows, plan["ctx"], plan["qlen"], plan["device_input"], plan["samples"],
+        for i, (seq, req, row, ctx, qlen, device_input, samples) in enumerate(zip(
+            seqs, reqs, rows, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
+            plan.view("device_input").tolist(), plan.view("samples").tolist(),
         )):
-            seq = self._by_req[req]
             if not seq._tracked:
                 # The staged input carries the row; the record stays as admitted.
                 if not device_input:
                     at += qlen
-                seqs.append(seq)
                 continue
             seq._table_row = row
             seq.computed_token_num = ctx
@@ -626,21 +637,20 @@ class CoreWorker(Worker):
                 seq.to_compute_tokens = [-(req + 1)]
             else:
                 seq.to_compute_token_num = qlen
-                seq.to_compute_tokens = tokens[at:at + qlen]
+                seq.to_compute_tokens = tokens[at:at + qlen].tolist()
                 at += qlen
             # ``computed_prompt`` before the step must say decode for exactly
             # the decode prefix.
             if i >= num_decode:
                 end = ctx + qlen
                 seq.prompt_len = end if samples else max(seq.prompt_len, end + 1)
-            seqs.append(seq)
         # Only prefill rows take snapshots: their ``seq_len`` is ctx + qlen.
         self._expect_snapshots(seqs, plan["snapshot"])
         if speculative:
             entry = self._launch_speculative(plan, seqs, num_decode)
         else:
-            entry = self._launch_plain(plan, seqs, num_decode)
-        self._check_snapshots_taken(plan["step"])
+            entry = self._launch_plain(plan, seqs, num_decode, reqs)
+        self._check_snapshots_taken(plan.step)
         for i, seq in enumerate(seqs):
             if entry.samples[i] and seq._tracked:
                 n = width if speculative and i < num_decode else 1
@@ -648,7 +658,7 @@ class CoreWorker(Worker):
                 seq._placeholders.append(n)
         self._launched.append(entry)
 
-    def _launch_plain(self, plan, seqs, num_decode) -> _Launched:
+    def _launch_plain(self, plan, seqs, num_decode, reqs) -> _Launched:
         mr = self.model_runner
         if mr.mtp_enabled:
             # Clears the speculation decision the core may have asked for.
@@ -660,24 +670,30 @@ class CoreWorker(Worker):
         )
         counts = padded = None
         if self._dp:
-            counts, padded = self._dp_join(sum(plan["qlen"]), num_decode == len(seqs))
+            counts, padded = self._dp_join(
+                int(plan.view("qlen").sum()), num_decode == len(seqs))
             self._retire_dummies(mr.overlap_depth)
-        staged = plan.get("staged")
-        if staged is None and self._records_on_demand:
-            raise RuntimeError(f"step {plan['step']} has no staged input")
-        if staged is not None:
-            input_data.cal_input_staged(seqs, staged, num_decodes=num_decode)
+        if plan.staged:
+            # The step's whole device input in one copy.
+            step = self._staging.upload(plan, mr.forward_stream)
+            if step.writes is not None:
+                with torch.cuda.stream(mr.forward_stream):
+                    self._page_tables.apply_device_writes(step.writes)
+            input_data.cal_input_staged(seqs, plan, step, num_decodes=num_decode)
+            mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
+        elif self._records_on_demand:
+            raise RuntimeError(f"step {plan.step} has no staged input")
         else:
             input_data.cal_input(seqs, num_decodes=num_decode)
-        mr.future_map.set_rows(plan["req"], mr.forward_stream)
+            mr.future_map.set_rows(reqs, mr.forward_stream)
         mr.prepare_input_cpu(input_data)
         if self.payload_builder is not None:
             self._send_plan(plan, seqs, counts, padded)
         mr.prepare_input_gpu()
         copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, counts, padded)
         return _Launched(
-            plan["step"], copy_done, batch_size, buf_idx, lp_k, seqs,
-            list(plan["samples"]), input_data,
+            plan.step, copy_done, batch_size, buf_idx, lp_k, seqs,
+            plan.view("samples").tolist(), input_data,
         )
 
     def _send_plan(self, plan, seqs, dp_counts=None, dp_padded_size=None) -> None:

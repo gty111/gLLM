@@ -32,14 +32,14 @@ class StagedInputMaterializer:
     """Install a step the engine core already packed (see ``cal_input_staged``)."""
 
     seqs: List[GenerationSequence]
-    meta: np.ndarray
-    ids: np.ndarray
+    step: object
+    device: object
     materialization = MetadataMaterialization.CPU
 
     def materialize_buffers(
         self, input_data: "InputData", plan: ForwardMetadataPlan
     ) -> None:
-        input_data._materialize_staged(self.seqs, self.meta, self.ids, plan)
+        input_data._materialize_staged(self.seqs, self.step, self.device, plan)
 
 
 @dataclass(frozen=True)
@@ -192,9 +192,9 @@ class InputData:
                 )
 
     def prepare_sample(self):
-        staged = getattr(self, "sampling_cpu", None)
+        staged = getattr(self, "staged_dev", None)
         if staged is not None:
-            self._prepare_staged_sample(staged)
+            self._prepare_staged_sample(staged.sampling)
             return
         self.temperature = async_tensor_h2d(
             [seq.temperature if seq.temperature > 1e-5 else 1 for seq in self.seqs],
@@ -225,16 +225,14 @@ class InputData:
         )
         self.needs_repetition_penalty = self.repetition_penalty is not None
 
-    def _prepare_staged_sample(self, staged: bytes) -> None:
-        """Sampling inputs the engine core packed per row: temperature and
-        top-p (f32), then top-k (i32), each a run of ``batch``."""
+    def _prepare_staged_sample(self, sampling: torch.Tensor) -> None:
+        """Sampling inputs the engine core packed per row, already on the
+        device: temperature and top-p (f32 bits), then top-k (i32), each a
+        run of ``batch``."""
         n = len(self.seqs)
-        host = torch.empty(3 * n, dtype=torch.int32, pin_memory=True)
-        host.numpy()[:] = np.frombuffer(staged, dtype=np.int32)
-        dev = host.to("cuda", non_blocking=True)
-        self.temperature = dev[:n].view(torch.float32).to(self.memory_manager.dtype)
-        self.top_p = dev[n:2 * n].view(torch.float32).to(self.memory_manager.dtype)
-        self.top_k = dev[2 * n:]
+        self.temperature = sampling[:n].view(torch.float32).to(self.memory_manager.dtype)
+        self.top_p = sampling[n:2 * n].view(torch.float32).to(self.memory_manager.dtype)
+        self.top_k = sampling[2 * n:3 * n]
         self.repetition_penalty = self.memory_manager.build_repetition_penalty_mask(self.seqs)
         self.needs_repetition_penalty = self.repetition_penalty is not None
 
@@ -246,23 +244,22 @@ class InputData:
         plan.materialize(self, CpuInputMetadataMaterializer(seqs))
 
     def cal_input_staged(
-        self, seqs: List[GenerationSequence], staged, *, num_decodes: int
+        self, seqs: List[GenerationSequence], step, device, *, num_decodes: int
     ):
-        """Materialize a step from the engine core's packed input: per-row
-        ``RowField`` columns and the input ids, as little-endian int64 bytes.
-        The rows' device page-table writes are already queued."""
-        meta_bytes, ids_bytes, self.sampling_cpu = staged
-        meta = np.frombuffer(meta_bytes, dtype=np.int64).reshape(len(seqs), ROW_W)
-        ids = np.frombuffer(ids_bytes, dtype=np.int64)
+        """Materialize a step from the engine core's packed input
+        (:class:`~gllm.runtime.core_plan.Plan`), whose device section is
+        already uploaded (``device``, a ``DeviceStep``) and whose table
+        writes are already applied."""
         plan = ForwardMetadataPlan(
             materialization=MetadataMaterialization.CPU,
-            query_lens=meta[:, RowField.QLEN].tolist(),
+            query_lens=step.meta[:, RowField.QLEN].tolist(),
             num_decodes=num_decodes,
         )
-        plan.materialize(self, StagedInputMaterializer(seqs, meta, ids))
+        plan.materialize(self, StagedInputMaterializer(seqs, step, device))
 
-    def _materialize_staged(self, seqs, meta: np.ndarray, ids: np.ndarray, plan) -> None:
+    def _materialize_staged(self, seqs, step, device, plan) -> None:
         n = len(seqs)
+        meta = step.meta
         self.seqs = seqs
         self.embedding_size = 0
         self.num_mtp_verify_rows = 0
@@ -270,24 +267,20 @@ class InputData:
         self.num_decodes = plan.num_decodes
         self.num_decode_tokens = plan.num_decodes
         self.num_prefills = n - plan.num_decodes
-        # One pinned block: the row meta, then the input ids.
-        host = torch.empty(n * ROW_W + ids.shape[0], dtype=torch.int64, pin_memory=True)
-        host_np = host.numpy()
-        host_np[: n * ROW_W] = meta.reshape(-1)
-        host_np[n * ROW_W:] = ids
-        self.row_meta_cpu = host[: n * ROW_W].view(n, ROW_W)
-        self.tokens_cpu = host[n * ROW_W:]
+        # Views of the pinned plan; the device section is on its way.
+        self.staged_dev = device
+        self.row_meta_cpu = meta
+        self.tokens_cpu = torch.from_numpy(step.ids)
         self.mrope_positions_cpu = None
         ctx = meta[:, RowField.CTX].astype(np.int32)
         qlen = meta[:, RowField.QLEN].astype(np.int32)
         seq_lens_np = ctx + qlen
-        qsl = torch.empty(n + 1, dtype=torch.int32, pin_memory=True)
-        qsl_np = qsl.numpy()
+        qsl_np = np.empty(n + 1, dtype=np.int32)
         qsl_np[0] = 0
         np.cumsum(qlen, out=qsl_np[1:])
         self.seq_lens_cpu = torch.from_numpy(seq_lens_np)
         self.max_seq_len = int(seq_lens_np.max())
-        self.query_start_loc_cpu = qsl
+        self.query_start_loc_cpu = torch.from_numpy(qsl_np)
         self.max_query_len = int(qlen.max())
         self.row_ctx_cpu = ctx
         self.row_qlen_cpu = qlen
@@ -313,7 +306,7 @@ class InputData:
         self.seqs = seqs
         self.embedding_size = 0
         self.row_meta_cpu = None
-        self.sampling_cpu = None
+        self.staged_dev = None
         # Keep legacy model/scheduler accessors as a projection of the plan;
         # they must never independently re-classify the same rows.
         self.num_mtp_verify_rows = plan.num_mtp_verify_rows
@@ -558,9 +551,13 @@ class InputData:
         self._query_start_loc_view = None
         assert self.use_buffer
         self._materialize_ssm_snapshot_targets()
-        self.tokens[: self.tokens_cpu.shape[0]].copy_(
-            self.tokens_cpu, non_blocking=True
-        )
+        staged = getattr(self, "staged_dev", None)
+        if staged is not None:
+            self.tokens[: staged.ids.shape[0]].copy_(staged.ids)
+        else:
+            self.tokens[: self.tokens_cpu.shape[0]].copy_(
+                self.tokens_cpu, non_blocking=True
+            )
         self._derive_device_metadata()
         num_tokens = self.tokens_cpu.shape[0]
         if (
@@ -574,9 +571,12 @@ class InputData:
             self.mrope_positions[:, :num_tokens].copy_(
                 self.positions[:num_tokens].expand(3, -1)
             )
-        self.query_start_loc[: self.query_start_loc_cpu.shape[0]].copy_(
-            self.query_start_loc_cpu, non_blocking=True
-        )
+        if staged is not None:
+            self.query_start_loc[: staged.query_start.shape[0]].copy_(staged.query_start)
+        else:
+            self.query_start_loc[: self.query_start_loc_cpu.shape[0]].copy_(
+                self.query_start_loc_cpu, non_blocking=True
+            )
 
         if self.use_recurrent_state:
             n_seqs = self.recurrent_state_slot_per_seq_cpu.shape[0]
@@ -627,10 +627,12 @@ class InputData:
         """Positions, KV slots, seq lens and block table from per-row facts."""
         num_rows = len(self.seqs)
         tables = self.page_tables
-        meta = getattr(self, "row_meta_cpu", None)
-        if meta is not None:
-            # Staged by the engine core, which owns the table rows.
+        staged = getattr(self, "staged_dev", None)
+        if staged is not None:
+            # Staged by the engine core, which owns the table rows; its
+            # writes are applied already.
             tables.flush()
+            meta_dev = staged.meta
         else:
             table_rows = self.row_table_cpu
             if table_rows is None or self.row_table_epoch != tables.epoch:
@@ -645,8 +647,8 @@ class InputData:
             meta_np[:, RowField.START] = self.query_start_loc_cpu.numpy()[:-1]
             meta_np[:, RowField.TABLE] = table_rows
             meta_np[:, RowField.PAGES] = self.row_pages_cpu
-        meta_dev = self._row_meta_dev[:num_rows]
-        meta_dev.copy_(meta, non_blocking=True)
+            meta_dev = self._row_meta_dev[:num_rows]
+            meta_dev.copy_(meta, non_blocking=True)
         derive_token_metadata(
             meta_dev,
             self.page_tables.table,
@@ -856,7 +858,7 @@ class InputData:
     _PREBUILT_COMMON_ATTRS = (
         "seqs",
         "row_meta_cpu",
-        "sampling_cpu",
+        "staged_dev",
         "tokens_cpu",
         "mrope_positions_cpu",
         "row_ctx_cpu",

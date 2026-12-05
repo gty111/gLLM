@@ -614,11 +614,11 @@ def test_pipeline_page_reset_rebuilds_follower_table(monkeypatch):
     w.admit([GenerationSequence(7, list(range(3, 40)), [EOS], 4, temperature=0)])
 
     def plan(**kw):
-        base = dict(step=0, released=[], admitted=[], page_reset=[], page_req=[0],
-                    page_offset=[0], page_count=[], pages=[], state_req=[],
-                    state_blocks=[], state_ops=[], req=[0], snapshot=[])
+        from gllm.runtime.core_plan import Plan, encode_plan
+
+        base = dict(page_req=[0], page_offset=[0], req=[0])
         base.update(kw)
-        return base
+        return Plan(encode_plan(**base))
 
     seq = w._waiting[7]
     for p in (plan(admitted=[(0, 7)], page_count=[2], pages=[5, 6]),

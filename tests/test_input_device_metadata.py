@@ -232,9 +232,13 @@ class _CoreRunner:
         self.pending = {}
         self.steps = 0
 
-    def launch(self, plan):
+    def launch(self, data):
+        from gllm.runtime.core_plan import PlanStaging
         from gllm.runtime.input_data import InputData
 
+        if not hasattr(self, "staging"):
+            self.staging = PlanStaging("cuda")
+        plan = self.staging.load(data)
         for r in plan["released"]:
             self.by_req.pop(r)
         for r, sid in plan["admitted"]:
@@ -248,8 +252,9 @@ class _CoreRunner:
             assert len(table) == off
             table.extend(plan["pages"][at:at + n])
             at += n
-        if plan.get("table_writes") is not None:
-            self.idata.page_tables.stage_core_writes(plan["table_writes"])
+        step = self.staging.upload(plan, torch.cuda.current_stream())
+        if step.writes is not None:
+            self.idata.page_tables.apply_device_writes(step.writes)
         seqs = []
         for r, row, ctx, qlen in zip(plan["req"], plan["row"], plan["ctx"], plan["qlen"]):
             seq = self.by_req[r]
@@ -258,7 +263,7 @@ class _CoreRunner:
             seq.to_compute_token_num = qlen
             seqs.append(seq)
         view = InputData(False, self.idata.memory_manager, 4096)
-        view.cal_input_staged(seqs, plan["staged"], num_decodes=plan["num_decode"])
+        view.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
         self.idata.set_input_from_prebuilt(view)
         torch.cuda.synchronize()
         pos, slots, seq_lens, bt = _reference(seqs)

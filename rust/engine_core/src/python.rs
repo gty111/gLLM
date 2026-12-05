@@ -2,12 +2,12 @@
 
 use crate::config::{Config, ScheduleMethod, StateConfig, StateKind};
 use crate::request::Extras;
-use crate::plan::{BatchPlan, StateOp};
+use crate::plan::BatchPlan;
 use crate::sched::{Core, Runner};
 use crate::EngineError;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::types::{PyBytes, PyTuple};
 
 fn err(e: EngineError) -> PyErr {
     PyRuntimeError::new_err(e.0)
@@ -18,7 +18,8 @@ pub struct EngineCore {
     core: Core,
 }
 
-/// A `Runner` backed by a Python object with `launch(plan)`,
+/// A `Runner` backed by a Python object with `launch(plan)` (the plan's
+/// [`BatchPlan::encode`] bytes),
 /// `collect(step)`, `speculate(seq_ids)` and `can_chain(seq_ids)`. The
 /// first Python error is kept and re-raised once the core returns.
 struct PyRunner<'a, 'py> {
@@ -37,7 +38,8 @@ impl PyRunner<'_, '_> {
 
 impl Runner for PyRunner<'_, '_> {
     fn launch(&mut self, plan: &BatchPlan) -> crate::Result<()> {
-        let r = plan_dict(self.obj.py(), plan).and_then(|d| self.obj.call_method1("launch", (d,)));
+        let data = PyBytes::new(self.obj.py(), &plan.encode());
+        let r = self.obj.call_method1("launch", (data,));
         self.call(r, "launch").map(|_| ())
     }
 
@@ -75,102 +77,6 @@ fn with_runner(
         (Ok(()), None) => Ok(()),
         (Err(e), None) => Err(err(e)),
     }
-}
-
-fn le_bytes<'py>(py: Python<'py>, v: &[i64]) -> Bound<'py, PyBytes> {
-    let mut out = Vec::with_capacity(v.len() * 8);
-    for x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    PyBytes::new(py, &out)
-}
-
-/// Columns of a staged row; the runner's `RowField` layout, whose last
-/// three columns only speculative rows use.
-const ROW_W: usize = 8;
-
-/// A one-token step's input, packed for the runner: per row
-/// `[ctx, qlen, start, table row, pages, 0, 0, 0]` and the input ids
-/// (`-(req + 1)` names `last_token[req]`).
-fn staged<'py>(py: Python<'py>, p: &BatchPlan) -> PyResult<Bound<'py, PyTuple>> {
-    let n = p.req.len();
-    let mut meta = Vec::with_capacity(n * ROW_W);
-    let mut ids = Vec::with_capacity(p.tokens.len() + n);
-    let (mut start, mut at) = (0i64, 0usize);
-    for i in 0..n {
-        let qlen = p.qlen[i] as usize;
-        meta.extend_from_slice(&[p.ctx[i] as i64, qlen as i64, start, p.row[i] as i64, p.row_pages[i] as i64, 0, 0, 0]);
-        start += qlen as i64;
-        if p.device_input[i] {
-            ids.push(-(p.req[i] as i64 + 1));
-        } else {
-            ids.extend(p.tokens[at..at + qlen].iter().map(|&t| t as i64));
-            at += qlen;
-        }
-    }
-    // Temperature, top-p (f32) and top-k (i32), each a run of `n`.
-    let mut sampling = Vec::with_capacity(12 * n);
-    for &(t, _, _) in &p.sampling {
-        sampling.extend_from_slice(&t.to_le_bytes());
-    }
-    for &(_, top_p, _) in &p.sampling {
-        sampling.extend_from_slice(&top_p.to_le_bytes());
-    }
-    for &(_, _, k) in &p.sampling {
-        sampling.extend_from_slice(&k.to_le_bytes());
-    }
-    PyTuple::new(py, [le_bytes(py, &meta), le_bytes(py, &ids), PyBytes::new(py, &sampling)])
-}
-
-/// Device page-table writes `[rows..., cols..., pages...]`.
-fn table_writes<'py>(py: Python<'py>, p: &BatchPlan) -> Bound<'py, PyBytes> {
-    let mut table = Vec::with_capacity(3 * p.table_row.len());
-    table.extend(p.table_row.iter().map(|&x| x as i64));
-    table.extend(p.table_col.iter().map(|&x| x as i64));
-    table.extend(p.table_page.iter().map(|&x| x as i64));
-    le_bytes(py, &table)
-}
-
-fn plan_dict<'py>(py: Python<'py>, p: &BatchPlan) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("step", p.step)?;
-    if !p.row.is_empty() && p.decode_width == 1 {
-        d.set_item("staged", staged(py, p)?)?;
-    }
-    if !p.table_row.is_empty() {
-        d.set_item("table_writes", table_writes(py, p))?;
-    }
-    d.set_item("num_decode", p.num_decode)?;
-    d.set_item("decode_width", p.decode_width)?;
-    d.set_item("chain", p.chain)?;
-    d.set_item("req", &p.req)?;
-    d.set_item("row", &p.row)?;
-    d.set_item("ctx", &p.ctx)?;
-    d.set_item("qlen", &p.qlen)?;
-    d.set_item("device_input", &p.device_input)?;
-    d.set_item("samples", &p.samples)?;
-    d.set_item("tokens", &p.tokens)?;
-    d.set_item("admitted", &p.admitted)?;
-    d.set_item("page_reset", &p.page_reset)?;
-    d.set_item("page_req", &p.page_req)?;
-    d.set_item("page_offset", &p.page_offset)?;
-    d.set_item("page_count", &p.page_count)?;
-    d.set_item("pages", &p.pages)?;
-    d.set_item("state_req", &p.state_req)?;
-    d.set_item("state_blocks", &p.state_blocks)?;
-    // `(src, dst)`: a restore from snapshot `src`, or a reset when `src` is -1.
-    let ops: Vec<(i64, u32)> = p
-        .state_ops
-        .iter()
-        .map(|op| match *op {
-            StateOp::Reset(dst) => (-1, dst),
-            StateOp::Restore { src, dst } => (src as i64, dst),
-        })
-        .collect();
-    d.set_item("state_ops", ops)?;
-    d.set_item("snapshot", &p.snapshot)?;
-    d.set_item("released", &p.released)?;
-    Ok(d)
 }
 
 #[pymethods]

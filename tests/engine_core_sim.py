@@ -546,7 +546,10 @@ class RustDriver:
 
     # ---- runner ----
 
-    def launch(self, plan):
+    def launch(self, data):
+        from gllm.runtime.core_plan import Plan
+
+        plan = Plan(data)
         self._apply(plan)
         self._check_staging(plan)
         verify_width = plan["decode_width"] > 1

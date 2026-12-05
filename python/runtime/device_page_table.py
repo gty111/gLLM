@@ -68,10 +68,20 @@ class DevicePageTables:
         self.epoch += 1
         self.core_owned = True
 
-    def stage_core_writes(self, writes: bytes) -> None:
+    def stage_core_writes(self, writes) -> None:
         """Queue one plan's ``table[row][col] = page`` writes, packed as
-        ``[rows..., cols..., pages...]`` int64."""
-        self._core_writes.append(np.frombuffer(writes, dtype=np.int64).reshape(3, -1))
+        ``[rows..., cols..., pages...]`` int64 (bytes or a ``[3, m]`` array)."""
+        if isinstance(writes, (bytes, bytearray, memoryview)):
+            writes = np.frombuffer(writes, dtype=np.int64).reshape(3, -1)
+        else:
+            writes = np.array(writes, dtype=np.int64).reshape(3, -1)
+        self._core_writes.append(writes)
+
+    def apply_device_writes(self, writes: torch.Tensor) -> None:
+        """Apply one plan's writes already on the device (``[3, m]`` int64),
+        in the current stream's order after any still queued."""
+        self.flush()
+        self.table[writes[0], writes[1]] = writes[2].to(torch.int32)
 
     def begin(self) -> None:
         """Start a batch: rows used from here on count as recently used."""
