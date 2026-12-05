@@ -330,6 +330,10 @@ class zmqComm:
     def send_output(self, output):
         self.output_socket.send(wire.encode_output(output), copy=False)
 
+    def send_output_bytes(self, data: bytes):
+        """An output message already encoded (see ``wire.encode_output``)."""
+        self.output_socket.send(data, copy=False)
+
     def recv_output(self):
         if self.output_socket.poll(timeout=0) != 0:
             return wire.decode_output(self.output_socket.recv(copy=False).buffer)

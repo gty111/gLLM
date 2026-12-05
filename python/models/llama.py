@@ -86,14 +86,18 @@ class LlamaAttention(AttentionLayerBase):
     def forward(self, input_data: InputData, hidden_states: torch.Tensor):
         return self.o_proj(self._core(input_data, self.qkv_proj(hidden_states)))
 
-    def _core(self, input_data: InputData, qkv: torch.Tensor, out=None):
-        """RoPE and attention: eager under piecewise graphs."""
+    def _rope(self, input_data: InputData, qkv: torch.Tensor, positions):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=1)
-        q, k = self.rotary_emb(input_data.get_position(), q, k)
+        q, k = self.rotary_emb(positions, q, k)
+        return q, k, v
+
+    def _core(self, input_data: InputData, qkv: torch.Tensor, out=None):
+        """RoPE and attention."""
+        q, k, v = self._rope(input_data, qkv, input_data.get_position())
         return self.attn.forward(q, k, v, input_data, out=out)
 
     def forward_piecewise(self, input_data: InputData, hidden_states, *passthrough):
-        """Projections inside the captured segments; only ``_core`` between."""
+        """Only the attention kernels run eagerly between captured segments."""
         return attention_forward_piecewise(self, input_data, hidden_states, *passthrough)
 
 

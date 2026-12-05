@@ -90,44 +90,15 @@ CPU layout arithmetic; it adds no device synchronization to request processing.
 
 ## Prefix cache metadata
 
-`PrefixCore` and `PrefixHashes` are part of the required `_cache_arena`
-extension. Prefix scans stay lazy: only complete pages through the first miss
-are hashed. Hash keys retain Python's integer tuple-hash semantics and the
-first-eight-token canary, including multimodal content-derived IDs. A native
-hash chain holds its source list and invalidates on source replacement; it
-supports independent deep copies and pickling for scheduler/request transport.
-As before, already-hashed token boundaries must remain unchanged; decode may
-append committed tokens beyond those boundaries.
-
-Lookup and arena retain execute in one native operation. All hit pages are
-pinned before Python may allocate recurrent working state or reclaim snapshots.
-Release validates the whole reference batch first, then updates references,
-retention ages and physical ownership without sending intermediate page lists
-back through Python. The existing policy remains: use clean slots first, then
-older cached requests, preserving the beginning of each prefix longest.
-
-Snapshot publication and restore pins are separate from KV references. Pending
-writes never enter the reclaimable LRU; only the assigned slot can be published.
-Nested pins protect restore sources, and their final unpin returns published
-snapshots to the newest end. An intrusive native list provides constant-time
-LRU updates without stale heap entries. Python enqueues the tensor reset before
-releasing the arena extent; Rust borrows end before callbacks can reenter cache
-metadata. PP followers mirror slot assignments in a validated native batch.
-PP payload generation reads slots by index without copying the entire table.
-
-Prefix properties such as `page_ref_num`, `hash2page`, `page2ssm_snapshot` and
-`_ssm_snapshot_lru` are diagnostic snapshots, just like the arena properties.
-Mutating returned containers does not change ownership. Runtime code uses
-explicit native operations; there is no Python metadata backend or switch.
+The prefix index lives in the Rust engine core (`rust/engine_core`), next to
+the allocator in its `arena` module (`arena::PrefixCore`): lookup and arena retain run in
+one native operation, hit pages are pinned before any recurrent state or
+snapshot is allocated, and a page enters the index only once a launched step
+wrote its last slot. Python holds no prefix metadata; the `gllm._engine_core.ArenaCore` class
+exposes only the arena allocator. Hash keys follow the multimodal
+content-derived ids in `GenerationSequence.hash_token_ids`.
 
 ```sh
-pytest -q tests/test_native_prefix_cache.py tests/test_prefix_cache_reuse.py \
-  tests/test_ssm_snapshot_replacement.py tests/test_ssm_snapshot_publication.py \
-  tests/test_cache_capacity.py tests/test_worker_nonoverlap.py
-python benchmarks/benchmark_prefix_cache_metadata.py --tokens 32768 144000
+pytest -q tests/test_prefix_cache_reuse.py tests/test_ssm_snapshot_publication.py
+cargo test --manifest-path rust/engine_core/Cargo.toml
 ```
-
-The benchmark uses CPU backing tensors and full-prefix hits. Fresh-request
-lookup includes hash generation; cached-hash lookup excludes it. Both include
-arena retain, and release includes retention policy and physical ownership
-updates. These are metadata measurements, not TTFT or model throughput.

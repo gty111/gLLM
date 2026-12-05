@@ -1,7 +1,7 @@
-recursive-include rust/cache_arena *.toml *.lock *.rs
+recursive-include rust/engine_core *.toml *.lock *.rs
 recursive-include rust/frontend *.toml *.lock *.rs
 include requirements.txt
 include LICENSE
 include README.md
-prune rust/cache_arena/target
+prune rust/engine_core/target
 prune rust/frontend/target

@@ -82,6 +82,28 @@ def test_output_roundtrip():
     assert out.control_ack == pkg.control_ack
 
 
+@pytest.mark.parametrize("logprobs,prompt", [
+    ([], {}),
+    ([None, (-0.5, [12, 3], [-0.5, -1.25])], {2: [None, (5, -0.1, [5], [-0.1])]}),
+    # Only the first row asked: the core leaves the rest out.
+    ([(-1e-9, [], [])], {}),
+    ([None, None], {1: [None, (70000, -3.0, [70000, 1, 2], [-3.0, -4.0, -5.5])] * 20}),
+])
+def test_core_encodes_outputs_as_the_worker_did(logprobs, prompt):
+    from gllm._engine_core import encode_output
+
+    pkg = IPCPackage([])
+    pkg.act_schedule_ids = [1, 2]
+    pkg.next_tokens = [11, [12, 13, 14]]
+    pkg.logprobs = logprobs + [None] * (2 - len(logprobs))
+    pkg.prompt_logprobs = prompt
+    pkg.free_ids = [2]
+    pkg.request_errors = {9: "too long"}
+    data = encode_output([1, 2], [[11], [12, 13, 14]], [2], [(9, "too long")],
+                         logprobs, list(prompt.items()))
+    assert data == wire.encode_output(pkg)
+
+
 def test_unencodable_media_are_refused():
     with pytest.raises(TypeError):
         wire.encode_input(IPCPackage([_seq(mm_contents={"image": [object()], "video": []})]))

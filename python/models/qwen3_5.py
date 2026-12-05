@@ -896,8 +896,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # ``InputData`` borrows the entry lazily for this forward. This is
             # how cross-seq prefix-cache hits later restore the GDN
             # recurrent state into a fresh working slot. ``-1`` slots are a
-            # no-op so non-PrefixSegment runs / non-cacheable boundaries
-            # don't pay anything beyond a cheap mask check.
+            # no-op, so runs without prefix caching pay nothing beyond a
+            # cheap mask check.
             self._maybe_snapshot_state(input_data, conv_state, ssm_state)
 
         return core_attn_out

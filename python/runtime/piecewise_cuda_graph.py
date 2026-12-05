@@ -493,5 +493,10 @@ class PiecewiseGraphRunner:
         graph.static_input[:n].copy_(hidden_states)
         if n < bucket:
             graph.static_input[n:].zero_()
+            # Segments may store K/V for every bucket row; a negative slot
+            # makes the cache write skip the padding rows.
+            slots = getattr(input_data, "slot_mapping", None)
+            if slots is not None:
+                slots[n:bucket].fill_(-1)
         graph.capture.replay()
         return graph.output[:n]

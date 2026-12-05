@@ -46,7 +46,6 @@ class EngineConfig:
     use_ep: bool = True
     assigned_layers: Optional[list] = None
     # Runtime / cache
-    overlap_scheduling: bool = True
     gpu_memory_util: Optional[float] = None
     enable_prefix_caching: bool = True
     page_size: int = 16

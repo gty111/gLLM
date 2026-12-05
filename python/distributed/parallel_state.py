@@ -96,6 +96,28 @@ def recv_pp_tokens_from_last_stage(tokens):
     return work
 
 
+def warmup_pp_communicators():
+    """Create the pipeline's NCCL communicators before the cache is sized.
+
+    NCCL builds a communicator, and allocates its buffers, on the first
+    operation that needs it: a 2-rank one per adjacent stage pair for the
+    activation send/recv and one per PP column for the token broadcast.
+    Created after the cache arena has taken the free memory, they fail with
+    out-of-memory, so run each operation once while memory is still free.
+    """
+    if get_pp_size() <= 1:
+        return
+    buf = torch.zeros(1, dtype=torch.int64, device="cuda")
+    # Stage k joins the (k-1, k) pair before opening (k, k+1): a chain, so
+    # the blocking communicator setups cannot wait on each other in a cycle.
+    if not is_first_pp_rank():
+        dist.irecv(buf, get_last_pp_rank()).wait()
+    if not is_last_pp_rank():
+        dist.isend(buf, get_next_pp_rank()).wait()
+    dist.broadcast(buf, src=get_last_pp_stage_rank(), group=get_pp_group())
+    torch.cuda.synchronize()
+
+
 def recv_pp_data(src, num_tokens, recv_hidden_states, recv_residual, has_residual):
     for buffer in _recv_buffers(num_tokens, recv_hidden_states, recv_residual, has_residual):
         dist.recv(buffer, src)

@@ -163,6 +163,23 @@ def test_pages_alloc_in_order_and_free_after_tick():
     assert arena.allocator.num_free_slots(MM_EMBED) == 4 and r._disagg_pages == {}
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA events")
+def test_freed_pages_are_zeroed_before_reuse():
+    """Freed embedding pages may come back as KV pages: no stale rows."""
+    arena = CacheArena(torch.zeros(4 * 64, dtype=torch.uint8, device="cuda"), 64)
+    cache = arena.register_cache(embed_layout(MM_EMBED, 4, torch.float32, 4))
+    r = _runner()
+    r.memory_manager = SimpleNamespace(cache_arena=arena)
+    r._disagg_pool = cache.tensor("rows")
+    pages = DisaggMixin.disagg_alloc_pages(r, [(1, 0, 2), (2, 0, 1)])
+    r._disagg_pool.fill_(float("nan"))
+    DisaggMixin.disagg_free_pages(r, [1])
+    DisaggMixin.disagg_tick(r)
+    torch.cuda.synchronize()
+    assert (r._disagg_pool[pages[0]] == 0).all()
+    assert r._disagg_pool[pages[1]].isnan().all()
+
+
 def _coordinator(rows_per_page=4, max_pages=4):
     c = DisaggCoordinator.__new__(DisaggCoordinator)
     c.recv = SimpleNamespace(rows_per_page=rows_per_page)

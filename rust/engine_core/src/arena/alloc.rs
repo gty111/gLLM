@@ -1,16 +1,14 @@
-mod prefix;
-// CPU-only aligned cache ownership. No tensor/device operations or unsafe code.
-use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
+//! CPU-only aligned cache ownership. No tensor/device operations or unsafe code.
+use super::{ArenaError, Result};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 
 type Extent = (usize, usize);
-struct Group {
+pub(crate) struct Group {
     span: usize,
     high: bool,
     occupied: Vec<usize>,
-    live: Vec<bool>,
+    pub(crate) live: Vec<bool>,
     free: Vec<bool>,
     retained: Vec<bool>,
     priority: Vec<u64>,
@@ -28,9 +26,9 @@ impl Group {
             slot as i64
         }
     }
-    fn extent(&self, slot: usize) -> PyResult<Extent> {
+    pub(crate) fn extent(&self, slot: usize) -> Result<Extent> {
         if slot >= self.live.len() {
-            return Err(PyIndexError::new_err("arena slot out of range"));
+            return Err(ArenaError::Index("arena slot out of range"));
         }
         Ok((slot * self.span, (slot + 1) * self.span))
     }
@@ -81,7 +79,7 @@ impl Group {
             self.build_heap();
         }
     }
-    fn take(&mut self, cold: bool) -> PyResult<usize> {
+    fn take(&mut self, cold: bool) -> Result<usize> {
         if cold {
             while self.next_word < self.cold_bits.len() {
                 let bits = self.cold_bits[self.next_word];
@@ -114,9 +112,7 @@ impl Group {
                 }
             }
         }
-        Err(PyRuntimeError::new_err(
-            "arena free-slot index is inconsistent",
-        ))
+        Err(ArenaError::Runtime("arena free-slot index is inconsistent"))
     }
 }
 fn merge(mut ranges: Vec<Extent>) -> Vec<Extent> {
@@ -133,8 +129,7 @@ fn merge(mut ranges: Vec<Extent>) -> Vec<Extent> {
     }
     result
 }
-#[pyclass]
-struct ArenaCore {
+pub struct ArenaCore {
     pages: usize,
     // One byte per physical page; Python never maintains a shadow owner map.
     owned: Vec<u8>,
@@ -142,14 +137,14 @@ struct ArenaCore {
     ages: Vec<u64>,
     clock: u64,
     used: usize,
-    groups: Vec<Group>,
-    changed: Vec<Extent>,
+    pub(crate) groups: Vec<Group>,
+    pub(crate) changed: Vec<Extent>,
     claimed: Vec<usize>,
 }
 impl ArenaCore {
-    fn check_group(&self, id: usize) -> PyResult<()> {
+    pub(crate) fn check_group(&self, id: usize) -> Result<()> {
         if id >= self.groups.len() {
-            Err(PyIndexError::new_err("unknown cache type"))
+            Err(ArenaError::Index("unknown cache type"))
         } else {
             Ok(())
         }
@@ -230,13 +225,10 @@ impl ArenaCore {
             self.update(a, b, true);
         }
     }
-}
-#[pymethods]
-impl ArenaCore {
-    #[new]
-    fn new(pages: usize) -> PyResult<Self> {
+
+    pub fn new(pages: usize) -> Result<Self> {
         if pages == 0 {
-            return Err(PyValueError::new_err("arena must have physical pages"));
+            return Err(ArenaError::Value("arena must have physical pages"));
         }
         Ok(Self {
             pages,
@@ -249,9 +241,9 @@ impl ArenaCore {
             claimed: Vec::new(),
         })
     }
-    fn register(&mut self, span: usize, high: bool) -> PyResult<usize> {
+    pub fn register(&mut self, span: usize, high: bool) -> Result<usize> {
         if span == 0 {
-            return Err(PyValueError::new_err("slot span must be positive"));
+            return Err(ArenaError::Value("slot span must be positive"));
         }
         let n = self.pages / span;
         let mut g = Group {
@@ -299,19 +291,18 @@ impl ArenaCore {
         self.groups.push(g);
         Ok(self.groups.len() - 1)
     }
-    #[pyo3(signature=(id, count, slot=None, retain=false))]
-    fn allocate(
+    pub fn allocate(
         &mut self,
         id: usize,
         count: usize,
         slot: Option<usize>,
         retain: bool,
-    ) -> PyResult<Option<Vec<usize>>> {
+    ) -> Result<Option<Vec<usize>>> {
         self.check_group(id)?;
         self.changed.clear();
         self.claimed.clear();
         if (slot.is_some() && count != 1) || (retain && slot.is_none()) {
-            return Err(PyValueError::new_err("invalid exact-slot allocation"));
+            return Err(ArenaError::Value("invalid exact-slot allocation"));
         }
         if count == 0 {
             return Ok(Some(Vec::new()));
@@ -323,7 +314,7 @@ impl ArenaCore {
                 return if retain {
                     Ok(Some(vec![s]))
                 } else {
-                    Err(PyRuntimeError::new_err("arena slot is already live"))
+                    Err(ArenaError::Runtime("arena slot is already live"))
                 };
             }
             if g.occupied[s] != 0 {
@@ -343,7 +334,7 @@ impl ArenaCore {
         self.claim_slots(id, &slots);
         Ok(Some(slots))
     }
-    fn retain_many(&mut self, id: usize, slots: Vec<usize>) -> PyResult<Option<Vec<usize>>> {
+    pub fn retain_many(&mut self, id: usize, slots: Vec<usize>) -> Result<Option<Vec<usize>>> {
         self.check_group(id)?;
         let g = &self.groups[id];
         let mut seen = HashSet::with_capacity(slots.len());
@@ -365,7 +356,7 @@ impl ArenaCore {
         self.claim_slots(id, &fresh);
         Ok(Some(unique))
     }
-    fn free(&mut self, id: usize, slots: Vec<usize>) -> PyResult<()> {
+    pub fn free(&mut self, id: usize, slots: Vec<usize>) -> Result<()> {
         self.check_group(id)?;
         let mut sorted = slots;
         sorted.sort_unstable();
@@ -373,9 +364,7 @@ impl ArenaCore {
         for (i, &s) in sorted.iter().enumerate() {
             g.extent(s)?;
             if (i > 0 && sorted[i - 1] == s) || !g.live[s] {
-                return Err(PyRuntimeError::new_err(
-                    "duplicate or unowned arena slot in free",
-                ));
+                return Err(ArenaError::Runtime("duplicate or unowned arena slot in free"));
             }
         }
         let g = &mut self.groups[id];
@@ -396,13 +385,13 @@ impl ArenaCore {
         }
         Ok(())
     }
-    fn mark_cached(&mut self, id: usize, slots: Vec<usize>) -> PyResult<()> {
+    pub fn mark_cached(&mut self, id: usize, slots: Vec<usize>) -> Result<()> {
         self.check_group(id)?;
         let g = &self.groups[id];
         for &s in &slots {
             g.extent(s)?;
             if !g.live[s] {
-                return Err(PyRuntimeError::new_err("cannot cache unowned arena slot"));
+                return Err(ArenaError::Runtime("cannot cache unowned arena slot"));
             }
         }
         if !slots.is_empty() && self.ages.is_empty() {
@@ -419,13 +408,13 @@ impl ArenaCore {
             self.clock = self
                 .clock
                 .checked_add(1)
-                .ok_or_else(|| PyRuntimeError::new_err("cache age overflow"))?;
+                .ok_or(ArenaError::Runtime("cache age overflow"))?;
             self.ages[s * g.span..(s + 1) * g.span].fill(self.clock);
             g.retained[s] = true;
         }
         Ok(())
     }
-    fn discard_cached(&mut self, id: usize, slots: Vec<usize>) -> PyResult<()> {
+    pub fn discard_cached(&mut self, id: usize, slots: Vec<usize>) -> Result<()> {
         self.check_group(id)?;
         for &s in &slots {
             self.groups[id].extent(s)?;
@@ -444,23 +433,23 @@ impl ArenaCore {
         self.refresh_ages(ranges);
         Ok(())
     }
-    fn invalidate_claimed(
+    pub fn invalidate_claimed(
         &mut self,
         id: usize,
         callbacks: Vec<bool>,
         preserve: bool,
-    ) -> PyResult<Vec<(usize, usize)>> {
+    ) -> Result<Vec<(usize, usize)>> {
         self.invalidate(id, self.claimed.clone(), callbacks, preserve)
     }
     // Determine stale views while the new owner is already pinned. Python
     // invokes policy callbacks after this method returns (no Rust borrow held).
-    fn invalidate(
+    pub fn invalidate(
         &mut self,
         id: usize,
         slots: Vec<usize>,
         callbacks: Vec<bool>,
         preserve: bool,
-    ) -> PyResult<Vec<(usize, usize)>> {
+    ) -> Result<Vec<(usize, usize)>> {
         self.check_group(id)?;
         let span = self.groups[id].span;
         for &s in &slots {
@@ -502,21 +491,21 @@ impl ArenaCore {
         self.refresh_ages(invalidated);
         Ok(notify)
     }
-    fn counts(&self, id: usize) -> PyResult<(usize, usize)> {
+    pub fn counts(&self, id: usize) -> Result<(usize, usize)> {
         self.check_group(id)?;
         let g = &self.groups[id];
         Ok((g.free_count, g.live_count))
     }
-    fn status(&self) -> (usize, u64) {
+    pub fn status(&self) -> (usize, u64) {
         (self.used, self.clock)
     }
-    fn is_free(&self, id: usize, s: usize) -> PyResult<bool> {
+    pub fn is_free(&self, id: usize, s: usize) -> Result<bool> {
         self.check_group(id)?;
         let g = &self.groups[id];
         g.extent(s)?;
         Ok(g.occupied[s] == 0)
     }
-    fn slots(&self, id: usize, kind: &str) -> PyResult<Vec<usize>> {
+    pub fn slots(&self, id: usize, kind: &str) -> Result<Vec<usize>> {
         self.check_group(id)?;
         let g = &self.groups[id];
         Ok((0..g.live.len())
@@ -527,26 +516,26 @@ impl ArenaCore {
             })
             .collect())
     }
-    fn occupancy(&self, id: usize) -> PyResult<Vec<usize>> {
+    pub fn occupancy(&self, id: usize) -> Result<Vec<usize>> {
         self.check_group(id)?;
         Ok(self.groups[id].occupied.clone())
     }
-    fn priorities(&self, id: usize) -> PyResult<Vec<u64>> {
+    pub fn priorities(&self, id: usize) -> Result<Vec<u64>> {
         self.check_group(id)?;
         Ok(self.groups[id].priority.clone())
     }
-    fn heap(&self, id: usize) -> PyResult<Vec<(u64, i64)>> {
+    pub fn heap(&self, id: usize) -> Result<Vec<(u64, i64)>> {
         self.check_group(id)?;
         Ok(self.groups[id].heap.iter().map(|x| x.0).collect())
     }
-    fn ages(&self) -> Vec<u64> {
+    pub fn ages(&self) -> Vec<u64> {
         if self.ages.is_empty() {
             vec![0; self.pages]
         } else {
             self.ages.clone()
         }
     }
-    fn ranges(&self) -> Vec<(usize, usize, usize, usize)> {
+    pub fn ranges(&self) -> Vec<(usize, usize, usize, usize)> {
         let mut result = Vec::new();
         for (i, g) in self.groups.iter().enumerate() {
             for (s, &live) in g.live.iter().enumerate() {
@@ -557,17 +546,10 @@ impl ArenaCore {
         }
         result
     }
-    fn changed_ranges(&self) -> Vec<Extent> {
+    pub fn changed_ranges(&self) -> Vec<Extent> {
         self.changed.clone()
     }
-    fn claimed_slots(&self) -> Vec<usize> {
+    pub fn claimed_slots(&self) -> Vec<usize> {
         self.claimed.clone()
     }
-}
-#[pymodule]
-fn _cache_arena(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<ArenaCore>()?;
-    m.add_class::<prefix::PrefixCore>()?;
-    m.add_class::<prefix::PrefixHashes>()?;
-    Ok(())
 }

@@ -97,21 +97,18 @@ class Qwen3Attention(AttentionLayerBase):
         return self.o_proj(self._core(input_data, self.qkv_proj(hidden_states)))
 
     def forward_piecewise(self, input_data: InputData, hidden_states, *passthrough):
-        """Projections inside the captured segments; only ``_core`` between."""
+        """Only the attention kernels run eagerly between captured segments."""
         return attention_forward_piecewise(self, input_data, hidden_states, *passthrough)
 
-    def _core(self, input_data: InputData, qkv: torch.Tensor, out=None):
-        """q/k norm, RoPE and attention: eager under piecewise graphs."""
+    def _rope(self, input_data: InputData, qkv: torch.Tensor, positions):
+        """q/k norm and RoPE over every row of ``qkv``."""
         if self._use_fused_qk_norm_rope and qkv.dtype == torch.bfloat16:
             # Operates in-place on qkv; layout is [q | k | v] along the last
             # dim, which matches QKVParallelLinear's output. The kernel
             # computes inv_freq on-the-fly from `base` (no cos_sin cache
             # lookup), so we skip materializing self.rotary_emb.cos_sin_cache.
             positions = (
-                input_data.get_position()
-                .view(-1)
-                .to(dtype=torch.int32, device=qkv.device)
-                .contiguous()
+                positions.view(-1).to(dtype=torch.int32, device=qkv.device).contiguous()
             )
             _sgl_fused_qk_norm_rope(
                 qkv,
@@ -148,7 +145,12 @@ class Qwen3Attention(AttentionLayerBase):
                 self.k_norm.weight,
                 self.q_norm.variance_epsilon,
             )
-            q, k = self.rotary_emb(input_data.get_position(), q, k)
+            q, k = self.rotary_emb(positions, q, k)
+        return q, k, v
+
+    def _core(self, input_data: InputData, qkv: torch.Tensor, out=None):
+        """q/k norm, RoPE and attention."""
+        q, k, v = self._rope(input_data, qkv, input_data.get_position())
         return self.attn.forward(q, k, v, input_data, out=out)
 
 

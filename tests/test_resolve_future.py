@@ -42,3 +42,60 @@ def test_empty_batch_is_a_noop():
     ids = torch.zeros(0, dtype=torch.int64, device="cuda")
     resolve_future_inplace(ids, buf)
     assert ids.numel() == 0
+
+
+def test_last_tokens_pipeline_feedback():
+    """An earlier PP stage receives a step's tokens in row order, scatters
+    them by request and makes a dependent step wait for exactly that."""
+    from gllm.runtime.async_runtime import LastTokens
+
+    forward = torch.cuda.Stream()
+    feedback = torch.cuda.Stream()
+    lt = LastTokens(4, "cuda", feedback)
+    lt.set_rows([3, 1, 6], forward)
+    slots = lt.slot_ids(lt.alloc_future_indices(3))
+    assert slots == [4, 2, 7]
+    with torch.cuda.stream(feedback):
+        # The tokens arrive late: without the wait, the resolve reads zeros.
+        torch.cuda._sleep(200_000_000)
+        buf = lt.feedback_buffer(slots)
+        buf.copy_(torch.tensor([11, 22, 33], device="cuda"))
+        lt.commit_feedback(slots, buf)
+        done = torch.cuda.Event()
+        done.record(feedback)
+    lt.mark_ready(slots, done)
+    ids_cpu = torch.tensor([-4, 5, -7, -2], dtype=torch.int64)
+    with torch.cuda.stream(forward):
+        ids = ids_cpu.to("cuda", non_blocking=True)
+        assert lt.wait_for_inputs(ids_cpu, forward)
+        lt.resolve_future(ids)
+    torch.cuda.synchronize()
+    assert ids.tolist() == [11, 5, 33, 22]
+    with pytest.raises(RuntimeError, match="never received"):
+        lt.wait_for_inputs(torch.tensor([-1]), forward)
+
+
+def test_last_tokens_grow_keeps_pending_feedback():
+    """Growing the array while a scatter is pending on the feedback stream
+    keeps that token."""
+    from gllm.runtime.async_runtime import LastTokens
+
+    forward = torch.cuda.Stream()
+    feedback = torch.cuda.Stream()
+    lt = LastTokens(4, "cuda", feedback)
+    n = lt.token_ids_buf.numel()
+    with torch.cuda.stream(feedback):
+        torch.cuda._sleep(200_000_000)
+        buf = lt.feedback_buffer([3])
+        buf.fill_(42)
+        lt.commit_feedback([3], buf)
+    # A request past the capacity arrives while that scatter is in flight.
+    lt.set_rows([n + 5], forward)
+    with torch.cuda.stream(feedback):
+        buf = lt.feedback_buffer([n + 6])
+        buf.fill_(7)
+        lt.commit_feedback([n + 6], buf)
+    torch.cuda.synchronize()
+    assert lt.token_ids_buf.numel() > n
+    assert lt.token_ids_buf[3].item() == 42
+    assert lt.token_ids_buf[n + 6].item() == 7

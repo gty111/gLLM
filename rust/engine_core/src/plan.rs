@@ -1,0 +1,272 @@
+//! What the core hands the runner each step, and what it reports to clients.
+
+pub use crate::kv::StateOp;
+
+/// One step of work. Rows are the decode prefix followed by the prefill
+/// suffix. Columns are per row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchPlan {
+    pub step: u64,
+    pub num_decode: usize,
+    /// Query tokens of a decode row: 1, or `1 + k` when the decode rows
+    /// verify `k` drafts. A verify row's `ctx` is an upper bound; the
+    /// device holds the accepted length of the step before.
+    pub decode_width: usize,
+    /// The decode rows continue the previous speculative step on the
+    /// device without a host round trip.
+    pub chain: bool,
+    /// Request slot of each row.
+    pub req: Vec<u32>,
+    /// Device page-table row of each row and the pages it holds (empty
+    /// when the runner owns rows).
+    pub row: Vec<u32>,
+    pub row_pages: Vec<u32>,
+    /// Each row's request sampling inputs (with rows): temperature and
+    /// top-p as `f32` bits, top-k.
+    pub sampling: Vec<(u32, u32, i32)>,
+    /// Device page-table writes before the step: `table[row][col] = page`.
+    pub table_row: Vec<u32>,
+    pub table_col: Vec<u32>,
+    pub table_page: Vec<u32>,
+    /// Tokens already in the KV cache.
+    pub ctx: Vec<u32>,
+    /// Query tokens this step.
+    pub qlen: Vec<u32>,
+    /// The row's first input is the request's previous sample, which only
+    /// the device holds (`last_token[req]`); its other inputs are in `tokens`.
+    pub device_input: Vec<bool>,
+    /// The row produces an output token.
+    pub samples: Vec<bool>,
+    /// Host-known input tokens, packed by row.
+    pub tokens: Vec<i32>,
+    /// Requests seen for the first time: `(req, seq_id)`.
+    pub admitted: Vec<(u32, u64)>,
+    /// Page-table changes to apply before the step reads page tables.
+    pub page_reset: Vec<u32>,
+    pub page_req: Vec<u32>,
+    pub page_offset: Vec<u32>,
+    pub page_count: Vec<u32>,
+    pub pages: Vec<u32>,
+    /// Recurrent state. Requests whose working blocks changed: `state_req[i]`
+    /// now owns the `state_blocks` run `i`, every run the same length.
+    pub state_req: Vec<u32>,
+    pub state_blocks: Vec<u32>,
+    /// Applied in order before the forward.
+    pub state_ops: Vec<StateOp>,
+    /// Per row: snapshot block that receives the row's final state, or -1.
+    /// Empty without recurrent state.
+    pub snapshot: Vec<i32>,
+    /// Request slots whose pages were released; the slot may be reused by a
+    /// later `admitted` entry.
+    pub released: Vec<u32>,
+}
+
+impl BatchPlan {
+    pub fn num_rows(&self) -> usize {
+        self.req.len()
+    }
+}
+
+/// A sampled token's logprob, then the ids and logprobs of the top tokens.
+pub type LogprobRow = (f64, Vec<u32>, Vec<f64>);
+/// A prompt position: its token, the token's logprob, then the ids and
+/// logprobs of the top tokens. The first position has none.
+pub type PromptLogprob = Option<(u32, f64, Vec<u32>, Vec<f64>)>;
+
+/// What the runner returns for a launched step, per row.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Collected {
+    /// The committed tokens (empty for a row that samples nothing).
+    pub rows: Vec<Vec<i32>>,
+    /// The sampled token's logprobs, for rows that asked; may be empty.
+    pub logprobs: Vec<Option<LogprobRow>>,
+    /// The whole prompt's logprobs, for rows that completed a prompt that
+    /// asked for them; may be empty.
+    pub prompt: Vec<Option<Vec<PromptLogprob>>>,
+}
+
+impl Collected {
+    pub fn tokens(rows: Vec<Vec<i32>>) -> Self {
+        Collected { rows, ..Default::default() }
+    }
+
+    /// Row `i`'s per-token extras, moved out.
+    pub fn take_extras(&mut self, i: usize) -> (Option<LogprobRow>, Option<Vec<PromptLogprob>>) {
+        (
+            self.logprobs.get_mut(i).and_then(Option::take),
+            self.prompt.get_mut(i).and_then(Option::take),
+        )
+    }
+}
+
+/// Client-visible results, in the order they were produced.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Output {
+    /// Requests that produced tokens, with the tokens of each.
+    pub seq_ids: Vec<u64>,
+    pub tokens: Vec<Vec<i32>>,
+    /// Requests that are finished, aborted or rejected.
+    pub free_ids: Vec<u64>,
+    /// Terminal errors, keyed by request.
+    pub errors: Vec<(u64, String)>,
+    /// Per row of `seq_ids`, the sampled token's logprobs; shorter when the
+    /// last rows have none.
+    pub logprobs: Vec<Option<LogprobRow>>,
+    /// Whole-prompt logprobs, each sent with the request's first token.
+    pub prompt_logprobs: Vec<(u64, Vec<PromptLogprob>)>,
+}
+
+impl Output {
+    /// One request's committed tokens with their extras.
+    pub fn push_row(
+        &mut self,
+        seq_id: u64,
+        tokens: Vec<i32>,
+        (logprobs, prompt): (Option<LogprobRow>, Option<Vec<PromptLogprob>>),
+    ) {
+        if logprobs.is_some() {
+            self.logprobs.resize(self.seq_ids.len(), None);
+            self.logprobs.push(logprobs);
+        }
+        if let Some(prompt) = prompt {
+            self.prompt_logprobs.push((seq_id, prompt));
+        }
+        self.seq_ids.push(seq_id);
+        self.tokens.push(tokens);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seq_ids.is_empty() && self.free_ids.is_empty() && self.errors.is_empty()
+    }
+}
+
+/// Words in the header of an encoded plan; see [`BatchPlan::encode`].
+pub const PLAN_HEADER: usize = 20;
+/// Layout version, the header's first word.
+pub const PLAN_VERSION: i64 = 1;
+
+impl BatchPlan {
+    /// The plan as little-endian `i64` words, the runner's view of a step.
+    ///
+    /// Header (`PLAN_HEADER` words): version, step, num_decode,
+    /// decode_width, chain, rows, host tokens, staged (0/1), staged ids,
+    /// table writes, admitted, page resets, page deltas, pages, state
+    /// requests, state blocks, state ops, snapshots, released, table rows.
+    ///
+    /// Then the device section, one contiguous run the runner uploads as
+    /// is: the table writes (`rows, cols, pages`), each row's
+    /// `last_token` slot (`req + 1`), and for a staged step the row meta
+    /// (`ctx, qlen, start, table row, pages, 0, 0, 0` per row), the input
+    /// ids (`-(req + 1)` names `last_token[req]`), the query start
+    /// offsets, and the sampling inputs (temperature and top-p as `f32`,
+    /// top-k as `i32`, each a run of rows, packed two to a word).
+    ///
+    /// Then the host section: req, row, ctx, qlen, device_input, samples,
+    /// tokens, admitted `(req, seq_id)` pairs, page_reset, page_req,
+    /// page_offset, page_count, pages, state_req, state_blocks, state ops
+    /// `(src, dst)` (`src` -1 for a reset), snapshot, released.
+    pub fn encode(&self) -> Vec<u8> {
+        let n = self.req.len();
+        let staged = !self.row.is_empty() && self.decode_width == 1;
+        let num_ids: usize = if staged {
+            (0..n).map(|i| if self.device_input[i] { 1 } else { self.qlen[i] as usize }).sum()
+        } else {
+            0
+        };
+        let mut w: Vec<i64> = Vec::with_capacity(PLAN_HEADER + 24 * n + self.tokens.len() + 2 * num_ids);
+        w.extend_from_slice(&[
+            PLAN_VERSION,
+            self.step as i64,
+            self.num_decode as i64,
+            self.decode_width as i64,
+            self.chain as i64,
+            n as i64,
+            self.tokens.len() as i64,
+            staged as i64,
+            num_ids as i64,
+            self.table_row.len() as i64,
+            self.admitted.len() as i64,
+            self.page_reset.len() as i64,
+            self.page_req.len() as i64,
+            self.pages.len() as i64,
+            self.state_req.len() as i64,
+            self.state_blocks.len() as i64,
+            self.state_ops.len() as i64,
+            self.snapshot.len() as i64,
+            self.released.len() as i64,
+            self.row.len() as i64,
+        ]);
+        debug_assert_eq!(w.len(), PLAN_HEADER);
+        // Device section.
+        w.extend(self.table_row.iter().map(|&x| x as i64));
+        w.extend(self.table_col.iter().map(|&x| x as i64));
+        w.extend(self.table_page.iter().map(|&x| x as i64));
+        w.extend(self.req.iter().map(|&r| r as i64 + 1));
+        if staged {
+            let mut start = 0i64;
+            for i in 0..n {
+                let qlen = self.qlen[i] as i64;
+                w.extend_from_slice(&[
+                    self.ctx[i] as i64, qlen, start, self.row[i] as i64,
+                    self.row_pages[i] as i64, 0, 0, 0,
+                ]);
+                start += qlen;
+            }
+            let mut at = 0usize;
+            for i in 0..n {
+                if self.device_input[i] {
+                    w.push(-(self.req[i] as i64 + 1));
+                } else {
+                    let q = self.qlen[i] as usize;
+                    w.extend(self.tokens[at..at + q].iter().map(|&t| t as i64));
+                    at += q;
+                }
+            }
+            let mut start = 0i64;
+            w.push(0);
+            for i in 0..n {
+                start += self.qlen[i] as i64;
+                w.push(start);
+            }
+            let mut halves: Vec<u32> = Vec::with_capacity(3 * n + 1);
+            halves.extend(self.sampling.iter().map(|s| s.0));
+            halves.extend(self.sampling.iter().map(|s| s.1));
+            halves.extend(self.sampling.iter().map(|s| s.2 as u32));
+            if halves.len() % 2 == 1 {
+                halves.push(0);
+            }
+            w.extend(halves.chunks(2).map(|p| ((p[1] as u64) << 32 | p[0] as u64) as i64));
+        }
+        // Host section.
+        w.extend(self.req.iter().map(|&x| x as i64));
+        w.extend(self.row.iter().map(|&x| x as i64));
+        w.extend(self.ctx.iter().map(|&x| x as i64));
+        w.extend(self.qlen.iter().map(|&x| x as i64));
+        w.extend(self.device_input.iter().map(|&x| x as i64));
+        w.extend(self.samples.iter().map(|&x| x as i64));
+        w.extend(self.tokens.iter().map(|&x| x as i64));
+        for &(req, seq_id) in &self.admitted {
+            w.extend_from_slice(&[req as i64, seq_id as i64]);
+        }
+        w.extend(self.page_reset.iter().map(|&x| x as i64));
+        w.extend(self.page_req.iter().map(|&x| x as i64));
+        w.extend(self.page_offset.iter().map(|&x| x as i64));
+        w.extend(self.page_count.iter().map(|&x| x as i64));
+        w.extend(self.pages.iter().map(|&x| x as i64));
+        w.extend(self.state_req.iter().map(|&x| x as i64));
+        w.extend(self.state_blocks.iter().map(|&x| x as i64));
+        for op in &self.state_ops {
+            match *op {
+                StateOp::Reset(dst) => w.extend_from_slice(&[-1, dst as i64]),
+                StateOp::Restore { src, dst } => w.extend_from_slice(&[src as i64, dst as i64]),
+            }
+        }
+        w.extend(self.snapshot.iter().map(|&x| x as i64));
+        w.extend(self.released.iter().map(|&x| x as i64));
+        let mut out = Vec::with_capacity(8 * w.len());
+        for x in w {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
+}

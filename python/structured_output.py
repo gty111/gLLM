@@ -452,9 +452,11 @@ class StructuredSampler:
         active = []
         for row, seq in enumerate(seqs):
             spec = getattr(seq, "structured_output", None)
+            if spec is None:
+                continue
             end = seq.computed_token_num + seq.to_compute_token_num
             position = end - seq.raw_prompt_len
-            if spec is None or end < seq.prompt_len:
+            if end < seq.prompt_len:
                 continue  # intermediate prefill samples are discarded
             state = self._state(seq, vocab_size)
             if seq.computed_token_num < seq.prompt_len and seq.prompt_len > seq.raw_prompt_len:

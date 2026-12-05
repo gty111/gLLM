@@ -14,7 +14,7 @@ def _dspark_config(**overrides):
     values = dict(
         model_path="/tmp/target", speculative_backend="dspark",
         dspark_model_path="/tmp/draft", maxd=1, maxp=16,
-        overlap_scheduling=False, enable_prefix_caching=False,
+        enable_prefix_caching=False,
         disable_cuda_graph=True, piecewise_cuda_graph=False,
         attention_backend="flashinfer",
     )

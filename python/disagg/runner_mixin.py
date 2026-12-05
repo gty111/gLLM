@@ -76,6 +76,14 @@ class DisaggMixin:
         self._disagg_quarantine: List[Tuple[torch.cuda.Event, List[int]]] = []
         # TP0: told when a registered seq stops needing its embeddings.
         self._disagg_on_release: Optional[Callable[[int], None]] = None
+        # Who hands out ``mm_embed`` pages: the cache arena's allocator, or
+        # the engine core when it owns the arena (``allocate(name, n)`` /
+        # ``free(name, pages)``).
+        self.disagg_page_owner = None
+
+    def _disagg_allocator(self):
+        owner = getattr(self, "disagg_page_owner", None)
+        return owner or self.memory_manager.cache_arena.allocator
 
     def disagg_attach_pool(self, pool: torch.Tensor, rows_per_page: int) -> None:
         self._disagg_pool = pool
@@ -131,7 +139,7 @@ class DisaggMixin:
         """Allocate ``(seq_id, item_idx, num_pages)`` in order; once one fails
         the rest are skipped, so large items are not starved. Reclaims
         prefix-cache pages as needed."""
-        allocator = self.memory_manager.cache_arena.allocator
+        allocator = DisaggMixin._disagg_allocator(self)
         out: List[Optional[List[int]]] = []
         blocked = False
         for seq_id, item_idx, n in requests:
@@ -163,9 +171,17 @@ class DisaggMixin:
         normally finished (the wait below is then free)."""
         if not self._disagg_quarantine:
             return
-        allocator = self.memory_manager.cache_arena.allocator
+        allocator = DisaggMixin._disagg_allocator(self)
+        pool = getattr(self, "_disagg_pool", None)
+        stream = getattr(self, "forward_stream", None) or torch.cuda.current_stream()
         for event, pages in self._disagg_quarantine:
             event.synchronize()
+            if pool is not None:
+                # The pages may come back as KV pages, whose unwritten slots
+                # must not hold bytes that read as NaN.
+                with torch.cuda.stream(stream):
+                    index = torch.tensor(pages, dtype=torch.long).to(pool.device)
+                    pool.index_fill_(0, index, 0)
             allocator.free(MM_EMBED, pages)
         self._disagg_quarantine = []
 

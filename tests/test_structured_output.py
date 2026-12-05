@@ -238,10 +238,10 @@ def test_reasoning_cannot_finish_before_answer(backend):
 
 
 def test_follower_spec_roundtrip():
-    from gllm.scheduling.distributed import DriverPayloadBuilder, FollowerSeq
+    from gllm.scheduling.distributed import FollowerSeq, build_register
 
     a = seq()
-    reg = DriverPayloadBuilder().build([a], []).registers[0]
+    reg = build_register(a)
     follower = FollowerSeq(pickle.loads(pickle.dumps(reg)))
     assert follower.structured_output == a.structured_output
     import weakref
@@ -344,13 +344,6 @@ def test_speculative_mixed_rows_and_prior_plain_pending(backend):
     assert backend.states[a].history == [ord('1'), ord('2'), 128]
 
 
-def test_structured_mtp_keeps_async_acceptance():
-    from gllm.workers.overlap import _MtpBatchPlan
-
-    assert _MtpBatchPlan(speculate=True).use_async
-    assert not _MtpBatchPlan().use_async
-
-
 def test_grammar_valid_but_target_rejected_draft_does_not_leak(backend):
     a = seq(so.StructuredOutput('{"enum":["abc","adc"]}'))
     logits = torch.zeros(3, 131)
@@ -363,27 +356,6 @@ def test_grammar_valid_but_target_rejected_draft_does_not_leak(backend):
     assert logits[0, ord('c')] == 0
     assert torch.isneginf(logits[0, ord('d')])
     assert backend.states[a].history == list(map(ord, '"a'))
-
-
-@pytest.mark.parametrize("top_k", [1, 20, -1])
-def test_mixed_structured_prefill_selects_async_mtp_plan(top_k):
-    from gllm.workers.overlap import OverlapWorker
-
-    worker = OverlapWorker.__new__(OverlapWorker)
-    worker._dp = False
-    worker.model_runner = SimpleNamespace(
-        mtp_enabled=True, mtp_begin_iter=lambda n, **kwargs: bool(n),
-    )
-    decode, prefill = seq(seq_id=1), seq(seq_id=2)
-    decode.structured_output = None
-    decode.computed_token_num = 1
-    decode.top_k = prefill.top_k = top_k
-    decode.temperature = prefill.temperature = 0
-    worker._prefetched_input = SimpleNamespace(seqs=[decode, prefill], num_decodes=1, num_prefills=1)
-    plan = worker._plan_mtp_batch()
-    assert plan.speculate and plan.use_async
-    prefill.logprobs_enabled = True
-    assert not worker._plan_mtp_batch().speculate
 
 
 def test_sparse_mtp_masked_padding_is_not_a_probability_tie_overflow():
@@ -481,12 +453,22 @@ def test_async_completion_remap_keeps_per_request_row_identity(backend):
 @pytest.mark.parametrize("chunk_end", [1, 4])
 @pytest.mark.parametrize("thinking", [False, True])
 def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower, chunk_end, thinking):
-    from gllm.scheduling.distributed import DriverPayloadBuilder, FollowerSeqStore
+    from gllm.scheduling.distributed import (
+        FollowerSeqStore, build_register, structured_output_history,
+    )
 
     spec = so.StructuredOutput(so.normalize_format(fmt()), 129, 130, thinking)
     s = seq(spec)
-    builder, store = DriverPayloadBuilder(), FollowerSeqStore()
-    mirror = store.apply_payload(builder.build([s], []))[0]
+    mirror = FollowerSeqStore().register(pickle.loads(pickle.dumps(build_register(s))))
+
+    def follow(record):
+        """What a later stage learns of ``record``'s next planned row."""
+        history = structured_output_history(record)
+        ctx, qlen = record.computed_token_num, record.to_compute_token_num
+        mirror.advance(ctx, qlen, list(record.token_ids[ctx:ctx + qlen]))
+        mirror.prompt_len = record.prompt_len
+        mirror.structured_output_history = pickle.loads(pickle.dumps(history))
+        return history
     prefix = ([ord('x'), 130] if thinking else []) + list(map(ord, '{"answer":'))
     for token in prefix:
         emit(backend, [s], [token])
@@ -494,10 +476,9 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     s.preempt()
     s.to_compute_token_num = chunk_end
     if follower:
-        payload = pickle.loads(pickle.dumps(builder.build([s], [])))
-        assert payload.updates[0].structured_output_history is None
-        current = store.apply_payload(payload)[0]
-        assert current is mirror and current.token_ids is None
+        assert follow(s) is None
+        current = mirror
+        assert current.token_ids is None
         assert current.prompt_len == s.prompt_len
     else:
         current = s
@@ -510,11 +491,10 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     resumed.computed_token_num = chunk_end
     resumed.to_compute_token_num = resumed.prompt_len - chunk_end
     if follower:
-        payload = builder.build([resumed], [])
-        snapshot = payload.updates[0].structured_output_history
+        snapshot = follow(resumed)
         assert snapshot == prefix
         assert snapshot is not resumed.token_ids
-        current = store.apply_payload(pickle.loads(pickle.dumps(payload)))[0]
+        current = mirror
     else:
         current = resumed
     logits = torch.zeros(1, 131)
@@ -531,9 +511,8 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     resumed.to_compute_token_num = 1
     resumed.token_ids.append(ord('4'))
     if follower:
-        payload = builder.build([resumed], [])
-        assert payload.updates[0].structured_output_history is None
-        current = store.apply_payload(payload)[0]
+        assert follow(resumed) is None
+        current = mirror
     else:
         current = resumed
     emit(backend, [current], [ord('2')])

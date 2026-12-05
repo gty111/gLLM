@@ -581,7 +581,7 @@ fused_recurrent_gdn = fused_recurrent_gated_delta_rule
         "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
     }
 )
-@triton.jit(do_not_specialize=["N"])
+@triton.jit(do_not_specialize=["N", "B"])
 def fused_recurrent_gdn_spec_fwd_kernel(
     A_log,
     a,
@@ -599,7 +599,9 @@ def fused_recurrent_gdn_spec_fwd_kernel(
     scale,
     N: tl.int64,  # num of sequences
     T: tl.constexpr,  # tokens per sequence (fixed 1+k for MTP verify)
-    B: tl.constexpr,
+    # Batch size only offsets the per-K-block output; a runtime value keeps
+    # one compiled kernel across verify batch sizes.
+    B: tl.int64,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,

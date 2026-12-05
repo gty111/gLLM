@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -112,7 +113,6 @@ def video_target_size(video_processor, num_frames: int, height: int, width: int)
     preprocess a video segment by segment with exactly the whole-video size.
     """
     import importlib
-    import inspect
 
     vp = video_processor
     smart_resize = importlib.import_module(type(vp).__module__).smart_resize
@@ -135,8 +135,20 @@ def preprocess_segment(video_processor, frames: torch.Tensor, size: Tuple[int, i
 
     vp = video_processor
     x = frames.permute(0, 3, 1, 2).contiguous()  # NHWC -> NCHW
-    x = vp.resize(x, size=SizeDict(height=size[0], width=size[1]), resample=vp.resample)
+    x = _fixed_resize(vp)(x, size=SizeDict(height=size[0], width=size[1]), resample=vp.resample)
     return vp(videos=[x], do_resize=False, do_sample_frames=False, return_tensors="pt")
+
+
+def _fixed_resize(video_processor):
+    """The processor's resize to an explicit size. Newer processors override
+    ``resize`` to choose the size themselves (``factor`` and
+    ``temporal_factor`` required); the base class they defer to keeps the
+    fixed-size one, which the whole-video path ends up calling too."""
+    for cls in type(video_processor).__mro__:
+        fn = cls.__dict__.get("resize")
+        if fn is not None and "factor" not in inspect.signature(fn).parameters:
+            return fn.__get__(video_processor)
+    raise TypeError(f"{type(video_processor).__name__} has no fixed-size resize")
 
 
 def split_segments(n: int, k: int, align: int = 1) -> List[Tuple[int, int]]:

@@ -11,7 +11,7 @@ from logger import logger
 from gllm.distributed.comm import IPCPackage, zmqComm
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.id_allocator import IDAllocator
-from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
+from gllm.runtime.model_runner import OverlapModelRunner
 from gllm.runtime.sequence import GenerationSequence, resolve_output_len
 from gllm.utils import (
     find_free_port,
@@ -19,8 +19,8 @@ from gllm.utils import (
     init_logger,
     random_uuid,
 )
-from gllm.workers.overlap import OverlapWorker, run_overlap_worker
-from gllm.workers.worker import Worker, run_worker
+from gllm.workers.core_worker import CoreWorker
+from gllm.workers.worker import run_worker
 
 
 def _resolve_sampling_param(value, config_value, default):
@@ -67,7 +67,6 @@ class LLM:
         use_ep=True,
         assigned_layers=None,
         schedule_method="chunked_prefill",
-        overlap_scheduling=True,
         disable_cuda_graph=False,
         piecewise_cuda_graph=True,
         max_piecewise_cuda_graph_tokens=None,
@@ -115,7 +114,6 @@ class LLM:
             use_ep=use_ep,
             assigned_layers=assigned_layers,
             schedule_method=schedule_method,
-            overlap_scheduling=overlap_scheduling,
             disable_cuda_graph=disable_cuda_graph,
             piecewise_cuda_graph=piecewise_cuda_graph,
             max_piecewise_cuda_graph_tokens=max_piecewise_cuda_graph_tokens,
@@ -148,16 +146,7 @@ class LLM:
         # api server.
         self.disagg_config = config.disagg_config
         self.is_disagg_lm = bool(disagg_config is not None and disagg_config.is_lm)
-        if config.overlap_scheduling and config.pp_size > 1 and config.dp_size > 1:
-            logger.warning(
-                "overlap_scheduling with combined PP+DP-attention is not yet "
-                "supported; disabling overlap"
-            )
-            config.overlap_scheduling = False
-        model_runner_cls = (
-            OverlapModelRunner if config.overlap_scheduling else ModelRunner
-        )
-        self.model_runner = model_runner_cls(config)
+        self.model_runner = OverlapModelRunner(config)
         self.pp_size = pp_size
         self.tp_size = tp_size
         # Data-parallel (DP) attention + Expert-Parallel MoE. Run ``dp_size``
@@ -199,13 +188,8 @@ class LLM:
 
         self.assigned_layers = assigned_layers
         self.schedule_method = schedule_method
-        self.overlap_scheduling = config.overlap_scheduling
 
         logger.info(f"Schedule method: {schedule_method}")
-        if self.overlap_scheduling:
-            logger.info(
-                "Overlap scheduling enabled (FutureMap + CPU/GPU overlap, TP/PP)"
-            )
 
         self.wait_lists: List[GenerationSequence] = []
         self.abort_ids: List[int] = []
@@ -324,12 +308,9 @@ class LLM:
             self.load_progress()
 
     def build_worker(self, local_rank, pp_rank, tp_rank, dp_rank=0):
-        if self.overlap_scheduling:
-            worker_cls = OverlapWorker
-            run_target = run_overlap_worker
-        else:
-            worker_cls = Worker
-            run_target = run_worker
+        # The Rust engine core schedules on every first-stage rank.
+        worker_cls = CoreWorker
+        run_target = run_worker
         comm = zmqComm(
             self.host,
             self.launch_mode,

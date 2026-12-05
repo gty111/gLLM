@@ -57,14 +57,14 @@ from gllm.multimodal.mixin import (  # noqa: F401
 )
 # Re-exported from its historical location for callers and tests.
 from gllm.disagg.runner_mixin import DisaggSeqState as DisaggSeqState  # noqa: F401
-from gllm.runtime.async_runtime import FutureIndices, FutureMap, OverlapRuntime
+from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
 from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.cuda_graph import CudaGraphMixin
 from gllm.runtime.input_data import InputData
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
-from gllm.runtime.memory_manager import MemoryManager, PrefixMemoryManager
+from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
     ModelLoader, load_dspark_draft, propagate_serving_config,
 )
@@ -563,11 +563,6 @@ class ModelRunner(
     # noted) and read only afterwards.
 
     @property
-    def last_logprobs(self):
-        """Per-batch-row generation logprobs from the latest ``step_once``."""
-        return self._last_logprobs
-
-    @property
     def last_prompt_logprobs(self):
         """Prompt logprobs that finished prefill on the latest forward."""
         return self._last_prompt_logprobs
@@ -685,9 +680,6 @@ class ModelRunner(
         dsv4_kv_cache_config = getattr(
             self.model, "dsv4_kv_cache_config", None
         )
-        memory_manager_cls = (
-            PrefixMemoryManager if self.enable_prefix_caching else MemoryManager
-        )
         kv_num_layers = getattr(self.model, "num_kv_layers", self.model.num_layers)
         if self._dspark_drafter is not None:
             kv_num_layers += self._dspark_drafter.num_kv_layers
@@ -696,7 +688,7 @@ class ModelRunner(
         if not auto_cache and self.gpu_memory_util is None:
             self.gpu_memory_util = 0.9
             logger.info("Automatic CUDA cache arena unavailable; using gpu-memory-util=0.9")
-        self.memory_manager = memory_manager_cls(
+        self.memory_manager = MemoryManager(
             gpu_memory_util=self.gpu_memory_util,
             num_layers=kv_num_layers,
             dtype=self.model_loader.dtype,
@@ -723,8 +715,8 @@ class ModelRunner(
             # DSA MLA latent cache precision: FP8-packed only when explicitly
             # requested (drives SM90 sparse decode); default bf16 + dense decode.
             mla_cache_fp8=(self.mla_cache_dtype == "fp8"),
-            # Recurrent-state prefix-cache granularity (tokens). Rounded to
-            # whole pages by ``PrefixMemoryManager.init``.
+            # Recurrent-state prefix-cache granularity (tokens), rounded to
+            # whole pages for the engine core.
             ssm_snapshot_stride_tokens=self.ssm_snapshot_stride_tokens,
             # Extra GDN checkpoint entries beyond rolling state. DSpark uses
             # the shared proposal count without enabling an MTP head.
@@ -896,7 +888,7 @@ class ModelRunner(
                 piecewise_capture_sizes,
             )
         self._mtp_relay: Dict[int, tuple] = {}
-        # Set only while OverlapWorker launches a greedy MTP step.  The accept
+        # Set only while the worker launches a greedy MTP step.  The accept
         # path publishes its fixed-width result into this GPU/pinned-host ring
         # instead of synchronizing on ``Tensor.cpu()`` in the launch call.
         self._mtp_async_state: Optional[MtpAsyncBatchState] = None
@@ -1233,9 +1225,14 @@ class ModelRunner(
             plan.prepare_attention(backend, input_data)
 
     def check_decode_batch(self):
+        data = self.input_data
+        if getattr(data, "row_meta_cpu", None) is not None:
+            # Staged by the engine core: its partition is authoritative, and a
+            # request's record need not follow its progress.
+            return data.num_prefills == 0
         # Since the scheduler put prefill seqs at the end
         # we only check the last seq
-        return self.input_data.seqs[-1].computed_prompt
+        return data.seqs[-1].computed_prompt
 
     @staticmethod
     def _build_logprob_rows(seqs, logprobs):
@@ -1492,42 +1489,13 @@ class ModelRunner(
             self.output_residual[:num_cal_tokens],
         )
 
-    def register_decode_page_hash(self, seq: GenerationSequence, pos: int) -> None:
-        """Register the prefix-cache page hash for a decode boundary the seq
-        just completed with a *real* (finalized) token at ``seq.token_ids[pos]``.
-
-        Called from the scheduler's output-finalization hooks
-        (``Scheduler.process_output`` after appending the real token, and
-        ``OverlapScheduler.process_output_finalize`` after overwriting the
-        placeholder). Keeping the trigger here -- rather than inside
-        ``MemoryManager.pre_allocate_page`` -- guarantees the hash is only ever
-        computed over real tokens, never an unfinalized overlap placeholder.
-        No-op for caches without prefix support.
-        """
-        self.memory_manager.register_decode_boundary(seq, pos)
-
-    def free(self, seq: GenerationSequence):
-        # A relay hidden owns a full hidden-size GPU tensor.  Drop it immediately
-        # when the request finishes instead of waiting for another MTP iteration
-        # to replace the relay map (which may never happen when the batch ends).
-        self._mtp_relay.pop(seq.seq_id, None)
-        self.memory_manager.free(seq)
-        if self.use_mm and is_first_pp_rank():
-            self.embedding_cache.pop(seq.seq_id, None)
-            self._disagg_free(seq.seq_id)
     def free_follower_state(self, seq_id: int) -> None:
-        """Drop per-seq cache on a TP/PP follower; does **not** touch pages.
+        """Drop a released request's per-seq runner state; pages and state
+        blocks belong to the engine core.
 
-        KV-page allocation is centralized on rank-0 (the only place that
-        runs the scheduler / memory manager), so followers must not
-        re-free pages -- doing so would push the page back into the
-        ID allocator while rank-0 still considers it allocated, and
-        the next ``pre_allocate_page`` would happily re-hand it to a
-        different seq mid-flight.
-
-        Followers *do* need to release the ``embedding_cache`` row on free
-        (VL only, first PP rank only) -- otherwise each finished VL request
-        leaks a multimodal-embedding tensor.
+        Releases the MTP relay hidden and, for VL on the first PP rank, the
+        ``embedding_cache`` row (otherwise each finished VL request leaks a
+        multimodal-embedding tensor).
         """
         self._mtp_relay.pop(seq_id, None)
         if self.use_mm and is_first_pp_rank():
@@ -1566,17 +1534,12 @@ class OverlapModelRunner(ModelRunner):
         super().capture_graph(stream=self.forward_stream)
 
     # Read-only facades over the overlap-only state built by
-    # ``_init_overlap_buffers`` during ``init``; consumed by OverlapWorker.
+    # ``_init_overlap_buffers`` during ``init``; consumed by the worker.
 
     @property
     def overlap_depth(self) -> int:
         """How many launched batches may stay un-retired."""
         return self._overlap_depth
-
-    @property
-    def num_output_bufs(self) -> int:
-        """Pinned staging slots for sampled tokens / logprobs."""
-        return self._num_output_bufs
 
     @property
     def next_tokens_bufs(self):
@@ -1777,9 +1740,7 @@ class OverlapModelRunner(ModelRunner):
         # via ``.cpu().tolist()`` -- that round-trip used to insert a hidden
         # ``cudaStreamSynchronize`` on every batch.
         future_indices = self.future_map.alloc_future_indices(batch_size)
-        future_slot_ids = list(
-            range(future_indices.interval.start, future_indices.interval.stop)
-        )
+        future_slot_ids = self.future_map.slot_ids(future_indices)
 
         # ``prepare_input_gpu`` enqueued all H2D + (VL) embed work immediately
         # before this call on ``forward_stream``. FIFO ordering protects the
@@ -2057,18 +2018,18 @@ class OverlapModelRunner(ModelRunner):
             raise RuntimeError("last PP rank produces rather than receives feedback")
         if not future_slot_ids:
             raise ValueError("PP feedback requires at least one future slot")
-        interval = slice(future_slot_ids[0], future_slot_ids[-1] + 1)
-        future_indices = FutureIndices(interval=interval)
-        future_tokens = self.future_map.token_ids_buf[interval]
         with torch.cuda.stream(self.feedback_stream):
+            future_tokens = self.future_map.feedback_buffer(future_slot_ids)
             recv_pp_tokens_from_last_stage(future_tokens)
+            self.future_map.commit_feedback(future_slot_ids, future_tokens)
             feedback_done = torch.cuda.Event()
             feedback_done.record(self.feedback_stream)
-        self.future_map.mark_ready(future_indices, feedback_done)
+        self.future_map.mark_ready(future_slot_ids, feedback_done)
 
         if is_first_pp_rank():
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(feedback_done)
+                future_tokens.record_stream(self.copy_stream)
                 self._next_tokens_bufs[buf_idx][:batch_size].copy_(
                     future_tokens, non_blocking=True
                 )
@@ -2076,15 +2037,3 @@ class OverlapModelRunner(ModelRunner):
             copy_done.record(self.copy_stream)
             return copy_done
         return feedback_done
-
-    @torch.inference_mode()
-    def step_collect_async(
-        self,
-        copy_done: torch.cuda.Event,
-        batch_size: int,
-        buf_idx: int,
-    ) -> Union[list[int], Tuple[torch.Tensor, torch.Tensor]]:
-        copy_done.synchronize()
-        if is_output_rank():
-            return self._next_tokens_bufs[buf_idx][:batch_size].tolist()
-        return None

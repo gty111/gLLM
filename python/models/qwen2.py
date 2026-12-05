@@ -69,11 +69,39 @@ class Qwen2MLP(nn.Module):
 
 
 def attention_forward_piecewise(attn, input_data, hidden_states, *passthrough):
-    """qkv -> eager ``attn._core`` -> o_proj, the projections graph-captured.
+    """qkv -> RoPE -> K/V store -> eager attention -> o_proj.
 
-    The core writes its result straight into the boundary buffer when the
-    attention backend can, saving a copy per layer.
+    Everything but the attention kernels is graph-captured: RoPE reads the
+    persistent position buffer and the K/V store the persistent slot buffer,
+    whose padding rows the runner sets to -1. The eager core writes its result
+    straight into the boundary buffer when the backend can, saving a copy.
     """
+    qkv = attn.qkv_proj(hidden_states)
+    if isinstance(attn.rotary_emb, MRotaryEmbedding):
+        # 3-D positions live in a separate buffer chosen per step.
+        return _attention_core_piecewise(attn, input_data, qkv, *passthrough)
+    rows = qkv.shape[0]
+    q, k, v = attn._rope(input_data, qkv, input_data.positions[:rows])
+    attn.attn.store(k, v, input_data, input_data.slot_mapping[:rows])
+
+    def attend_into(out, q):
+        result = attn.attn.attend(q, input_data, out=out)
+        if result.data_ptr() != out.data_ptr():
+            out.copy_(result)
+        return out
+
+    attn_out, *bridged = piecewise_dynamic_tensor(
+        lambda q: attn.attn.attend(q, input_data),
+        q,
+        *passthrough,
+        output_shape=(attn.q_size,),
+        out_fn=attend_into,
+    )
+    return (attn.o_proj(attn_out), *bridged)
+
+
+def _attention_core_piecewise(attn, input_data, qkv, *passthrough):
+    """Projections captured, the whole ``attn._core`` eager."""
 
     def core_into(out, qkv):
         result = attn._core(input_data, qkv, out=out)
@@ -83,7 +111,7 @@ def attention_forward_piecewise(attn, input_data, hidden_states, *passthrough):
 
     attn_out, *bridged = piecewise_dynamic_tensor(
         lambda qkv: attn._core(input_data, qkv),
-        attn.qkv_proj(hidden_states),
+        qkv,
         *passthrough,
         output_shape=(attn.q_size,),
         out_fn=core_into,
@@ -157,14 +185,18 @@ class Qwen2Attention(AttentionLayerBase):
     def forward(self, input_data: InputData, hidden_states: torch.Tensor):
         return self.o_proj(self._core(input_data, self.qkv_proj(hidden_states)))
 
-    def _core(self, input_data: InputData, qkv: torch.Tensor, out=None):
-        """Position- and KV-dependent part; eager under piecewise graphs."""
+    def _rope(self, input_data: InputData, qkv: torch.Tensor, positions):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q, k = self.rotary_emb(input_data.get_position(), q, k)
+        q, k = self.rotary_emb(positions, q, k)
+        return q, k, v
+
+    def _core(self, input_data: InputData, qkv: torch.Tensor, out=None):
+        """Position- and KV-dependent part."""
+        q, k, v = self._rope(input_data, qkv, input_data.get_position())
         return self.attn.forward(q, k, v, input_data, out=out)
 
     def forward_piecewise(self, input_data: InputData, hidden_states, *passthrough):
-        """Projections inside the captured segments; only ``_core`` between."""
+        """Only the attention kernels run eagerly between captured segments."""
         return attention_forward_piecewise(self, input_data, hidden_states, *passthrough)
 
 
