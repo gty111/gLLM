@@ -376,7 +376,7 @@ fn stream_chunks(
                 }
             };
             let delta = match event {
-                ChatEvent::Start { prompt_token_ids, prompt_logprobs: p } => {
+                ChatEvent::Start { prompt_token_ids, prompt_logprobs: p, .. } => {
                     prompt_tokens = prompt_token_ids.len();
                     prompt_lp = p.map(|p| json!(prompt_logprobs(&p)));
                     None

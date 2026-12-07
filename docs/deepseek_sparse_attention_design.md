@@ -188,6 +188,27 @@ multiple of 64 (SM90) / 128 (SM100+). Under TP the per-rank head count is smalle
 
 ---
 
+### Per-forward layout (`layers/attention/sparse/deepseek.py`)
+
+Much of each layer's selection and attention setup depends only on the
+batch:
+- the position-to-slot map and validity mask over the block-table width;
+- the paged indexer kernel schedule (`get_paged_mqa_logits_metadata`);
+- the verify batch's per-query causal lengths and expanded block table;
+- the host copies of the prefill layout;
+- FlashMLA's sparse tile schedule (`get_mla_metadata`).
+
+`DsaSparseBackend` keeps these values in a per-forward memo that the
+runner prepares. The first DSA layer builds each value and the other 60
+layers reuse it. Inside a captured decode or verify graph the build is
+recorded once. Values are unchanged.
+
+Only a prepared forward shares the memo: MTP draft chains advance
+`seq_lens` in place without rebuilding the metadata. DeepSeek V4 keeps its
+decode index memo in the same structure (`DeepseekV4SparseBackend`).
+
+---
+
 ## 6. FP8 MLA cache: sparse-prefill dequant (gather-only)
 
 The V3.2 FP8-packed MLA cache uses a 656-byte/token layout (512 fp8 nope + 4×fp32

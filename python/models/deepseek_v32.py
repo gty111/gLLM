@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from gllm.distributed.parallel_state import is_last_pp_rank
+from gllm.layers.attention.sparse.deepseek import DSA_BACKEND
 from gllm.runtime.input_data import InputData
 from gllm.layers.linear import ReplicatedLinear
 from gllm.layers.rotary_embedding import YaRNScalingRotaryEmbedding
@@ -367,7 +368,6 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         seq_lens = decode.seq_lens  # [num_decode] int32 (GPU)
         num_decode = q_idx.shape[0]
         topk = self.indexer.index_topk
-        device = q_idx.device
         max_L = block_table.shape[1] * page_sz
 
         # FP8-quantize the query. UE8M0 selects a power-of-two scale; other
@@ -385,13 +385,11 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         w = (weights.float() * q_scale * self.indexer.softmax_scale).contiguous()
 
         kv = fp8_cache.view(pages, page_sz, 1, fp8_bytes)
-        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        # Schedule and position -> physical slot map are shared by all layers.
+        _, sched, slots, valid, _ = DSA_BACKEND.decode_selection(input_data, page_sz)
         # The paged kernel uses one context length per speculative position.
         # This path has next_n=1, so retain that dimension explicitly.
         kernel_seq_lens = seq_lens.unsqueeze(-1)
-        sched = deep_gemm.get_paged_mqa_logits_metadata(
-            kernel_seq_lens, page_sz, sm_count
-        )
         logits = deep_gemm.fp8_paged_mqa_logits(
             q_fp8.unsqueeze(1),   # [num_decode, next_n=1, H, D]
             kv,
@@ -402,12 +400,6 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
             max_L,
             clean_logits=False,
         )  # [num_decode, max_L] fp32 (positions beyond seq_len are -inf/invalid)
-
-        # Positions -> physical slots via the block table (same as _topk_slots).
-        pos = torch.arange(max_L, device=device)
-        blocks = block_table[:, pos // page_sz]
-        slots = (blocks * page_sz + (pos % page_sz)).to(torch.int32)  # [nd, max_L]
-        valid = pos.unsqueeze(0) < seq_lens.unsqueeze(1)
         logits = logits.masked_fill(~valid, float("-inf"))
 
         k = min(topk, max_L)
@@ -533,9 +525,10 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         flat = index_cache.view(pages * page_sz, dim)  # [num_slots, D]
 
         block_table = prefill.block_table  # [num_prefills, max_blocks]
-        qsl_cpu = prefill.query_start_loc.cpu().tolist()  # [num_prefills + 1]
-        seq_lens_cpu = prefill.seq_lens.cpu().tolist()
-        context_lens_cpu = prefill.context_lens.cpu().tolist()
+        # [num_prefills + 1], [num_prefills], [num_prefills]; synced once per forward.
+        qsl_cpu, seq_lens_cpu, context_lens_cpu = DSA_BACKEND.prefill_host_layout(
+            input_data
+        )
         num_prefill_tokens = q_idx.shape[0]
         topk = self.indexer.index_topk
         scale = self.indexer.softmax_scale
@@ -624,20 +617,10 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         dim = seg.index_head_dim
         fp8_bytes = seg.index_fp8_bytes  # 132
         block_table = prefill.block_table       # [nd, max_blocks] int32 (GPU)
-        # NOTE: derive the per-seq cached-context length from ``seq_lens`` (a view
-        # of the static InputData.seq_lens buffer, stable address) rather than
-        # reading ``prefill.context_lens`` (freshly allocated each prepare_input,
-        # so a captured graph would bind its capture-time address). For the MTP
-        # verify batch every seq has a uniform ``qlen`` query, so
-        # ``context_len = seq_len - qlen`` exactly. This keeps the selector
-        # CUDA-graph-safe (all reads alias static buffers).
-        seq_lens = prefill.seq_lens             # [nd] int32 (GPU) = ctx_len + qlen
-        nd = block_table.shape[0]
+        # The shared layout derives context lengths from ``seq_lens`` (a view
+        # of the static InputData buffer), keeping this graph-safe.
         num_q = q_idx.shape[0]
-        qlen = num_q // nd                      # uniform 1+k per seq (MTP verify)
-        context_lens = (seq_lens - qlen)        # [nd] int32 = ctx_len
         topk = self.indexer.index_topk
-        device = q_idx.device
         H = self.indexer.n_heads
         max_L = block_table.shape[1] * page_sz
 
@@ -651,35 +634,19 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         w = (weights.float() * q_scale * self.indexer.softmax_scale).contiguous()
 
         # Normalize to the (N_total, next_n=1) layout the paged kernel wants:
-        # treat EACH of the nd*qlen
-        # query tokens as its own logical sequence with its OWN causal seq_len
-        # (= ctx_len + j + 1 for query j) and its own block-table row. The
-        # kernel's built-in seq_len masking then gives exact per-query causality
-        # -- no separate mask needed. This avoids the next_n>1 assert +
-        # per-seq Python loop.
-        row = torch.arange(qlen, device=device)                     # [qlen]
-        per_q_seqlen = (context_lens.unsqueeze(1) + row.unsqueeze(0) + 1).reshape(
-            num_q
-        ).to(torch.int32)                                           # [num_q]
-        bt = block_table.unsqueeze(1).expand(nd, qlen, block_table.shape[1]).reshape(
-            num_q, block_table.shape[1]
-        ).contiguous()                                              # [num_q, max_blocks]
-
-        kv = fp8_cache.view(pages, page_sz, 1, fp8_bytes)
-        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-        kernel_seq_lens = per_q_seqlen.unsqueeze(-1)
-        sched = deep_gemm.get_paged_mqa_logits_metadata(
-            kernel_seq_lens, page_sz, sm_count
+        # treat EACH of the nd*qlen query tokens as its own logical sequence
+        # with its OWN causal seq_len (= ctx_len + j + 1 for query j) and its
+        # own block-table row. The kernel's built-in seq_len masking then gives
+        # exact per-query causality. The layout is shared by all layers.
+        per_q_seqlen, bt, sched, slots, valid, _ = DSA_BACKEND.verify_selection(
+            input_data, page_sz, num_q
         )
+        kv = fp8_cache.view(pages, page_sz, 1, fp8_bytes)
+        kernel_seq_lens = per_q_seqlen.unsqueeze(-1)
         logits = deep_gemm.fp8_paged_mqa_logits(
             q_fp8.unsqueeze(1),   # [num_q, next_n=1, H, D]
             kv, w, kernel_seq_lens, bt, sched, max_L, clean_logits=False,
         )  # [num_q, max_L] fp32 (positions >= per_q_seqlen already invalid)
-
-        pos = torch.arange(max_L, device=device)
-        blocks = bt[:, pos // page_sz]                              # [num_q, max_L]
-        slots = (blocks * page_sz + (pos % page_sz)).to(torch.int32)
-        valid = pos.unsqueeze(0) < per_q_seqlen.unsqueeze(1)        # [num_q, max_L]
         logits = logits.masked_fill(~valid, float("-inf"))
 
         k = min(topk, max_L)
@@ -807,6 +774,10 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
     exactly right for unsharded parameters (FP8 ``weight`` +
     ``weight_scale_inv``, LayerNorm weight/bias, bf16 ``weights_proj``).
     """
+
+    # The runner prepares the DSA layers' shared per-forward layout.
+    sparse_attention_backend = DSA_BACKEND
+
 
     def __init__(self, config):
         super().__init__(

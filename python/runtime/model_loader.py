@@ -452,6 +452,8 @@ SERVING_CONFIG_FIELDS: Tuple[str, ...] = (
     # Recurrent-state cache precision for hybrid linear-attention models; the
     # nested text config is what builds the SSMCacheConfig.
     "mamba_ssm_cache_dtype",
+    # Where n-gram embedding (PLE) tables live; read when loading weights.
+    "ple_cpu_offload",
 )
 
 
@@ -645,6 +647,12 @@ class ModelLoader:
     @property
     def use_mm(self):
         return _arch_capabilities(self.architecture).get("mm", False)
+
+    @property
+    def remote_processor(self):
+        """Whether the checkpoint's own processor code must be loaded: its
+        chat rendering lives there rather than in a Jinja template."""
+        return _arch_capabilities(self.architecture).get("remote_processor", False)
 
     @property
     def use_hybrid_state(self):

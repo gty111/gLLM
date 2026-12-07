@@ -52,6 +52,9 @@ class EngineConfig:
     attention_backend: str = "flashinfer"
     mla_decode_backend: str = "fa4"
     mamba_ssm_cache_dtype: str = "auto"
+    # Keep n-gram embedding (PLE) tables in host memory; the GPU reads the
+    # rows each step selects.
+    ple_cpu_offload: bool = False
     ssm_snapshot_stride_tokens: int = 256
     mla_cache_dtype: str = "bf16"
     # CUDA graphs

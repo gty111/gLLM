@@ -572,14 +572,21 @@ class ShardedEmbeddingLookup:
         self._slices.clear()
         self._handles.clear()
 
-    def load_parallel(self, *, device="cuda"):
-        """Materialize only this TP rank's rows, preserving the source dtype."""
+    def load_parallel(self, *, device="cuda", host=False):
+        """Materialize only this TP rank's rows, preserving the source dtype.
+
+        With ``host``, the rows stay in host memory mapped for the GPU, which
+        reads the looked-up rows directly; ``device`` then only places the
+        scale and the lookup output.
+        """
         from gllm.distributed.parallel_state import get_tp_rank, get_tp_size
 
         size, rank = get_tp_size(), get_tp_rank()
         rows = (self.num_rows + size - 1) // size
         start, end = rank * rows, min((rank + 1) * rows, self.num_rows)
-        weight = torch.zeros(rows, self.head_dim, device=device, dtype=self.source_dtype)
+        weight = torch.zeros(
+            rows, self.head_dim, device="cpu" if host else device, dtype=self.source_dtype
+        )
         shard_start = 0
         for view, shard_end in zip(self._slices, self._ends):
             lo, hi = max(start, shard_start), min(end, shard_end)
@@ -591,19 +598,39 @@ class ShardedEmbeddingLookup:
                 )
             shard_start = shard_end
         scale = None if self.scale is None else self.scale.to(device)
+        if host:
+            from gllm.layers.ops.host_gather import register_host_table
+
+            return ParallelEmbeddingLookup(
+                register_host_table(weight), start, end, size, scale, host=True
+            )
         return ParallelEmbeddingLookup(weight, start, end, size, scale)
 
 
 class ParallelEmbeddingLookup(torch.nn.Module):
-    """Graph-safe row-sharded lookup with a single TP reduction."""
+    """Graph-safe row-sharded lookup with a single TP reduction.
 
-    def __init__(self, weight, start, end, tp_size, scale=None):
+    A ``host`` table is registered host memory that the GPU gathers from;
+    it is kept off the module's buffers so moving the module leaves it there.
+    """
+
+    def __init__(self, weight, start, end, tp_size, scale=None, host=False):
         super().__init__()
-        self.register_buffer("weight", weight, persistent=False)
+        self.host = host
+        if host:
+            self.host_weight = weight
+            self.weight = None
+        else:
+            self.register_buffer("weight", weight, persistent=False)
         self.register_buffer("scale", scale, persistent=False)
         self.start, self.end, self.tp_size = start, end, tp_size
 
     def close(self):
+        if self.host:
+            from gllm.layers.ops.host_gather import unregister_host_table
+
+            unregister_host_table(self.host_weight)
+            self.host_weight = None
         self.weight = None
         self.scale = None
 
@@ -612,6 +639,15 @@ class ParallelEmbeddingLookup(torch.nn.Module):
 
         valid = (ids >= self.start) & (ids < self.end)
         local = torch.where(valid, ids - self.start, 0).reshape(-1)
+        if self.host:
+            from gllm.layers.ops.host_gather import gather_host_rows
+
+            output = gather_host_rows(
+                self.host_weight, local, valid.reshape(-1), self.scale, dtype or torch.bfloat16
+            ).reshape(*ids.shape, self.host_weight.shape[1])
+            if self.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
+            return output
         # Byte gathering also works when PyTorch lacks float8 index_select.
         weight = self.weight
         if weight.dtype == torch.float8_e4m3fn:

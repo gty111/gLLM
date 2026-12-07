@@ -252,7 +252,9 @@ impl GllmLlm {
                 model_dtype: if ready.use_mm { serde_json::from_value(serde_json::Value::String(ready.dtype.clone())).ok() } else { None },
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
+                is_kv_consumer: false,
                 vllm_version: format!("gllm-frontend {}", env!("CARGO_PKG_VERSION")),
+                fingerprint: None,
             },
             cmd: cmd_tx,
             handle,
@@ -455,6 +457,17 @@ impl Llm for GllmLlm {
 
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.readiness.clone()
+    }
+
+    /// The engine answers no probe call; report its health and readiness.
+    async fn check_health_generate(&self, _timeout: Duration) -> Result<(), vllm_llm::NotReady> {
+        if !*self.health.borrow() {
+            Err(vllm_llm::NotReady::EngineDead)
+        } else if !*self.readiness.borrow() {
+            Err(vllm_llm::NotReady::Sleeping { engine_ranks: Vec::new() })
+        } else {
+            Ok(())
+        }
     }
 
     async fn generate_n(

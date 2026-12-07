@@ -271,6 +271,12 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
+# Value-tile width of the packed decode kernel. Each value column's update is
+# independent, so the width changes only the grid (16 measured fastest at
+# batch 16-256; outputs and states are bitwise those of other widths).
+_PACKED_DECODE_BV = 16
+
+
 def fused_recurrent_gated_delta_rule_packed_decode(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -364,7 +370,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), _PACKED_DECODE_BV)
     num_stages = 3
     # Use the same four-warp reduction tree for one-token decode and multi-token
     # speculative verify; it affects recurrent-state numerics, not just launch

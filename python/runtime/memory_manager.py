@@ -585,6 +585,13 @@ class SSMSegment(RecurrentStateSegment):
             *temp_shape,
         ):
             raise ValueError(self.temporal_state.shape)
+        # Slot-major views for resets: each block is one contiguous entry, so
+        # zeroing it is a plain fill rather than a per-layer strided walk.
+        self._slot_states = [
+            state_cache.tensor("conv_state"),
+            state_cache.tensor("temporal_state"),
+            *self.auxiliary_states.values(),
+        ]
 
         self._reserve_dummy_slot()
 
@@ -602,9 +609,7 @@ class SSMSegment(RecurrentStateSegment):
 
     def _reset_block(self, block: int) -> None:
         def _zero():
-            self.conv_state[:, block].zero_()
-            self.temporal_state[:, block].zero_()
-            for state in getattr(self, "auxiliary_states", {}).values():
+            for state in self._slot_states:
                 state[block].zero_()
 
         if self.restore_stream is not None:
@@ -614,17 +619,15 @@ class SSMSegment(RecurrentStateSegment):
             _zero()
 
     def reset_blocks(self, blocks: list) -> None:
-        """Zero several blocks with one launch per state tensor, on the
-        current stream."""
-        if len(blocks) == 1:
-            self._reset_block(blocks[0])
-            return
-        device = self.temporal_state.device
-        idx = async_tensor_h2d(blocks, torch.int64, device, device.type == "cuda")
-        self.conv_state.index_fill_(1, idx, 0)
-        self.temporal_state.index_fill_(1, idx, 0)
-        for state in self.auxiliary_states.values():
-            state.index_fill_(0, idx, 0)
+        """Zero several blocks on the current stream.
+
+        A block is one contiguous entry per state tensor, so a fill per block
+        runs near write bandwidth; a single indexed fill over all blocks is
+        several times slower for multi-megabyte entries.
+        """
+        for block in blocks:
+            for state in self._slot_states:
+                state[block].zero_()
 
     def allocate_block_table(self, n: int) -> Optional[list]:
         """Borrow ``n`` blocks for a sequence's SSM state block table.
@@ -944,6 +947,10 @@ class Segment:
 
 
 class MemoryManager:
+    # Set per instance in ``__init__``; the class default keeps managers built
+    # without it (tests use ``__new__``) on the unpadded layout.
+    kv_layer_rows_aligned = False
+
     def __init__(
         self,
         gpu_memory_util: Optional[float],
@@ -963,6 +970,7 @@ class MemoryManager:
         mla_cache_fp8: bool = False,
         speculative_num_draft_tokens: int = 0,
         ssm_snapshot_stride_tokens: int = 256,
+        kv_layer_rows_aligned: bool = False,
     ):
         """
         Args:
@@ -981,6 +989,10 @@ class MemoryManager:
                 prefix caching, rounded down to whole KV pages (see
                 :attr:`ssm_snapshot_stride`). Smaller = finer restore points
                 but more reclaimable arena entries per prompt.
+
+            kv_layer_rows_aligned: pad each explicit K/V cache entry to a
+                whole number of one layer's K page, so a single page-major
+                view addresses every layer's K (or V) page as one row.
         """
         self.gpu_memory_util = gpu_memory_util
         self.num_layers = num_layers
@@ -1009,6 +1021,7 @@ class MemoryManager:
         # Recurrent-state prefix-cache granularity, in TOKENS; the engine
         # core takes it in whole pages (``ssm_snapshot_stride``).
         self.ssm_snapshot_stride_tokens = ssm_snapshot_stride_tokens
+        self.kv_layer_rows_aligned = kv_layer_rows_aligned and not use_mla
         # Populated by :meth:`init`; ``None`` when the model is not hybrid.
         self.ssm_segment: Optional[SSMSegment] = None
         self.dsv4_state_segment: Optional[DeepseekV4StateSegment] = None
@@ -1461,6 +1474,15 @@ class MemoryManager:
                     ),
                 )
             )
+        if self.kv_layer_rows_aligned and self.dsv4_kv_cache_config is None:
+            # K and V banks start at multiples of one layer's page (row); a
+            # trailing pad makes the entry a multiple too, so row r of layer l
+            # in entry p is row ``p * rows_per_entry + l`` of a row view.
+            row = self.page_size * self.kv_head_num * self.kv_head_dim * get_dtype_bytes(self.dtype)
+            used = CacheLayout("kv_cache", tuple(tensors)).entry_bytes
+            pad = -used % row
+            if pad:
+                tensors.append(CacheTensorLayout("layer_row_pad", torch.uint8, (pad,)))
         return CacheLayout("kv_cache", tuple(tensors))
 
     def _ssm_cache_layout(self, name: str) -> CacheLayout:

@@ -71,7 +71,11 @@ class VisionEncoderRunner:
             "to do"
         )
 
-        self.processor = AutoProcessor.from_pretrained(model_path, use_fast=True)
+        self.processor = AutoProcessor.from_pretrained(
+            model_path,
+            use_fast=True,
+            trust_remote_code=self.model_loader.remote_processor,
+        )
         self.image_processor = self.processor.image_processor
         self.video_processor = self.processor.video_processor
         apply_mm_processor_pixels(

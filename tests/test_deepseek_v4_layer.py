@@ -16,25 +16,36 @@ def test_decode_index_cache_is_invalidated_per_forward():
     They are keyed on the metadata object, which is rebuilt every forward; a
     stale hit would be a silent wrong answer rather than a crash.
     """
-    from gllm.layers.attention.deepseek_v4.layer import DeepseekV4Attention
+    from gllm.layers.attention.sparse.deepseek import DEEPSEEK_V4_BACKEND
+
+    def memo(holder):
+        return DEEPSEEK_V4_BACKEND.forward_memo(holder).values
 
     first = SimpleNamespace(a=1)
     holder = SimpleNamespace(metadata=first)
 
-    cache = DeepseekV4Attention._decode_cache(holder)
+    cache = memo(holder)
     cache["probe"] = "first-batch"
-    assert DeepseekV4Attention._decode_cache(holder) is cache, "same forward reuses"
+    assert memo(holder) is cache, "same forward reuses"
 
     # A new forward installs a new metadata object; the memo must reset.
     holder.metadata = SimpleNamespace(a=2)
-    fresh = DeepseekV4Attention._decode_cache(holder)
+    fresh = memo(holder)
     assert fresh is not cache
     assert "probe" not in fresh
 
     # Identity, not equality: a distinct object that compares equal is still a
     # new forward.
     holder.metadata = SimpleNamespace(a=2)
-    assert DeepseekV4Attention._decode_cache(holder) is not fresh
+    assert memo(holder) is not fresh
+
+    # A prepared forward serves its own memo while the batch is unchanged.
+    plan = SimpleNamespace(sparse_attention_metadata=None)
+    holder.forward_metadata_plan = plan
+    plan.sparse_attention_metadata = DEEPSEEK_V4_BACKEND.prepare_metadata(holder, plan)
+    assert DEEPSEEK_V4_BACKEND.forward_memo(holder) is plan.sparse_attention_metadata
+    holder.metadata = SimpleNamespace(a=3)
+    assert DEEPSEEK_V4_BACKEND.forward_memo(holder) is not plan.sparse_attention_metadata
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

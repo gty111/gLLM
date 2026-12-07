@@ -840,6 +840,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
+ "subtle",
 ]
 
 [[package]]
@@ -1058,9 +1059,9 @@ dependencies = [
 
 [[package]]
 name = "fastokens"
-version = "0.3.5"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84024abb104481ef6b9c55df497f941f92f49515c428afd78b990efc906f1aa6"
+checksum = "0be8546320283272d557580aa5c49a060731f6a30a083af569ec3425c9c62f46"
 dependencies = [
  "aho-corasick",
  "daachorse",
@@ -1447,6 +1448,15 @@ dependencies = [
  "thiserror",
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest",
 ]
 
 [[package]]
@@ -1878,6 +1888,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "json5"
+version = "1.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c1d229cedc4e210dd2e2a6cdc59e36ce28e7338fb69367d0d2566e26de7d599"
+dependencies = [
+ "serde",
+ "ucd-trie",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1935,7 +1955,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 [[package]]
 name = "llm-multimodal"
 version = "1.16.0"
-source = "git+https://github.com/smg-project/smg?rev=2787f7cde21e0a2511f481994d731c98109020af#2787f7cde21e0a2511f481994d731c98109020af"
+source = "git+https://github.com/smg-project/smg?rev=f23bf087be275375580718c57067d5ad5e66fc49#f23bf087be275375580718c57067d5ad5e66fc49"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2336,24 +2356,6 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
-
-[[package]]
-name = "oss-harmony"
-version = "0.0.11"
-source = "git+https://github.com/oss-harmony/harmony?tag=v0.0.11#76e849426cc092f84509e31a17027755f67d662a"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bstr",
- "fancy-regex 0.13.0",
- "rustc-hash 1.1.0",
- "serde",
- "serde_json",
- "serde_with",
- "sha2",
- "thiserror",
- "zstd",
-]
 
 [[package]]
 name = "parking"
@@ -3439,7 +3441,6 @@ dependencies = [
  "lazy_static",
  "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
- "symphonia-codec-aac",
  "symphonia-codec-adpcm",
  "symphonia-codec-alac",
  "symphonia-codec-pcm",
@@ -3473,18 +3474,6 @@ checksum = "350f1f2f2e19ad4dd315db94304d1eb361b29af070681f94e51b8fdaad769546"
 dependencies = [
  "lazy_static",
  "log",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-codec-aac"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1979c515a76371b186aad2feff5f23e21cbec775bf95de08bf1e3af92a2ad76"
-dependencies = [
- "lazy_static",
- "log",
- "symphonia-common",
  "symphonia-core",
 ]
 
@@ -4155,6 +4144,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "562d481066bde0658276a35467c4af00bdc6ee726305698a55b86e61d7ad82bb"
 
 [[package]]
+name = "ucd-trie"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4265,23 +4260,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vllm-build-info"
+version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
+
+[[package]]
 name = "vllm-chat"
 version = "0.1.0"
-source = "git+https://github.com/vllm-project/vllm?rev=418af607309d819bf091229bcc3d8ca8e5ce007f#418af607309d819bf091229bcc3d8ca8e5ce007f"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
 dependencies = [
- "anyhow",
  "asynk-strim-attr",
  "chrono",
  "easy-ext",
  "futures",
  "half",
  "image",
+ "indexmap 2.13.0",
  "itertools",
  "llm-multimodal",
+ "memchr",
  "minijinja",
  "minijinja-contrib",
  "ndarray",
- "oss-harmony",
  "reqwest 0.13.4",
  "serde",
  "serde-json-fmt",
@@ -4297,9 +4297,11 @@ dependencies = [
  "tracing-subscriber",
  "trait-set",
  "uuid",
+ "vllm-build-info",
  "vllm-engine-core-client",
  "vllm-llm",
  "vllm-metrics",
+ "vllm-mm-cache",
  "vllm-parser",
  "vllm-text",
  "vllm-tokenizer",
@@ -4310,7 +4312,7 @@ dependencies = [
 [[package]]
 name = "vllm-engine-core-client"
 version = "0.1.0"
-source = "git+https://github.com/vllm-project/vllm?rev=418af607309d819bf091229bcc3d8ca8e5ce007f#418af607309d819bf091229bcc3d8ca8e5ce007f"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
 dependencies = [
  "arc-swap",
  "bytemuck",
@@ -4347,7 +4349,7 @@ dependencies = [
 [[package]]
 name = "vllm-llm"
 version = "0.1.0"
-source = "git+https://github.com/vllm-project/vllm?rev=418af607309d819bf091229bcc3d8ca8e5ce007f#418af607309d819bf091229bcc3d8ca8e5ce007f"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
 dependencies = [
  "async-trait",
  "easy-ext",
@@ -4368,18 +4370,35 @@ dependencies = [
 [[package]]
 name = "vllm-metrics"
 version = "0.1.0"
-source = "git+https://github.com/vllm-project/vllm?rev=418af607309d819bf091229bcc3d8ca8e5ce007f#418af607309d819bf091229bcc3d8ca8e5ce007f"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
 dependencies = [
  "itertools",
  "prometheus-client",
+ "rmpv",
  "serde",
  "serde_json",
+ "serde_with",
+]
+
+[[package]]
+name = "vllm-mm-cache"
+version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
+dependencies = [
+ "base64 0.22.1",
+ "parking_lot",
+ "rmp-serde",
+ "thiserror",
+ "tracing",
+ "uuid",
+ "vllm-engine-core-client",
+ "vllm-shm-object-storage",
 ]
 
 [[package]]
 name = "vllm-parser"
 version = "0.1.0"
-source = "git+https://github.com/vllm-project/vllm?rev=418af607309d819bf091229bcc3d8ca8e5ce007f#418af607309d819bf091229bcc3d8ca8e5ce007f"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
 dependencies = [
  "auto_impl",
  "easy-ext",
@@ -4399,9 +4418,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-shm-object-storage"
+version = "0.1.0"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
+dependencies = [
+ "hmac",
+ "memmap2",
+ "rand 0.9.5",
+ "rustix",
+ "sha2",
+ "thiserror",
+ "thiserror-ext",
+ "tracing",
+]
+
+[[package]]
 name = "vllm-text"
 version = "0.1.0"
-source = "git+https://github.com/vllm-project/vllm?rev=418af607309d819bf091229bcc3d8ca8e5ce007f#418af607309d819bf091229bcc3d8ca8e5ce007f"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
 dependencies = [
  "anyhow",
  "asynk-strim-attr",
@@ -4417,6 +4451,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "thiserror-ext",
+ "tokio",
  "tracing",
  "trait-set",
  "vllm-engine-core-client",
@@ -4428,10 +4463,11 @@ dependencies = [
 [[package]]
 name = "vllm-tokenizer"
 version = "0.1.0"
-source = "git+https://github.com/vllm-project/vllm?rev=418af607309d819bf091229bcc3d8ca8e5ce007f#418af607309d819bf091229bcc3d8ca8e5ce007f"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
 dependencies = [
  "base64 0.22.1",
  "fastokens",
+ "json5",
  "riptoken",
  "rustc-hash 1.1.0",
  "serde",
@@ -4448,7 +4484,7 @@ dependencies = [
 [[package]]
 name = "vllm-tracing"
 version = "0.1.0"
-source = "git+https://github.com/vllm-project/vllm?rev=418af607309d819bf091229bcc3d8ca8e5ce007f#418af607309d819bf091229bcc3d8ca8e5ce007f"
+source = "git+https://github.com/vllm-project/vllm?rev=937ab3837e9b19af5e79681c800e3c2edd3920e5#937ab3837e9b19af5e79681c800e3c2edd3920e5"
 dependencies = [
  "indexmap 2.13.0",
  "serde",
@@ -4913,9 +4949,9 @@ checksum = "9edde0db4769d2dc68579893f2306b26c6ecfbe0ef499b013d731b7b9247e0b9"
 
 [[package]]
 name = "xgrammar-structural-tag"
-version = "0.5.0+xgrammar.0.2.9.8f9a127"
+version = "0.5.1+xgrammar.0.2.9.8f9a127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb1c580c3b8ce497447f7cf3a65307226a4be44c84e649b111cdf5d2b19015e4"
+checksum = "eb2effb19b17113cf4dd76e2a0650d17d865bbef8f9512b50d922fa39716baf3"
 dependencies = [
  "auto_impl",
  "serde",
@@ -5056,34 +5092,6 @@ name = "zmij"
 version = "1.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
-
-[[package]]
-name = "zstd"
-version = "0.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
-dependencies = [
- "zstd-safe",
-]
-
-[[package]]
-name = "zstd-safe"
-version = "7.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f49c4d5f0abb602a93fb8736af2a4f4dd9512e36f7f570d66e65ff867ed3b9d"
-dependencies = [
- "zstd-sys",
-]
-
-[[package]]
-name = "zstd-sys"
-version = "2.0.16+zstd.1.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e19ebc2adc8f83e43039e79776e3fda8ca919132d68a1fed6a5faca2683748"
-dependencies = [
- "cc",
- "pkg-config",
-]
 
 [[package]]
 name = "zune-core"

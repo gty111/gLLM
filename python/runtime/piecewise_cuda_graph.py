@@ -93,6 +93,11 @@ class PiecewiseCapture:
             segment()
 
 
+# Producer-written boundary values pay off where the copies are large; small
+# buckets (speculative verify) measured faster keeping the publishing copy.
+PRODUCER_WRITE_MIN_TOKENS = 1024
+
+
 class PiecewiseRuntime:
     """Thread-local layer hook active during warmup/capture."""
 
@@ -144,6 +149,73 @@ class PiecewiseRuntime:
         finally:
             self._tls.current = previous
 
+    def _passthrough_buffer(self, index: int, value: torch.Tensor) -> torch.Tensor:
+        # Layers of one model may carry different passthrough shapes in the
+        # same slot (e.g. a GDN gate vs. an attention output gate), so a slot
+        # owns one buffer per signature.
+        shape = (self.workspace_tokens, *value.shape[1:])
+        buffer = next(
+            (
+                buffer
+                for buffer in self.passthrough_buffers
+                if buffer.shape == shape
+                and buffer.dtype == value.dtype
+                and buffer.device == value.device
+                and getattr(buffer, "_piecewise_passthrough_slot", 0) == index
+            ),
+            None,
+        )
+        if buffer is None:
+            buffer = torch.zeros(shape, dtype=value.dtype, device=value.device)
+            buffer._piecewise_passthrough_slot = index
+            self.passthrough_buffers.append(buffer)
+        return buffer[: self.bucket]
+
+    def _input_buffer(self, slot, tail, dtype, device) -> torch.Tensor:
+        shape = (self.workspace_tokens, *tail)
+        buffer = next(
+            (
+                buffer
+                for buffer in self.break_input_buffers
+                if buffer.shape == shape
+                and buffer.dtype == dtype
+                and buffer.device == device
+                and getattr(buffer, "_piecewise_input_slot", 0) == slot
+            ),
+            None,
+        )
+        if buffer is None:
+            buffer = torch.zeros(shape, dtype=dtype, device=device)
+            buffer._piecewise_input_slot = slot
+            self.break_input_buffers.append(buffer)
+        return buffer[: self.bucket]
+
+    def input_target(self, slot: int, shape, dtype, device) -> Optional[torch.Tensor]:
+        """Persistent storage for input ``slot`` (0 is ``x``, then
+        ``inputs``) of the next eager boundary, or ``None`` outside a
+        capture. A producer writing there spares the boundary its copy."""
+        if self.warmup or self.capture is None or shape[0] != self.bucket:
+            return None
+        return self._input_buffer(slot, tuple(shape[1:]), dtype, device)
+
+    def passthrough_target(self, index: int, like: torch.Tensor) -> Optional[torch.Tensor]:
+        """Persistent storage for a value the next boundary passes through.
+
+        A graph-resident producer may write the tensor that will cross the
+        next eager boundary as passthrough ``index`` straight into this
+        buffer, so the boundary skips its publishing copy. The value must not
+        be read after a later producer overwrites the same slot; ``None``
+        outside a capture.
+        """
+        if (
+            self.warmup
+            or self.capture is None
+            or like.shape[0] != self.bucket
+            or self.bucket < PRODUCER_WRITE_MIN_TOKENS
+        ):
+            return None
+        return self._passthrough_buffer(index, like)
+
     def dynamic_tensor(
         self,
         fn: Callable[..., torch.Tensor],
@@ -152,12 +224,16 @@ class PiecewiseRuntime:
         inputs: tuple[torch.Tensor, ...] = (),
         output_shape: Optional[tuple[int, ...]] = None,
         out_fn: Optional[Callable[..., torch.Tensor]] = None,
+        return_input: bool = False,
     ):
         """Bridge a dynamic core's inputs, output, and live residuals.
 
         Additional inputs use separate persistent slots even when their shapes
         match. ``output_shape`` declares the output dimensions after tokens.
         ``out_fn(out, *inputs)`` may write directly into the persistent output.
+        ``return_input`` also returns the published ``x`` (after the output),
+        valid until the next boundary, so the following segment can read the
+        rest of a projection without passing a strided slice through.
         """
         if self.warmup:
             # Warm only the graph-resident regions without advancing KV/GDN.
@@ -166,35 +242,26 @@ class PiecewiseRuntime:
                 if output_shape is not None
                 else torch.zeros_like(x)
             )
-            return (output, *passthrough) if passthrough else output
+            return _boundary_result(output, x, passthrough, return_input)
         if self.capture is None:
             output = fn(
                 x[: self.num_tokens], *(value[: self.num_tokens] for value in inputs)
             )
-            return (output, *passthrough) if passthrough else output
+            return _boundary_result(output, x, passthrough, return_input)
 
         break_index = self._break_index
         self._break_index += 1
 
         def bridge_input(value, slot):
-            shape = (self.workspace_tokens, *value.shape[1:])
-            buffer = next(
-                (
-                    buffer
-                    for buffer in self.break_input_buffers
-                    if buffer.shape == shape
-                    and buffer.dtype == value.dtype
-                    and buffer.device == value.device
-                    and getattr(buffer, "_piecewise_input_slot", 0) == slot
-                ),
-                None,
-            )
-            if buffer is None:
-                buffer = value.new_zeros(shape)
-                buffer._piecewise_input_slot = slot
-                self.break_input_buffers.append(buffer)
-            bridged = buffer[: self.bucket]
-            bridged.copy_(value)
+            bridged = self._input_buffer(slot, value.shape[1:], value.dtype, value.device)
+            # A producer that wrote into :meth:`input_target` already
+            # published the value.
+            if not (
+                value.data_ptr() == bridged.data_ptr()
+                and value.shape == bridged.shape
+                and value.stride() == bridged.stride()
+            ):
+                bridged.copy_(value)
             return bridged
 
         boundary_input = bridge_input(x, 0)
@@ -209,35 +276,18 @@ class PiecewiseRuntime:
 
         bridged_passthrough = []
         for index, value in enumerate(passthrough):
-            # Layers of one model may carry different passthrough shapes in the
-            # same slot (e.g. a GDN gate vs. an attention output gate), so a
-            # slot owns one buffer per signature.
-            passthrough_shape = (self.workspace_tokens, *value.shape[1:])
-            passthrough_buffer = next(
-                (
-                    buffer
-                    for buffer in self.passthrough_buffers
-                    if buffer.shape == passthrough_shape
-                    and buffer.dtype == value.dtype
-                    and buffer.device == value.device
-                    and getattr(buffer, "_piecewise_passthrough_slot", 0) == index
-                ),
-                None,
-            )
-            if passthrough_buffer is None:
-                passthrough_buffer = torch.zeros(
-                    passthrough_shape,
-                    dtype=value.dtype,
-                    device=value.device,
-                )
-                passthrough_buffer._piecewise_passthrough_slot = index
-                self.passthrough_buffers.append(passthrough_buffer)
-            bridged = passthrough_buffer[: self.bucket]
+            bridged = self._passthrough_buffer(index, value)
             # Residual/skip tensors bypass the eager operator but remain live
             # in the following graph segment. Publish them just like the
             # dynamic operator input so a shared graph pool cannot overwrite
-            # their storage before the consumer runs.
-            bridged.copy_(value)
+            # their storage before the consumer runs. A producer that wrote
+            # into :meth:`passthrough_target` already published it.
+            if not (
+                value.data_ptr() == bridged.data_ptr()
+                and value.shape == bridged.shape
+                and value.stride() == bridged.stride()
+            ):
+                bridged.copy_(value)
             bridged_passthrough.append(bridged)
 
         # Adjacent boundaries use different buffers; boundary i+2 may safely
@@ -292,9 +342,35 @@ class PiecewiseRuntime:
             eager_call,
             capture_result=output,
         )
-        if passthrough:
-            return (output, *bridged_passthrough)
+        return _boundary_result(output, boundary_input, bridged_passthrough, return_input)
+
+
+def _boundary_result(output, x, passthrough, return_input):
+    head = (output, x) if return_input else (output,)
+    if len(head) == 1 and not passthrough:
         return output
+    return (*head, *passthrough)
+
+
+def project_into_boundary(linear, x: torch.Tensor, slot: int) -> torch.Tensor:
+    """``linear(x)``, written into input ``slot`` of the next boundary when
+    capturing and the layer is a plain local GEMM, so the boundary does not
+    copy the projection."""
+    runtime = PiecewiseRuntime.current()
+    if (
+        runtime is None
+        or getattr(linear, "quant_method", None) is not torch.nn.functional.linear
+        or getattr(linear, "bias", None) is not None
+        or getattr(linear, "gather_output", False)
+        or getattr(linear, "return_bias", False)
+        or x.dim() != 2
+    ):
+        return linear(x)
+    weight = linear.weight
+    target = runtime.input_target(slot, (x.shape[0], weight.shape[0]), x.dtype, x.device)
+    if target is None or weight.dtype != x.dtype:
+        return linear(x)
+    return torch.mm(x, weight.t(), out=target)
 
 
 def piecewise_dynamic_tensor(
@@ -304,14 +380,20 @@ def piecewise_dynamic_tensor(
     inputs: tuple[torch.Tensor, ...] = (),
     output_shape: Optional[tuple[int, ...]] = None,
     out_fn: Optional[Callable[..., torch.Tensor]] = None,
+    return_input: bool = False,
 ):
     """Layer-side hook; eager outside a piecewise capture."""
     runtime = PiecewiseRuntime.current()
     if runtime is None:
-        output = fn(x, *inputs)
-        return (output, *passthrough) if passthrough else output
+        return _boundary_result(fn(x, *inputs), x, passthrough, return_input)
     return runtime.dynamic_tensor(
-        fn, x, *passthrough, inputs=inputs, output_shape=output_shape, out_fn=out_fn
+        fn,
+        x,
+        *passthrough,
+        inputs=inputs,
+        output_shape=output_shape,
+        out_fn=out_fn,
+        return_input=return_input,
     )
 
 

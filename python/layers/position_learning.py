@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from gllm.layers.hyper_connection import GroupedGemmaRMSNorm
+from gllm.layers.ops.ple_conv import ple_conv_residual
 
 
 def _is_prime(value: int) -> bool:
@@ -336,6 +337,27 @@ class PLELayer(nn.Module):
         positions = torch.arange(streams.shape[0], device=streams.device)
         requests = torch.bucketize(positions, boundaries[1:], right=True)
         relative = positions - boundaries[requests]
+        if streams.is_cuda:
+            output = ple_conv_residual(
+                streams,
+                gated,
+                normalized,
+                history,
+                self.conv1d.weight,
+                requests,
+                relative,
+                dilation=self.dilation,
+            )
+        else:
+            output = self._packed_conv_residual(
+                streams, gated, normalized, history, requests, relative, positions
+            )
+        result = output, packed_history_tail(normalized, boundaries, history)
+        return (*result, normalized) if return_normalized else result
+
+    def _packed_conv_residual(
+        self, streams, gated, normalized, history, requests, relative, positions
+    ):
         conv = torch.zeros_like(normalized, dtype=torch.float32)
         length = history.shape[1]
         for tap in range(self.conv1d.weight.shape[-1]):
@@ -344,6 +366,4 @@ class PLELayer(nn.Module):
             previous = history[requests, (length + relative - lag).clamp(0, length - 1)]
             values = torch.where((relative >= lag)[:, None], current, previous)
             conv = conv + values.float() * self.conv1d.weight[:, 0, tap].float()
-        output = streams + (gated + F.silu(conv.to(streams.dtype)))
-        result = output, packed_history_tail(normalized, boundaries, history)
-        return (*result, normalized) if return_normalized else result
+        return streams + (gated + F.silu(conv.to(streams.dtype)))

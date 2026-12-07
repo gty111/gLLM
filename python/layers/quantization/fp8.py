@@ -1038,10 +1038,9 @@ def per_token_group_quant_fp8(
     if x_q is None:
         x_q = torch.empty_like(x, device=x.device, dtype=dtype)
 
-    # Fast path: fused CUDA kernel from sgl-kernel. Only the row-major scale
-    # layout is a drop-in match for the Triton kernel below, which is exactly
-    # what every gLLM caller uses; anything else falls through to Triton.
-    # UE8M0 rounding is not supported by the sgl kernel, so skip it there.
+    # Fast path: fused CUDA quantization kernels, for row-major and 2D
+    # column-major scales. Other layouts fall through to Triton. Those
+    # kernels do not support UE8M0 rounding, so it also uses Triton.
     sgl_quant = _sgl_group_quant_fp8()
     if (
         sgl_quant is not None
@@ -1061,6 +1060,24 @@ def per_token_group_quant_fp8(
             sgl_quant(
                 x, x_q, x_s, group_size, eps, fp8_min, fp8_max, enable_v2=False
             )
+        return x_q, x_s
+    if (
+        sgl_quant is not None
+        and column_major_scales
+        and not round_scale
+        and dtype == torch.float8_e4m3fn
+        and x.dim() == 2
+        and x.is_contiguous()
+        and group_size in (16, 32, 64, 128)
+    ):
+        # The v2 kernel writes scales through their strides, so a transposed
+        # buffer yields the column-major layout directly. Scales match the
+        # Triton kernel exactly; quantized values may differ in rounding.
+        x_s = torch.empty(
+            x.shape[-1] // group_size, x.shape[0], device=x.device, dtype=torch.float32
+        ).t()
+        if x.shape[0] > 0:
+            sgl_quant(x, x_q, x_s, group_size, eps, fp8_min, fp8_max, enable_v2=True)
         return x_q, x_s
 
     M = x.numel() // group_size

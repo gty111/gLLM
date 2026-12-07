@@ -28,6 +28,9 @@ impl Llm for Capture {
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.health.subscribe()
     }
+    async fn check_health_generate(&self, _: std::time::Duration) -> Result<(), vllm_llm::NotReady> {
+        Ok(())
+    }
     async fn generate_n(&self, request: GenerateRequest, _: NonZeroU32) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
         *self.seen.lock().unwrap() = Some(request);
         Err(vllm_llm::Error::Unavailable { message: "rendered".into() })
@@ -42,7 +45,8 @@ impl Llm for Capture {
 
 pub async fn run(model: &str, request: &Path, (tool, reasoning): (ParserSelection, ParserSelection)) -> Result<()> {
     let body = std::fs::read(request).with_context(|| format!("reading {}", request.display()))?;
-    let loaded = vllm_chat::load_model_backends(model, LoadModelBackendsOptions::default()).await?;
+    let options = LoadModelBackendsOptions { tool_call_parser: tool, reasoning_parser: reasoning, ..Default::default() };
+    let loaded = vllm_chat::load_model_backends(model, options).await?;
     let seen = Arc::new(Mutex::new(None));
     let llm = Capture {
         info: LlmInfo {
@@ -50,14 +54,14 @@ pub async fn run(model: &str, request: &Path, (tool, reasoning): (ParserSelectio
             model_dtype: serde_json::from_value(serde_json::json!("bfloat16")).ok(),
             supports_lora: false,
             allow_missing_mm_embeddings: false,
+            is_kv_consumer: false,
             vllm_version: String::new(),
+            fingerprint: None,
         },
         seen: seen.clone(),
         health: watch::channel(true).0,
     };
-    let chat = ChatLlm::new(TextLlm::new(llm, loaded.text_backend), loaded.chat_backend)
-        .with_tool_call_parser(tool)
-        .with_reasoning_parser(reasoning);
+    let chat = ChatLlm::new(TextLlm::new(llm, loaded.text_backend), loaded.chat_backend);
     let state = crate::http::AppState {
         chat,
         responses: Default::default(),

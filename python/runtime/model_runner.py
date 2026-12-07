@@ -63,6 +63,7 @@ from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.cuda_graph import CudaGraphMixin
 from gllm.runtime.input_data import InputData
+from gllm.runtime.flashinfer_autotune import flashinfer_autotune
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
@@ -241,6 +242,7 @@ class ModelRunner(
                 f"'float32', got {self.mamba_ssm_cache_dtype!r}."
             )
         self.model_loader.config.mamba_ssm_cache_dtype = self.mamba_ssm_cache_dtype
+        self.model_loader.config.ple_cpu_offload = bool(config.ple_cpu_offload)
         # Stamp the resolved preference + final page size onto the model config
         # so ``MLAAttention`` can pick them up at construction time.
         self.model_loader.config.mla_decode_backend = (
@@ -294,7 +296,9 @@ class ModelRunner(
             self.video_processor = None
         elif self.use_mm:
             self.processor = AutoProcessor.from_pretrained(
-                self.model_path, use_fast=True
+                self.model_path,
+                use_fast=True,
+                trust_remote_code=self.model_loader.remote_processor,
             )
             self.image_processor = self.processor.image_processor
             self.video_processor = self.processor.video_processor
@@ -712,6 +716,8 @@ class ModelRunner(
             index_head_dim=getattr(self.model, "index_head_dim", 0),
             # MLA rope head dim (needed to size the native FP8 MLA cache for DSA).
             qk_rope_head_dim=getattr(self.model, "qk_rope_head_dim", 0),
+            # Sparse attention kernels that bind one K/V view for every layer.
+            kv_layer_rows_aligned=getattr(self.model, "kv_layer_rows_aligned", False),
             # DSA MLA latent cache precision: FP8-packed only when explicitly
             # requested (drives SM90 sparse decode); default bf16 + dense decode.
             mla_cache_fp8=(self.mla_cache_dtype == "fp8"),
@@ -1016,7 +1022,8 @@ class ModelRunner(
             self.capture_graph()
         elif auto_cache:
             # The first profile skips attention because there are no cache views yet.
-            self.profile_run()
+            with self.flashinfer_autotune():
+                self.profile_run()
         if auto_cache:
             transient_peak = max(
                 transient_peak, torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated(),
@@ -1129,6 +1136,22 @@ class ModelRunner(
             idx += 1
         return seqs
 
+    def flashinfer_autotune(self):
+        """Context that tunes FlashInfer kernels on the forwards run inside.
+
+        Used around the full-size dummy prefill after the KV cache exists, so
+        each tuned operation covers every token bucket the engine can issue.
+        """
+        from gllm.distributed.parallel_state import get_tp_group
+
+        return flashinfer_autotune(
+            self.model_path,
+            tp_rank=get_tp_rank(),
+            tp_size=get_tp_size(),
+            max_tokens=self.max_num_batched_tokens,
+            group=get_tp_group(),
+        )
+
     @torch.inference_mode()
     def profile_run(self, stream: Optional[torch.cuda.Stream] = None):
         """Run one dummy forward at the peak batch shape.
@@ -1215,14 +1238,22 @@ class ModelRunner(
     def _prepare_attention_metadata(self, input_data: InputData) -> None:
         """Prepare backend metadata through the current forward-level plan."""
         backend = self.qkv_attention_backend
+        sparse_backend = getattr(self.model, "sparse_attention_backend", None)
         if (
-            backend is not None
-            and getattr(self.memory_manager, "segment", None) is not None
-        ):
+            backend is not None or sparse_backend is not None
+        ) and getattr(self.memory_manager, "segment", None) is not None:
             plan = input_data.forward_metadata_plan
-            if plan is None:
-                raise RuntimeError("model forward has no ForwardMetadataPlan")
-            plan.prepare_attention(backend, input_data)
+            if backend is not None:
+                if plan is None:
+                    raise RuntimeError("model forward has no ForwardMetadataPlan")
+                plan.prepare_attention(backend, input_data)
+            if sparse_backend is not None and plan is not None:
+                # Sparse layers fall back to unshared per-layer work when a
+                # forward has no plan or its device inputs are still deferred.
+                if plan.device_buffers_ready:
+                    plan.prepare_sparse_attention(sparse_backend, input_data)
+                else:
+                    plan.sparse_attention_metadata = None
 
     def check_decode_batch(self):
         data = self.input_data
