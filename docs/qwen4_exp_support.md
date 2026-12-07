@@ -31,8 +31,13 @@ same model. Their differences are outside the model:
   weights reuse existing gLLM loaders and kernels.
 - PLE hashes packed n-grams on GPU. Its embedding table is row-sharded across TP
   ranks, loaded in bounded CPU chunks and kept on GPU. Official FP8 lookup
-  preserves the published cast-then-global-scale order. Gating and dilated
-  convolution run on GPU with per-request histories.
+  preserves the published cast-then-global-scale order. `--ple-cpu-offload`
+  (`ple_cpu_offload=True`) keeps each rank's shard in host memory instead: the
+  table is pinned in place and mapped into the device address space, and a
+  graph-capturable kernel gathers the hashed rows over the host link with the
+  same rounding as the resident lookup. The freed memory goes to the KV cache
+  (about 19 GiB per rank for Qwen4-35B-A3B-FP8 at TP1) at equal throughput.
+  Gating and dilated convolution run on GPU with per-request histories.
 - QSA caches completed, normalized and rotated index blocks once.
   GPU kernels score paged compressed blocks, select causal blocks and attend
   to paged K/V without gathering the full main-attention history. The visible

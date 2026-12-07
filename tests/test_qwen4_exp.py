@@ -595,3 +595,40 @@ def test_lookup_graph_replays_changed_ids(fp8):
     ids.copy_(torch.tensor([7, 2, 5], device="cuda"))
     graph.replay()
     torch.testing.assert_close(result, lookup(ids), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("fp8", [False, True])
+def test_host_table_lookup_matches_resident_lookup(fp8):
+    """A host-memory table gathers the same bits as a GPU-resident one,
+    including rows owned by another TP shard, and replays in CUDA graphs."""
+    from gllm.layers.ops.host_gather import register_host_table
+    from gllm.models.weight_utils import ParallelEmbeddingLookup
+
+    torch.manual_seed(0)
+    dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    rows, width, start = 4099, 128, 4096
+    table = (torch.randn(rows, width) * 3).to(dtype)
+    scale = torch.tensor([0.37], device="cuda") if fp8 else None
+    resident = ParallelEmbeddingLookup(table.cuda(), start, start + rows, 1, scale)
+    host = ParallelEmbeddingLookup(
+        register_host_table(table.clone()), start, start + rows, 1, scale, host=True
+    )
+    ids = torch.randint(0, start + rows + 64, (37, 16), device="cuda")
+    torch.testing.assert_close(host(ids), resident(ids), rtol=0, atol=0)
+    assert host.weight is None and host.host_weight.device.type == "cpu"
+
+    flat = ids.reshape(-1)[:64].clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        host(flat)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = host(flat)
+    flat.copy_(torch.randint(start, start + rows, (64,), device="cuda"))
+    graph.replay()
+    torch.testing.assert_close(result, resident(flat), rtol=0, atol=0)
+    host.close()
+

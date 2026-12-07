@@ -241,6 +241,7 @@ class ModelRunner(
                 f"'float32', got {self.mamba_ssm_cache_dtype!r}."
             )
         self.model_loader.config.mamba_ssm_cache_dtype = self.mamba_ssm_cache_dtype
+        self.model_loader.config.ple_cpu_offload = bool(config.ple_cpu_offload)
         # Stamp the resolved preference + final page size onto the model config
         # so ``MLAAttention`` can pick them up at construction time.
         self.model_loader.config.mla_decode_backend = (

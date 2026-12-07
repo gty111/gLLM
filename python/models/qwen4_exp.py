@@ -743,7 +743,9 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
                 ],
             )
             try:
-                layer.ple_lookup = source.load_parallel()
+                layer.ple_lookup = source.load_parallel(
+                    host=bool(getattr(self.config, "ple_cpu_offload", False))
+                )
             finally:
                 source.close()
 

@@ -452,6 +452,8 @@ SERVING_CONFIG_FIELDS: Tuple[str, ...] = (
     # Recurrent-state cache precision for hybrid linear-attention models; the
     # nested text config is what builds the SSMCacheConfig.
     "mamba_ssm_cache_dtype",
+    # Where n-gram embedding (PLE) tables live; read when loading weights.
+    "ple_cpu_offload",
 )
 
 

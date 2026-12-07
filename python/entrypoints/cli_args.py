@@ -142,6 +142,17 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
         ),
     )
     p.add_argument(
+        "--ple-cpu-offload",
+        action="store_true",
+        default=False,
+        help=(
+            "Keep n-gram embedding (PLE) tables in host memory instead of GPU "
+            "memory; each step's kernel reads only the rows it looks up, over "
+            "the host link. Frees the tables' GPU memory for the KV cache. No "
+            "effect on models without n-gram embeddings."
+        ),
+    )
+    p.add_argument(
         "--ssm-snapshot-stride-tokens",
         type=int,
         default=256,
