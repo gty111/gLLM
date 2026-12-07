@@ -127,14 +127,24 @@ class GatedResidual(nn.Module):
         mixed = fused.gate_mix(normalized, gate, self.hidden_size, self.hc_count)
         return mixed, (streams, injection)
 
-    def combine(self, block_output, residual):
+    def combine(self, block_output, residual, out=None, shared=None):
         if not hasattr(self, "block_inject_weight"):
             raise RuntimeError("Final Gated Residual mixer has no injection weights")
         streams, logits = residual
         if block_output.shape != (*streams.shape[:-1], self.hidden_size):
             raise ValueError("Block output must have one hidden vector per stream row")
+        if out is not None and (
+            out.shape != streams.shape or out.dtype != streams.dtype or not out.is_contiguous()
+        ):
+            out = None
         return fused.combine(
-            streams, block_output, logits, self.hidden_size, self.hc_count
+            streams,
+            block_output,
+            logits,
+            self.hidden_size,
+            self.hc_count,
+            out=out,
+            shared=shared,
         )
 
     def forward(self, streams, block):

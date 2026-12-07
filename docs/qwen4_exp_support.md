@@ -133,6 +133,23 @@ partitions into separate slices. The FLA fallback and MTP verify copy their
 results into the corresponding slices. Input/residual bridges and padding
 clears preserve graph-pool lifetime safety.
 
+Admission zeroes a request's GDN/PLE state blocks (all `1 + k` of them with
+MTP). Each block is one contiguous arena entry, so the reset fills it through
+the slot-major view, one launch per block and state tensor. The earlier
+indexed fill over the layer-major view ran at a fraction of write bandwidth
+and cost about 1 ms per prefill step with MTP.
+
+Producers may also write a boundary's inputs and passthrough values straight
+into its persistent buffers, which then skips the publishing copy. BF16 QSA
+and GDN projections write into the boundary inputs
+(`project_into_boundary`). On buckets of 1024 tokens and more, the closing HC
+combine of each decoder layer writes the next layer's residual streams into
+passthrough slot 0. The GDN boundary publishes the whole contiguous `qkvz`
+and `ba` projections and returns the published `qkvz` (`return_input=True`),
+so the next segment reads `z` without a strided bridge copy. Smaller buckets
+(speculative verify) keep the copies and compact GDN core inputs, which
+measured faster there.
+
 The shared GDN snapshot path also applies to Qwen3.8-27B. That decoder wraps
 whole attention in a dynamic callback, so it does not yet use the GDN
 `forward_piecewise` direct output-buffer path. PLE snapshots apply to Flash-Next.
@@ -148,18 +165,55 @@ scratch addresses after growth. Flash-Next and Qwen3.8-27B share this path.
 
 ### HC projections and mixing
 
-Supported BF16 inputs with 1--32 token rows, 10240 input features, 320 lowrank
-features and four injection features use a two-stage Triton down projection.
+Supported BF16 inputs with 1--64 token rows use a two-stage Triton down
+projection. The measured shapes are 10240 input features with 320 lowrank
+features (Qwen3.8) and 8192 with 256 (Qwen4), each with four injection
+features.
 A 16-way split-K GEMM writes FP32 partials; the epilogue reduces them, rounds
 to BF16, divides with another BF16 rounding, and emits scaled SiLU plus the
 injection projection. Scratch and results persist for each captured shape.
 Other device/shape combinations and all up projections use cuBLAS. This is an
 HC optimization; Qwen3.8-27B has no HC down projection.
 
+Without tensor or data parallelism, the MoE block hands its routed output,
+shared-expert output and shared-gate logits to the closing HC combine. The
+kernel applies the sigmoid gate and adds the shared expert in the same pass,
+rounding like `torch.addcmul`.
+
 Attention residual combination is fused with the following MLP mixer
 normalization while materializing the streams needed by PLE and MTP.
 Gate-mixing launch geometry depends on token count, stream count, hidden width
 and dtype. These operations are captured by decode, verify and piecewise graphs.
+
+On SM90 and newer, the HC Triton kernels (grouped norm, gate mix, combine,
+combine-norm, scaled SiLU and both down-projection stages) launch with
+programmatic dependent launch. Each waits for its predecessor
+(`griddepcontrol.wait`) before touching global memory. A grid of at most a
+quarter wave then releases its successor at entry. Grids up to four waves
+release it after their stores, and larger grids launch without PDL
+(`layers/ops/pdl.py`). On a captured 40-layer HC chain, this shortened replay
+by 13--16% at 1--32 rows and 5% at 64 rows, with bitwise-identical outputs.
+
+### QSA, PLE and kernel selection
+
+- Ragged eager prefill scores QSA index blocks per request tile, so a key
+  tile is loaded once for 64 query rows. Batches of 1024 rows and more select
+  512/1024/2048 blocks with FlashInfer's windowed varlen top-k, which is
+  exact. Smaller batches and graphs keep the ragged top-k, since the windowed
+  engine has a fixed cost of about 40 us.
+- The QSA output gate reads the gate as a strided view of the fused
+  projection and writes the compact `o_proj` input in one kernel; the sigmoid
+  is rounded like the eager op.
+- The packed PLE convolution gathers its taps from the chunk or the carried
+  history and applies the branch and residual adds in one kernel; the FP32
+  convolution, SiLU and branch sum round like the eager composition.
+- Block-sparse QSA converts the page table into entry rows for every QSA
+  layer, and positions to int32, once per forward.
+- Column-major FP8 activation scales use the sgl-kernel group quantizer when
+  available.
+- FlashInfer kernel choices (TRT-LLM MoE, dense GEMMs) are tuned around the
+  startup profile forward. They are cached per model, device, FlashInfer
+  version and token budget under `~/.cache/gllm/flashinfer_autotune`.
 
 ### MTP staging lifetime
 

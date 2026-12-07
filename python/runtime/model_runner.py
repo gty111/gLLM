@@ -63,6 +63,7 @@ from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.cuda_graph import CudaGraphMixin
 from gllm.runtime.input_data import InputData
+from gllm.runtime.flashinfer_autotune import flashinfer_autotune
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
@@ -1021,7 +1022,8 @@ class ModelRunner(
             self.capture_graph()
         elif auto_cache:
             # The first profile skips attention because there are no cache views yet.
-            self.profile_run()
+            with self.flashinfer_autotune():
+                self.profile_run()
         if auto_cache:
             transient_peak = max(
                 transient_peak, torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated(),
@@ -1133,6 +1135,22 @@ class ModelRunner(
             remaining -= length
             idx += 1
         return seqs
+
+    def flashinfer_autotune(self):
+        """Context that tunes FlashInfer kernels on the forwards run inside.
+
+        Used around the full-size dummy prefill after the KV cache exists, so
+        each tuned operation covers every token bucket the engine can issue.
+        """
+        from gllm.distributed.parallel_state import get_tp_group
+
+        return flashinfer_autotune(
+            self.model_path,
+            tp_rank=get_tp_rank(),
+            tp_size=get_tp_size(),
+            max_tokens=self.max_num_batched_tokens,
+            group=get_tp_group(),
+        )
 
     @torch.inference_mode()
     def profile_run(self, stream: Optional[torch.cuda.Stream] = None):

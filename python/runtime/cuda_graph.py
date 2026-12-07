@@ -106,7 +106,9 @@ class CudaGraphMixin:
         # (cudaErrorStreamCaptureInvalidated). The startup profile_run doesn't
         # survive the intervening memory_manager.init (~30 GB KV/SSM alloc), so
         # re-run it on the capture stream to force + sync that init first.
-        self.profile_run(stream=stream)
+        # The same full-size forward tunes FlashInfer kernel choices.
+        with self.flashinfer_autotune():
+            self.profile_run(stream=stream)
 
         # Some FP8 backends (DeepGEMM, and FlashInfer's swapAB for M<32) JIT-
         # compile a distinct kernel per decode M-bucket on first use. That

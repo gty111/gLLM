@@ -25,6 +25,7 @@ from gllm.layers.attention.sparse.qsa import QsaSparseAttentionBackend
 from gllm.layers.hyper_connection import GatedResidual
 from gllm.layers.layernorm import GemmaRMSNorm
 from gllm.layers.linear import QKVParallelLinear, RowParallelLinear
+from gllm.layers.ops.output_gate import sigmoid_output_gate
 from gllm.layers.ops.qsa import prepare_qsa
 from gllm.layers.ops.state_snapshot import copy_slot_snapshots
 from gllm.layers.position_learning import (
@@ -39,7 +40,11 @@ from gllm.models.qwen3_5 import Qwen3_5GatedDeltaNet, _build_rope
 from gllm.models.qwen3_5_moe import Qwen3_5MoeLLMForCausalLM
 from gllm.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from gllm.models.weight_utils import ShardedEmbeddingLookup, get_tensor_from_dict
-from gllm.runtime.piecewise_cuda_graph import PiecewiseRuntime, piecewise_dynamic_tensor
+from gllm.runtime.piecewise_cuda_graph import (
+    PiecewiseRuntime,
+    piecewise_dynamic_tensor,
+    project_into_boundary,
+)
 
 
 TEXT_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text")
@@ -294,8 +299,8 @@ class Qwen4ExpAttention(nn.Module):
         return self.o_proj(output)
 
     def forward_piecewise(self, input_data, hidden, *passthrough):
-        qkv = self.qkv_proj(hidden)
-        index_qk = self.indexer.index_qk_proj(hidden)
+        qkv = project_into_boundary(self.qkv_proj, hidden, 0)
+        index_qk = project_into_boundary(self.indexer.index_qk_proj, hidden, 1)
         output, *bridged = piecewise_dynamic_tensor(
             lambda projected, index: self._forward_core(input_data, projected, index),
             qkv,
@@ -384,7 +389,7 @@ class Qwen4ExpAttention(nn.Module):
             scale=self.scaling,
             layer=self.kv_layer_id,
         )
-        return (output * gate.sigmoid()).reshape(-1, self.q_size)
+        return sigmoid_output_gate(output, gate)
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
@@ -493,7 +498,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hidden, residual = self.mlp_hyper_connection.combine_and_mix(
             hidden, (streams, injection)
         )
-        return self.mlp_hyper_connection.combine(self.mlp(hidden), residual)
+        runtime = PiecewiseRuntime.current()
+        # The next layer passes these streams through its attention boundary
+        # (slot 0); writing them there under capture saves the boundary copy.
+        out = None if runtime is None else runtime.passthrough_target(0, residual[0])
+        parts = self.mlp.forward_parts(hidden)
+        if parts is None:
+            return self.mlp_hyper_connection.combine(self.mlp(hidden), residual, out=out)
+        # The combine kernel adds the gated shared expert to the routed output.
+        routed, shared = parts
+        return self.mlp_hyper_connection.combine(routed, residual, out=out, shared=shared)
 
 
 class Qwen4ExpModel(nn.Module):

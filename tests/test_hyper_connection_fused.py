@@ -42,35 +42,49 @@ def test_fused_hyper_connection(rows, hidden, groups):
     torch.testing.assert_close(
         combine(x, block, logits, hidden, groups), expected_combine, atol=0, rtol=0
     )
+    # A gated shared expert folded in matches addcmul followed by combine,
+    # also when written into a caller-provided buffer.
+    routed = torch.randn_like(block)
+    gate_logits = torch.randn((rows, 1), device="cuda", dtype=x.dtype)
+    out = torch.empty_like(x)
+    actual = combine(x, routed, logits, hidden, groups, out=out, shared=(block, gate_logits))
+    assert actual.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(
+        actual,
+        combine(x, torch.addcmul(routed, gate_logits.sigmoid(), block), logits, hidden, groups),
+        atol=0,
+        rtol=0,
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-@pytest.mark.parametrize("rows", [1, 32, 128])
+@pytest.mark.parametrize("rows", [1, 32, 64, 128])
+@pytest.mark.parametrize("hidden,rank", [(2560, 320), (2048, 256)])
 @torch.inference_mode()
-def test_packed_projections_preserve_checkpoint_and_graph(rows):
+def test_packed_projections_preserve_checkpoint_and_graph(rows, hidden, rank):
     from torch.nn import functional as F
 
     from gllm.layers.hyper_connection import GatedResidual
 
     torch.manual_seed(17)
-    module = GatedResidual(2560, 4, 320, device="cuda", dtype=torch.bfloat16)
-    x = torch.randn(rows, 10240, device="cuda", dtype=torch.bfloat16)
+    module = GatedResidual(hidden, 4, rank, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(rows, hidden * 4, device="cuda", dtype=torch.bfloat16)
     norm = module.hc_norm(x)
     down = F.linear(norm, module.input_mix_weight_down.weight)
     injection = F.linear(norm, module.block_inject_weight.weight)
-    expected = gate_mix(norm, module.input_mix_weight_up(F.silu(down / 4)), 2560, 4)
+    expected = gate_mix(norm, module.input_mix_weight_up(F.silu(down / 4)), hidden, 4)
     keys = set(module.state_dict())
     module.process_weights_after_loading()
     mixed, residual = module.mix(x)
     torch.testing.assert_close(mixed, expected, atol=0.008, rtol=0.015)
     torch.testing.assert_close(residual[1], injection, atol=0.004, rtol=0.015)
     assert set(module.state_dict()) == keys
-    assert module._mix_inject_weight.shape == (336, 10240)
+    assert module._mix_inject_weight.shape == ((rank + 4 + 15) // 16 * 16, hidden * 4)
     assert (
         module.input_mix_weight_down.weight.untyped_storage().data_ptr()
         == module._mix_inject_weight.untyped_storage().data_ptr()
     )
-    block = torch.randn(rows, 2560, device="cuda", dtype=x.dtype)
+    block = torch.randn(rows, hidden, device="cuda", dtype=x.dtype)
     for _ in range(3):
         module.combine(block, module.mix(x)[1])
     graph = torch.cuda.CUDAGraph()
@@ -182,3 +196,68 @@ def test_down_projection_fp64_oracle_and_graph(rows, dtype, strided):
     torch.testing.assert_close(
         captured[1], torch.zeros_like(captured[1]), atol=0, rtol=0
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="programmatic dependent launch needs SM90+",
+)
+@pytest.mark.parametrize("rows,mode", [(1, 1), (64, 2)])
+@torch.inference_mode()
+def test_pdl_chain_matches_serialized_launches(monkeypatch, rows, mode):
+    """Back-to-back HC kernels with PDL (entry or exit release) in one graph
+    read each predecessor's output exactly as serialized launches do."""
+    from gllm.layers.ops import hyper_connection as hc
+    from gllm.layers.ops import projection
+    from gllm.layers.ops.pdl import pdl_mode
+
+    hidden, groups, rank = 2048, 4, 256
+    torch.manual_seed(7)
+    dev, dt = "cuda", torch.bfloat16
+    norm_w = torch.randn(hidden * groups, device=dev, dtype=dt) * 0.1
+    down = torch.randn((rank + groups + 15) // 16 * 16, hidden * groups, device=dev, dtype=dt) * 0.02
+    up = torch.randn(hidden * groups, rank, device=dev, dtype=dt) * 0.05
+    blk = torch.randn(hidden, hidden, device=dev, dtype=dt) * 0.02
+    streams0 = torch.randn(rows, hidden * groups, device=dev, dtype=dt)
+
+    def chain(workspace):
+        streams = streams0
+        block = torch.zeros(rows, hidden, device=dev, dtype=dt)
+        logits = torch.zeros(rows, groups, device=dev, dtype=dt)
+        for _ in range(4):
+            streams, normalized = hc.combine_norm(
+                streams, block, logits, norm_w, hidden, groups, 1e-6
+            )
+            lowrank, logits = workspace.run(normalized, down, rank, groups)
+            lowrank = hc.scaled_silu(lowrank, groups)
+            mixed = hc.gate_mix(normalized, F.linear(lowrank, up), hidden, groups)
+            block = F.linear(mixed, blk)
+        streams = hc.combine(streams, block, logits, hidden, groups)
+        return hc.grouped_norm(streams, norm_w, hidden, groups, 1e-6)
+
+    def replay(force):
+        for module in (hc, projection):
+            monkeypatch.setattr(
+                module, "pdl_mode", (lambda t, c: force) if force is not None else pdl_mode
+            )
+        workspace = DownProjectionWorkspace()
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            chain(workspace)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = chain(workspace)
+        graph.replay()
+        torch.cuda.synchronize()
+        return out.clone()
+
+    # Small grids release at entry, up to four waves after their stores,
+    # and larger grids launch without PDL.
+    sms = torch.cuda.get_device_properties(streams0.device).multi_processor_count
+    assert pdl_mode(streams0, 1) == 1
+    assert pdl_mode(streams0, sms) == 2
+    assert pdl_mode(streams0, 4 * sms + 1) == 0
+    serialized = replay(0)
+    assert torch.equal(replay(mode), serialized)
+    assert torch.equal(replay(None), serialized)

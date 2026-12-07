@@ -632,3 +632,37 @@ def test_host_table_lookup_matches_resident_lookup(fp8):
     torch.testing.assert_close(result, resident(flat), rtol=0, atol=0)
     host.close()
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("lens", [[17], [1, 2, 9, 30], [3, 0, 5]])
+@pytest.mark.parametrize("width,dilation", [(32, 3), (8192, 3), (1100, 2)])
+@torch.inference_mode()
+def test_fused_packed_ple_convolution_matches_eager(lens, width, dilation):
+    from gllm.layers.ops.ple_conv import ple_conv_residual
+
+    torch.manual_seed(97)
+    taps, dtype = 4, torch.bfloat16
+    tokens, length = sum(lens), (taps - 1) * dilation
+    streams, gated, normalized = (
+        torch.randn(tokens, width, device="cuda", dtype=dtype) for _ in range(3)
+    )
+    history = torch.randn(len(lens), length, width, device="cuda", dtype=dtype)
+    weight = torch.randn(width, 1, taps, device="cuda", dtype=dtype)
+    boundaries = torch.tensor([0] + lens, device="cuda").cumsum(0)
+    positions = torch.arange(tokens, device="cuda")
+    requests = torch.bucketize(positions, boundaries[1:], right=True)
+    relative = positions - boundaries[requests]
+    conv = torch.zeros(tokens, width, device="cuda")
+    for tap in range(taps):
+        lag = (taps - 1 - tap) * dilation
+        current = normalized[(positions - lag).clamp_min(0)]
+        previous = history[requests, (length + relative - lag).clamp(0, length - 1)]
+        values = torch.where((relative >= lag)[:, None], current, previous)
+        conv = conv + values.float() * weight[:, 0, tap].float()
+    expected = streams + (gated + torch.nn.functional.silu(conv.to(dtype)))
+    actual = ple_conv_residual(
+        streams, gated, normalized, history, weight, requests, relative, dilation=dilation
+    )
+    # FP32 accumulation may contract into FMAs; allow one BF16 rounding step.
+    torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
+    assert (actual != expected).float().mean() < 0.01

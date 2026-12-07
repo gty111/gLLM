@@ -218,6 +218,98 @@ def test_passthrough_tensor_is_bridged_out_of_graph_owned_storage():
     torch.testing.assert_close(bridged_residual, residual)
 
 
+def test_producer_written_passthrough_skips_the_boundary_copy(monkeypatch):
+    import gllm.runtime.piecewise_cuda_graph as piecewise
+
+    monkeypatch.setattr(piecewise, "PRODUCER_WRITE_MIN_TOKENS", 8)
+    passthrough_buffers = []
+
+    class _Capture:
+        def add_eager(self, fn, *, capture_result=None):
+            return capture_result
+
+    runtime = PiecewiseRuntime(
+        bucket=8, num_tokens=3, workspace_tokens=16, passthrough_buffers=passthrough_buffers
+    )
+    like = torch.empty(8, 4)
+    assert runtime.passthrough_target(0, like) is None  # not capturing
+    runtime.capture = _Capture()
+    target = runtime.passthrough_target(0, like)
+    target.copy_(torch.arange(32, dtype=torch.float32).view(8, 4))
+    copies = []
+    original = torch.Tensor.copy_
+    monkeypatch.setattr(
+        torch.Tensor, "copy_", lambda self, src, *a, **k: copies.append(1) or original(self, src, *a, **k)
+    )
+    _, bridged = runtime.dynamic_tensor(lambda value: value, torch.zeros(8, 4), target)
+    assert bridged.data_ptr() == target.data_ptr()
+    # Only the boundary input is copied; the passthrough already lives there.
+    assert len(copies) == 1
+    assert len(passthrough_buffers) == 1
+    assert runtime.passthrough_target(0, torch.empty(5, 4)) is None  # not the bucket
+
+
+def test_boundary_returns_its_published_input():
+    from gllm.runtime.piecewise_cuda_graph import piecewise_dynamic_tensor
+
+    class _Capture:
+        def add_eager(self, fn, *, capture_result=None):
+            return capture_result
+
+    x = torch.arange(32, dtype=torch.float32).view(8, 4)
+    residual = torch.ones(8, 2)
+    # Eager: the input itself.
+    out, published, bridged = piecewise_dynamic_tensor(
+        lambda v: v * 2, x, residual, return_input=True
+    )
+    assert published is x and bridged is residual
+    torch.testing.assert_close(out, x * 2)
+    runtime = PiecewiseRuntime(bucket=8, num_tokens=3, workspace_tokens=16)
+    runtime.capture = _Capture()
+    out, published, bridged = runtime.dynamic_tensor(
+        lambda v: v, x, residual, return_input=True
+    )
+    # Captured: the persistent buffer the boundary copied ``x`` into.
+    assert published.data_ptr() != x.data_ptr()
+    torch.testing.assert_close(published, x)
+    torch.testing.assert_close(bridged, residual)
+    assert runtime.dynamic_tensor(lambda v: v, x, return_input=True)[1].shape == x.shape
+
+
+def test_projection_written_into_boundary_input_skips_its_copy():
+    from gllm.runtime.piecewise_cuda_graph import project_into_boundary
+
+    class _Capture:
+        def add_eager(self, fn, *, capture_result=None):
+            return capture_result
+
+    class _Linear(torch.nn.Module):
+        quant_method = torch.nn.functional.linear
+        bias = None
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.randn(6, 4), requires_grad=False)
+
+        def forward(self, x):
+            return torch.nn.functional.linear(x, self.weight)
+
+    linear, x = _Linear(), torch.randn(8, 4)
+    torch.testing.assert_close(project_into_boundary(linear, x, 0), linear(x))  # eager
+    inputs = []
+    runtime = PiecewiseRuntime(bucket=8, num_tokens=3, workspace_tokens=16, break_input_buffers=inputs)
+    runtime.capture = _Capture()
+    with runtime.activate():
+        projected = project_into_boundary(linear, x, 0)
+        side = project_into_boundary(linear, x, 1)
+        torch.testing.assert_close(projected, linear(x))
+        _, published = runtime.dynamic_tensor(
+            lambda v, w: v, projected, inputs=(side,), return_input=True
+        )
+    assert published.data_ptr() == projected.data_ptr()
+    assert len(inputs) == 2 and side.data_ptr() == inputs[1].data_ptr()
+
+
 def test_passthrough_slot_keeps_one_buffer_per_shape():
     # Hybrid layers carry different gates in the same passthrough slot (a GDN
     # ``z`` vs. an attention output gate); each shape gets its own buffer and

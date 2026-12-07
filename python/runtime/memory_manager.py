@@ -585,6 +585,13 @@ class SSMSegment(RecurrentStateSegment):
             *temp_shape,
         ):
             raise ValueError(self.temporal_state.shape)
+        # Slot-major views for resets: each block is one contiguous entry, so
+        # zeroing it is a plain fill rather than a per-layer strided walk.
+        self._slot_states = [
+            state_cache.tensor("conv_state"),
+            state_cache.tensor("temporal_state"),
+            *self.auxiliary_states.values(),
+        ]
 
         self._reserve_dummy_slot()
 
@@ -602,9 +609,7 @@ class SSMSegment(RecurrentStateSegment):
 
     def _reset_block(self, block: int) -> None:
         def _zero():
-            self.conv_state[:, block].zero_()
-            self.temporal_state[:, block].zero_()
-            for state in getattr(self, "auxiliary_states", {}).values():
+            for state in self._slot_states:
                 state[block].zero_()
 
         if self.restore_stream is not None:
@@ -614,17 +619,15 @@ class SSMSegment(RecurrentStateSegment):
             _zero()
 
     def reset_blocks(self, blocks: list) -> None:
-        """Zero several blocks with one launch per state tensor, on the
-        current stream."""
-        if len(blocks) == 1:
-            self._reset_block(blocks[0])
-            return
-        device = self.temporal_state.device
-        idx = async_tensor_h2d(blocks, torch.int64, device, device.type == "cuda")
-        self.conv_state.index_fill_(1, idx, 0)
-        self.temporal_state.index_fill_(1, idx, 0)
-        for state in self.auxiliary_states.values():
-            state.index_fill_(0, idx, 0)
+        """Zero several blocks on the current stream.
+
+        A block is one contiguous entry per state tensor, so a fill per block
+        runs near write bandwidth; a single indexed fill over all blocks is
+        several times slower for multi-megabyte entries.
+        """
+        for block in blocks:
+            for state in self._slot_states:
+                state[block].zero_()
 
     def allocate_block_table(self, n: int) -> Optional[list]:
         """Borrow ``n`` blocks for a sequence's SSM state block table.

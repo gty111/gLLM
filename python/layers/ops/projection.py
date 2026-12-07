@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from gllm.layers.ops.pdl import pdl_epilogue, pdl_mode, pdl_prologue
+
 
 @cache
 def _device_major(device):
@@ -13,19 +15,20 @@ def _device_major(device):
 
 
 def supports_fused_down(x, weight, rank, groups):
-    # Dispatch only the supported device and measured shape. Larger token
-    # counts and other architectures retain their existing GEMM implementation.
+    # Dispatch only the supported device and measured shapes (hidden widths
+    # of 10240 and 8192, ranks 320 and 256). Larger token counts and other
+    # architectures retain their existing GEMM implementation.
     return (
         weight is not None
         and x.is_cuda
         and weight.device == x.device
         and x.dtype == weight.dtype == torch.bfloat16
         and x.ndim == 2
-        and 0 < x.shape[0] <= 32
-        and x.shape[1] == 10240
-        and rank == 320
-        and groups == 4
-        and weight.shape == (336, 10240)
+        and 0 < x.shape[0] <= 64
+        and x.shape[1] % 2048 == 0
+        and rank % 32 == 0
+        and groups <= 16
+        and weight.shape == ((rank + groups + 15) // 16 * 16, x.shape[1])
         and x.stride(-1) == 1
         and weight.is_contiguous()
         and _device_major(x.device) == 10
@@ -45,7 +48,9 @@ def _down_gemm(
     BN: tl.constexpr,
     BK: tl.constexpr,
     SPLIT: tl.constexpr,
+    PDL: tl.constexpr,
 ):
+    pdl_prologue(PDL)
     rows = tl.program_id(0) * BM + tl.arange(0, BM)
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
     part = tl.program_id(2)
@@ -70,6 +75,7 @@ def _down_gemm(
         acc,
         (rows[:, None] < M) & (cols[None, :] < N),
     )
+    pdl_epilogue(PDL)
 
 
 @triton.jit
@@ -83,7 +89,9 @@ def _finish_down(
     G: tl.constexpr,
     SPLIT: tl.constexpr,
     B: tl.constexpr,
+    PDL: tl.constexpr,
 ):
+    pdl_prologue(PDL)
     row = tl.program_id(0)
     cols = tl.program_id(1) * B + tl.arange(0, B)
     parts = tl.arange(0, SPLIT)
@@ -98,6 +106,7 @@ def _finish_down(
     activated = scaled * tl.sigmoid(scaled)
     tl.store(L + row * R + cols, activated, cols < R)
     tl.store(I + row * G + cols - R, projected, (cols >= R) & (cols < N))
+    pdl_epilogue(PDL)
 
 
 class DownProjectionWorkspace:
@@ -127,7 +136,9 @@ class DownProjectionWorkspace:
                 torch.empty((m, groups), device=x.device, dtype=x.dtype),
             )
         partial, lowrank, injection = self._buffers[key]
-        _down_gemm[(triton.cdiv(m, 16), triton.cdiv(n, 32), 16)](
+        grid = (triton.cdiv(m, 16), triton.cdiv(n, 32), 16)
+        pdl = pdl_mode(x, grid[0] * grid[1] * grid[2])
+        _down_gemm[grid](
             x,
             weight,
             partial,
@@ -139,11 +150,15 @@ class DownProjectionWorkspace:
             32,
             128,
             16,
+            pdl,
             num_warps=4,
             num_stages=3,
+            launch_pdl=pdl > 0,
             enable_fp_fusion=False,
         )
-        _finish_down[(m, triton.cdiv(n, 128))](
+        grid = (m, triton.cdiv(n, 128))
+        pdl = pdl_mode(x, grid[0] * grid[1])
+        _finish_down[grid](
             partial,
             lowrank,
             injection,
@@ -153,7 +168,9 @@ class DownProjectionWorkspace:
             groups,
             16,
             128,
+            pdl,
             num_warps=4,
+            launch_pdl=pdl > 0,
             enable_fp_fusion=False,
         )
         return lowrank, injection

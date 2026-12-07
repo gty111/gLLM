@@ -88,6 +88,7 @@ from gllm.layers.ops.mamba import (
 from gllm.layers.ops.mtp_embed_norm import (
     fused_mtp_embed_hidden_gemma_norm,
 )
+from gllm.layers.ops.output_gate import sigmoid_output_gate
 from gllm.layers.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 from gllm.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from gllm.runtime.memory_manager import SSMCacheConfig
@@ -111,8 +112,10 @@ from gllm.models.weight_loader import (
 from gllm.models.mixins import StandardCausalLMMixin
 from gllm.models.mtp_utils import detached_head, load_remapped_weights
 from gllm.runtime.piecewise_cuda_graph import (
+    PRODUCER_WRITE_MIN_TOKENS,
     PiecewiseRuntime,
     piecewise_dynamic_tensor,
+    project_into_boundary,
 )
 
 
@@ -151,6 +154,8 @@ def _apply_strided_attention_output_gate(
     gate: torch.Tensor,
 ) -> torch.Tensor:
     """Apply a fused-projection gate without first compacting its view."""
+    if gate.dim() == 3:
+        return sigmoid_output_gate(attn_out, gate)
     gated = attn_out.view_as(gate) * torch.sigmoid(gate)
     return gated.reshape(*gate.shape[:-2], -1)
 
@@ -697,31 +702,44 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return self._finish(core, z)
 
     def forward_piecewise(self, input_data, hidden_states, *passthrough):
-        mixed_qkv, a, b, z = self._project(hidden_states)
+        # Publish the contiguous projections whole: the core slices q/k/v and
+        # a/b from them, and the next segment reads z from the published
+        # buffer instead of passing a strided slice through the boundary.
+        qkvz = project_into_boundary(self.in_proj_qkvz, hidden_states, 0)
+        ba = project_into_boundary(self.in_proj_ba, hidden_states, 1)
+        qkv_width = 2 * (self.key_dim // get_tp_size()) + self.value_dim // get_tp_size()
 
-        def core_into(out, qkv, gate_a, gate_b):
+        def split(qkvz_, ba_):
+            _, _, _, _, b, a = self._split_qkvzba(qkvz_, ba_)
+            if qkvz_.shape[0] < PRODUCER_WRITE_MIN_TOKENS:
+                # Small (decode/verify) batches run faster on compact inputs.
+                return qkvz_[:, :qkv_width].contiguous(), a.contiguous(), b.contiguous()
+            return qkvz_[:, :qkv_width], a, b
+
+        def core_into(out, qkvz_, ba_):
             # The SSM segment is built only after the memory-profile forward.
             if getattr(input_data.memory_manager, "ssm_segment", None) is None:
                 return out.zero_()
-            return self._forward_core(input_data, qkv, gate_a, gate_b, out=out)
+            return self._forward_core(input_data, *split(qkvz_, ba_), out=out)
 
-        def core(qkv, gate_a, gate_b):
+        def core(qkvz_, ba_):
             if getattr(input_data.memory_manager, "ssm_segment", None) is None:
-                return qkv.new_zeros(
-                    (qkv.shape[0], self.tp_num_v_heads, self.head_v_dim)
+                return qkvz_.new_zeros(
+                    (qkvz_.shape[0], self.tp_num_v_heads, self.head_v_dim)
                 )
-            return self._forward_core(input_data, qkv, gate_a, gate_b)
+            return self._forward_core(input_data, *split(qkvz_, ba_))
 
-        core, *bridged = piecewise_dynamic_tensor(
+        core, published, *bridged = piecewise_dynamic_tensor(
             core,
-            mixed_qkv,
+            qkvz,
             *passthrough,
-            z,
-            inputs=(a, b),
+            inputs=(ba,),
             output_shape=(self.tp_num_v_heads, self.head_v_dim),
             out_fn=core_into,
+            return_input=True,
         )
-        return self._finish(core, bridged[-1]), *bridged[:-1]
+        z = self._split_qkvzba(published, ba)[3]
+        return self._finish(core, z), *bridged
 
     def _forward_core(self, input_data, mixed_qkv, a, b, *, out=None):
         seq_len = mixed_qkv.shape[0]
