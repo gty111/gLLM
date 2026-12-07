@@ -1,8 +1,27 @@
-# Qwen3.8-Flash-Next support
+# Qwen3.8-Flash-Next and Qwen4 MoE support
 
 The native `Qwen4ExpForConditionalGeneration` architecture is registered for
-BF16/FP8 text and multimodal inference with TP/EP. Transformers 5.19.0 or newer
+BF16/FP8 text and multimodal inference with TP/EP. Transformers 5.26.0 or newer
 provides the native config and processor. PP and DP-attention are unsupported.
+
+## Qwen4 MoE
+
+Qwen4 MoE checkpoints (`Qwen4MoeForConditionalGeneration`, `qwen4_moe`, e.g.
+Qwen4-35B-A3B) are the released form of the same architecture: Transformers
+defines their classes as renamed Qwen4Exp subclasses, so they load into the
+same model. Their differences are outside the model:
+
+- The processor and tokenizer are checkpoint code (`processing_qwen4.py`,
+  `tokenization_qwen4.py`): chat rendering is a Python encoder, not a Jinja
+  template, and loading them needs `trust_remote_code`. The processor returns
+  one pad per visual unless asked for the processed features; the offline
+  path asks for them, so prompts carry each visual's expanded pads.
+- The HTTP front end renders chats with the upstream Qwen4 renderer and reads
+  the `tiktoken.model` vocabulary with the checkpoint's pre-tokenizer pattern;
+  its prompts match the Python encoder token for token. Reasoning and tool
+  calls use the `qwen4` parsers. The encoder ignores a `thinking` template
+  argument; the front end treats `thinking: false` like `enable_thinking:
+  false`. Use `reasoning_effort` (`off`, `low`, `high`, `xhigh`) to be explicit.
 
 ## Implemented
 

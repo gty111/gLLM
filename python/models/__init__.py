@@ -57,6 +57,10 @@ MODEL_ARCH_REGISTRY: Dict[str, Tuple[type, Dict[str, bool]]] = {
     "Qwen3_5ForConditionalGeneration": (Qwen3_5ForConditionalGeneration, {"mm": True, "hybrid": True}),
     "Qwen3_5MoeForConditionalGeneration": (Qwen3_5MoeForConditionalGeneration, {"mm": True, "hybrid": True}),
     "Qwen4ExpForConditionalGeneration": (Qwen4ExpForConditionalGeneration, {"mm": True, "hybrid": True}),
+    "Qwen4MoeForConditionalGeneration": (
+        Qwen4ExpForConditionalGeneration,
+        {"mm": True, "hybrid": True, "remote_processor": True},
+    ),
     "KimiK25ForConditionalGeneration": (
         KimiK25ForConditionalGeneration,
         {"mla": True, "mm": True, "normalize_kimi_quant": True},

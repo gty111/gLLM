@@ -647,6 +647,12 @@ class ModelLoader:
         return _arch_capabilities(self.architecture).get("mm", False)
 
     @property
+    def remote_processor(self):
+        """Whether the checkpoint's own processor code must be loaded: its
+        chat rendering lives there rather than in a Jinja template."""
+        return _arch_capabilities(self.architecture).get("remote_processor", False)
+
+    @property
     def use_hybrid_state(self):
         """Whether the model has linear-attention (Mamba/GDN) layers that need
         a recurrent-state cache *in addition to* the regular KV cache.

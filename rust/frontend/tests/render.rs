@@ -26,6 +26,9 @@ impl Llm for Capture {
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.tx.subscribe()
     }
+    async fn check_health_generate(&self, _: std::time::Duration) -> Result<(), vllm_llm::NotReady> {
+        Ok(())
+    }
     async fn generate_n(&self, request: GenerateRequest, _n: NonZeroU32) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
         *self.seen.lock().unwrap() = Some(request);
         Err(vllm_llm::Error::Unavailable { message: "captured".into() })
@@ -43,15 +46,18 @@ impl Llm for Capture {
 async fn render() {
     let model = std::env::var("GLLM_RENDER_MODEL").unwrap();
     let body: serde_json::Value = serde_json::from_str(&std::env::var("GLLM_RENDER_REQUEST").unwrap()).unwrap();
-    let loaded = vllm_chat::load_model_backends(&model, LoadModelBackendsOptions::default()).await.unwrap();
+    let options = LoadModelBackendsOptions {
+        tool_call_parser: vllm_chat::ParserSelection::Explicit("qwen3_coder".into()),
+        ..Default::default()
+    };
+    let loaded = vllm_chat::load_model_backends(&model, options).await.unwrap();
     let seen = Arc::new(Mutex::new(None));
     let llm = Capture {
-        info: LlmInfo { max_model_len: 32768, model_dtype: serde_json::from_value(serde_json::json!("bfloat16")).ok(), supports_lora: false, allow_missing_mm_embeddings: false, vllm_version: String::new() },
+        info: LlmInfo { max_model_len: 32768, model_dtype: serde_json::from_value(serde_json::json!("bfloat16")).ok(), supports_lora: false, allow_missing_mm_embeddings: false, is_kv_consumer: false, vllm_version: String::new(), fingerprint: None },
         seen: seen.clone(),
         tx: watch::channel(true).0,
     };
-    let chat = ChatLlm::new(TextLlm::new(llm, loaded.text_backend), loaded.chat_backend)
-        .with_tool_call_parser(vllm_chat::ParserSelection::Explicit("qwen3_coder".into()));
+    let chat = ChatLlm::new(TextLlm::new(llm, loaded.text_backend), loaded.chat_backend);
     let mut parts = Vec::new();
     if let Some(url) = body["image"].as_str() {
         parts.push(vllm_chat::ChatContentPart::ImageUrl { image_url: url.to_owned(), detail: None, uuid: None });

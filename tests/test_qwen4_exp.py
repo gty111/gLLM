@@ -79,6 +79,33 @@ def config(raw_config):
     return parse_text_config(raw_config)
 
 
+def test_qwen4_moe_config_shares_the_flash_next_geometry(raw_config):
+    """Qwen4 MoE renames Qwen4Exp; the same fields yield the same model."""
+    from transformers import AutoConfig
+
+    from gllm.models import MODEL_ARCH_REGISTRY
+
+    moe = copy.deepcopy(raw_config)
+    moe["model_type"] = "qwen4_moe"
+    moe["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+    moe["text_config"]["model_type"] = "qwen4_moe_text"
+    native = AutoConfig.for_model(**moe)
+    exp, released = parse_text_config(raw_config), parse_text_config(native.to_dict())
+    for name in ("layer_types", "qsa_layer_ids", "gdn_layer_ids", "ple_layer_indices",
+                 "hyper_hidden_size", "ple_head_dim", "ple_history_length",
+                 "indexer_head_dim", "indexer_budget", "num_experts", "num_experts_per_tok"):
+        assert getattr(released, name) == getattr(exp, name), name
+    model, capabilities = MODEL_ARCH_REGISTRY["Qwen4MoeForConditionalGeneration"]
+    assert model is MODEL_ARCH_REGISTRY["Qwen4ExpForConditionalGeneration"][0]
+    assert capabilities["remote_processor"] and capabilities["hybrid"] and capabilities["mm"]
+
+
+def test_config_rejects_other_text_models(raw_config):
+    raw_config["text_config"]["model_type"] = "qwen3_5_moe_text"
+    with pytest.raises(ValueError, match="qwen4_moe_text"):
+        parse_text_config(raw_config)
+
+
 @pytest.mark.parametrize(
     "alias", ["full_attention", "qwen_sparse_attention", "indexed_attention"]
 )

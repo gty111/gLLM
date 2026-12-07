@@ -23,11 +23,11 @@ python = ["dep:icu_properties", "dep:pyo3"]
 # Protocol-agnostic layers of vLLM's Rust front end (chat templates, tokenizer,
 # detokenizer, tool/reasoning parsers, multimodal), pinned to one upstream
 # commit. All vllm-* crates must use the same rev.
-vllm-chat = { git = "https://github.com/vllm-project/vllm", rev = "418af607309d819bf091229bcc3d8ca8e5ce007f" }
-vllm-text = { git = "https://github.com/vllm-project/vllm", rev = "418af607309d819bf091229bcc3d8ca8e5ce007f" }
-vllm-llm = { git = "https://github.com/vllm-project/vllm", rev = "418af607309d819bf091229bcc3d8ca8e5ce007f" }
-vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", rev = "418af607309d819bf091229bcc3d8ca8e5ce007f" }
-vllm-engine-core-client = { git = "https://github.com/vllm-project/vllm", rev = "418af607309d819bf091229bcc3d8ca8e5ce007f" }
+vllm-chat = { git = "https://github.com/vllm-project/vllm", rev = "937ab3837e9b19af5e79681c800e3c2edd3920e5" }
+vllm-text = { git = "https://github.com/vllm-project/vllm", rev = "937ab3837e9b19af5e79681c800e3c2edd3920e5" }
+vllm-llm = { git = "https://github.com/vllm-project/vllm", rev = "937ab3837e9b19af5e79681c800e3c2edd3920e5" }
+vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", rev = "937ab3837e9b19af5e79681c800e3c2edd3920e5" }
+vllm-engine-core-client = { git = "https://github.com/vllm-project/vllm", rev = "937ab3837e9b19af5e79681c800e3c2edd3920e5" }
 
 anyhow = "1.0.100"
 async-trait = "0.1.89"

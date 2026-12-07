@@ -103,6 +103,17 @@ class TokenizerMixin:
                     self.tokenizer,
                     self.model_loader.config.media_placeholder_token_id,
                 )
+            elif self.model_loader.remote_processor:
+                # Qwen4's processor returns one unexpanded pad per visual
+                # unless asked for the processed features; their ids expand
+                # each pad to its grid.
+                out = self.processor.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    return_dict=True,
+                    **template_kwargs,
+                )["input_ids"][0]
             else:
                 out = self.processor.apply_chat_template(
                     messages,

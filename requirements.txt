@@ -1,6 +1,6 @@
 numpy
 tqdm
-transformers >= 5.19.0
+transformers >= 5.26.0
 tiktoken >= 0.13.0 # Kimi K2.x tokenizer
 openai >= 2.53.0
 logger

@@ -1,4 +1,8 @@
-"""Qwen3.8-Flash-Next text, vision and MTP inference.
+"""Qwen3.8-Flash-Next and Qwen4 MoE text, vision and MTP inference.
+
+Qwen4 MoE (``qwen4_moe``) is the released name of the same architecture: its
+Transformers classes subclass Qwen4Exp's without changing the model, so one
+implementation serves both.
 
 Reuses gLLM's TP/EP GDN and MoE. Raw index keys live in ordinary paged KV
 storage, so prefix reuse / eviction follows the same ownership as K/V. The
@@ -38,13 +42,17 @@ from gllm.models.weight_utils import ShardedEmbeddingLookup, get_tensor_from_dic
 from gllm.runtime.piecewise_cuda_graph import PiecewiseRuntime, piecewise_dynamic_tensor
 
 
+TEXT_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text")
+
+
 def parse_text_config(raw):
     """Normalize native Transformers config and derive cache/stream geometry."""
     from transformers import Qwen4ExpTextConfig
 
     text = dict(raw.get("text_config", raw))
-    if text.get("model_type") != "qwen4_exp_text":
-        raise ValueError("Expected a qwen4_exp_text config")
+    if text.get("model_type") not in TEXT_MODEL_TYPES:
+        raise ValueError(f"Expected a text config of type {' or '.join(TEXT_MODEL_TYPES)}")
+    text["model_type"] = "qwen4_exp_text"
     aliases = {"full_attention", "qwen_sparse_attention", "indexed_attention"}
     text["layer_types"] = [
         "indexed_attention" if kind in aliases else kind for kind in text["layer_types"]

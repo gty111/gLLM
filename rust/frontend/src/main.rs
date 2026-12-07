@@ -108,11 +108,13 @@ pub fn legacy_v4_effort(model_path: &str) -> bool {
     encoder.is_some_and(|src| !src.windows(15).any(|w| w == b"Beyond maximum "))
 }
 
-/// DeepSeek V4/V4.1 thinking markup differs per release; pick it from the
-/// architecture so a checkpoint directory name does not matter.
+/// DeepSeek V4/V4.1 and Qwen4 thinking markup differs per release; pick it
+/// from the architecture so a checkpoint directory name does not matter.
 fn reasoning_parser_for(model_path: &str) -> Option<&'static str> {
     let arch = architecture(model_path)?;
-    if arch.contains("deepseekv41") {
+    if arch.contains("qwen4moe") {
+        Some("qwen4")
+    } else if arch.contains("deepseekv41") {
         Some("deepseek_v41")
     } else if arch.contains("deepseekv4") {
         Some("deepseek_v4")
@@ -133,7 +135,9 @@ fn default_python() -> String {
 /// end did: Qwen3.5+ emits `<function=..><parameter=..>`, older Qwen Hermes JSON.
 fn tool_parser_for(model_path: &str) -> Option<&'static str> {
     let arch = architecture(model_path)?;
-    if arch.contains("qwen3_5") || arch.contains("qwen3.5") {
+    if arch.contains("qwen4moe") {
+        Some("qwen4")
+    } else if arch.contains("qwen3_5") || arch.contains("qwen3.5") {
         Some("qwen3_coder")
     } else if arch.contains("qwen") {
         Some("qwen3_json")
@@ -202,9 +206,10 @@ async fn main() -> Result<()> {
     let output = GllmLlm::bind_output(&ipc_prefix).await?;
     // Tokenizer and chat template load while the workers start.
     let model_path = args.model_path.clone();
-    let backends = tokio::spawn(async move {
-        vllm_chat::load_model_backends(&model_path, LoadModelBackendsOptions::default()).await
-    });
+    let (tool_call_parser, reasoning_parser) = chat_parsers(&args);
+    info!(?tool_call_parser, ?reasoning_parser, "parsers");
+    let options = LoadModelBackendsOptions { tool_call_parser, reasoning_parser, ..Default::default() };
+    let backends = tokio::spawn(async move { vllm_chat::load_model_backends(&model_path, options).await });
     let arena = (args.media_arena_gb > 0.0)
         .then(|| MediaArena::create(&format!("gllm_{ipc_prefix}_media"), (args.media_arena_gb * (1u64 << 30) as f64) as usize))
         .transpose()?
@@ -228,11 +233,7 @@ async fn main() -> Result<()> {
     let disagg_lm = ready.disagg_lm;
     let llm = GllmLlm::connect(ready, output, Some(tokenizer), arena, Some(launcher.clone())).await?;
     let text = TextLlm::new(llm, loaded.text_backend);
-    let (tool_parser, reasoning_parser) = chat_parsers(&args);
-    info!(?tool_parser, ?reasoning_parser, "parsers");
-    let chat = ChatLlm::new(text, loaded.chat_backend)
-        .with_tool_call_parser(tool_parser)
-        .with_reasoning_parser(reasoning_parser);
+    let chat = ChatLlm::new(text, loaded.chat_backend);
 
     let model_names = if args.served_model_name.is_empty() {
         vec![args.model_path.clone()]

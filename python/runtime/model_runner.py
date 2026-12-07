@@ -294,7 +294,9 @@ class ModelRunner(
             self.video_processor = None
         elif self.use_mm:
             self.processor = AutoProcessor.from_pretrained(
-                self.model_path, use_fast=True
+                self.model_path,
+                use_fast=True,
+                trust_remote_code=self.model_loader.remote_processor,
             )
             self.image_processor = self.processor.image_processor
             self.video_processor = self.processor.video_processor
