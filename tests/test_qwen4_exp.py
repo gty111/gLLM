@@ -634,6 +634,23 @@ def test_host_table_lookup_matches_resident_lookup(fp8):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_host_fp8_lookup_matches_resident_for_all_byte_values():
+    from gllm.layers.ops.host_gather import gather_host_rows, register_host_table, unregister_host_table
+
+    table = torch.arange(256, dtype=torch.uint8).view(2, 128).view(torch.float8_e4m3fn)
+    rows = torch.arange(2, device="cuda")
+    valid = torch.ones_like(rows, dtype=torch.bool)
+    register_host_table(table)
+    try:
+        actual = gather_host_rows(table, rows, valid)
+        expected = table.to(torch.bfloat16).cuda()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+        assert torch.equal(actual.signbit()[~expected.isnan()], expected.signbit()[~expected.isnan()])
+    finally:
+        unregister_host_table(table)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("lens", [[17], [1, 2, 9, 30], [3, 0, 5]])
 @pytest.mark.parametrize("width,dilation", [(32, 3), (8192, 3), (1100, 2)])
 @torch.inference_mode()

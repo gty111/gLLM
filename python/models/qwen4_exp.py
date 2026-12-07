@@ -232,7 +232,7 @@ class QSAIndexer(nn.Module):
 
 
 class Qwen4ExpAttention(nn.Module):
-    def __init__(self, config, kv_layer_id):
+    def __init__(self, config, kv_layer_id, rotary_emb=None):
         super().__init__()
         self.kv_layer_id = kv_layer_id
         self.total_num_heads = config.num_attention_heads
@@ -256,20 +256,16 @@ class Qwen4ExpAttention(nn.Module):
         )
         self.q_norm = GemmaRMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, config.rms_norm_eps)
-        self.rotary_emb = _build_rope(
-            self.head_dim,
-            min(
-                config.max_position_embeddings,
-                getattr(config, "model_max_length", config.max_position_embeddings),
-            ),
-            config,
-        )
         self.indexer = QSAIndexer(config)
         self.budget = config.indexer_budget
         self.ratio = config.indexer_compress_ratio
         self.max_context = min(
             config.max_position_embeddings,
             getattr(config, "model_max_length", config.max_position_embeddings),
+        )
+        self.rotary_emb = (
+            _build_rope(self.head_dim, self.max_context, config)
+            if rotary_emb is None else rotary_emb
         )
         rotary = self.rotary_emb
         if getattr(rotary, "mrope_interleaved", False):
@@ -404,6 +400,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         kv_layer_id=None,
         ssm_layer_id=None,
         ple_dense_id=None,
+        rotary_emb=None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -415,7 +412,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 raise NotImplementedError(f"Unsupported GDN output gate: {activation}")
             self.linear_attn.norm.activation = activation
         else:
-            self.self_attn = Qwen4ExpAttention(config, kv_layer_id)
+            self.self_attn = Qwen4ExpAttention(config, kv_layer_id, rotary_emb)
         self.mlp = Qwen2MoeSparseMoeBlock(config)
         for name in ("attn_hyper_connection", "mlp_hyper_connection"):
             setattr(
@@ -522,6 +519,7 @@ class Qwen4ExpModel(nn.Module):
         ple_indices = sorted(parsed.ple_layer_indices)
         self.layers = nn.ModuleList()
         kv = ssm = 0
+        rotary_emb = None
         self.ssm_layer_global_ids = []
         for index, kind in enumerate(parsed.layer_types):
             layer = Qwen4ExpDecoderLayer(
@@ -531,12 +529,15 @@ class Qwen4ExpModel(nn.Module):
                 kv_layer_id=kv if kind == "indexed_attention" else None,
                 ssm_layer_id=ssm if kind == "linear_attention" else None,
                 ple_dense_id=ple_indices.index(index) if index in ple_indices else None,
+                rotary_emb=rotary_emb,
             )
             self.layers.append(layer)
             if kind == "linear_attention":
                 ssm += 1
                 self.ssm_layer_global_ids.append(index)
             else:
+                # The QSA layers use identical read-only position tables.
+                rotary_emb = layer.self_attn.rotary_emb
                 kv += 1
         self.num_kv_layers, self.num_ssm_layers = kv, ssm
         from gllm.layers.ops.fla.prefill import share_prefill_input_workspace

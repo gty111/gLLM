@@ -228,6 +228,16 @@ class Fp8MoEMethod(FusedMoEMethod):
     def process_weights_after_loading(self, layer):
         if self._weights_processed:
             return
+        device = layer.w13_weight.device
+        if (device.type == "cuda" and torch.version.cuda is not None
+                and torch.cuda.get_device_capability(device) == (8, 0)):
+            from gllm.layers.moe.fp8_marlin import prepare_fp8_moe_layer, supports_fp8_moe_layer
+
+            if supports_fp8_moe_layer(layer, self.weight_block_size, self.use_ue8m0):
+                prepare_fp8_moe_layer(layer)
+                self.backend = "marlin_fp8_w8a16"
+                self._weights_processed = True
+                return
         from gllm.layers.moe.flashinfer_trtllm import (
             convert_fp8_moe_weights,
             fp8_moe_support_reason,
@@ -331,6 +341,11 @@ class Fp8MoEMethod(FusedMoEMethod):
             scoring_func=scoring_func,
             e_score_correction_bias=e_score_correction_bias,
         )
+
+        if self.backend == "marlin_fp8_w8a16":
+            from gllm.layers.moe.fp8_marlin import fp8_marlin_moe
+
+            return fp8_marlin_moe(layer, x, topk_weights, topk_ids)
 
         workspace = self._piecewise_workspace(
             layer,

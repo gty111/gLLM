@@ -37,8 +37,22 @@ def unregister_host_table(table: torch.Tensor) -> None:
 
 
 @triton.jit
+def _decode_e4m3fn(raw):
+    bits = raw.to(tl.uint32)
+    magnitude = bits & 0x7F
+    # Normal values have the same bit layout after adjusting the exponent bias.
+    normal = ((magnitude << 20) + (120 << 23)).to(tl.float32, bitcast=True)
+    subnormal = magnitude.to(tl.float32) * (2.0 ** -9)
+    value = tl.where(magnitude < 8, subnormal, normal)
+    value = tl.where(magnitude == 0x7F, float("nan"), value)
+    return (value.to(tl.uint32, bitcast=True) | ((bits & 0x80) << 24)).to(
+        tl.float32, bitcast=True
+    )
+
+
+@triton.jit
 def _gather_rows(table, rows, valid, scale, out, width: tl.constexpr, block: tl.constexpr,
-                 fp8: tl.constexpr, has_scale: tl.constexpr):
+                 fp8: tl.constexpr, native_fp8: tl.constexpr, has_scale: tl.constexpr):
     i = tl.program_id(0)
     keep = tl.load(valid + i) != 0
     row = tl.load(rows + i).to(tl.int64)
@@ -46,7 +60,10 @@ def _gather_rows(table, rows, valid, scale, out, width: tl.constexpr, block: tl.
     inside = (cols < width) & keep
     if fp8:
         raw = tl.load(table + row * width + cols, mask=inside, other=0)
-        values = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        if native_fp8:
+            values = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        else:
+            values = _decode_e4m3fn(raw)
     else:
         values = tl.load(table + row * width + cols, mask=inside, other=0.0).to(tl.float32)
     if has_scale:
@@ -70,6 +87,9 @@ def gather_host_rows(table, rows, valid, scale=None, dtype=torch.bfloat16):
     if count == 0:
         return out
     fp8 = table.dtype == torch.float8_e4m3fn
+    native_fp8 = fp8 and (
+        torch.version.cuda is None or torch.cuda.get_device_capability(rows.device) >= (8, 9)
+    )
     source = table.view(torch.uint8) if fp8 else table
     _gather_rows[(count,)](
         source,
@@ -80,6 +100,7 @@ def gather_host_rows(table, rows, valid, scale=None, dtype=torch.bfloat16):
         width=width,
         block=triton.next_power_of_2(width),
         fp8=fp8,
+        native_fp8=native_fp8,
         has_scale=scale is not None,
     )
     return out
