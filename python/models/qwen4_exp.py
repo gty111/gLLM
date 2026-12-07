@@ -18,10 +18,10 @@ from torch import nn
 
 from gllm.distributed.parallel_state import get_pp_size, get_tp_size, is_dp_attn
 from gllm.layers.attention.paged_sparse import (
-    paged_sparse_attention,
     select_paged_query,
     update_compressed_index,
 )
+from gllm.layers.attention.sparse.qsa import QsaSparseAttentionBackend
 from gllm.layers.hyper_connection import GatedResidual
 from gllm.layers.layernorm import GemmaRMSNorm
 from gllm.layers.linear import QKVParallelLinear, RowParallelLinear
@@ -355,6 +355,8 @@ class Qwen4ExpAttention(nn.Module):
             rotary_dim=self.rotary_emb.rotary_dim,
             eps=self.indexer.k_layernorm.variance_epsilon,
         )
+        backend = self.sparse_backend
+        metadata = backend.forward_metadata(input_data)
         selected = select_paged_query(
             iq,
             index_cache,
@@ -362,24 +364,25 @@ class Qwen4ExpAttention(nn.Module):
             logical_positions,
             requests,
             max_context=self.max_context,
-            search_context=(
-                None
-                if torch.cuda.is_current_stream_capturing()
-                else input_data.block_table_cols * segment.page_size
-            ),
+            search_context=backend.search_context(metadata, input_data, segment.page_size),
             page_size=segment.page_size,
             ratio=self.ratio,
             budget=self.budget,
+            block_ids=metadata is not None and metadata.plan is not None,
+            prefill_layout=None if metadata is None else metadata.prefill_layout,
         )
-        output = paged_sparse_attention(
+        output = backend.attend(
+            metadata,
             q,
             key_cache,
             value_cache,
             table,
             selected,
             requests,
+            logical_positions,
             page_size=segment.page_size,
             scale=self.scaling,
+            layer=self.kv_layer_id,
         )
         return (output * gate.sigmoid()).reshape(-1, self.q_size)
 
@@ -709,6 +712,25 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
             self.mtp = Qwen4ExpMTP(
                 text, parsed, self.model, self.lm_head, self.model.num_kv_layers
             )
+        # One backend prepares each forward's QSA layout for every QSA layer,
+        # the MTP block included. It binds one K/V view for all layers, which
+        # needs every layer's K/V page to be a row of the cache entry.
+        self.sparse_attention_backend = QsaSparseAttentionBackend(
+            heads=attn.num_heads,
+            kv_heads=attn.num_kv_heads,
+            dim=attn.head_dim,
+            ratio=attn.ratio,
+            budget=attn.budget,
+            max_context=attn.max_context,
+            dtype=torch.bfloat16,
+        )
+        self.kv_layer_rows_aligned = True
+        layers = 0
+        for module in self.modules():
+            if isinstance(module, Qwen4ExpAttention):
+                module.sparse_backend = self.sparse_attention_backend
+                layers = max(layers, module.kv_layer_id + 1)
+        self.sparse_attention_backend.layers = layers
         self.checkpoint_path = getattr(config, "checkpoint_path", None)
 
     def logits_from_hidden(self, hidden_states):
@@ -820,6 +842,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.num_kv_layers = 0 if lm is None else lm.num_kv_layers
         self.num_ssm_layers = 0 if lm is None else lm.num_ssm_layers
         self.index_head_dim = 0 if lm is None else lm.index_head_dim
+        self.sparse_attention_backend = (
+            None if lm is None else lm.sparse_attention_backend
+        )
+        self.kv_layer_rows_aligned = False if lm is None else lm.kv_layer_rows_aligned
         self.requires_mrope_buffer = False if lm is None else lm.requires_mrope_buffer
         self.output_hidden_size = (
             config.text_config.hidden_size if lm is None else lm.output_hidden_size

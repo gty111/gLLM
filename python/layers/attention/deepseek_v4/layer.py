@@ -18,6 +18,7 @@ from gllm.layers.attention.deepseek_v4.indexer import (
     indexer_scores,
 )
 from gllm.layers.ops.deepseek_v4 import scatter_rows_where
+from gllm.layers.attention.sparse.deepseek import DEEPSEEK_V4_BACKEND
 from gllm.layers.attention.deepseek_v4.ops import (
     precompute_rope_frequencies,
     serving_max_length,
@@ -491,33 +492,6 @@ class DeepseekV4Attention(torch.nn.Module):
         physical_pages = block_table.gather(1, page_columns.long()).long()
         return physical_pages, bank_rows.long()
 
-    @staticmethod
-    def _decode_cache(input_data) -> dict:
-        """Per-forward memo for index tensors every layer would rebuild.
-
-        The decode index math -- sliding-window offsets, the sparse-index
-        table, the compressed candidate grid and its page/row mapping --
-        depends only on the batch, the window size and the compression ratio,
-        never on which layer is running. Recomputing it in all 43 layers was
-        the largest single source of kernels in a decode step, and because
-        decode is captured as one CUDA graph the redundancy is baked in and
-        replayed every step. Building each tensor once per forward shrinks the
-        captured graph itself.
-
-        The values are identical either way, so this changes no numerics.
-        """
-        # Keyed on the metadata *object*, which ``copy_to_input_buffer``
-        # rebuilds every forward. Holding the object rather than its ``id()``
-        # matters: a freed object's address can be reused, and an id match
-        # against a dead object would silently serve a stale batch's indices.
-        current = input_data.metadata
-        cache = getattr(input_data, "_dsv4_decode_cache", None)
-        if cache is None or getattr(input_data, "_dsv4_decode_token", None) is not current:
-            cache = {}
-            input_data._dsv4_decode_cache = cache
-            input_data._dsv4_decode_token = current
-        return cache
-
     def _forward_paged_decode_batch(
         self,
         input_data,
@@ -545,7 +519,11 @@ class DeepseekV4Attention(torch.nn.Module):
         if segment is None or state_segment is None:
             raise RuntimeError("V4 batch decode requires KV and state arenas")
 
-        cache = self._decode_cache(input_data)
+        # Index tensors that depend only on the batch, the window size and
+        # the compression ratio are built once per forward, by the first layer
+        # that needs them; decode is one CUDA graph, so this also keeps the
+        # repetition out of the captured graph.
+        cache = DEEPSEEK_V4_BACKEND.forward_memo(input_data).values
         if "positions" not in cache:
             cache["positions"] = input_data.get_position()[:batch].long()
         positions = cache["positions"]

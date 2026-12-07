@@ -715,6 +715,8 @@ class ModelRunner(
             index_head_dim=getattr(self.model, "index_head_dim", 0),
             # MLA rope head dim (needed to size the native FP8 MLA cache for DSA).
             qk_rope_head_dim=getattr(self.model, "qk_rope_head_dim", 0),
+            # Sparse attention kernels that bind one K/V view for every layer.
+            kv_layer_rows_aligned=getattr(self.model, "kv_layer_rows_aligned", False),
             # DSA MLA latent cache precision: FP8-packed only when explicitly
             # requested (drives SM90 sparse decode); default bf16 + dense decode.
             mla_cache_fp8=(self.mla_cache_dtype == "fp8"),
@@ -1218,14 +1220,22 @@ class ModelRunner(
     def _prepare_attention_metadata(self, input_data: InputData) -> None:
         """Prepare backend metadata through the current forward-level plan."""
         backend = self.qkv_attention_backend
+        sparse_backend = getattr(self.model, "sparse_attention_backend", None)
         if (
-            backend is not None
-            and getattr(self.memory_manager, "segment", None) is not None
-        ):
+            backend is not None or sparse_backend is not None
+        ) and getattr(self.memory_manager, "segment", None) is not None:
             plan = input_data.forward_metadata_plan
-            if plan is None:
-                raise RuntimeError("model forward has no ForwardMetadataPlan")
-            plan.prepare_attention(backend, input_data)
+            if backend is not None:
+                if plan is None:
+                    raise RuntimeError("model forward has no ForwardMetadataPlan")
+                plan.prepare_attention(backend, input_data)
+            if sparse_backend is not None and plan is not None:
+                # Sparse layers fall back to unshared per-layer work when a
+                # forward has no plan or its device inputs are still deferred.
+                if plan.device_buffers_ready:
+                    plan.prepare_sparse_attention(sparse_backend, input_data)
+                else:
+                    plan.sparse_attention_metadata = None
 
     def check_decode_batch(self):
         data = self.input_data

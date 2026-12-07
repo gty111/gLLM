@@ -89,6 +89,23 @@ same model. Their differences are outside the model:
   Full decode/verify graphs retain the full search extent so growing request
   contexts can replay the same graph safely. Tiles beyond each query's visible
   compressed prefix skip cache reads and dot products.
+- On SM10x with BF16, supported head sizes and at most 512 selected blocks,
+  QSA attention runs FlashInfer's block-sparse paged kernel over the selected
+  block IDs instead of expanding them to tokens. The per-row kernel remains
+  the fallback. `layers/attention/sparse/qsa.py` holds this as a sparse
+  attention backend: the runner prepares one plan per forward and every QSA
+  layer reuses it. Decode and verify batches use one plan per
+  `(requests, rows)` shape. An eager forward prepares the plan, and a graph
+  of the same shape captures and replays it. Prefill and mixed batches plan
+  their ragged layout eagerly. The plan's block count follows the selection
+  width, which shrinks for short contexts.
+- The kernel binds K/V storage when a plan first runs. Every layer passes the
+  same all-layer view and remaps page IDs to `page * rows_per_entry + layer`,
+  so the run state is not rebuilt per layer. That view needs each KV cache
+  entry to be a whole number of layer pages, so the model asks the memory
+  manager for row-aligned entries. The pad bank costs about 1.3% of KV
+  memory for Qwen4-35B-A3B. The unwritten tail of the open block is zeroed
+  before each run because the kernel loads whole blocks.
 - The existing Qwen3-VL vision tower loads native vision weights. QSA keeps
   the first token's resolved MRoPE frequencies with each index block,
   preserving image/video positions through compression and prefix reuse.
@@ -100,7 +117,7 @@ same model. Their differences are outside the model:
   and MTP. Penalties and grammar are applied before argmax.
 
 Generic layers live in `layers/hyper_connection.py`, `layers/position_learning.py`,
-`layers/attention/{qsa,paged_sparse}.py` and
+`layers/attention/{qsa,paged_sparse}.py`, `layers/attention/sparse/` and
 `layers/ops/{hyper_connection,qsa,state_snapshot}.py`.
 There are no model-named directories under `layers`.
 

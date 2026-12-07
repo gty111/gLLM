@@ -142,6 +142,52 @@ def test_ragged_prefill_rows_reuse_the_compiled_kernel():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize("lens", [[700], [3, 129, 1, 400], [64, 64, 65], [1100], [300, 1, 900]])
+@pytest.mark.parametrize("pages,budget,base", [(64, 256, 200), (256, 2048, 2500)])
+@torch.inference_mode()
+def test_request_tiled_prefill_scoring_selects_the_same_blocks(lens, pages, budget, base):
+    """Ragged prefill scoring shares key tiles across a request's rows (and,
+    at 512+ selected blocks, uses the windowed top-k); it must select exactly
+    the blocks of per-row scoring, padding rows none."""
+    from gllm.layers.attention.paged_sparse import select_paged_query
+
+    torch.manual_seed(52)
+    heads, dim, page, ratio = 4, 128, 16, 4
+    contexts = [37 * i + base for i in range(len(lens))]
+    if max(c + n for c, n in zip(contexts, lens)) > pages * page:
+        pytest.skip("positions exceed the page table")
+    pad = 5
+    rows = sum(lens) + pad
+    q = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
+    cache = torch.randn(pages, page, 1, dim * 2, device="cuda", dtype=q.dtype)
+    table = torch.stack(
+        [torch.randperm(pages, device="cuda").int() for _ in lens]
+    ).contiguous()
+    requests = torch.cat(
+        [torch.full((n,), r) for r, n in enumerate(lens)] + [torch.zeros(pad)]
+    ).to(device="cuda", dtype=torch.int64)
+    positions = torch.cat(
+        [torch.arange(c, c + n) for c, n in zip(contexts, lens)] + [torch.zeros(pad)]
+    ).to(device="cuda", dtype=torch.int32)
+    starts = torch.tensor([0] + lens, device="cuda").cumsum(0).int()
+    kwargs = dict(max_context=pages * page, page_size=page, ratio=ratio, budget=budget,
+                  search_context=pages * page, block_ids=True)
+    expected = select_paged_query(q, cache, table, positions, requests, **kwargs)
+    actual = select_paged_query(
+        q, cache, table, positions, requests, prefill_layout=(starts, max(lens)), **kwargs
+    )
+    live = sum(lens)
+    torch.testing.assert_close(
+        actual[:live].sort(-1).values, expected[:live].sort(-1).values, atol=0, rtol=0
+    )
+    assert (actual[live:] == -1).all()
+    if budget // ratio >= 512 and live >= 1024 and torch.cuda.get_device_capability()[0] == 10:
+        from gllm.layers.attention import paged_sparse
+
+        assert any(run is not None for run in paged_sparse._WINDOWED_TOPK.values())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize("rows", [1, 32])
 @torch.inference_mode()
 def test_tensorcore_index_scores_and_fused_expansion(rows):
@@ -519,3 +565,266 @@ def test_paged_qsa_addresses_beyond_signed_int32_elements():
     sources.fill_(page)
     copy_slot_snapshots(states, sources, targets)
     torch.testing.assert_close(states[1], expected)
+
+
+def _block_sparse_case(
+    reqs, *, heads=16, kv_heads=2, dim=256, page=16, ratio=4, budget=2048, layers=2, aligned=True,
+    count=None,
+):
+    """Arena-like paged K/V with NaN in every unwritten slot, plus indexer
+    block choices. Each cache entry holds every layer's K then V bank; an
+    ``aligned`` entry is padded to whole layer pages, otherwise it carries a
+    few trailing elements as other banks would."""
+    import triton
+
+    torch.manual_seed(7)
+    pages = [triton.cdiv(c + q, page) for c, q in reqs]
+    num_pages = sum(pages) + 4
+    order = torch.randperm(num_pages - 1, device="cuda")[: sum(pages)] + 1
+    table = torch.zeros(len(reqs), max(pages), dtype=torch.int32, device="cuda")
+    start = 0
+    for r, n in enumerate(pages):
+        table[r, :n] = order[start : start + n].int()
+        start += n
+    row = page * kv_heads * dim
+    entry = (2 * layers + 1) * row if aligned else 2 * layers * row + 3 * dim
+    arena = torch.full((num_pages * entry,), float("nan"), device="cuda", dtype=torch.bfloat16)
+    shape = (num_pages, layers, page, kv_heads, dim)
+    stride = (entry, row, kv_heads * dim, dim, 1)
+    keys = arena.as_strided(shape, stride, 0)
+    values = arena.as_strided(shape, stride, layers * row)
+    for r, (c, q) in enumerate(reqs):
+        slots = torch.arange(c + q, device="cuda")
+        pg, off = table[r, slots // page].long(), slots % page
+        keys[pg, :, off] = torch.randn(c + q, layers, kv_heads, dim, device="cuda", dtype=keys.dtype)
+        values[pg, :, off] = torch.randn(c + q, layers, kv_heads, dim, device="cuda", dtype=keys.dtype)
+    rows = sum(q for _, q in reqs)
+    requests = torch.cat(
+        [torch.full((q,), r, dtype=torch.int32) for r, (_, q) in enumerate(reqs)]
+    ).cuda()
+    positions = torch.cat([torch.arange(c, c + q) for c, q in reqs]).cuda()
+    starts = torch.tensor([0] + [q for _, q in reqs]).cumsum(0).int()
+    lengths = torch.tensor([c + q for c, q in reqs], dtype=torch.int32, device="cuda")
+    count = budget // ratio if count is None else count
+    visible = (positions + 1) // ratio
+    scores = torch.rand(rows, int(visible.max()) + 1, device="cuda")
+    scores[torch.arange(scores.shape[1], device="cuda")[None] >= visible[:, None]] = -1
+    k = min(count, scores.shape[1])
+    block_ids = torch.full((rows, count), -1, dtype=torch.int32, device="cuda")
+    block_ids[:, :k] = scores.topk(k, dim=1).indices.int()
+    block_ids[torch.arange(count, device="cuda")[None] >= visible.clamp(max=count)[:, None]] = -1
+    query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
+    return dict(
+        keys=keys, values=values, table=table, requests=requests, positions=positions,
+        starts=starts, lengths=lengths, block_ids=block_ids, query=query,
+        page=page, ratio=ratio, count=count,
+    )
+
+
+def _expanded_selection(case):
+    import triton
+
+    from gllm.layers.attention.paged_sparse import _expand_selected_blocks
+
+    rows, count, ratio = case["query"].shape[0], case["count"], case["ratio"]
+    width = count * ratio + ratio - 1
+    selected = torch.empty(rows, width, dtype=torch.int64, device="cuda")
+    _expand_selected_blocks[(rows, triton.cdiv(width, 256))](
+        case["block_ids"], case["positions"], selected, count, ratio, width, 256
+    )
+    return selected
+
+
+def _plan_args(case, page):
+    query = case["query"]
+    return dict(
+        heads=query.shape[1], kv_heads=case["keys"].shape[3], dim=query.shape[2],
+        ratio=case["ratio"], page_size=page, count=case["count"], max_context=32768,
+        table_cols=case["table"].shape[1], device=query.device,
+    )
+
+
+_SM100 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="SM100 required",
+)
+
+
+@_SM100
+@pytest.mark.parametrize("aligned", [True, False])
+@pytest.mark.parametrize(
+    "reqs",
+    [
+        # fresh prefill, chunk after a prefix, chunk past the budget, a decode
+        # row, a tiny chunk and one ending one token short of a full block
+        [(0, 3000), (1000, 1500), (5000, 600), (700, 1), (3, 6), (2047, 3)],
+        [(0, 4096)],
+    ],
+)
+@torch.inference_mode()
+def test_block_sparse_ragged_plan_matches_per_row_kernel(reqs, aligned):
+    from gllm.layers.attention.sparse.qsa import (
+        BlockSparsePlan,
+        block_sparse_attention,
+        block_sparse_supported,
+    )
+
+    case = _block_sparse_case(reqs, aligned=aligned)
+    query, ratio, count, page = case["query"], case["ratio"], case["count"], case["page"]
+    assert block_sparse_supported(
+        query.dtype, query.device, heads=query.shape[1], kv_heads=case["keys"].shape[3],
+        dim=query.shape[2], page_size=page, ratio=ratio, count=count,
+    )
+    rows = query.shape[0]
+    selected = _expanded_selection(case)
+    plan = BlockSparsePlan().prepare(case["starts"], case["lengths"], **_plan_args(case, page))
+    # Graph padding appends rows past the plan; they must come back as zeros.
+    padded = torch.cat((query, torch.randn_like(query[:5])))
+    pad_ids = torch.cat((case["block_ids"], case["block_ids"][:5]))
+    pad_req = torch.cat((case["requests"], case["requests"][:5]))
+    pad_pos = torch.cat((case["positions"], case["positions"][:5]))
+    scale = query.shape[2] ** -0.5
+    for layer in range(case["keys"].shape[1]):  # one plan serves every layer
+        keys, values = case["keys"][:, layer], case["values"][:, layer]
+        actual = block_sparse_attention(
+            padded, keys, values, case["table"], pad_ids, pad_req, pad_pos, plan,
+            page_size=page, ratio=ratio, scale=scale, layer=layer,
+        )
+        # Aligned entries let every layer bind one all-layer K/V view, so the
+        # first layer's run state is reused instead of rebuilt per layer.
+        if layer == 0:
+            prepared = plan.wrapper._prepared_plan
+        assert (plan.wrapper._prepared_plan is prepared) == (aligned or layer == 0)
+        # The open block's unwritten slots were zeroed; the reference never reads them.
+        expected = paged_sparse_attention(
+            query, keys, values, case["table"], selected, case["requests"],
+            page_size=page, scale=scale,
+        )
+        assert not actual.isnan().any()
+        torch.testing.assert_close(actual[:rows], expected, atol=2e-2, rtol=2e-2)
+        assert actual[rows:].abs().max().item() == 0
+
+
+@_SM100
+@torch.inference_mode()
+def test_qsa_backend_plans_the_selection_width_of_short_batches():
+    """Short batches scan a bucketed context, so selection returns fewer
+    than ``budget / ratio`` blocks; the forward's plan must match that width."""
+    from types import SimpleNamespace
+
+    from gllm.layers.attention.paged_sparse import selection_extent
+    from gllm.layers.attention.sparse.qsa import QsaSparseAttentionBackend
+
+    reqs, page, ratio, budget = [(0, 40), (3, 6), (20, 1)], 16, 4, 2048
+    probe = _block_sparse_case(reqs)
+    cols = probe["table"].shape[1]
+    _, count = selection_extent(32768, cols * page, page_size=page, ratio=ratio, budget=budget)
+    assert count < budget // ratio
+    case = _block_sparse_case(reqs, count=count)
+    query, table = case["query"], case["table"]
+    backend = QsaSparseAttentionBackend(
+        heads=query.shape[1], kv_heads=case["keys"].shape[3], dim=query.shape[2],
+        ratio=ratio, budget=budget, max_context=32768, dtype=query.dtype,
+    )
+    input_data = SimpleNamespace(
+        memory_manager=SimpleNamespace(segment=SimpleNamespace(page_size=page)),
+        block_table_cols=cols, block_table=table, seq_lens=case["lengths"],
+    )
+    metadata = backend.prepare_metadata(
+        input_data, SimpleNamespace(query_lens=[q for _, q in reqs])
+    )
+    assert metadata.plan is not None
+    assert backend.search_context(metadata, input_data, page) == cols * page
+    scale = query.shape[2] ** -0.5
+    keys, values = case["keys"][:, 0], case["values"][:, 0]
+    actual = backend.attend(
+        metadata, query, keys, values, table, case["block_ids"], case["requests"],
+        case["positions"], page_size=page, scale=scale, layer=0,
+    )
+    expected = paged_sparse_attention(
+        query, keys, values, table, _expanded_selection(case), case["requests"],
+        page_size=page, scale=scale,
+    )
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+@_SM100
+@pytest.mark.parametrize("rows_each", [1, 4])
+@torch.inference_mode()
+def test_block_sparse_uniform_plan_replays_in_cuda_graph(rows_each):
+    """Decode / verify batches plan once per shape; an eager run binds the
+    plan, a graph captures every layer, and replays follow new inputs."""
+    from gllm.layers.attention.sparse.qsa import BlockSparsePlan, block_sparse_attention
+
+    reqs = [(c, rows_each) for c in (5, 700, 2046, 3000, 9000, 15)]
+    case = _block_sparse_case(reqs)
+    query, ratio, page = case["query"], case["ratio"], case["page"]
+    layers = case["keys"].shape[1]
+    scale = query.shape[2] ** -0.5
+    plan = BlockSparsePlan().prepare(
+        None, case["lengths"], uniform=(len(reqs), rows_each), **_plan_args(case, page)
+    )
+    outputs = [None] * layers
+
+    def forward():
+        for layer in range(layers):
+            outputs[layer] = block_sparse_attention(
+                query, case["keys"][:, layer], case["values"][:, layer], case["table"],
+                case["block_ids"], case["requests"], case["positions"], plan,
+                page_size=page, ratio=ratio, scale=scale, layer=layer,
+            )
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        forward()
+        assert plan.ready_for_capture
+        plan.captured = True
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            forward()
+    with pytest.raises(RuntimeError, match="captured"):
+        plan.prepare(None, case["lengths"], uniform=(len(reqs), 8), **_plan_args(case, page))
+    query.copy_(torch.randn_like(query))
+    graph.replay()
+    torch.cuda.synchronize()
+    selected = _expanded_selection(case)
+    for layer in range(layers):
+        expected = paged_sparse_attention(
+            query, case["keys"][:, layer], case["values"][:, layer], case["table"],
+            selected, case["requests"], page_size=page, scale=scale,
+        )
+        torch.testing.assert_close(outputs[layer], expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("search", [64, 512])
+@torch.inference_mode()
+def test_block_id_selection_expands_to_token_selection(search):
+    import triton
+
+    from gllm.layers.attention.paged_sparse import _expand_selected_blocks
+
+    torch.manual_seed(52)
+    rows, heads, dim, page, ratio, budget = 48, 4, 128, 16, 4, 64
+    q = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
+    cache = torch.randn(40, page, 1, dim * 2, device="cuda", dtype=q.dtype)
+    table = torch.randperm(40, device="cuda").int()[None].expand(rows, -1).contiguous()
+    positions = torch.randint(0, search, (rows,), device="cuda", dtype=torch.int32)
+    requests = torch.arange(rows, device="cuda", dtype=torch.int32)
+    kwargs = dict(max_context=search, page_size=page, ratio=ratio, budget=budget, search_context=search)
+    tokens = select_paged_query(q, cache, table, positions, requests, **kwargs)
+    blocks = select_paged_query(q, cache, table, positions, requests, block_ids=True, **kwargs)
+    assert blocks.dtype == torch.int32 and blocks.is_contiguous()
+    # Valid IDs come first: at most the visible complete blocks, then -1.
+    visible = ((positions + 1) // ratio).clamp(max=blocks.shape[1])
+    ordinal = torch.arange(blocks.shape[1], device="cuda")[None]
+    assert ((blocks >= 0) == (ordinal < visible[:, None])).all()
+    count = blocks.shape[1]
+    width = count * ratio + ratio - 1
+    expanded = torch.empty(rows, width, dtype=torch.int64, device="cuda")
+    _expand_selected_blocks[(rows, triton.cdiv(width, 256))](
+        blocks, positions, expanded, count, ratio, width, 256
+    )
+    torch.testing.assert_close(
+        expanded.sort(-1).values, tokens.sort(-1).values, atol=0, rtol=0
+    )

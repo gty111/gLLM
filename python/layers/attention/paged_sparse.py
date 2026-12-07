@@ -1,5 +1,7 @@
 """Paged sparse attention and compressed index-cache updates on GPU."""
 
+import warnings
+
 import torch
 import triton
 import triton.language as tl
@@ -136,6 +138,84 @@ def _index_scores(
 
 
 @triton.jit
+def _index_scores_prefill(
+    Q,
+    K,
+    Table,
+    Pos,
+    QueryStart,
+    Scores,
+    Lengths,
+    Offsets,
+    Q0: tl.constexpr,
+    Q1: tl.constexpr,
+    KS0: tl.constexpr,
+    KS1: tl.constexpr,
+    TS: tl.constexpr,
+    NB: tl.constexpr,
+    PAGE: tl.constexpr,
+    RATIO: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    BD: tl.constexpr,
+    ROWS: tl.constexpr,
+    BB: tl.constexpr,
+    TILES: tl.constexpr,
+):
+    """Score a request's query rows in tiles that share every key load.
+
+    A program owns ``ROWS`` consecutive rows of one request and ``TILES``
+    block tiles; each key tile is loaded once and multiplied against all
+    rows' heads together. Only columns below a row's visible prefix are
+    written; top-k reads each row up to its published length.
+    """
+    request, row_tile, column_tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    start = tl.load(QueryStart + request)
+    end = tl.load(QueryStart + request + 1)
+    first = start + row_tile * ROWS
+    if first >= end:
+        return
+    rows = first + tl.arange(0, ROWS)
+    live = rows < end
+    visible = tl.minimum(tl.maximum((tl.load(Pos + rows, live, 0) + 1) // RATIO, 0), NB)
+    if column_tile == 0:
+        tl.store(Lengths + rows, visible, live)
+        tl.store(Offsets + rows, 0, live)
+    widest = tl.max(tl.where(live, visible, 0), 0)
+    begin = column_tile * TILES
+    if begin * BB >= widest:
+        return
+    HP: tl.constexpr = triton.next_power_of_2(HEADS)
+    d = tl.arange(0, BD)
+    m = tl.arange(0, ROWS * HP)
+    q_rows = first + m // HP
+    heads = m % HP
+    query = tl.load(
+        Q + q_rows[None, :] * Q0 + heads[None, :] * Q1 + d[:, None],
+        (heads[None, :] < HEADS) & (q_rows[None, :] < end) & (d[:, None] < DIM),
+        0,
+    )
+    blocks0 = tl.arange(0, BB)
+    for tile in range(begin, tl.minimum(begin + TILES, tl.cdiv(widest, BB))):
+        blocks = tile * BB + blocks0
+        valid = blocks < widest
+        logical = blocks * RATIO
+        page = tl.load(Table + request * TS + logical // PAGE, valid, 0).to(tl.int64)
+        keys = tl.load(
+            K + page[:, None] * KS0 + (logical % PAGE)[:, None] * KS1 + DIM + d[None, :],
+            valid[:, None] & (d[None, :] < DIM),
+            0,
+        )
+        dots = tl.dot(keys, query)
+        score = tl.sum(tl.reshape(tl.maximum(dots, 0), (BB, ROWS, HP)), 2) * DIM**-0.5
+        tl.store(
+            Scores + rows[None, :] * NB + blocks[:, None],
+            score,
+            live[None, :] & (blocks[:, None] < visible[None, :]),
+        )
+
+
+@triton.jit
 def _paged_sparse(
     Q,
     K,
@@ -267,29 +347,45 @@ def _paged_gqa(
     for tile in range(split, triton.cdiv(NI, BN), SPLITS):
         ordinal = tile * BN + n
         logical = tl.load(Indices + row * NI + ordinal, ordinal < NI, -1)
-        valid = (ordinal < NI) & (logical >= 0)
-        page = tl.load(
-            Table + request * TS + tl.maximum(logical, 0) // PAGE, valid, 0
-        ).to(tl.int64)
-        offset = tl.maximum(logical, 0) % PAGE
-        k = tl.load(
-            K + page[None, :] * K0 + offset[None, :] * K1 + kv_head * K2 + d[:, None],
-            valid[None, :],
-            0,
-        )
-        v = tl.load(
-            V + page[:, None] * V0 + offset[:, None] * V1 + kv_head * V2 + d[None, :],
-            valid[:, None],
-            0,
-        )
-        scores = tl.dot(q, k) * (SCALE * 1.4426950408889634)
-        scores = tl.where(valid[None, :], scores, -1.0e30)
-        updated = tl.maximum(maximum, tl.max(scores, 1))
-        alpha = tl.exp2(maximum - updated)
-        probability = tl.where(valid[None, :], tl.exp2(scores - updated[:, None]), 0)
-        accumulator = tl.dot(probability.to(v.dtype), v, accumulator * alpha[:, None])
-        denominator = denominator * alpha + tl.sum(probability, 1)
-        maximum = updated
+        # Short contexts leave most of the selection width unused (-1). A tile
+        # without a valid slot leaves every softmax state unchanged, so skip
+        # its K/V loads and dot products.
+        if tl.max(logical) >= 0:
+            valid = (ordinal < NI) & (logical >= 0)
+            page = tl.load(
+                Table + request * TS + tl.maximum(logical, 0) // PAGE, valid, 0
+            ).to(tl.int64)
+            offset = tl.maximum(logical, 0) % PAGE
+            k = tl.load(
+                K
+                + page[None, :] * K0
+                + offset[None, :] * K1
+                + kv_head * K2
+                + d[:, None],
+                valid[None, :],
+                0,
+            )
+            v = tl.load(
+                V
+                + page[:, None] * V0
+                + offset[:, None] * V1
+                + kv_head * V2
+                + d[None, :],
+                valid[:, None],
+                0,
+            )
+            scores = tl.dot(q, k) * (SCALE * 1.4426950408889634)
+            scores = tl.where(valid[None, :], scores, -1.0e30)
+            updated = tl.maximum(maximum, tl.max(scores, 1))
+            alpha = tl.exp2(maximum - updated)
+            probability = tl.where(
+                valid[None, :], tl.exp2(scores - updated[:, None]), 0
+            )
+            accumulator = tl.dot(
+                probability.to(v.dtype), v, accumulator * alpha[:, None]
+            )
+            denominator = denominator * alpha + tl.sum(probability, 1)
+            maximum = updated
     if SPLITS == 1:
         tl.store(
             O + row * Q0 + h[:, None] * Q1 + d[None, :],
@@ -366,6 +462,54 @@ def _select_visible_tokens(Pos, Out, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(Out + row * WIDTH + ids, tl.where(ids <= position, ids, -1), ids < WIDTH)
 
 
+_WINDOWED_TOPK = {}
+
+
+def _windowed_topk(count, max_blocks):
+    """FlashInfer's windowed varlen top-k for ``count`` of ``max_blocks``.
+
+    Available on SM100 for 512/1024/2048 selected blocks. Its engines are
+    compiled for every width bucket on first use (an eager prefill), so no
+    later request compiles. Returns ``None`` when unsupported.
+    """
+    key = (count, max_blocks)
+    if key not in _WINDOWED_TOPK:
+        run = None
+        if (
+            count in (512, 1024, 2048)
+            and max_blocks > count
+            and torch.cuda.get_device_capability()[0] == 10
+        ):
+            try:
+                from flashinfer.topk_varlen.kernels.gvr2_topk_host import (
+                    run_varlen,
+                    warmup_prefill,
+                )
+
+                warmup_prefill(top_k=count, max_cols=max_blocks)
+                run = run_varlen
+            except (ImportError, RuntimeError) as exc:
+                warnings.warn(f"windowed top-k unavailable, using ragged top-k: {exc}")
+        _WINDOWED_TOPK[key] = run
+    return _WINDOWED_TOPK[key]
+
+
+def selection_extent(max_context, search_context, *, page_size, ratio, budget):
+    """``(context, count)`` scanned and selected by :func:`select_paged_query`.
+
+    Allocated page-table width bounds every GPU-patched position. It is
+    bucketed to keep the eager kernel cache small. Captured graphs use the
+    full range; their query positions may grow without changing the replay
+    signature. ``count`` is the number of blocks selected per query.
+    """
+    context = (
+        max_context
+        if search_context is None
+        else min(max_context, triton.next_power_of_2(max(page_size, search_context)))
+    )
+    return context, min(budget // ratio, max(1, triton.cdiv(context, ratio)))
+
+
 def select_paged_query(
     query,
     cache,
@@ -378,18 +522,29 @@ def select_paged_query(
     ratio,
     budget,
     search_context=None,
+    block_ids=False,
+    prefill_layout=None,
 ):
-    # Allocated page-table width bounds every GPU-patched position. Bucket it
-    # to keep the eager kernel cache small. Captured graphs use the full range;
-    # their query positions may grow without changing the replay signature.
-    context = (
-        max_context
-        if search_context is None
-        else min(max_context, triton.next_power_of_2(max(page_size, search_context)))
+    """Return each query's selected logical tokens, -1 padded.
+
+    ``prefill_layout`` is ``(query_start_loc, max_query_len)`` for a ragged
+    eager batch whose rows are grouped by request; scoring then shares key
+    loads across each request's rows.
+
+    With ``block_ids`` it returns the selected completed blocks instead, as
+    int32 ``[queries, count]`` with the valid IDs first; the caller appends
+    the open block's causal tail itself.
+    """
+    context, count = selection_extent(
+        max_context, search_context, page_size=page_size, ratio=ratio, budget=budget
     )
     blocks = max(1, triton.cdiv(context, ratio))
-    count = min(budget // ratio, blocks)
     width = count * ratio + ratio - 1
+    if block_ids and search_context is not None and context <= budget:
+        # Every completed visible block fits the budget, in order.
+        ids = torch.arange(count, device=query.device, dtype=torch.int32)
+        visible = (positions[:, None] + 1) // ratio
+        return torch.where(ids[None, :] < visible, ids[None, :], -1).to(torch.int32)
     selected = torch.empty(
         (query.shape[0], width), device=query.device, dtype=torch.int64
     )
@@ -403,8 +558,12 @@ def select_paged_query(
     scores = torch.empty(
         query.shape[0], blocks, device=query.device, dtype=torch.float32
     )
-    lengths = torch.empty(query.shape[0], device=query.device, dtype=torch.int32)
-    offsets = torch.empty_like(lengths)
+    # The prefill scorer publishes lengths only for rows inside a request;
+    # padding rows past the last request select nothing.
+    lengths = (torch.zeros if prefill_layout is not None else torch.empty)(
+        query.shape[0], device=query.device, dtype=torch.int32
+    )
+    offsets = torch.zeros_like(lengths) if prefill_layout is not None else torch.empty_like(lengths)
     use_dot = (
         query.dtype in (torch.bfloat16, torch.float16)
         and query.shape[0] >= 8
@@ -412,39 +571,94 @@ def select_paged_query(
         and query.shape[1] <= 16
         and query.shape[2] >= 16
     )
-    tile = 64 if use_dot else 16
-    _index_scores[(query.shape[0], triton.cdiv(blocks, tile))](
-        query,
-        cache,
-        table,
-        positions,
-        requests,
-        scores,
-        lengths,
-        offsets,
-        query.stride(0),
-        query.stride(1),
-        cache.stride(0),
-        cache.stride(1),
-        table.stride(0),
-        blocks,
-        page_size,
-        ratio,
-        query.shape[1],
-        query.shape[2],
-        triton.next_power_of_2(query.shape[2]),
-        tile,
-        use_dot,
+    if use_dot and prefill_layout is not None:
+        # Ragged prefill: rows of one request share key tiles.
+        query_start, max_query_len = prefill_layout
+        rows_per_tile, block_tile, tiles = 64, 64, 16
+        _index_scores_prefill[
+            (
+                query_start.shape[0] - 1,
+                triton.cdiv(max_query_len, rows_per_tile),
+                triton.cdiv(blocks, block_tile * tiles),
+            )
+        ](
+            query,
+            cache,
+            table,
+            positions,
+            query_start,
+            scores,
+            lengths,
+            offsets,
+            query.stride(0),
+            query.stride(1),
+            cache.stride(0),
+            cache.stride(1),
+            table.stride(0),
+            blocks,
+            page_size,
+            ratio,
+            query.shape[1],
+            query.shape[2],
+            triton.next_power_of_2(query.shape[2]),
+            rows_per_tile,
+            block_tile,
+            tiles,
+            num_warps=4,
+            num_stages=2,
+        )
+    else:
+        tile = 64 if use_dot else 16
+        _index_scores[(query.shape[0], triton.cdiv(blocks, tile))](
+            query,
+            cache,
+            table,
+            positions,
+            requests,
+            scores,
+            lengths,
+            offsets,
+            query.stride(0),
+            query.stride(1),
+            cache.stride(0),
+            cache.stride(1),
+            table.stride(0),
+            blocks,
+            page_size,
+            ratio,
+            query.shape[1],
+            query.shape[2],
+            triton.next_power_of_2(query.shape[2]),
+            tile,
+            use_dot,
+        )
+    # The windowed engine has a fixed cost (~40 us) and only wins from about
+    # a thousand rows; small mixed steps stay on the ragged kernel.
+    windowed = (
+        _windowed_topk(count, triton.cdiv(max_context, ratio))
+        if prefill_layout is not None and blocks % 4 == 0 and query.shape[0] >= 1024
+        else None
     )
-    chosen = top_k_ragged_transform(
-        scores,
-        offsets,
-        lengths,
-        count,
-        deterministic=True,
-        tie_break=1,
-        dsa_graph_safe=True,
-    )
+    if windowed is not None:
+        # Eager prefill rows: FlashInfer's windowed top-k over each row's
+        # visible prefix. Exact like the ragged kernel; output order differs.
+        chosen = torch.empty(query.shape[0], count, device=query.device, dtype=torch.int32)
+        windowed(
+            scores, None, lengths, chosen, next_n=1, compress_ratio=1,
+            max_seq_len=blocks, top_k=count, row_starts=offsets,
+        )
+    else:
+        chosen = top_k_ragged_transform(
+            scores,
+            offsets,
+            lengths,
+            count,
+            deterministic=True,
+            tie_break=1,
+            dsa_graph_safe=True,
+        )
+    if block_ids:
+        return chosen.to(torch.int32).contiguous()
     _expand_selected_blocks[(query.shape[0], triton.cdiv(width, 256))](
         chosen, positions, selected, count, ratio, width, 256
     )
@@ -558,3 +772,35 @@ def paged_sparse_attention(
         num_warps=4,
     )
     return output
+
+
+@triton.jit
+def _zero_open_block_tails(
+    K,
+    V,
+    Table,
+    SeqLens,
+    K0: tl.constexpr,
+    K1: tl.constexpr,
+    K2: tl.constexpr,
+    V0: tl.constexpr,
+    V1: tl.constexpr,
+    V2: tl.constexpr,
+    TS: tl.constexpr,
+    PAGE: tl.constexpr,
+    RATIO: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+):
+    request = tl.program_id(0)
+    length = tl.load(SeqLens + request)
+    end = (length + RATIO - 1) // RATIO * RATIO
+    d = tl.arange(0, DIM)
+    for i in tl.static_range(RATIO - 1):
+        slot = length + i
+        if slot < end:
+            page = tl.load(Table + request * TS + slot // PAGE).to(tl.int64)
+            offset = slot % PAGE
+            for head in tl.static_range(HEADS):
+                tl.store(K + page * K0 + offset * K1 + head * K2 + d, tl.zeros([DIM], K.dtype.element_ty))
+                tl.store(V + page * V0 + offset * V1 + head * V2 + d, tl.zeros([DIM], V.dtype.element_ty))

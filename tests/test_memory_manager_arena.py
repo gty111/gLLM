@@ -54,6 +54,36 @@ def test_explicit_kv_segment_uses_registered_cache_only():
     segment.free(page)
 
 
+def test_kv_layer_rows_aligned_pads_entries_to_whole_layer_pages():
+    """Sparse kernels bind one view of every layer's K (or V) pages; that
+    needs entries, and the K/V bank offsets, to be whole layer pages."""
+    kwargs = dict(
+        num_layers=3, dtype=torch.bfloat16, page_size=4, kv_head_num=2,
+        kv_head_dim=8, vocab_size=32, index_head_dim=128,
+    )
+    row = 4 * 2 * 8 * 2
+    plain = MemoryManager(0.9, **kwargs)._kv_cache_layout()
+    assert plain.entry_bytes % row
+    layout = MemoryManager(0.9, kv_layer_rows_aligned=True, **kwargs)._kv_cache_layout()
+    assert layout.entry_bytes % row == 0
+    assert layout.tensors[-1].name == "layer_row_pad"
+    assert layout.entry_bytes - plain.entry_bytes < row
+    offsets = layout.packed_offsets()
+    assert offsets["key"] % row == 0 and offsets["value"] % row == 0
+    arena, cache = _arena_for(layout)
+    segment = Segment(3, 4, 2, 8, False, cache)
+    from gllm.layers.attention.sparse.qsa import all_layer_view
+
+    for layer in range(3):
+        view, rows_per_entry = all_layer_view(segment.k_cache[layer], layer)
+        assert rows_per_entry == layout.entry_bytes // row
+        assert view.data_ptr() == segment.k_cache[0].data_ptr()
+        page = 5
+        torch.testing.assert_close(view[page * rows_per_entry + layer], segment.k_cache[layer][page])
+        values, _ = all_layer_view(segment.v_cache[layer], layer)
+        torch.testing.assert_close(values[page * rows_per_entry + layer], segment.v_cache[layer][page])
+
+
 def test_mla_and_index_banks_share_one_registered_page_lifetime():
     manager = MemoryManager(
         0.9,

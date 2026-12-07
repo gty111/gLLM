@@ -70,6 +70,7 @@ class ForwardMetadataPlan:
     gpu_patch_rows: int = 0
     device_buffers_ready: bool = True
     attention_metadata: Any = field(default=None, repr=False, compare=False)
+    sparse_attention_metadata: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.query_lens = tuple(int(n) for n in self.query_lens)
@@ -199,7 +200,7 @@ class ForwardMetadataPlan:
 
     def clone_for_runtime(self) -> "ForwardMetadataPlan":
         """Copy a prebuilt plan without carrying backend runtime objects."""
-        return replace(self, attention_metadata=None)
+        return replace(self, attention_metadata=None, sparse_attention_metadata=None)
 
     def materialize(
         self,
@@ -246,6 +247,7 @@ class ForwardMetadataPlan:
             materialization=MetadataMaterialization.CPU_WITH_GPU_PATCH,
             gpu_patch_rows=num_rows,
             attention_metadata=None,
+            sparse_attention_metadata=None,
         )
 
     def prepare_attention(
@@ -263,3 +265,18 @@ class ForwardMetadataPlan:
         else:
             self.attention_metadata = backend.prepare_metadata(input_data, self)
         return self.attention_metadata
+
+    def prepare_sparse_attention(self, backend, input_data: "InputData") -> Any:
+        """Build and retain sparse-attention metadata for the current forward.
+
+        Sparse attention backends (indexer-selected attention) prepare their
+        per-step state once here; every sparse layer of the forward reads it.
+        """
+        if not self.device_buffers_ready:
+            raise RuntimeError(
+                "attention metadata requested before deferred MTP input was materialized"
+            )
+        self.sparse_attention_metadata = (
+            None if backend is None else backend.prepare_metadata(input_data, self)
+        )
+        return self.sparse_attention_metadata

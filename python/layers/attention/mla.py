@@ -11,6 +11,7 @@ from gllm.layers.attention.qkv_backends import (
     QKV_ATTENTION_BACKENDS,
 )
 from gllm.layers.linear import ColumnParallelLinear, LinearBase
+from gllm.layers.attention.sparse.deepseek import DSA_BACKEND
 from gllm.layers.ops.merge_attn_states import merge_attn_states
 from gllm.layers.ops.flash_attn_compat import flash_attn_varlen_func
 from gllm.layers.ops.triton_decode_attention import decode_attention_fwd
@@ -409,12 +410,36 @@ class MLAAttention:
         self._v_up_proj(o.reshape(num_q, self.num_heads, self.kv_lora_rank), out=out)
         return out
 
+    def _sparse_schedule(self, input_data, seq_lens, q_tokens_per_head, fp8, topk):
+        """FlashMLA sparse tile schedule for ``seq_lens``.
+
+        It depends only on the batch, so a prepared forward computes it once
+        for all layers (see ``DsaSparseBackend``).
+        """
+
+        def build():
+            return get_mla_metadata(
+                seq_lens,
+                q_tokens_per_head,
+                1,
+                num_heads_q=self.num_heads,
+                is_fp8_kvcache=fp8,
+                topk=topk,
+            )
+
+        if input_data is None:
+            return build()
+        key = ("flashmla", seq_lens.data_ptr(), seq_lens.shape[0],
+               q_tokens_per_head, fp8, topk)
+        return DSA_BACKEND.memo(input_data).get(key, build)
+
     def _forward_verify_sparse(
         self,
         q: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
         topk_indices: torch.Tensor,
+        input_data: Optional[InputData] = None,
     ) -> torch.Tensor:
         """Sparse MLA for the MTP *verify* batch via the fp8 decode kernel.
 
@@ -461,15 +486,9 @@ class MLAAttention:
         indices = topk_indices.to(torch.int32).view(nd, qlen, topk)
         seq_lens = prefill.seq_lens  # [nd] int32 = ctx_len + qlen
 
-        flashmla_meta = get_mla_metadata(
-            seq_lens,
-            qlen * self.num_heads,
-            1,
-            num_heads_q=self.num_heads,
-            is_fp8_kvcache=True,
-            topk=topk,
+        tile_scheduler_metadata, num_splits = self._sparse_schedule(
+            input_data, seq_lens, qlen * self.num_heads, True, topk
         )
-        tile_scheduler_metadata, num_splits = flashmla_meta
         o, _ = flash_mla_with_kvcache(
             q=q_sparse,
             k_cache=k_cache,
@@ -498,6 +517,7 @@ class MLAAttention:
         attn_metadata: MLACommonMetadata,
         k_scale: torch.Tensor,
         topk_indices: Optional[torch.Tensor] = None,
+        input_data: Optional[InputData] = None,
     ) -> torch.Tensor:
         assert attn_metadata.prefill is not None
 
@@ -513,7 +533,7 @@ class MLAAttention:
             # the general bf16 prefill-sparse path.
             if getattr(attn_metadata, "is_mtp_verify", False):
                 return self._forward_verify_sparse(
-                    q, kv_c_and_k_pe_cache, attn_metadata, topk_indices
+                    q, kv_c_and_k_pe_cache, attn_metadata, topk_indices, input_data
                 )
             return self._forward_prefill_sparse(
                 q, kv_c_and_k_pe_cache, attn_metadata, topk_indices, k_scale
@@ -561,13 +581,18 @@ class MLAAttention:
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
         topk_indices: Optional[torch.Tensor] = None,
+        input_data: Optional[InputData] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if topk_indices is not None:
             # FA4 reads bf16 sparse slots directly. The packed FP8 layout still
             # requires FlashMLA's native dequantizing sparse kernel.
             if kv_c_and_k_pe_cache.dtype == torch.float8_e4m3fn:
                 return self._forward_decode_flashmla(
-                    q, kv_c_and_k_pe_cache, attn_metadata, topk_indices=topk_indices
+                    q,
+                    kv_c_and_k_pe_cache,
+                    attn_metadata,
+                    topk_indices=topk_indices,
+                    input_data=input_data,
                 )
             return self._forward_decode_fa4(
                 q, kv_c_and_k_pe_cache, attn_metadata, topk_indices=topk_indices
@@ -697,6 +722,7 @@ class MLAAttention:
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
         topk_indices: Optional[torch.Tensor] = None,
+        input_data: Optional[InputData] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
@@ -747,15 +773,9 @@ class MLAAttention:
                 if kv_c_and_k_pe_cache.dim() == 4
                 else kv_c_and_k_pe_cache.unsqueeze(-2)
             )
-            flashmla_meta = get_mla_metadata(
-                decode_meta.seq_lens,
-                q_len * self.num_heads,
-                1,
-                num_heads_q=self.num_heads,
-                is_fp8_kvcache=is_fp8,
-                topk=topk,
+            tile_scheduler_metadata, num_splits = self._sparse_schedule(
+                input_data, decode_meta.seq_lens, q_len * self.num_heads, is_fp8, topk
             )
-            tile_scheduler_metadata, num_splits = flashmla_meta
             o, lse = flash_mla_with_kvcache(
                 q=q,
                 k_cache=k_cache,
@@ -954,6 +974,7 @@ class MLAAttention:
                 attn_metadata,
                 self._k_scale,
                 topk_indices=prefill_topk_indices,
+                input_data=input_data,
             )
 
         if has_decode:
@@ -981,7 +1002,11 @@ class MLAAttention:
 
             # call decode attn (sparse when the indexer supplied top-k indices)
             attn_out, lse = self._forward_decode(
-                decode_q, kv_cache, attn_metadata, topk_indices=decode_topk_indices
+                decode_q,
+                kv_cache,
+                attn_metadata,
+                topk_indices=decode_topk_indices,
+                input_data=input_data,
             )
 
             self._v_up_proj(attn_out, out=output[:num_decode_tokens])

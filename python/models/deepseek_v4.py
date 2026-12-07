@@ -10,6 +10,7 @@ from torch import nn
 from gllm.distributed.parallel_state import get_tp_rank
 from gllm.layers.attention.deepseek_v4.layer import DeepseekV4Attention
 from gllm.layers.attention.deepseek_v4.ops import serving_max_length
+from gllm.layers.attention.sparse.deepseek import DEEPSEEK_V4_BACKEND
 from gllm.layers.deepseek_v4_mhc import mhc_head, mhc_post, mhc_pre
 from gllm.layers.layernorm import RMSNorm
 from gllm.layers.quantization.fp8 import block_fp8_scale_to_float32
@@ -382,6 +383,8 @@ class DeepseekV4ForCausalLM(nn.Module):
     """gLLM serving wrapper for native-precision DeepSeek-V4 checkpoints."""
 
     supports_full_cuda_graph = True
+    # The runner prepares the attention layers' per-forward index memo.
+    sparse_attention_backend = DEEPSEEK_V4_BACKEND
 
     def __init__(self, config: Any) -> None:
         super().__init__()
