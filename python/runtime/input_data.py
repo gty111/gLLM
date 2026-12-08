@@ -152,6 +152,9 @@ class InputData:
                 self.ssm_snapshot_write_slot_per_seq = torch.full(
                     (max_running_seqs,), -1, dtype=torch.int32, device=device
                 )
+                self._ssm_checkpoint_buffer = torch.empty(
+                    (max_running_seqs, 2), dtype=torch.int32, device=device
+                )
                 # Snapshot source/destination slots are derived once on the
                 # host and reused by every GDN layer.  Keeping stable device
                 # buffers avoids a synchronizing ``nonzero`` plus repeated
@@ -453,6 +456,8 @@ class InputData:
         snap_targets = np.full(bs, -1, dtype=np.int32)
         snapshot_candidates = []
         snapshot_pending = []
+        checkpoint_rows = []
+        self.ssm_chunk_checkpoints = None
 
         # The engine core installs ``reserve_ssm_snapshot`` on the segment
         # when prefix caching is on. The segment itself is created lazily by
@@ -478,12 +483,14 @@ class InputData:
             if reserve is None or is_decode:
                 continue
             end_tokens = seq.computed_token_num + seq.to_compute_token_num
-            if end_tokens == 0 or end_tokens % page_size != 0:
+            snapshot_end = getattr(seq, "_ssm_snapshot_end", None) or end_tokens
+            if snapshot_end == 0 or snapshot_end % page_size != 0:
                 continue
-            page_idx = (end_tokens // page_size) - 1
+            page_idx = (snapshot_end // page_size) - 1
             if page_idx < 0 or page_idx >= len(seq.page_table):
                 continue
             page_num = seq.page_table[page_idx]
+            offset = snapshot_end - seq.computed_token_num if snapshot_end < end_tokens else 0
             if get_pp_size() == 1:
                 # Overlap scheduling prebuilds CPU metadata for a future batch.
                 # That batch may subsequently be compacted or discarded after
@@ -492,14 +499,17 @@ class InputData:
                 # that might never launch. Keep only the allocation-free intent;
                 # ``copy_to_input_buffer`` materializes it immediately before
                 # H2D, after the prefetched batch is known to be executable.
-                snapshot_candidates.append((i, page_num, end_tokens))
+                snapshot_candidates.append((i, page_num, snapshot_end, offset))
             else:
                 # PP followers need the driver's slot assignment in the
                 # scheduling payload, so retain the synchronous preparation
                 # protocol until PP supports overlap scheduling.
-                snap_slot = reserve(page_num, end_tokens)
+                snap_slot = reserve(page_num, snapshot_end)
                 if snap_slot is not None:
-                    snap_targets[i] = snap_slot
+                    if offset:
+                        checkpoint_rows.append((i, offset, snap_slot))
+                    else:
+                        snap_targets[i] = snap_slot
                     snapshot_pending.append((page_num, snap_slot))
 
         self.has_initial_state_per_seq_cpu = torch.as_tensor(
@@ -517,6 +527,7 @@ class InputData:
         self._ssm_snapshot_valid_rows = ()
         self._ssm_snapshot_candidates = tuple(snapshot_candidates)
         self._ssm_snapshot_writes_pending = tuple(snapshot_pending)
+        self._ssm_checkpoint_rows = tuple(checkpoint_rows)
 
         # Spec-decode 2D block table plus accepted count for hybrid MTP.
         # Built only when at least one seq carries a ``ssm_block_table`` (MTP on).
@@ -671,22 +682,40 @@ class InputData:
         allocation can interleave before the model forward is enqueued.
         """
         candidates = getattr(self, "_ssm_snapshot_candidates", ())
+        self.ssm_chunk_checkpoints = None
         if not self.use_ssm_cache:
             return
+        inside = list(getattr(self, "_ssm_checkpoint_rows", ()))
+        targets = self.ssm_snapshot_write_slot_per_seq_cpu
         if candidates:
             segment = getattr(self.memory_manager, "segment", None)
             reserve = getattr(segment, "reserve_ssm_snapshot", None)
             if reserve is not None:
-                targets = self.ssm_snapshot_write_slot_per_seq_cpu
                 pending = []
-                for row, page_num, end_tokens in candidates:
+                for row, page_num, end_tokens, offset in candidates:
                     slot = reserve(page_num, end_tokens)
                     if slot is None:
                         continue
-                    targets[row] = slot
+                    if offset:
+                        inside.append((row, offset, slot))
+                    else:
+                        targets[row] = slot
                     pending.append((page_num, slot))
                 self._ssm_snapshot_writes_pending = tuple(pending)
             self._ssm_snapshot_candidates = ()
+
+        if inside:
+            metadata = torch.full(
+                (targets.numel(), 2), -1, dtype=torch.int32,
+                device="cpu", pin_memory=True,
+            )
+            for row, offset, slot in inside:
+                metadata[row, 0] = offset
+                metadata[row, 1] = slot
+            view = self._ssm_checkpoint_buffer[:targets.numel()]
+            view.copy_(metadata, non_blocking=True)
+            view._cpu_view = metadata
+            self.ssm_chunk_checkpoints = view
 
         self._materialize_ssm_snapshot_copy_indices()
 
@@ -802,8 +831,10 @@ class InputData:
             setattr(self, name, tensor)
         self.block_table_cols = self.max_num_block
         self._ssm_snapshot_candidates = ()
+        self._ssm_checkpoint_rows = ()
         self._ssm_snapshot_writes_pending = ()
         self._ssm_snapshot_valid_rows = ()
+        self.ssm_chunk_checkpoints = None
         self.seqs = seqs
         self.embedding_size = 0
         # mrope buffer is filled by the prep, but the captured graphs read the
@@ -892,6 +923,7 @@ class InputData:
         "ssm_snapshot_dst_idx_cpu",
         "_ssm_snapshot_valid_rows",
         "_ssm_snapshot_candidates",
+        "_ssm_checkpoint_rows",
         "_ssm_snapshot_writes_pending",
     )
     _PREBUILT_MLA_ATTRS = (

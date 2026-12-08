@@ -124,6 +124,7 @@ class _Runner:
     """The parts of ``OverlapModelRunner`` the worker drives."""
 
     def __init__(self, pages, hybrid=False, spec_k=0):
+        self.model = SimpleNamespace()
         self.kv = {}
         self.dummy = 0 if not hybrid else pages - 1
         arena = SimpleNamespace(

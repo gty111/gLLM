@@ -42,6 +42,10 @@ class NestedLanguageModelMixin:
     """Logits delegation for multimodal wrappers that nest the text model as
     ``self.language_model``."""
 
+    @property
+    def ssm_prefill_checkpoint_alignment(self) -> int:
+        return getattr(self.language_model, "ssm_prefill_checkpoint_alignment", 0)
+
     def compute_logits(
         self,
         input_data: InputData,

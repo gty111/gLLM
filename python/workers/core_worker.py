@@ -40,6 +40,7 @@ stages receive each step's tokens and scatter them by request.
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from math import lcm
 from typing import Dict, List, Optional
 
 import torch
@@ -144,14 +145,28 @@ class CoreWorker(Worker):
         arena = mm.cache_arena
         hybrid = {}
         self._state_segment = None
-        if mm.ssm_segment is not None or mm.dsv4_state_segment is not None:
-            ssm = mm.ssm_segment is not None
+        ssm = mm.ssm_segment is not None
+        mr = self.model_runner
+        alignment = (
+            getattr(mr.model, "ssm_prefill_checkpoint_alignment", 0)
+            if ssm and mr.enable_prefix_caching else 0
+        )
+        # A PP/TP plan is shared by all shards. All must be able to export
+        # at the same boundary before the scheduler can merge prefill rows.
+        if (mr.enable_prefix_caching and not self._dp and get_world_size() > 1
+                and torch.distributed.is_initialized()):
+            alignments = [None] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(alignments, alignment)
+            alignment = lcm(*alignments) if all(alignments) else 0
+        self._in_chunk_snapshots = bool(alignment)
+        if ssm or mm.dsv4_state_segment is not None:
             state_cache = arena.cache("ssm_state" if ssm else "dsv4_state")
             self._state_segment = mm.ssm_segment if ssm else mm.dsv4_state_segment
             hybrid = dict(
                 state_kind="ssm" if ssm else "compressor",
                 state_span=state_cache.slot_bytes // arena.physical_page_bytes,
                 snapshot_stride=mm.ssm_snapshot_stride,
+                snapshot_alignment=alignment,
             )
         # Snapshot blocks come from the plan; the runner only writes them.
         self._snapshot_by_page: Optional[dict] = None
@@ -550,12 +565,20 @@ class CoreWorker(Worker):
         """The blocks the step's input staging will reserve, by page."""
         if self._snapshot_by_page is None:
             return
-        page_size = self.model_runner.memory_manager.page_size
-        self._snapshot_by_page = {
-            seq.page_table[seq.seq_len // page_size - 1]: block
-            for seq, block in zip(seqs, snapshots or ())
-            if block >= 0
-        }
+        mm = self.model_runner.memory_manager
+        page_size = mm.page_size
+        self._snapshot_by_page = {}
+        for seq, block in zip(seqs, snapshots or ()):
+            if self._in_chunk_snapshots:
+                seq._ssm_snapshot_end = None
+            if block >= 0:
+                end = seq.seq_len
+                if self._in_chunk_snapshots:
+                    # The plan chose either the row end or its last grid point.
+                    stride = mm.ssm_snapshot_stride * page_size
+                    end = end // stride * stride
+                    seq._ssm_snapshot_end = end
+                self._snapshot_by_page[seq.page_table[end // page_size - 1]] = block
 
     def _check_snapshots_taken(self, step) -> None:
         if self._snapshot_by_page:

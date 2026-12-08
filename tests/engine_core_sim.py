@@ -203,6 +203,7 @@ class Gpu:
 
     def __init__(self):
         self.kv: Dict[int, List[Optional[int]]] = {}
+        self.snapshot_stride_tokens = 0
         self.state: Dict[int, int] = {}
         self.pos: Dict[object, int] = {}
         self.last: Dict[object, int] = {}
@@ -281,7 +282,10 @@ class Gpu:
                 if not verify:
                     self._set_state(blocks[0], s)
                 if snapshot >= 0:
-                    self._set_state(snapshot, s)
+                    end = ctx + qlen
+                    stride = self.snapshot_stride_tokens
+                    offset = end // stride * stride - ctx if stride else qlen
+                    self._set_state(snapshot, posts[offset - 1])
             staged.append((key, ctx, inputs, table, samples, verify, blocks, posts))
         out = []
         for key, ctx, inputs, table, samples, verify, blocks, posts in staged:
@@ -460,7 +464,7 @@ class RustDriver:
     """``EngineCore.tick`` with this object as its runner."""
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
-                 state_kind="ssm", pp=1):
+                 state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
@@ -472,8 +476,11 @@ class RustDriver:
                                schedule_method=method, spec_k=spec_k,
                                spec_max_batch=spec_max_batch, collect_lag=collect_lag(pp),
                                pp_size=pp, table_rows=TABLE_ROWS,
-                               **hybrid, **LIMITS)
+                               snapshot_alignment=snapshot_alignment,
+                               **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp))
         self.gpu = Gpu()
+        if snapshot_alignment:
+            self.gpu.snapshot_stride_tokens = state * PAGE_SIZE
         self.policy = Policy()
         self.trace = Trace()
         self.results: Dict[int, List[List[int]]] = {}

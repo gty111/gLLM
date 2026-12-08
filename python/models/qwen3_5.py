@@ -45,6 +45,8 @@ from __future__ import annotations
 
 from typing import Iterable, List, Optional, Tuple
 
+from math import lcm
+
 import torch
 from torch import nn
 
@@ -336,6 +338,25 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def _scale(self) -> float:
         return self.head_k_dim ** -0.5
 
+    @property
+    def prefill_checkpoint_alignment(self) -> int:
+        from gllm.layers.ops.fla.chunk_delta_h import CHUNK_SIZE
+
+        if self._use_flashinfer_prefill:
+            from gllm.layers.ops.fla.prefill import (
+                FLASHINFER_CHECKPOINT_ALIGNMENT, supports_flashinfer_checkpoints,
+            )
+
+            alignment = (
+                FLASHINFER_CHECKPOINT_ALIGNMENT if supports_flashinfer_checkpoints() else 0
+            )
+        else:
+            alignment = CHUNK_SIZE if torch.version.cuda is not None else 0
+        # The first export boundary has to include the whole convolution window.
+        if self.conv1d.weight.shape[-1] - 1 > alignment:
+            return 0
+        return alignment
+
     @torch.no_grad()
     def _split_qkvzba(self, qkvz: torch.Tensor, ba: torch.Tensor):
         """Slice the merged projections into per-component tensors.
@@ -397,6 +418,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return
         copy_indices = input_data.get_ssm_snapshot_copy_indices(row_start)
         if copy_indices is None:
+            if getattr(input_data, "ssm_chunk_checkpoints", None) is not None:
+                input_data.mark_ssm_snapshot_writes_enqueued()
             return
         seg = input_data.memory_manager.ssm_segment
         src_idx, dst_idx = copy_indices
@@ -557,10 +580,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         query_start_loc: torch.Tensor,
         seq_lens_cpu: Optional[torch.Tensor],
         *,
+        checkpoints: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run ordinary ragged prefill for one contiguous request partition."""
         seq_len = mixed_qkv.shape[0]
+        if checkpoints is not None:
+            from gllm.layers.ops.state_snapshot import copy_prefill_history_checkpoints
+
+            copy_prefill_history_checkpoints(
+                mixed_qkv, conv_state.transpose(1, 2), query_start_loc, checkpoints
+            )
         mixed_qkv = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             conv_weights,
@@ -602,6 +632,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 out=out,
                 gate_inputs=(a, b, self.A_log, self.dt_bias),
                 workspace=self._prefill_input_workspace,
+                checkpoints=checkpoints,
             ).reshape(seq_len, self.tp_num_v_heads, self.head_v_dim)
         g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
         core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
@@ -616,6 +647,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             scale=self._scale,
             head_first=False,
             use_qk_l2norm_in_kernel=True,
+            checkpoints=checkpoints,
         )[:2]
         if last_recurrent_state is not None:
             ssm_state[cache_indices] = last_recurrent_state.to(
@@ -747,6 +779,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         cache_indices = input_data.get_recurrent_state_slot_per_seq()
         has_initial_state = input_data.get_has_initial_state_per_seq()
         query_start_loc = input_data.get_query_start_loc()
+        checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
+        if checkpoints is not None:
+            start = int(getattr(input_data, "num_mtp_verify_rows", 0)
+                        or getattr(input_data, "num_decodes", 0))
+            if start:
+                partition = getattr(checkpoints, "_prefill_partition", None)
+                if partition is None:
+                    partition = checkpoints[start:]
+                    partition._cpu_view = checkpoints._cpu_view[start:]
+                    checkpoints._prefill_partition = partition
+                checkpoints = partition
         # ``conv1d.weight`` is stored as ``(C_in, 1, kernel)`` so the kernel
         # consumes it as a 2-D ``(C_in, kernel)`` view (no copy).
         conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), -1)
@@ -805,6 +848,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     has_initial_state[num_mtp_rows:],
                     prefill_qsl,
                     seq_lens_cpu,
+                    checkpoints=checkpoints,
                     out=out[num_mtp_tokens:] if out is not None else None,
                 )
                 core_attn_out = (
@@ -862,6 +906,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 has_initial_state[num_decode_rows:],
                 prefill_qsl,
                 seq_lens_cpu,
+                checkpoints=checkpoints,
                 out=out[num_decode_tokens:] if out is not None else None,
             )
             core_attn_out = (
@@ -907,6 +952,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 has_initial_state,
                 query_start_loc,
                 getattr(input_data, "seq_lens_cpu", None),
+                checkpoints=checkpoints,
                 out=out,
             )
             # Persist the just-computed state into a snapshot arena
@@ -1746,6 +1792,16 @@ class Qwen3_5MTP(nn.Module):
 
 class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
     """Text-only Qwen3.5 causal LM."""
+
+    @property
+    def ssm_prefill_checkpoint_alignment(self) -> int:
+        alignments = [
+            layer.linear_attn.prefill_checkpoint_alignment
+            for layer in self.model.layers
+            if isinstance(getattr(layer, "linear_attn", None), Qwen3_5GatedDeltaNet)
+        ]
+        # A checkpoint has to cover every local GDN layer.
+        return lcm(*alignments) if alignments and all(alignments) else 0
 
     def __init__(self, config, model_type=Qwen3_5Model):
         super().__init__()

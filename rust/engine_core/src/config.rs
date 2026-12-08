@@ -41,6 +41,9 @@ pub struct StateConfig {
     /// Prefix snapshots are taken only at multiples of this many KV pages.
     /// Used only with a prefix cache.
     pub snapshot_stride: usize,
+    /// Required token alignment for an internal prefill snapshot, or zero
+    /// when the runner can only export the state at the end of a forward.
+    pub snapshot_alignment: usize,
 }
 
 #[derive(Clone, Debug)]

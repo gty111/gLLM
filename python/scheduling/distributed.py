@@ -183,6 +183,7 @@ class FollowerSeq:
         "computed_token_num", "to_compute_token_num", "to_compute_tokens",
         "recurrent_state_slot", "ssm_block_table", "ssm_num_accepted",
         "structured_output_history", "page_table", "_req", "_table_row",
+        "_ssm_snapshot_end",
         # Stage-local.
         "token_ids", "_keeps_token_ids", "prompt_logprobs_data", "rep_slot",
         "rep_filled", "_device_page_row",

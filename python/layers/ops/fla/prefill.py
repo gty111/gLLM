@@ -2,12 +2,15 @@
 
 import inspect
 from functools import cache
+from math import gcd
 
 import torch
 import triton
 import triton.language as tl
 
 from gllm.layers.ops.fla.l2norm import l2norm_fwd
+
+FLASHINFER_CHECKPOINT_ALIGNMENT = 64
 
 
 @triton.jit
@@ -156,6 +159,51 @@ def supports_flashinfer_prefill(key_dim, value_dim):
     )
 
 
+@cache
+def supports_flashinfer_checkpoints():
+    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+
+    parameters = inspect.signature(chunk_gated_delta_rule).parameters
+    return {
+        "state_checkpoints", "checkpoint_cu_starts",
+        "checkpoint_every_n_tokens", "checkpoint_state_indices",
+    } <= parameters.keys()
+
+
+def _checkpoint_plan(checkpoints, boundaries):
+    """Plan indexed writes once for all layers of the same prefill partition."""
+    if hasattr(boundaries, "_flashinfer_checkpoint_plan"):
+        return boundaries._flashinfer_checkpoint_plan
+
+    rows = checkpoints._cpu_view.tolist()
+    interval = gcd(*(offset for offset, slot in rows if slot >= 0))
+    if not interval:
+        boundaries._flashinfer_checkpoint_plan = {}
+        return boundaries._flashinfer_checkpoint_plan
+
+    starts, slots = [0], []
+    bounds = boundaries._cpu_view.tolist()
+    for (offset, slot), start, end in zip(rows, bounds, bounds[1:]):
+        slots.extend([-1] * ((end - start) // interval))
+        if slot >= 0:
+            slots[starts[-1] + offset // interval - 1] = slot
+        starts.append(len(slots))
+
+    def upload(values):
+        return torch.tensor(values, dtype=torch.int32, pin_memory=True).to(
+            checkpoints.device, non_blocking=True
+        )
+
+    plan = {
+        "cu_seqlens_cpu": boundaries._cpu_view,
+        "checkpoint_every_n_tokens": interval,
+        "checkpoint_cu_starts": upload(starts),
+        "checkpoint_state_indices": upload(slots),
+    }
+    boundaries._flashinfer_checkpoint_plan = plan
+    return plan
+
+
 def flashinfer_prefill(
     q,
     k,
@@ -170,6 +218,7 @@ def flashinfer_prefill(
     out=None,
     gate_inputs=None,
     workspace=None,
+    checkpoints=None,
 ):
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
@@ -184,6 +233,13 @@ def flashinfer_prefill(
         v = v.squeeze(0).contiguous()
         alpha = g.squeeze(0).exp()
         beta = beta.squeeze(0).contiguous()
+    checkpoint_args = {}
+    if checkpoints is not None:
+        checkpoint_args = _checkpoint_plan(checkpoints, boundaries)
+        if checkpoint_args:
+            # The indexed API supports the arena's padded outer slot stride.
+            # Export straight into the same pool used for the working state.
+            checkpoint_args = dict(checkpoint_args, state_checkpoints=state)
     output, _ = chunk_gated_delta_rule(
         q=q,
         k=k,
@@ -198,5 +254,6 @@ def flashinfer_prefill(
         cu_seqlens=boundaries,
         output=out,
         use_cp=False,
+        **checkpoint_args,
     )
     return output

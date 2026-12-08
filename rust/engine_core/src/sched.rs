@@ -57,6 +57,7 @@ struct Launched {
     /// Retired requests whose pages a step launched before their retirement
     /// may still read; released when this step completes.
     release_after: Vec<u32>,
+    snapshots: Vec<(u32, u32)>,
 }
 
 /// Executes plans. Calls come from the thread that ticks the core.
@@ -426,6 +427,9 @@ impl Core {
         let rows = std::mem::take(&mut got.rows);
         if rows.len() < launched.rows.len() {
             bail!("step {} returned {} of {} rows", launched.step, rows.len(), launched.rows.len());
+        }
+        for (page, block) in launched.snapshots {
+            self.kv.publish_snapshot(page, block)?;
         }
         for r in launched.release_after {
             self.free_pages(r)?;
@@ -890,12 +894,11 @@ impl Core {
             }
             let mut to_compute = avail.min(budget) as usize;
             let ctx = self.rq(r).computed;
-            // A snapshot is taken only where a chunk ends, so end chunks on
-            // the snapshot grid; otherwise no later request could restore it.
             if let Some(stride) = self.kv.snapshot_stride() {
                 let end = ctx + to_compute;
                 let aligned = end / stride * stride;
-                if end % stride != 0 && aligned > ctx {
+                let can_export = self.can_export_in_chunk_snapshot(ctx, stride);
+                if end % stride != 0 && aligned > ctx && !can_export {
                     to_compute = aligned - ctx;
                 }
             }
@@ -927,6 +930,13 @@ impl Core {
             self.prefill.push_front(r);
         }
         Ok((batch, num_tokens))
+    }
+
+    fn can_export_in_chunk_snapshot(&self, ctx: usize, stride: usize) -> bool {
+        self.cfg.state.as_ref().is_some_and(|state| {
+            let align = state.snapshot_alignment;
+            align != 0 && ctx % align == 0 && stride % align == 0
+        })
     }
 
     /// Claim the request's recurrent state if it has none.
@@ -1150,6 +1160,10 @@ impl Core {
             ..Default::default()
         };
         let mut capture = Vec::new();
+        let checkpoint_grid = self.kv.snapshot_stride().filter(|&stride| {
+            self.can_export_in_chunk_snapshot(0, stride)
+        });
+        let alignment = self.cfg.state.as_ref().map_or(0, |s| s.snapshot_alignment);
         for (i, row) in rows.iter().enumerate() {
             let r = row.req;
             let Some(req) = self.reqs[r as usize].as_mut().filter(|q| q.seq_id == row.seq_id) else {
@@ -1216,11 +1230,13 @@ impl Core {
                 plan.num_decode += 1;
             } else {
                 plan.tokens.extend_from_slice(&req.tokens[ctx..ctx + qlen]);
-                // A prefill row ending on a page boundary may leave its
-                // state as that page's prefix snapshot.
                 let end = ctx + qlen;
+                // Export the same deepest grid boundary that the split path
+                // would have reached in its first forward.
+                let end = checkpoint_grid.filter(|_| ctx % alignment == 0)
+                    .map_or(end, |stride| end / stride * stride);
                 let page_size = self.cfg.page_size;
-                if end % page_size == 0 && end / page_size <= req.page_table.len() {
+                if end > ctx && end % page_size == 0 && end / page_size <= req.page_table.len() {
                     capture.push((i, req.page_table[end / page_size - 1], end));
                 }
             }
@@ -1267,12 +1283,18 @@ impl Core {
 
     /// Enqueue a plan. Its snapshots hold valid state from then on: anything
     /// that later reads them runs after it.
-    fn enqueue(&mut self, plan: &BatchPlan, rn: &mut dyn Runner) -> Result<()> {
+    fn enqueue(&mut self, plan: &BatchPlan, rn: &mut dyn Runner) -> Result<Vec<(u32, u32)>> {
         rn.launch(plan)?;
-        for (page, block) in std::mem::take(&mut self.captures) {
+        let captures = std::mem::take(&mut self.captures);
+        if self.cfg.pp_size > 1 && self.cfg.state.as_ref().is_some_and(|s| s.snapshot_alignment != 0) {
+            // Collect waits for token feedback from the final stage. Its
+            // forward follows every upstream stage's cache writes.
+            return Ok(captures);
+        }
+        for (page, block) in captures {
             self.kv.publish_snapshot(page, block)?;
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn next_step(&mut self) -> u64 {
@@ -1285,7 +1307,7 @@ impl Core {
     fn launch(&mut self, batch: Batch, rn: &mut dyn Runner) -> Result<()> {
         let step = self.next_step();
         let plan = self.make_plan(step, &batch.rows, 0, 1, false)?;
-        self.enqueue(&plan, rn)?;
+        let snapshots = self.enqueue(&plan, rn)?;
         self.note_launched(&batch.rows)?;
         let mut deferred = Vec::new();
         for (idx, row) in batch.rows.iter().enumerate() {
@@ -1312,7 +1334,7 @@ impl Core {
             }
         }
         let release_after = std::mem::take(&mut self.pending_frees);
-        self.in_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after });
+        self.in_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots });
         Ok(())
     }
 
@@ -1419,7 +1441,7 @@ impl Core {
         let rows = self.running.front().unwrap().rows.clone();
         let step = self.next_step();
         let plan = self.make_plan(step, &rows, verify, width, chain)?;
-        self.enqueue(&plan, rn)?;
+        let snapshots = self.enqueue(&plan, rn)?;
         self.note_launched(&rows)?;
         let mut release_after = std::mem::take(&mut self.pending_frees);
         if chain {
@@ -1428,7 +1450,8 @@ impl Core {
         }
         let batch = self.running.pop_front().unwrap();
         let deferred = self.spec_deferred(&batch.rows, verify, width);
-        self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after });
+        debug_assert!(snapshots.is_empty(), "pipelines do not speculate");
+        self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots });
         self.build(rn)
     }
 
