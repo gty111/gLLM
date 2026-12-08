@@ -142,20 +142,24 @@ def share_prefill_input_workspace(layers):
 def supports_flashinfer_prefill(key_dim, value_dim):
     if key_dim != 128 or value_dim != 128 or not torch.cuda.is_available():
         return False
-    if torch.cuda.get_device_capability()[0] != 10:
+    capability = torch.cuda.get_device_capability()
+    kernel = {
+        (8, 0): "chunk_gated_delta_rule_sm80",
+        (9, 0): "chunk_gated_delta_rule_sm90",
+    }.get(capability)
+    if capability[0] == 10:
+        kernel = "chunk_gated_delta_rule_sm100"
+    if kernel is None:
         return False
     if torch.version.cuda is None or int(torch.version.cuda.split(".")[0]) < 13:
         return False
     try:
-        from flashinfer.gdn_prefill import (
-            chunk_gated_delta_rule,
-            chunk_gated_delta_rule_sm100,
-        )
+        from flashinfer import gdn_prefill
     except ImportError:
         return False
     return (
-        chunk_gated_delta_rule_sm100 is not None
-        and "state_indices" in inspect.signature(chunk_gated_delta_rule).parameters
+        getattr(gdn_prefill, kernel, None) is not None
+        and "state_indices" in inspect.signature(gdn_prefill.chunk_gated_delta_rule).parameters
     )
 
 
