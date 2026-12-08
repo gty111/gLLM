@@ -23,6 +23,13 @@ same model. Their differences are outside the model:
   argument; the front end treats `thinking: false` like `enable_thinking:
   false`. Use `reasoning_effort` (`off`, `low`, `high`, `xhigh`) to be explicit.
 
+On SM80, block-128 FP8 experts use Marlin W8A16 at TP=EP=1. Make the
+vLLM 0.29.0 CUDA 13 wheel visible to the worker's Python environment.
+gLLM loads its native repack and MoE GEMM operators directly. The experts
+keep their FP8 storage after repacking and execute with BF16 activations.
+With `--ple-cpu-offload`, the SM80 lookup also keeps the FP8 PLE table in
+host memory and decodes only the gathered rows on the GPU.
+
 ## Implemented
 
 - The 48-layer text backbone combines 36 Gated DeltaNet layers, 12 Qwen Sparse

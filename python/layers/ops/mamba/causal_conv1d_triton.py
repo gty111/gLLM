@@ -512,6 +512,11 @@ def causal_conv1d_fn(
         max_seq_len_int = max(seq_lens_cpu)
         batch_size_int = len(seq_lens_cpu)
 
+    # The packed input holds only the tokens processed in this step. Callers
+    # may report lengths that include cached history, which cannot contribute
+    # any additional convolution tiles or fit in the CUDA grid's Y dimension.
+    max_seq_len_int = min(max_seq_len_int, cu_seqlen)
+
     def grid(META):
         return (
             batch_size_int,

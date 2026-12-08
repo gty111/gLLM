@@ -12,8 +12,38 @@ from gllm.layers.ops.fla.prefill import (
     flashinfer_prefill,
     supports_flashinfer_prefill,
 )
+from gllm.layers.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
 from gllm.models.qwen3_5 import _partition_query_start_loc
 from gllm.runtime.input_data import InputData
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_gdn_prefill_conv_grid_ignores_cached_context_length():
+    device = "cuda"
+    dtype = torch.bfloat16
+    tokens = torch.randn(21, 256, device=device, dtype=dtype).T
+    weight = torch.randn(256, 4, device=device, dtype=dtype)
+    state = torch.randn(2, 256, 3, device=device, dtype=dtype)
+    args = {
+        "bias": None,
+        "query_start_loc": torch.tensor([0, 13, 21], device=device, dtype=torch.int32),
+        "cache_indices": torch.arange(2, device=device, dtype=torch.int32),
+        "has_initial_state": torch.ones(2, device=device, dtype=torch.bool),
+    }
+    expected_state = state.clone()
+    expected = causal_conv1d_fn(
+        tokens, weight, conv_states=expected_state, seq_lens_cpu=[13, 8], **args
+    )
+    actual = causal_conv1d_fn(
+        tokens,
+        weight,
+        conv_states=state,
+        seq_lens_cpu=torch.tensor([1_039_793, 600_008], dtype=torch.int32),
+        **args,
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
