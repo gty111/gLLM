@@ -668,10 +668,22 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
     seq.ssm_block_table = manager.ssm_segment.allocate_block_table(3)
     seq.recurrent_state_slot = seq.ssm_block_table[0]
     run_chunk(model, data, seq, 8)
-    prefill = make_request(manager, 1, list(range(1, 49)))
-    prefill.to_compute_token_num = 16
-    data.cal_and_set_input([prefill])
-    runner = PiecewiseGraphRunner(model, [16])
+    prefill = make_request(manager, 1, list(range(1, 49)) * 2)
+    prefill.page_table.extend(manager.segment.allocate() for _ in range(2))
+    snapshot, = manager.ssm_segment.allocate_block_table(1)
+    manager.ssm_segment.reset_blocks([snapshot])
+    snapshot_page = prefill.page_table[3]
+    manager.segment.reserve_ssm_snapshot = (
+        lambda page, end: snapshot
+        if getattr(prefill, "_ssm_snapshot_end", None) == 64
+        and (page, end) == (snapshot_page, 64)
+        else None
+    )
+    manager.segment.publish_ssm_snapshot = lambda page, slot: None
+    capture_peer = make_request(manager, 2, list(range(1, 33)) * 2)
+    prefill.to_compute_token_num = capture_peer.to_compute_token_num = 64
+    data.cal_and_set_input([prefill, capture_peer])
+    runner = PiecewiseGraphRunner(model, [128])
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -679,13 +691,18 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
     torch.cuda.current_stream().wait_stream(stream)
     state = manager.ssm_segment
     tensors = [state.conv_state, state.temporal_state, *state.auxiliary_states.values()]
-    for accepted, length in ((1, 11), (2, 7)):
+    for accepted, length in ((1, 69), (2, 7)):
         seq._mtp_verify = True
         seq.ssm_num_accepted = accepted
         seq.to_compute_token_num = 3
         seq.to_compute_tokens = [9 + accepted, 12, 13]
         prefill.to_compute_token_num = length
+        prefill._ssm_snapshot_end = 64 if length > 64 else None
         data.cal_and_set_input([seq, prefill])
+        if length > 64:
+            assert data.ssm_chunk_checkpoints.tolist() == [[-1, -1], [64, snapshot]]
+        else:
+            assert data.ssm_chunk_checkpoints is None
         embedded = model.model.embed_tokens(data.get_tokens())
         baseline = [tensor.clone() for tensor in tensors]
         expected = model(data, embedded).clone()
@@ -694,7 +711,10 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
             tensor.copy_(saved)
         actual = runner.run(data, embedded)
         torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.04)
-        slots = seq.ssm_block_table + [prefill.recurrent_state_slot]
+        if length > 64:
+            tokens = state.auxiliary_states["ple_tokens"][snapshot]
+            assert tokens.tolist() == prefill.token_ids[64 - tokens.numel():64]
+        slots = seq.ssm_block_table + [prefill.recurrent_state_slot, snapshot]
         for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
             actual_state = tensor[:, slots] if index < 2 else tensor[slots]
             expected_state = saved[:, slots] if index < 2 else saved[slots]

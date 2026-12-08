@@ -27,7 +27,10 @@ from gllm.layers.layernorm import GemmaRMSNorm
 from gllm.layers.linear import QKVParallelLinear, RowParallelLinear
 from gllm.layers.ops.output_gate import sigmoid_output_gate
 from gllm.layers.ops.qsa import prepare_qsa
-from gllm.layers.ops.state_snapshot import copy_slot_snapshots
+from gllm.layers.ops.state_snapshot import (
+    copy_prefill_history_checkpoints,
+    copy_slot_snapshots,
+)
 from gllm.layers.position_learning import (
     NGramHash,
     PLELayer,
@@ -470,6 +473,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
             if states is not None:
                 states[:, self.ple_dense_id].index_copy_(0, slots, history)
+                checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
+                if checkpoints is not None:
+                    copy_prefill_history_checkpoints(
+                        normalized, states[:, self.ple_dense_id],
+                        input_data.get_query_start_loc(), checkpoints,
+                    )
                 _ple_verify_checkpoints(
                     input_data,
                     states[:, self.ple_dense_id],
@@ -578,7 +587,10 @@ class Qwen4ExpModel(nn.Module):
         return hidden
 
     def _finish_states(self, input_data, streams):
+        checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
         if not self.parsed.ple_layer_ids:
+            if checkpoints is not None:
+                input_data.mark_ssm_snapshot_writes_enqueued()
             return streams
         segment = input_data.memory_manager.ssm_segment
         slots, context = _ple_context(input_data, self.parsed)
@@ -589,6 +601,11 @@ class Qwen4ExpModel(nn.Module):
                 input_data.get_tokens(), input_data.get_query_start_loc(), context
             )
             segment.auxiliary_states["ple_tokens"].index_copy_(0, slots, token_history)
+            if checkpoints is not None:
+                copy_prefill_history_checkpoints(
+                    input_data.get_tokens(), segment.auxiliary_states["ple_tokens"],
+                    input_data.get_query_start_loc(), checkpoints,
+                )
             _ple_verify_checkpoints(
                 input_data,
                 segment.auxiliary_states["ple_tokens"],
@@ -606,6 +623,8 @@ class Qwen4ExpModel(nn.Module):
             for state in segment.auxiliary_states.values():
                 copy_slot_snapshots(state, src, dst)
             input_data.mark_ssm_snapshot_writes_enqueued()
+        elif checkpoints is not None:
+            input_data.mark_ssm_snapshot_writes_enqueued()
         return streams
 
 
@@ -615,6 +634,16 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
     supports_full_cuda_graph = True
     supports_piecewise_cuda_graph = True
     supports_mtp_verify_cuda_graph = True
+
+    @property
+    def ssm_prefill_checkpoint_alignment(self) -> int:
+        alignment = super().ssm_prefill_checkpoint_alignment
+        parsed = self.model.parsed
+        if parsed.ple_layer_ids and max(
+            parsed.ngram_size - 1, parsed.ple_history_length
+        ) > alignment:
+            return 0
+        return alignment
 
     def __init__(self, config):
         nn.Module.__init__(self)

@@ -10,6 +10,7 @@ from gllm.layers.ops.fla.l2norm import l2norm_fwd
 from gllm.layers.ops.fla.prefill import (
     PrefillInputWorkspace,
     flashinfer_prefill,
+    supports_flashinfer_checkpoints,
     supports_flashinfer_prefill,
 )
 from gllm.layers.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
@@ -236,6 +237,50 @@ def test_indexed_prefill_state_offsets_exceed_int32():
     actual = flashinfer_prefill(q, k, v, g, beta, state, slots, boundaries, 128**-0.5)
     torch.testing.assert_close(actual, expected.squeeze(0), atol=0.003, rtol=0.03)
     torch.testing.assert_close(state[slots], final, atol=0.003, rtol=0.03)
+
+
+@torch.inference_mode()
+def test_indexed_prefill_checkpoints_write_into_strided_arena():
+    if not supports_flashinfer_prefill(128, 128) or not supports_flashinfer_checkpoints():
+        pytest.skip("requires indexed FlashInfer GDN checkpoints")
+    torch.manual_seed(42)
+    total, heads = 419, 8
+    q, k, v = (
+        torch.randn(1, total, heads, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    g = -torch.rand(1, total, heads, device="cuda") * 0.04
+    beta = torch.rand_like(g)
+
+    def metadata(values):
+        cpu = torch.tensor(values, dtype=torch.int32)
+        dev = cpu.cuda()
+        dev._cpu_view = cpu
+        return dev
+
+    bounds = metadata([0, 197, 342, total])
+    working = metadata([0, 2, 5])
+    checkpoints = metadata([[128, 3], [64, 6], [-1, -1]])
+    storage = torch.randn(8, 2, heads, 128, 128, device="cuda") * 0.01
+    arena = storage[:, 0]
+    initial = arena.clone()
+
+    def forward(span, state, slot_ids, boundaries, *, checkpoints=None):
+        return flashinfer_prefill(
+            q[:, span], k[:, span], v[:, span], g[:, span], beta[:, span],
+            state, slot_ids, boundaries, 128**-0.5, checkpoints=checkpoints,
+        )
+
+    output = forward(slice(None), arena, working, bounds, checkpoints=checkpoints)
+    reference = initial.clone()
+    expected = forward(slice(None), reference, working, bounds)
+    torch.testing.assert_close(output, expected, atol=0.003, rtol=0.03)
+    torch.testing.assert_close(arena[working], reference[working], atol=0.003, rtol=0.03)
+    torch.testing.assert_close(arena[[1, 4, 7]], initial[[1, 4, 7]], atol=0, rtol=0)
+    for start, length, work, saved in [(0, 128, 0, 3), (197, 64, 2, 6)]:
+        prefix = initial.clone()
+        forward(slice(start, start + length), prefix, metadata([work]), metadata([0, length]))
+        torch.testing.assert_close(arena[saved], prefix[work], atol=0.003, rtol=0.03)
 
 
 def test_forward_metadata_reuses_partition_and_expires_with_new_batch():

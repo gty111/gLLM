@@ -19,6 +19,13 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
 
 
+@triton.jit
+def _store_checkpoint(target, value, tile, column: tl.constexpr,
+                      V: tl.constexpr, K: tl.constexpr, BV: tl.constexpr):
+    ptr = tl.make_block_ptr(target, (V, K), (K, 1), (tile * BV, column), (BV, 64), (1, 0))
+    tl.store(ptr, value.to(ptr.dtype.element_ty), boundary_check=(0, 1))
+
+
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
@@ -32,6 +39,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     initial_state_indices,
     cu_seqlens,
     chunk_offsets,
+    checkpoints,
+    SAVE_CHECKPOINT: tl.constexpr,
     stride_state_token: tl.constexpr,
     T,
     H: tl.constexpr,
@@ -119,7 +128,20 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_h4 += tl.load(p_h0_4, boundary_check=(0, 1)).to(tl.float32)
 
     # main recurrence
+    if SAVE_CHECKPOINT:
+        checkpoint_chunk = tl.load(checkpoints + i_n * 2) // BT
+        checkpoint_slot = tl.load(checkpoints + i_n * 2 + 1).to(tl.int64)
     for i_t in range(NT):
+        if SAVE_CHECKPOINT:
+            if i_t == checkpoint_chunk and checkpoint_slot >= 0:
+                target = initial_state + checkpoint_slot * stride_state_token + i_h * V * K
+                _store_checkpoint(target, b_h1, i_v, 0, V, K, BV)
+                if K > 64:
+                    _store_checkpoint(target, b_h2, i_v, 64, V, K, BV)
+                if K > 128:
+                    _store_checkpoint(target, b_h3, i_v, 128, V, K, BV)
+                if K > 192:
+                    _store_checkpoint(target, b_h4, i_v, 192, V, K, BV)
         p_h1 = tl.make_block_ptr(
             h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
         )
@@ -280,6 +302,7 @@ def chunk_gated_delta_rule_fwd_h(
     initial_state_indices: Optional[torch.Tensor] = None,
     save_new_value: bool = True,
     cu_seqlens: Optional[torch.LongTensor] = None,
+    checkpoints: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
@@ -320,6 +343,8 @@ def chunk_gated_delta_rule_fwd_h(
         initial_state_indices=initial_state_indices,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
+        checkpoints=checkpoints,
+        SAVE_CHECKPOINT=checkpoints is not None,
         stride_state_token=initial_state.stride(0),
         T=T,
         H=H,

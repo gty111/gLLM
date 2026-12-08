@@ -12,7 +12,7 @@ must come back.
 import pytest
 
 from engine_core_sim import (
-    RustDriver, followup_workload, mm_workload, normal, oracle, reference, repeat_workload,
+    RustDriver, Spec, followup_workload, mm_workload, normal, oracle, reference, repeat_workload,
     run, workload,
 )
 
@@ -134,6 +134,42 @@ def test_hybrid_later_turns_restore_snapshots(stride, spec, method, pages, seed)
     if pages >= 400:
         # A small cache reclaims snapshots before the later turn arrives.
         assert any(src >= 0 for _, ops in rs.plans for src, _ in ops)
+
+
+@pytest.mark.parametrize("pp,spec_k", [(1, 0), (1, 3), (2, 0)])
+def test_internal_snapshot_merges_prefill_and_restores(pp, spec_k):
+    prefix = list(range(20, 84))
+    specs = [
+        Spec(1, prefix + [9] * 11, 20, 0),
+        Spec(2, prefix + [17] * 13, 12, 2),
+        Spec(3, prefix + [27] * 23, 12, 60),
+    ]
+    driver = RustDriver(
+        pages=200, prefix=True, method="chunked_prefill", state=4,
+        pp=pp, spec_k=spec_k, snapshot_alignment=8, maxp=128,
+    )
+    trace = run(driver, specs)
+    _check_oracle(trace, specs)
+    rows = [row for group, _ in trace.plans for row in group]
+    assert any(row[:3] == (1, 0, 75) and row[-1] >= 0 for row in rows)
+    assert any(row[:3] == (3, 64, 23) for row in rows)
+
+
+def test_pipeline_internal_snapshot_waits_for_collection():
+    prefix = list(range(20, 84))
+    specs = [
+        Spec(1, prefix + [9] * 11, 1, 0),
+        Spec(2, prefix + [17] * 13, 1, 1),
+        Spec(3, prefix + [27] * 23, 1, 60),
+    ]
+    trace = run(RustDriver(
+        pages=200, prefix=True, method="chunked_prefill", state=4,
+        pp=2, snapshot_alignment=8, maxp=128,
+    ), specs)
+    assert [
+        row[:3] for group, _ in trace.plans for row in group
+    ] == [(1, 0, 75), (2, 0, 77), (3, 64, 23)]
+    _check_oracle(trace, specs)
 
 
 @pytest.mark.parametrize("stride", HYBRID, ids=lambda s: f"stride{s}")

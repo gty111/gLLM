@@ -29,3 +29,41 @@ def copy_slot_snapshots(state, sources, targets):
     _copy_slots[(sources.numel(), triton.cdiv(width, 256))](
         state, sources, targets, state.stride(0), width, 256
     )
+
+
+@triton.jit
+def _copy_history_checkpoints(
+    Inputs, Bounds, Checkpoints, State,
+    CHANNELS: tl.constexpr, HISTORY: tl.constexpr,
+    INPUT_TOKEN: tl.constexpr, INPUT_CHANNEL: tl.constexpr,
+    STATE_SLOT: tl.constexpr, STATE_TOKEN: tl.constexpr, STATE_CHANNEL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row, tile = tl.program_id(0), tl.program_id(1)
+    slot = tl.load(Checkpoints + 2 * row + 1).to(tl.int64)
+    if slot >= 0:
+        end = (tl.load(Bounds + row) + tl.load(Checkpoints + 2 * row)).to(tl.int64)
+        column = tile * BLOCK + tl.arange(0, BLOCK)
+        token, channel = column // CHANNELS, column % CHANNELS
+        mask = token < HISTORY
+        value = tl.load(
+            Inputs + (end - HISTORY + token) * INPUT_TOKEN + channel * INPUT_CHANNEL,
+            mask, 0,
+        )
+        tl.store(
+            State + slot * STATE_SLOT + token * STATE_TOKEN + channel * STATE_CHANNEL,
+            value, mask,
+        )
+
+
+def copy_prefill_history_checkpoints(inputs, state, boundaries, checkpoints):
+    """Save the pre-checkpoint history from token-major inputs into arena slots."""
+    if inputs.ndim == 1:
+        inputs = inputs[:, None]
+        state = state[:, :, None]
+    _, history, channels = state.shape
+    if history:
+        _copy_history_checkpoints[(checkpoints.shape[0], triton.cdiv(history * channels, 256))](
+            inputs, boundaries, checkpoints, state, channels, history,
+            *inputs.stride(), *state.stride(), 256,
+        )
