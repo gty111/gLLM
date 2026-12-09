@@ -23,7 +23,7 @@ gLLM is an efficient and versatile inference engine for distributed LLM serving.
 </p>
 
 *Latest News* :fire:
-- [2026/12/08]: gLLM supports Qwen4-35B-A3B for text and multimodal inference, including FP8 checkpoints and MTP speculative decoding. See [Qwen4 MoE support](docs/qwen4_exp_support.md#qwen4-moe) :tada:
+- [2026/12/08]: gLLM supports Qwen4 for text and multimodal inference, including FP8 checkpoints and MTP speculative decoding. See [Qwen4 MoE support](docs/qwen4_exp_support.md#qwen4-moe) :tada:
 - [2026/09/18]: gLLM is used by [YatCC](https://yatcc-ai.com/en/) to power its LLM inference services :rocket:
 - [2026/08/31]: DeepSeek V4 is supported — native mHC hyper-connections, learned C4/C128 KV compression, lightning indexer, and MXFP4 experts, with fused Triton kernels throughout the decode path :tada:
 - [2026/08/25]: Qwen3.8 is supported :tada:
@@ -163,7 +163,7 @@ python benchmarks/evaluate_mmlu_pro.py --model $MODEL
 
 - Kimi Series: K2.7-Code, K2.6, K2.5, K2-Instruct, K2-Base, Moonlight
 - DeepSeek Series: DeepSeek V4, DeepSeek V3.2, DeepSeek R1, DeepSeek V3, DeepSeek V2
-- Qwen Series: Qwen4-35B-A3B ([FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)), Qwen3.8, Qwen3.6, Qwen3.5, Qwen3 VL, Qwen3, Qwen2.5 VL, Qwen2.5, Qwen2
+- Qwen Series: [Qwen4](docs/qwen4_exp_support.md#qwen4-moe), Qwen3.8, Qwen3.6, Qwen3.5, Qwen3 VL, Qwen3, Qwen2.5 VL, Qwen2.5, Qwen2
 - Llama Series: Llama3.2, Llama3.1, Llama3, Llama2 and deepseek-coder
 - Mixtral Series: Mixtral-8x7B, Mixtral-8x22B
 - ChatGLM Series: Glm4 and Chatglm3
