@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from gllm.layers.ops.fla.l2norm import l2norm_fwd
+from gllm.layers.ops.triton_launch import launcher
 
 FLASHINFER_CHECKPOINT_ALIGNMENT = 64
 
@@ -80,50 +81,51 @@ def _prepare_prefill_kernel(
     tl.store(BETA + rows, beta, live)
 
 
+_prepare_launch = launcher(_prepare_prefill_kernel)
+
+
 class PrefillInputWorkspace:
     """Retain scratch addresses for eager callbacks and captured graph replays."""
 
     def __init__(self):
         self._buffers = {}
+        # Every GDN layer of a forward prepares the same token count; reuse
+        # the sliced views instead of re-slicing five buffers per layer.
+        self._views_key = None
+        self._views = None
 
     def prepare(self, q, k, v, a, b, a_log, bias):
-        q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
-        tokens, hk, dim = q.shape
-        hv = v.shape[1]
-        assert dim == 128 and v.shape[2] == dim and hk <= hv
-        assert all(x.stride(-1) == 1 for x in (q, k, v, a, b))
-        assert q.stride(1) == k.stride(1) == v.stride(1) == dim
+        """``q``/``k``/``v`` are ``[1, tokens, heads, dim]`` token-major views."""
+        _, tokens, hk, dim = q.shape
+        hv = v.shape[2]
         capacity = triton.next_power_of_2(max(tokens, 1))
-        key = (q.device, q.dtype, hk, hv, dim, capacity)
-        if key not in self._buffers:
-            # Keep every allocated capacity alive: an earlier graph may retain it.
-            self._buffers[key] = (
-                torch.empty((capacity, hk, dim), device=q.device, dtype=q.dtype),
-                torch.empty((capacity, hk, dim), device=q.device, dtype=k.dtype),
-                torch.empty((capacity, hv, dim), device=q.device, dtype=v.dtype),
-                torch.empty((capacity, hv), device=q.device, dtype=torch.float32),
-                torch.empty((capacity, hv), device=q.device, dtype=torch.float32),
-            )
-        outputs = tuple(x[:tokens] for x in self._buffers[key])
-        _prepare_prefill_kernel[(triton.cdiv(tokens * hv, 16),)](
-            q,
-            k,
-            v,
-            a,
-            b,
-            a_log,
-            bias,
-            *outputs,
-            tokens,
-            q.stride(0),
-            k.stride(0),
-            v.stride(0),
-            a.stride(0),
-            b.stride(0),
-            hk,
-            hv,
-            dim,
-            16,
+        key = (q.dtype, hk, hv, dim, capacity)
+        if key != self._views_key or self._views[0].shape[0] != tokens:
+            buffers = self._buffers.get(key)
+            if buffers is None:
+                assert dim == 128 and v.shape[3] == dim and hk <= hv
+                # Keep every allocated capacity alive: an earlier graph may retain it.
+                buffers = self._buffers[key] = (
+                    torch.empty((capacity, hk, dim), device=q.device, dtype=q.dtype),
+                    torch.empty((capacity, hk, dim), device=q.device, dtype=k.dtype),
+                    torch.empty((capacity, hv, dim), device=q.device, dtype=v.dtype),
+                    torch.empty((capacity, hv), device=q.device, dtype=torch.float32),
+                    torch.empty((capacity, hv), device=q.device, dtype=torch.float32),
+                )
+            self._views_key = key
+            self._views = tuple(x[:tokens] for x in buffers)
+        outputs = self._views
+        q_token, q_head, q_dim = q.stride()[1:]
+        k_token, k_head, k_dim = k.stride()[1:]
+        v_token, v_head, v_dim = v.stride()[1:]
+        a_token, a_head = a.stride()
+        b_token, b_head = b.stride()
+        assert q_dim == k_dim == v_dim == a_head == b_head == 1
+        assert q_head == k_head == v_head == dim
+        _prepare_launch[(triton.cdiv(tokens * hv, 16),)](
+            q, k, v, a, b, a_log, bias, *outputs, tokens,
+            q_token, k_token, v_token, a_token, b_token,
+            hk, hv, dim, 16,
             num_warps=8,
         )
         return outputs
@@ -223,7 +225,13 @@ def flashinfer_prefill(
     gate_inputs=None,
     workspace=None,
     checkpoints=None,
+    checkpoint_plan=None,
+    output_slots=None,
 ):
+    """``checkpoint_plan`` replaces the plan derived from ``checkpoints``:
+    device tensors and a fixed interval only, as a graph replays them.
+    ``output_slots`` are the final-state rows when they differ from
+    ``slots``; ``-1`` stores no final state (padding sequences)."""
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
     # FlashInfer's indexed kernel consumes normalized vectors and decay alpha.
@@ -238,7 +246,9 @@ def flashinfer_prefill(
         alpha = g.squeeze(0).exp()
         beta = beta.squeeze(0).contiguous()
     checkpoint_args = {}
-    if checkpoints is not None:
+    if checkpoint_plan is not None:
+        checkpoint_args = dict(checkpoint_plan, state_checkpoints=state)
+    elif checkpoints is not None:
         checkpoint_args = _checkpoint_plan(checkpoints, boundaries)
         if checkpoint_args:
             # The indexed API supports the arena's padded outer slot stride.
@@ -258,6 +268,7 @@ def flashinfer_prefill(
         cu_seqlens=boundaries,
         output=out,
         use_cp=False,
+        **({} if output_slots is None else {"output_state_indices": output_slots}),
         **checkpoint_args,
     )
     return output

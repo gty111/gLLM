@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from gllm.layers.ops.triton_launch import launcher
+
 PAD_SLOT_ID = -1
 
 
@@ -21,6 +23,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     cache_indices_ptr,  # conv_state_indices_ptr
     has_initial_states_ptr,
     query_start_loc_ptr,
+    program_table_ptr,  # optional (programs, 2) of (sequence, chunk); -1 = idle
     o_ptr,  # (dim, seqlen) - actually pointing to x_ptr
     # Matrix dimensions
     dim: tl.constexpr,
@@ -51,6 +54,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     NP2_STATELEN: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    USE_PROGRAM_TABLE: tl.constexpr,
 ):
     conv_states_ptr = initial_states_ptr
     conv_state_indices_ptr = cache_indices_ptr
@@ -65,8 +69,16 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     # rather than mixing sequences - to make updating initial_states across sequences efficiently
 
     # single-sequence id
-    idx_seq = tl.program_id(0)
-    chunk_offset = tl.program_id(1)
+    if USE_PROGRAM_TABLE:
+        # A graph launches a fixed program count; the table maps each program
+        # to this step's (sequence, chunk) pairs.
+        idx_seq = tl.load(program_table_ptr + 2 * tl.program_id(0))
+        chunk_offset = tl.load(program_table_ptr + 2 * tl.program_id(0) + 1)
+        if idx_seq < 0:
+            return
+    else:
+        idx_seq = tl.program_id(0)
+        chunk_offset = tl.program_id(1)
 
     # BLOCK_N elements along the feature-dimension (channel)
     idx_feats = tl.program_id(2) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -375,6 +387,12 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         tl.store(o_ptrs, acc, mask=mask_1d)
 
 
+_fwd_launch = launcher(_causal_conv1d_fwd_kernel)
+
+# Tokens per conv-forward program along the sequence.
+CONV_BLOCK_M = 8
+
+
 def causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -387,6 +405,7 @@ def causal_conv1d_fn(
     activation: Optional[str] = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
     validate_data=False,
+    program_table: Optional[torch.Tensor] = None,
     **kwargs,
 ):
     """support varlen + continuous batching when x is 2D tensor
@@ -414,7 +433,12 @@ def causal_conv1d_fn(
         for example: query_start_loc = torch.Tensor([0,10,16,17]),
         x.shape=(dim,17)
     seq_lens_cpu: (batch) int32
-        The sequence lengths of the sequences in the batch
+        The sequence lengths of the sequences in the batch; unused with
+        ``program_table``
+    program_table: (programs, 2) int32, optional
+        ``(sequence, chunk of CONV_BLOCK_M tokens)`` per program, ``-1`` for
+        an idle program. Replaces the host-sized grid, so a graph can launch
+        a fixed program count for varying lengths.
     cache_indices: (batch)  int32
         indicates the corresponding state index,
         like so: conv_state = conv_states[cache_indices[batch_id]]
@@ -505,26 +529,29 @@ def causal_conv1d_fn(
     # CPU time on long-prefill workloads (5k+ ``aten::item`` calls per run).
     # ``Tensor.amax().item()`` reduces to a single C++ kernel + one host
     # readback.
-    if isinstance(seq_lens_cpu, torch.Tensor):
-        max_seq_len_int = int(seq_lens_cpu.amax().item())
-        batch_size_int = seq_lens_cpu.numel()
+    block_m, block_n = CONV_BLOCK_M, 256
+    if program_table is not None:
+        grid = (program_table.shape[0], 1, triton.cdiv(dim, block_n))
     else:
-        max_seq_len_int = max(seq_lens_cpu)
-        batch_size_int = len(seq_lens_cpu)
+        if isinstance(seq_lens_cpu, torch.Tensor):
+            max_seq_len_int = int(seq_lens_cpu.amax().item())
+            batch_size_int = seq_lens_cpu.numel()
+        else:
+            max_seq_len_int = max(seq_lens_cpu)
+            batch_size_int = len(seq_lens_cpu)
 
-    # The packed input holds only the tokens processed in this step. Callers
-    # may report lengths that include cached history, which cannot contribute
-    # any additional convolution tiles or fit in the CUDA grid's Y dimension.
-    max_seq_len_int = min(max_seq_len_int, cu_seqlen)
-
-    def grid(META):
-        return (
+        # The packed input holds only the tokens processed in this step.
+        # Callers may report lengths that include cached history, which cannot
+        # contribute any additional convolution tiles or fit in the CUDA
+        # grid's Y dimension.
+        max_seq_len_int = min(max_seq_len_int, cu_seqlen)
+        grid = (
             batch_size_int,
-            (max_seq_len_int + META["BLOCK_M"] - 1) // META["BLOCK_M"],
-            triton.cdiv(dim, META["BLOCK_N"]),
+            (max_seq_len_int + block_m - 1) // block_m,
+            triton.cdiv(dim, block_n),
         )
 
-    _causal_conv1d_fwd_kernel[grid](
+    _fwd_launch[grid](
         # Pointers to matrices
         x,
         weight,
@@ -533,6 +560,7 @@ def causal_conv1d_fn(
         cache_indices,
         has_initial_state,
         query_start_loc,
+        program_table,
         out,
         # Matrix dimensions
         dim,
@@ -552,17 +580,18 @@ def causal_conv1d_fn(
         stride_o_token,
         # others
         pad_slot_id,
-        # META
-        HAS_BIAS=bias is not None,
-        KERNEL_WIDTH=width,
-        SILU_ACTIVATION=activation in ["silu", "swish"],
-        HAS_INITIAL_STATES=has_initial_state is not None,
-        HAS_CACHE=conv_states is not None,
-        IS_CONTINUOUS_BATCHING=cache_indices is not None,
-        USE_PAD_SLOT=pad_slot_id is not None,
-        NP2_STATELEN=np2_statelen,
-        BLOCK_M=8,
-        BLOCK_N=256,
+        # META, positional: per-launch host time is exposed in eager steps.
+        bias is not None,                       # HAS_BIAS
+        width,                                  # KERNEL_WIDTH
+        activation in ["silu", "swish"],        # SILU_ACTIVATION
+        has_initial_state is not None,          # HAS_INITIAL_STATES
+        conv_states is not None,                # HAS_CACHE
+        cache_indices is not None,              # IS_CONTINUOUS_BATCHING
+        pad_slot_id is not None,                # USE_PAD_SLOT
+        np2_statelen,                           # NP2_STATELEN
+        block_m,                                # BLOCK_M
+        block_n,                                # BLOCK_N
+        program_table is not None,              # USE_PROGRAM_TABLE
         num_stages=2,
     )
     return out
@@ -598,6 +627,7 @@ def _causal_conv1d_update_kernel(
     retrieve_next_token_ptr,
     retrieve_next_sibling_ptr,
     retrieve_parent_token_ptr,
+    row_count_ptr,
     o_ptr,  # (batch, dim, seqlen)
     # Matrix dimensions
     batch: int,
@@ -643,9 +673,12 @@ def _causal_conv1d_update_kernel(
     BLOCK_N: tl.constexpr,
     SAVE_INTERMEDIATE: tl.constexpr,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
+    HAS_ROW_COUNT: tl.constexpr = False,
 ):
     # ruff: noqa: E501
     idx_seq = tl.program_id(0)
+    if HAS_ROW_COUNT:
+        batch = tl.load(row_count_ptr)
     if idx_seq >= batch:
         return
 
@@ -1000,6 +1033,7 @@ def _causal_conv1d_update_paged_kernel(
     conv_state_ptr,
     block_table_ptr,
     num_accepted_tokens_ptr,
+    row_count_ptr,
     o_ptr,
     batch: int,
     dim: tl.constexpr,
@@ -1021,6 +1055,7 @@ def _causal_conv1d_update_paged_kernel(
     KERNEL_WIDTH: tl.constexpr,
     SILU_ACTIVATION: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    HAS_ROW_COUNT: tl.constexpr,
 ):
     """Spec-decode conv that reads and writes the paged checkpoint pool.
 
@@ -1031,6 +1066,8 @@ def _causal_conv1d_update_paged_kernel(
     no gather buffer, wide intermediate window, or scatter pass is needed.
     """
     idx_seq = tl.program_id(0)
+    if HAS_ROW_COUNT:
+        batch = tl.load(row_count_ptr)
     if idx_seq >= batch:
         return
     idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1180,6 +1217,9 @@ def _causal_conv1d_update_paged_kernel(
                 tl.store(dest + 4 * stride_state_token, col4, mask=feat_mask)
 
 
+_paged_update_launch = launcher(_causal_conv1d_update_paged_kernel)
+
+
 def causal_conv1d_update_paged(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1188,6 +1228,7 @@ def causal_conv1d_update_paged(
     num_accepted_tokens: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     activation: Union[bool, str, None] = None,
+    row_count: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run multi-token conv and checkpoint directly into a paged state pool.
 
@@ -1195,7 +1236,8 @@ def causal_conv1d_update_paged(
     ``[batch, >=seqlen]``.  The initial window comes from column
     ``num_accepted_tokens - 1`` and token ``t`` writes its post-window to
     column ``t``.  This is the same state-column protocol as the GDN recurrent
-    spec kernel.
+    spec kernel. ``row_count`` (a one-element device tensor) limits the
+    requests processed, so a graph can launch a fixed batch.
     """
     if isinstance(activation, bool):
         activation = "silu" if activation else None
@@ -1218,13 +1260,14 @@ def causal_conv1d_update_paged(
 
     out = torch.empty_like(x)
     grid = (batch, triton.cdiv(dim, 256))
-    _causal_conv1d_update_paged_kernel[grid](
+    _paged_update_launch[grid](
         x,
         weight,
         bias,
         conv_state,
         block_table,
         num_accepted_tokens,
+        row_count,
         out,
         batch,
         dim,
@@ -1242,10 +1285,11 @@ def causal_conv1d_update_paged(
         out.stride(0),
         out.stride(1),
         out.stride(2),
-        HAS_BIAS=bias is not None,
-        KERNEL_WIDTH=width,
-        SILU_ACTIVATION=activation in ("silu", "swish"),
-        BLOCK_N=256,
+        bias is not None,                       # HAS_BIAS
+        width,                                  # KERNEL_WIDTH
+        activation in ("silu", "swish"),        # SILU_ACTIVATION
+        256,                                    # BLOCK_N
+        row_count is not None,                  # HAS_ROW_COUNT
     )
     return out
 
@@ -1267,6 +1311,7 @@ def causal_conv1d_update(
     pad_slot_id: int = PAD_SLOT_ID,
     metadata=None,
     validate_data=False,
+    row_count: Optional[torch.Tensor] = None,
 ):
     """
     x: (batch, dim) or (batch, dim, seqlen)
@@ -1290,6 +1335,8 @@ def causal_conv1d_update(
             for example: cache_indices = [pad_slot_id, 1 ,20 ,pad_slot_id]
             in this case, the kernel will not process entries at
             indices 0 and 3
+    row_count: optional one-element device tensor; rows from its value on
+        are skipped, so a graph can launch a fixed batch.
     out: (batch, dim) or (batch, dim, seqlen)
     """
     if validate_data:
@@ -1410,6 +1457,7 @@ def causal_conv1d_update(
         retrieve_next_token,
         retrieve_next_sibling,
         retrieve_parent_token,
+        row_count,
         out,
         # Matrix dimensions
         batch,
@@ -1455,6 +1503,7 @@ def causal_conv1d_update(
         BLOCK_N=256,
         SAVE_INTERMEDIATE=intermediate_conv_window is not None,
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_next_token is not None,
+        HAS_ROW_COUNT=row_count is not None,
     )
     if unsqueeze:
         out = out.squeeze(-1)

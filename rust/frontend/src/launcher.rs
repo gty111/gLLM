@@ -1,8 +1,9 @@
-//! The Python engine process (`gllm.entrypoints.engine_server`).
+//! The engine's worker processes (`gllm.entrypoints.worker`), one per local
+//! rank, started directly by the front end in one process group.
 //!
-//! Started once at boot. Sleep level 2 stops it, which takes its workers and
-//! every byte of GPU memory they own with it, and starts it again on wake-up.
-//! An exit nobody asked for is reported on the `fatal` channel.
+//! Started once at boot. Sleep level 2 stops them, which frees every byte of
+//! GPU memory they own, and starts them again on wake-up. An exit nobody asked
+//! for is reported on the `fatal` channel.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -11,14 +12,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::warn;
 
 use crate::backend::EngineReady;
 
-/// Grace period for the engine (and then its workers) after SIGTERM.
+/// Grace period for the workers after SIGTERM.
 const STOP_GRACE: Duration = Duration::from_secs(30);
 
 pub struct Launcher {
@@ -34,14 +37,14 @@ pub struct Launcher {
 }
 
 struct Running {
-    /// Also the process group of the engine and its workers.
+    /// The first worker's pid, which is also the workers' process group.
     pid: i32,
     stopping: Arc<AtomicBool>,
     exited: oneshot::Receiver<()>,
 }
 
 fn signal_group(pid: i32, signal: libc::c_int) -> bool {
-    // SAFETY: plain kill(2) on the engine's process group.
+    // SAFETY: plain kill(2) on the workers' process group.
     unsafe { libc::kill(-pid, signal) == 0 }
 }
 
@@ -60,40 +63,99 @@ impl Launcher {
         (Arc::new(launcher), fatal_rx)
     }
 
-    /// Start the engine in its own process group and wait for its ready line,
-    /// at most `timeout` if given. A previous engine still running is stopped
-    /// first.
+    /// Start the workers in their own process group and wait until every one
+    /// has printed its ready line, at most `timeout` if given. Workers still
+    /// running from a previous start are stopped first.
     pub async fn start(&self, timeout: Option<Duration>) -> Result<EngineReady> {
         let mut running = self.running.lock().await;
         if let Some(old) = running.take() {
             stop(old).await;
         }
-        let mut command = Command::new(&self.python);
-        command.args(["-m", "gllm.entrypoints.engine_server", "--ipc-prefix", &self.ipc_prefix]);
-        if let Some(path) = &self.arena_path {
-            command.arg("--media-arena").arg(path);
+        let topology = Topology::parse(&self.engine_args)?;
+        // Every worker must agree on the rendezvous port, so pick it here.
+        let master_port = match topology.master_port.clone() {
+            Some(port) => port,
+            None => free_port(&topology.master_addr)?.to_string(),
+        };
+        let mut children: Vec<Child> = Vec::with_capacity(topology.num_workers);
+        let mut group = 0;
+        for index in 0..topology.num_workers {
+            let mut command = Command::new(&self.python);
+            command.args(["-m", "gllm.entrypoints.worker", "--ipc-prefix", &self.ipc_prefix]);
+            if let Some(path) = &self.arena_path {
+                command.arg("--media-arena").arg(path);
+            }
+            command
+                .args(["--model-path", &self.model_path])
+                .args(&self.engine_args)
+                .args(["--worker-index", &index.to_string(), "--num-workers", &topology.num_workers.to_string()]);
+            if topology.master_port.is_none() {
+                command.args(["--master-port", &master_port]);
+            }
+            let spawned = command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .process_group(group)
+                .kill_on_drop(true)
+                .spawn()
+                .with_context(|| format!("starting worker {index} with `{}`", self.python));
+            let child = match spawned {
+                Ok(child) => child,
+                Err(err) => {
+                    kill_all(group, children).await;
+                    return Err(err);
+                }
+            };
+            if index == 0 {
+                group = child.id().context("worker pid")? as i32;
+            }
+            children.push(child);
         }
-        let mut child = command
-            .args(["--model-path", &self.model_path])
-            .args(&self.engine_args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("starting the engine with `{}`", self.python))?;
-        let pid = child.id().context("engine pid")? as i32;
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let read_ready = async {
-            loop {
-                match lines.next_line().await? {
-                    Some(line) => match line.strip_prefix("GLLM_READY ") {
-                        Some(json) => return serde_json::from_str(json).context("parsing the engine ready line"),
+        let pid = group;
+
+        // Echo every worker's stdout; hand over the ready lines.
+        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<(usize, String)>();
+        for (index, child) in children.iter_mut().enumerate() {
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let ready_tx = ready_tx.clone();
+            tokio::spawn(async move {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    match line.strip_prefix("GLLM_READY ") {
+                        Some(json) => {
+                            let _ = ready_tx.send((index, json.to_owned()));
+                        }
                         None => println!("{line}"),
-                    },
-                    None => bail!("engine exited before it was ready: {:?}", child.wait().await?),
+                    }
+                }
+            });
+        }
+        drop(ready_tx);
+
+        let num_workers = children.len();
+        let mut exits: FuturesUnordered<_> = children
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut child)| async move { (index, child.wait().await) })
+            .collect();
+        let read_ready = async {
+            let mut first: Option<EngineReady> = None;
+            let mut seen = vec![false; num_workers];
+            while seen.iter().any(|s| !s) {
+                tokio::select! {
+                    line = ready_rx.recv() => {
+                        let Some((index, json)) = line else { bail!("workers closed their output before they were ready") };
+                        let ready: EngineReady = serde_json::from_str(&json).context("parsing a worker's ready line")?;
+                        if index == 0 {
+                            first = Some(ready);
+                        }
+                        seen[index] = true;
+                    }
+                    Some((index, status)) = exits.next() => {
+                        bail!("worker {index} exited before it was ready: {status:?}");
+                    }
                 }
             }
+            Ok(first.expect("worker 0 is ready"))
         };
         let ready: Result<EngineReady> = match timeout {
             None => read_ready.await,
@@ -104,33 +166,33 @@ impl Launcher {
         let ready = match ready {
             Ok(ready) => ready,
             Err(err) => {
-                // Workers it already started must not keep their GPU memory.
+                // Started workers must not keep their GPU memory.
                 signal_group(pid, libc::SIGKILL);
-                let _ = child.wait().await;
+                while exits.next().await.is_some() {}
                 wait_group_gone(pid).await;
                 return Err(err);
             }
         };
-        tokio::spawn(async move {
-            while let Ok(Some(line)) = lines.next_line().await {
-                println!("{line}");
-            }
-        });
         let stopping = Arc::new(AtomicBool::new(false));
         let (exited_tx, exited) = oneshot::channel();
         let (fatal, asked) = (self.fatal.clone(), stopping.clone());
         tokio::spawn(async move {
-            let status = child.wait().await;
-            if !asked.load(Ordering::SeqCst) {
-                let _ = fatal.send(format!("{status:?}"));
+            // The engine is gone once any worker is: the others block in their
+            // next collective.
+            if let Some((index, status)) = exits.next().await
+                && !asked.load(Ordering::SeqCst)
+            {
+                let _ = fatal.send(format!("worker {index}: {status:?}"));
             }
             let _ = exited_tx.send(());
+            // Reap the rest so the process group empties.
+            while exits.next().await.is_some() {}
         });
         *running = Some(Running { pid, stopping, exited });
         Ok(ready)
     }
 
-    /// Stop the engine and wait until its workers are gone.
+    /// Stop the workers and wait until they are gone.
     pub async fn stop(&self) {
         if let Some(running) = self.running.lock().await.take() {
             stop(running).await;
@@ -141,19 +203,81 @@ impl Launcher {
 async fn stop(running: Running) {
     let Running { pid, stopping, mut exited } = running;
     stopping.store(true, Ordering::SeqCst);
-    // The engine's workers share its process group.
     signal_group(pid, libc::SIGTERM);
     if tokio::time::timeout(STOP_GRACE, &mut exited).await.is_err() {
         warn!("engine did not exit within {}s of SIGTERM; killing it", STOP_GRACE.as_secs());
         signal_group(pid, libc::SIGKILL);
         let _ = exited.await;
     }
-    // The engine joins its workers on exit; make sure none is left holding
-    // GPU memory before a new engine starts.
+    // Make sure no worker is left holding GPU memory before new ones start.
     wait_group_gone(pid).await;
 }
 
-/// Wait until no process of the engine's group is left, killing stragglers
+/// Kill workers started so far after a later one failed to start.
+async fn kill_all(group: i32, children: Vec<Child>) {
+    if group != 0 {
+        signal_group(group, libc::SIGKILL);
+    }
+    for mut child in children {
+        let _ = child.wait().await;
+    }
+}
+
+/// A free TCP port on `addr` for the workers' rendezvous.
+fn free_port(addr: &str) -> Result<u16> {
+    let listener = std::net::TcpListener::bind((addr, 0)).with_context(|| format!("finding a free port on {addr}"))?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// The part of the engine arguments that decides which workers this node runs.
+#[derive(Debug, PartialEq)]
+struct Topology {
+    num_workers: usize,
+    master_addr: String,
+    master_port: Option<String>,
+}
+
+impl Topology {
+    /// Reads `--tp/--pp/--dp`, `--launch-mode`, `--ranks` and the rendezvous
+    /// address the way the engine's argument parser does (`--flag value` or
+    /// `--flag=value`). The workers check the count against their own layout.
+    fn parse(args: &[String]) -> Result<Self> {
+        let value = |name: &str| -> Option<String> {
+            let mut found = None;
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == name {
+                    found = iter.next().cloned();
+                } else if let Some(v) = arg.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')) {
+                    found = Some(v.to_owned());
+                }
+            }
+            found
+        };
+        let size = |v: Option<String>, name: &str| -> Result<usize> {
+            match v {
+                None => Ok(1),
+                Some(v) => v.parse::<usize>().ok().filter(|n| *n > 0).with_context(|| format!("invalid {name} {v:?}")),
+            }
+        };
+        let tp = size(value("--tp"), "--tp")?;
+        let pp = size(value("--pp"), "--pp")?;
+        let dp = size(value("--dp"), "--dp")?;
+        let mode = value("--launch-mode").unwrap_or_else(|| "normal".into());
+        let num_workers = match mode.as_str() {
+            "normal" => tp * pp * dp,
+            "master" => value("--ranks").context("--ranks is required with --launch-mode master")?.split(',').count(),
+            other => bail!("the front end cannot run --launch-mode {other}; slave nodes run gllm.entrypoints.engine_server"),
+        };
+        Ok(Self {
+            num_workers,
+            master_addr: value("--master-addr").unwrap_or_else(|| "0.0.0.0".into()),
+            master_port: value("--master-port"),
+        })
+    }
+}
+
+/// Wait until no worker of the group is left, killing stragglers
 /// after the grace period.
 async fn wait_group_gone(pid: i32) {
     let deadline = tokio::time::Instant::now() + STOP_GRACE;
@@ -171,13 +295,30 @@ async fn wait_group_gone(pid: i32) {
 mod tests {
     use super::*;
 
-    /// An "interpreter" that starts a worker and never prints the ready line.
+    /// An "interpreter" that starts a child and never prints the ready line.
     fn hanging_engine(dir: &std::path::Path) -> String {
         use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("engine.sh");
         std::fs::write(&path, "#!/bin/sh\nsleep 600 &\necho $! > \"$(dirname \"$0\")/worker.pid\"\nwait\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn topology_counts_local_workers() {
+        let t = Topology::parse(&args(&["--tp", "2", "--pp=2", "--max-model-len", "8192"])).unwrap();
+        assert_eq!(t, Topology { num_workers: 4, master_addr: "0.0.0.0".into(), master_port: None });
+        let t = Topology::parse(&args(&["--dp", "2", "--tp", "4", "--master-port", "29600"])).unwrap();
+        assert_eq!((t.num_workers, t.master_port.as_deref()), (8, Some("29600")));
+        let t = Topology::parse(&args(&["--launch-mode", "master", "--ranks", "0,1,2,3", "--tp", "8"])).unwrap();
+        assert_eq!(t.num_workers, 4);
+        assert_eq!(Topology::parse(&args(&[])).unwrap().num_workers, 1);
+        assert!(Topology::parse(&args(&["--launch-mode", "slave", "--ranks", "4"])).is_err());
+        assert!(Topology::parse(&args(&["--tp", "0"])).is_err());
     }
 
     #[tokio::test]

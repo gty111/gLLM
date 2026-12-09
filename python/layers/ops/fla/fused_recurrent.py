@@ -10,6 +10,7 @@ import triton.language as tl
 
 from gllm.layers.ops.fla.op import exp
 from gllm.layers.ops.fla.utils import input_guard
+from gllm.layers.ops.triton_launch import launcher
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -193,6 +194,7 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     h0,
     ht,
     ssm_state_indices,
+    row_count,
     scale,
     stride_mixed_qkv_tok: tl.constexpr,
     stride_a_tok: tl.constexpr,
@@ -208,10 +210,15 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    HAS_ROW_COUNT: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
+    if HAS_ROW_COUNT:
+        # Rows past the device count belong to other partitions of the batch.
+        if i_n >= tl.load(row_count):
+            return
 
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -288,7 +295,10 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
     use_qk_l2norm_in_kernel: bool = False,
+    row_count: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """``row_count`` (a one-element device tensor) skips rows from its value
+    on, leaving their output untouched, so a graph can launch a fixed batch."""
     if mixed_qkv.ndim != 2:
         raise ValueError(
             f"`mixed_qkv` must be a 2D tensor (got ndim={mixed_qkv.ndim})."
@@ -396,6 +406,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         h0=initial_state,
         ht=initial_state,
         ssm_state_indices=ssm_state_indices,
+        row_count=row_count,
         scale=scale,
         stride_mixed_qkv_tok=stride_mixed_qkv_tok,
         stride_a_tok=stride_a_tok,
@@ -411,6 +422,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        HAS_ROW_COUNT=row_count is not None,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -579,14 +591,6 @@ fused_recurrent_gdn = fused_recurrent_gated_delta_rule
 # ---------------------------------------------------------------------------
 
 
-@triton.heuristics(
-    {
-        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-        "IS_CONTINUOUS_BATCHING": lambda args: args["ssm_state_indices"] is not None,
-        "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
-    }
-)
 @triton.jit(do_not_specialize=["N", "B"])
 def fused_recurrent_gdn_spec_fwd_kernel(
     A_log,
@@ -602,6 +606,7 @@ def fused_recurrent_gdn_spec_fwd_kernel(
     cu_seqlens,
     ssm_state_indices,
     num_accepted_tokens,
+    row_count,
     scale,
     N: tl.int64,  # num of sequences
     T: tl.constexpr,  # tokens per sequence (fixed 1+k for MTP verify)
@@ -638,10 +643,16 @@ def fused_recurrent_gdn_spec_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
+    HAS_ROW_COUNT: tl.constexpr,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
+    if HAS_ROW_COUNT:
+        # A graph launches the bucket's maximum row count; rows past the
+        # step's count belong to other partitions of the batch.
+        if i_n >= tl.load(row_count):
+            return
     if IS_VARLEN:
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int64),
@@ -736,6 +747,9 @@ def fused_recurrent_gdn_spec_fwd_kernel(
         p_b += stride_b_token
 
 
+_spec_launch = launcher(fused_recurrent_gdn_spec_fwd_kernel)
+
+
 def fused_recurrent_gdn_spec(
     A_log: torch.Tensor,
     a: torch.Tensor,
@@ -750,6 +764,9 @@ def fused_recurrent_gdn_spec(
     num_accepted_tokens: Optional[torch.Tensor] = None,
     cu_seqlens: Optional[torch.LongTensor] = None,
     use_qk_l2norm_in_kernel: bool = False,
+    *,
+    out: Optional[torch.Tensor] = None,
+    row_count: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Spec-decode GDN recurrence over the shared state arena view.
 
@@ -758,71 +775,59 @@ def fused_recurrent_gdn_spec(
     table; each token's post-state is written to its column, the initial state
     is read from column ``num_accepted-1`` (or 0 when ``num_accepted`` is None).
     Returns the per-token output ``o`` (``[B, T, HV, V]``); state is updated in
-    place in ``state_source``.
+    place in ``state_source``. ``out`` (contiguous ``[B * T, HV, V]``) receives
+    the output instead of a new tensor. ``row_count`` (a one-element device
+    tensor) limits the rows processed to its value, so a graph can launch a
+    fixed ``B`` for a varying number of rows; the remaining output is left
+    untouched.
     """
-    B, T, H, K, V = *k.shape, v.shape[-1]
-    HV = v.shape[2]
+    B, T, H, K = k.shape
+    HV, V = v.shape[2], v.shape[3]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
-    NK = triton.cdiv(K, BK)
-    assert NK == 1, "NK > 1 is not supported yet"
-    o = q.new_empty(NK, *v.shape)
+    assert BK >= K, "NK > 1 is not supported yet"
+    if out is None:
+        o = q.new_empty(1, B, T, HV, V)
+    else:
+        assert out.is_contiguous() and out.numel() == B * T * HV * V
+        o = out.view(1, B, T, HV, V)
 
     stride_state_token = state_source.stride(0)
     if ssm_state_indices.ndim == 1:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 1
     else:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
+    a_token, a_head = a.stride()[-2:]
+    b_token, b_head = b.stride()[-2:]
+    q_token, q_head, q_dim = q.stride()[-3:]
+    k_token, k_head, k_dim = k.stride()[-3:]
+    v_token, v_head, v_dim = v.stride()[-3:]
 
-    grid = (NK, triton.cdiv(V, BV), N * HV)
-    fused_recurrent_gdn_spec_fwd_kernel[grid](
-        A_log=A_log,
-        a=a,
-        b=b,
-        dt_bias=dt_bias,
-        q=q,
-        k=k,
-        v=v,
-        o=o,
-        h0=state_source,
-        ht=state_source,
-        cu_seqlens=cu_seqlens,
-        ssm_state_indices=ssm_state_indices,
-        num_accepted_tokens=num_accepted_tokens,
-        scale=scale,
-        N=N,
-        T=T,
-        B=B,
-        H=H,
-        HV=HV,
-        K=K,
-        V=V,
-        BK=BK,
-        BV=BV,
-        stride_init_state_token=stride_state_token,
-        stride_final_state_token=stride_state_token,
-        stride_indices_seq=stride_indices_seq,
-        stride_indices_tok=stride_indices_tok,
-        stride_a_token=a.stride(-2),
-        stride_a_head=a.stride(-1),
-        stride_b_token=b.stride(-2),
-        stride_b_head=b.stride(-1),
-        stride_q_token=q.stride(-3),
-        stride_q_head=q.stride(-2),
-        stride_q_dim=q.stride(-1),
-        stride_k_token=k.stride(-3),
-        stride_k_head=k.stride(-2),
-        stride_k_dim=k.stride(-1),
-        stride_v_token=v.stride(-3),
-        stride_v_head=v.stride(-2),
-        stride_v_dim=v.stride(-1),
-        SOFTPLUS_THRESHOLD=20.0,
-        INPLACE_FINAL_STATE=True,
-        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+    # Positional, in signature order: this runs once per GDN layer in eager
+    # mixed steps, where per-launch host time is on the critical path.
+    _spec_launch[(1, triton.cdiv(V, BV), N * HV)](
+        A_log, a, b, dt_bias, q, k, v, o,
+        state_source, state_source,
+        cu_seqlens, ssm_state_indices, num_accepted_tokens, row_count,
+        scale, N, T, B, H, HV, K, V, BK, BV,
+        stride_state_token, stride_state_token,
+        stride_indices_seq, stride_indices_tok,
+        a_token, a_head, b_token, b_head,
+        q_token, q_head, q_dim,
+        k_token, k_head, k_dim,
+        v_token, v_head, v_dim,
+        20.0,                                   # SOFTPLUS_THRESHOLD
+        True,                                   # USE_INITIAL_STATE
+        True,                                   # INPLACE_FINAL_STATE
+        use_qk_l2norm_in_kernel,
+        cu_seqlens is not None,                 # IS_VARLEN
+        True,                                   # IS_CONTINUOUS_BATCHING
+        num_accepted_tokens is not None,        # IS_SPEC_DECODING
+        row_count is not None,                  # HAS_ROW_COUNT
         # Keep the four-warp reduction tree used by ordinary decode. A one-warp
         # launch is faster in isolation on GB200 but changes recurrent FP32
         # rounding, which can compound over a long generation.
         num_warps=4,
         num_stages=3,
     )
-    return o.squeeze(0)
+    return o.squeeze(0) if out is None else out

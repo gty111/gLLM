@@ -68,6 +68,9 @@ from gllm.scheduling.distributed import (
 )
 from gllm.workers.worker import Worker
 
+# How long an idle worker blocks waiting for input before it looks again.
+IDLE_WAIT_MS = 100
+
 
 @dataclass
 class _Launched:
@@ -327,13 +330,15 @@ class CoreWorker(Worker):
                 float(seq.top_p),
                 1 if greedy else (seq.top_k if seq.top_k != -1 else mr.memory_manager.vocab_size),
             )
+            # The core converts the id sequences itself (any integer type);
+            # a Python-level copy here cost ~40 us per 1k prompt tokens.
             self.core.add_request(
                 seq.seq_id,
-                [int(t) for t in seq.token_ids],
-                [int(t) for t in seq.finish_tokens],
+                seq.token_ids,
+                seq.finish_tokens,
                 int(seq.output_len),
                 bool(seq.ignore_eos),
-                hash_prompt=None if hash_prompt is None else [int(t) for t in hash_prompt],
+                hash_prompt=hash_prompt,
                 prompt_logprobs=bool(seq.prompt_logprobs_enabled),
                 sampling=sampling,
             )
@@ -360,12 +365,38 @@ class CoreWorker(Worker):
         """Aborts are applied by the core inside ``tick``."""
 
     def run_pp0(self):
+        if self._idle():
+            # Nothing to run: block on the front end instead of spinning. The
+            # TP peers block in the fan-out receive meanwhile.
+            self.comm.wait_for_input(IDLE_WAIT_MS)
         self.recv_ipc_package()
         self._dp_joined = False
         self.core.tick(self)
         if self._dp and not self._dp_joined:
             self._dp_idle_step()
         self._publish()
+
+    def _idle(self) -> bool:
+        """Whether this rank may block until the front end sends something.
+
+        Only the rank that polls the front end decides. DP replicas run every
+        forward together, so they block only once the last barrier found all
+        of them idle; the front end then wakes every replica with each new
+        request. The disaggregation coordinator polls encoders every
+        iteration, so it never blocks.
+        """
+        if not (self._polls_frontend() and self._nothing_to_run()):
+            return False
+        return not self._dp or self._dp_world_idle
+
+    def _nothing_to_run(self) -> bool:
+        return (
+            self._disagg_coord is None
+            and self._pending_memory_cmd is None
+            and not self._launched
+            and self.core.idle()
+            and self.core.num_live_requests() == 0
+        )
 
     # ---- DP attention ---------------------------------------------------
     #
@@ -377,9 +408,9 @@ class CoreWorker(Worker):
     # step whose sample is discarded. The barrier also decides whether the
     # whole world replays a CUDA graph and at which bucket.
 
-    def _dp_join(self, num_tokens: int, is_decode: bool):
+    def _dp_join(self, num_tokens: int, is_decode: bool, idle: bool = False):
         self._dp_joined = True
-        return self._dp_forward_barrier(num_tokens, is_decode)
+        return self._dp_forward_barrier(num_tokens, is_decode, idle)
 
     def _retire_dummies(self, keep: int) -> None:
         """Filler steps share the runner's output buffers with real steps:
@@ -393,7 +424,7 @@ class CoreWorker(Worker):
         return len(self._launched) if is_first_pp_rank() else len(self._in_flight)
 
     def _dp_idle_step(self) -> None:
-        barrier = self._dp_join(0, True)
+        barrier = self._dp_join(0, True, idle=self._nothing_to_run())
         if barrier is None:
             # Nobody has work: no forward anywhere.
             return
@@ -1017,6 +1048,9 @@ class CoreWorker(Worker):
         return input_data
 
     def run_other(self):
+        if not self._in_flight:
+            # Idle: block until the first stage sends the next payload.
+            self.comm.wait_for_schedule_payload(IDLE_WAIT_MS)
         step = self._recv_plan()
         if step is None:
             # Nothing to launch: let the copies of earlier steps finish.

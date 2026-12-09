@@ -196,6 +196,7 @@ class CudaGraphMixin:
         runner = self._piecewise_runner
         if runner is None or not runner.capture_sizes:
             return
+        runner.mixed_graph = self._mixed_graph_layout(runner.capture_sizes[-1])
 
         sizes = list(reversed(runner.capture_sizes))
         iterator = sizes
@@ -254,6 +255,75 @@ class CudaGraphMixin:
         # and graph-pool reuse are unaffected in the hot capture loop.
         gc.collect()
         torch.cuda.empty_cache()
+
+    def _mixed_graph_layout(self, max_tokens: int):
+        """Capture GDN and attention cores in mixed buckets where they can be.
+
+        GDN needs every GDN layer on FlashInfer prefill; attention needs the
+        FlashInfer paged backend on every QKV layer. With MTP the fixed-width
+        prefix is the verify rows; otherwise it is the one-token decode rows
+        of ordinary mixed batches.
+        """
+        from gllm.layers.attention.qkv_backends import (
+            FlashInferAttentionBackend, find_qkv_attention_layers,
+        )
+        from gllm.runtime.mixed_graph import MixedGraphLayout
+
+        data = self.input_data
+        if self.input_hidden_states.dtype not in (torch.bfloat16, torch.float16):
+            return None
+        gdn_layers = [m for m in self.model.modules() if hasattr(m, "_forward_core_graph")]
+        gdn = (
+            bool(gdn_layers)
+            and all(m.supports_gdn_graph for m in gdn_layers)
+            and getattr(data, "recurrent_state_slot_per_seq", None) is not None
+            and (not self.mtp_enabled or getattr(data, "ssm_block_table_2d", None) is not None)
+        )
+        attention_layers = find_qkv_attention_layers(self.model)
+        attention = bool(attention_layers) and all(
+            isinstance(layer.backend, FlashInferAttentionBackend) for layer in attention_layers
+        )
+        # Models whose per-sequence layers (Qwen4 PLE and QSA) read the
+        # padded step layout.
+        sequences = bool(getattr(self.model, "mixed_graph_sequences", False))
+        # Dynamic layers left as eager breaks between the graph segments.
+        eager = [
+            name for name, present, captured in (
+                ("GDN", bool(gdn_layers), gdn),
+                ("attention", bool(attention_layers), attention or sequences),
+                ("per-sequence layers", hasattr(self.model, "mixed_graph_sequences"), sequences),
+            ) if present and not captured
+        ]
+        if not gdn and not attention and not sequences:
+            if eager:
+                logger.info("Mixed steps: eager %s", ", ".join(eager))
+            return None
+        width = 1
+        if self.mtp_enabled:
+            width += int(getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
+        layout = MixedGraphLayout(
+            max_tokens=max_tokens,
+            max_rows=data.seq_lens.shape[0],
+            width=width,
+            device=data.seq_lens.device,
+            gdn=gdn,
+            attention=attention,
+            page_size=data.page_size,
+            block_table=data.block_table,
+            mrope=bool(getattr(self, "uses_mrope", False)),
+            sequences=sequences,
+        )
+        captured = [
+            name for name, on in (
+                ("GDN", gdn), ("attention", attention), ("per-sequence layers", sequences)
+            ) if on
+        ]
+        logger.info(
+            "Mixed steps: captured %s (up to %d prefill rows)%s",
+            ", ".join(captured), layout.max_prefills,
+            f"; eager {', '.join(eager)}" if eager else "",
+        )
+        return layout
 
     def _piecewise_input_embeddings(self, num_tokens: int) -> Optional[torch.Tensor]:
         """Return explicit model inputs for a piecewise forward.

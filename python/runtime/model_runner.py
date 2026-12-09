@@ -886,8 +886,7 @@ class ModelRunner(
                 capture_sizes=piecewise_capture_sizes,
             )
             logger.info(
-                "Piecewise CUDA graph enabled (mode=%s, max_tokens=%d; "
-                "attention/GDN eager breaks, graph-resident MoE, "
+                "Piecewise CUDA graph enabled (mode=%s, max_tokens=%d, "
                 "bucket_sizes=%s)",
                 ("auto-mtp" if self._piecewise_cuda_graph_cfg is None else "generic"),
                 piecewise_capture_limit,

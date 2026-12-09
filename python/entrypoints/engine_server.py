@@ -122,25 +122,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
-def ready_info(llm: HeadlessLLM) -> dict:
-    runner = llm.model_runner
-    gen = llm.generation_config
+def ready_info(config, model_runner, ipc_prefix: str) -> dict:
+    """The ``GLLM_READY`` payload the front end configures itself from."""
+    gen = model_runner.model_loader.generation_config
+    eos = gen.eos_token_id
+    disagg = config.disagg_config
     return {
-        "ipc_prefix": llm.ipc_prefix,
-        "dp_size": llm.dp_size,
-        "max_model_len": llm.model_max_length,
-        "eos_token_ids": list(llm.finish_tokens),
-        "use_mm": bool(runner.use_mm),
+        "ipc_prefix": ipc_prefix,
+        "dp_size": config.dp_size,
+        "max_model_len": model_runner.model_max_length,
+        "eos_token_ids": [eos] if isinstance(eos, int) else list(eos),
+        "use_mm": bool(model_runner.use_mm),
         # Dtype of preprocessed media tensors (the vision encoder's dtype).
-        "dtype": str(getattr(runner.model_loader, "dtype", "")).removeprefix("torch."),
-        "sleep_mode": bool(llm.config.sleep_mode),
+        "dtype": str(getattr(model_runner.model_loader, "dtype", "")).removeprefix("torch."),
+        "sleep_mode": bool(config.sleep_mode),
         # The front end then sends skeleton prompts plus raw media references.
-        "disagg_lm": bool(llm.is_disagg_lm),
-        "sleep_idle_timeout": float(llm.config.sleep_idle_timeout or 0.0),
-        "sleep_idle_level": int(llm.config.sleep_idle_level),
-        # Sleep level 2 stops and restarts this process, so every worker must
-        # be its child.
-        "full_sleep": bool(llm.config.supports_full_sleep),
+        "disagg_lm": bool(disagg is not None and disagg.is_lm),
+        "sleep_idle_timeout": float(config.sleep_idle_timeout or 0.0),
+        "sleep_idle_level": int(config.sleep_idle_level),
+        # Sleep level 2 stops and restarts the workers, so the front end must
+        # own every one of them.
+        "full_sleep": bool(config.supports_full_sleep),
         # Sampling defaults the front end applies when a request leaves them unset.
         "defaults": {
             "temperature": gen.temperature,
@@ -185,7 +187,7 @@ def main():
         raise SystemExit("--ipc-prefix is required unless --launch-mode slave")
     llm = HeadlessLLM(args.ipc_prefix, media_arena=args.media_arena, host=args.host, disagg_config=disagg_config,
                       **cli_args.engine_kwargs(args))
-    print("GLLM_READY " + json.dumps(ready_info(llm)), flush=True)
+    print("GLLM_READY " + json.dumps(ready_info(llm.config, llm.model_runner, llm.ipc_prefix)), flush=True)
 
     while True:
         llm.check_worker_alive()  # exits the process if a worker failed

@@ -40,6 +40,29 @@ def test_engine_server_forwards_all_parser_defined_engine_fields():
     assert kwargs["mtp_enabled"] is None
 
 
+def test_workers_rebuild_the_full_engine_config_from_cli_args():
+    """Front-end-started workers build ``EngineConfig`` from the CLI alone, so
+    every field but the disaggregation config must come from a parser arg."""
+    args = _parse(engine_server.build_arg_parser, ["engine_server", "--model-path", "/tmp/x"])
+    kwargs = cli_args.engine_kwargs(args)
+    assert _FIELDS - set(kwargs) == {"disagg_config"}
+
+
+def test_engine_layout_helpers_match_the_rank_grid():
+    from gllm.engine.llm import ipc_paths, node_worker_ranks, rank_layout
+
+    config = EngineConfig(model_path="/tmp/x", pp_size=2, tp_size=2, dp_size=2)
+    assert node_worker_ranks(config) == list(range(8))
+    # global_rank = pp * (dp * tp) + dp * tp + tp
+    assert rank_layout(5, config) == (1, 1, 0)
+    assert rank_layout(6, config) == (1, 0, 1)
+    plain = EngineConfig(model_path="/tmp/x", pp_size=2, tp_size=4)
+    assert [rank_layout(r, plain) for r in (0, 3, 4, 7)] == [(0, 0, 0), (0, 3, 0), (1, 0, 0), (1, 3, 0)]
+    master = EngineConfig(model_path="/tmp/x", tp_size=8, launch_mode="master", worker_ranks="0,1,2,3")
+    assert node_worker_ranks(master) == [0, 1, 2, 3]
+    assert ipc_paths("p") == ("ipc:///tmp/p_gllm_schedule", "ipc:///tmp/p_gllm_output", "ipc:///tmp/p_gllm_token")
+
+
 def test_engine_server_ep_flag_and_disagg_lm_flags():
     args = _parse(engine_server.build_arg_parser,
                   ["engine_server", "--model-path", "/tmp/x", "--enable-ep", "--skip-visual",

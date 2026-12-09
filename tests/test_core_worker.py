@@ -491,7 +491,8 @@ def _pipeline(monkeypatch, pages, hybrid):
         w.sent = []
         w.comm = SimpleNamespace(send_output=w.sent.append,
                              send_output_bytes=lambda d, s=w.sent: s.append(decode_output(d)), send_schedule_payload=pipe.send,
-                                 recv_schedule_payload=pipe.recv)
+                                 recv_schedule_payload=pipe.recv,
+                                 wait_for_schedule_payload=lambda timeout_ms: None)
         w._init_role_state()
         w.model_runner.future_map = _LastTokens()
         stages.append(w)
@@ -508,7 +509,8 @@ def _worker(pages, hybrid=False, spec_k=0):
     w.rank = 0
     w.sent = []
     w.comm = SimpleNamespace(send_output=w.sent.append,
-                             send_output_bytes=lambda d, s=w.sent: s.append(decode_output(d)))
+                             send_output_bytes=lambda d, s=w.sent: s.append(decode_output(d)),
+                             wait_for_input=lambda timeout_ms: False)
     w._init_role_state()
     w.model_runner.future_map = _LastTokens()
     return w
@@ -705,9 +707,9 @@ class _DpWorld:
         self.barrier.wait()
         return out
 
-    def all_gather_meta(self, ntok, is_decode):
-        out = self.gather((ntok, is_decode))
-        return [n for n, _ in out], [d for _, d in out]
+    def all_gather_meta(self, ntok, is_decode, idle=False):
+        out = self.gather((ntok, is_decode, idle))
+        return [n for n, _, _ in out], [d for _, d, _ in out], all(i for _, _, i in out)
 
 
 @pytest.mark.parametrize("pages,seeds", [((400, 400), (0, 1)), ((40, 400), (2, 3)),

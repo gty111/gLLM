@@ -484,6 +484,66 @@ class FlashInferAttentionBackend(QKVAttentionBackend):
             )
         return out
 
+    def forward_graph(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        view,
+        softmax_scale: float,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Attention of a captured mixed bucket (``runtime.mixed_graph``).
+
+        The decode kernel runs the bucket's row bound first; its padded rows
+        have no KV and write only tokens the context kernel then overwrites.
+        The context kernel takes the whole bucket with absolute query offsets
+        and writes only the tokens of its (padded) rows.
+        """
+        if out is None:
+            out = torch.empty_like(q)
+        counter = self._kv_counter if q.shape[1] <= self._KV_COUNTER_MAX_HEADS else None
+        if view.rows:
+            tokens = view.rows * view.width
+            self._decode_attention(
+                query=q[:tokens],
+                kv_cache=(k_cache, v_cache),
+                workspace_buffer=self.workspace,
+                block_tables=view.block_table,
+                seq_lens=view.decode_seq_lens,
+                max_seq_len=self.model_max_length,
+                bmm1_scale=softmax_scale,
+                bmm2_scale=1.0,
+                out=out[:tokens],
+                kv_layout="NHD",
+                enable_pdl=True,
+                backend="auto",
+                q_len_per_req=view.width,
+                uses_shared_paged_kv_idx=True,
+                multi_ctas_kv_counter_buffer=counter,
+            )
+        self._context_attention(
+            q,
+            (k_cache, v_cache),
+            self.workspace,
+            view.context_block_table,
+            view.context_seq_lens,
+            view.max_query_len,
+            self.model_max_length,
+            softmax_scale,
+            1.0,
+            view.context_rows,
+            view.context_query_start,
+            view.context_pages,
+            out=out,
+            kv_layout="NHD",
+            enable_pdl=True,
+            uses_shared_paged_kv_idx=True,
+            causal=True,
+            multi_ctas_kv_counter_buffer=counter,
+        )
+        return out
+
 
 def create_qkv_attention_backend(
     resolved: str, model_max_length: int, max_running_seqs: int

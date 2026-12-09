@@ -20,7 +20,7 @@ data multi-write"):
 
 Determinism (column-driver model): the coordinator runs only on TP0 (== rank
 0), and its per-iteration :class:`DisaggEvents` are fanned out to every PP0 TP
-rank alongside the normal ``broadcast_input_to_tp`` input. Each rank applies the
+rank alongside the normal ``send_input_to_tp`` input. Each rank applies the
 *same* events in the *same* iteration -- ``ADMIT`` rebuilds the expanded
 ``GenerationSequence`` into the scheduler, ``ALLOC`` / ``FREE`` change every
 rank's arena identically -- so every column's scheduler / model runner / arena
@@ -157,7 +157,7 @@ class _PendingSeq:
 class DisaggEvents:
     """Per-iteration disagg control decisions, generated authoritatively on TP0.
 
-    Fanned out to every PP0 TP rank (riding the normal ``broadcast_input_to_tp``
+    Fanned out to every PP0 TP rank (riding the normal ``send_input_to_tp``
     input) so each column applies the identical decisions in the identical
     iteration -- the basis of column-driver determinism under TP>1.
     """

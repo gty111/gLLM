@@ -83,6 +83,10 @@ def attention_forward_piecewise(attn, input_data, hidden_states, *passthrough):
     rows = qkv.shape[0]
     q, k, v = attn._rope(input_data, qkv, input_data.positions[:rows])
     attn.attn.store(k, v, input_data, input_data.slot_mapping[:rows])
+    layout = getattr(PiecewiseRuntime.current(), "mixed_graph", None)
+    if layout is not None and layout.attention:
+        # The step layout makes the kernels capturable: no break.
+        return (attn.o_proj(attn.attn.attend(q, input_data)), *passthrough)
 
     def attend_into(out, q):
         result = attn.attn.attend(q, input_data, out=out)

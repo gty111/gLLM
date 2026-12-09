@@ -63,7 +63,7 @@ impl Ranges {
 }
 
 pub struct MediaArena {
-    /// Where workers open the arena (`engine_server --media-arena`).
+    /// Where workers open the arena (`--media-arena` of every worker).
     pub path: PathBuf,
     _file: File,
     map: Mutex<MmapMut>,

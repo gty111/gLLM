@@ -115,6 +115,7 @@ class PiecewiseRuntime:
         break_input_buffers: Optional[list[torch.Tensor]] = None,
         passthrough_buffers: Optional[list[torch.Tensor]] = None,
         workspaces: Optional[dict] = None,
+        mixed_graph=None,
     ):
         self.bucket = bucket
         self.num_tokens = num_tokens
@@ -133,6 +134,10 @@ class PiecewiseRuntime:
         )
         self.workspaces = workspaces if workspaces is not None else {}
         self._break_index = 0
+        # Fixed-shape step layout (``runtime.mixed_graph``); when set, GDN
+        # and attention layers it covers run inside the graph instead of
+        # breaking.
+        self.mixed_graph = mixed_graph
 
     @classmethod
     def current(cls) -> Optional["PiecewiseRuntime"]:
@@ -437,6 +442,9 @@ class PiecewiseGraphRunner:
         self.passthrough_buffers: list[torch.Tensor] = []
         self.static_output: Optional[torch.Tensor] = None
         self.workspaces: dict = {}
+        # ``MixedGraphLayout`` when GDN/attention cores are captured; a step
+        # it cannot describe runs eagerly.
+        self.mixed_graph = None
 
     @staticmethod
     def build_capture_sizes(max_capture_size: int) -> list[int]:
@@ -504,6 +512,10 @@ class PiecewiseGraphRunner:
             raise RuntimeError("piecewise model input signature changed")
         static_input = self.static_input[:bucket]
         static_input[:n].copy_(hidden_states)
+        if self.mixed_graph is not None and not self.mixed_graph.prepare(
+            input_data, bucket, capture=True
+        ):
+            raise RuntimeError(f"piecewise capture request does not fit bucket {bucket}")
 
         # Shape/JIT warmup without touching attention or recurrent state.
         warmup = PiecewiseRuntime(
@@ -516,6 +528,7 @@ class PiecewiseGraphRunner:
             break_input_buffers=self.break_input_buffers,
             passthrough_buffers=self.passthrough_buffers,
             workspaces=self.workspaces,
+            mixed_graph=self.mixed_graph,
         )
         with warmup.activate():
             self.model(input_data, static_input)
@@ -533,6 +546,7 @@ class PiecewiseGraphRunner:
             break_input_buffers=self.break_input_buffers,
             passthrough_buffers=self.passthrough_buffers,
             workspaces=self.workspaces,
+            mixed_graph=self.mixed_graph,
         )
         capture = PiecewiseCapture(graph_pool=self.graph_pool)
         runtime.capture = capture
@@ -571,6 +585,8 @@ class PiecewiseGraphRunner:
             # All configured buckets are captured during model initialization.
             # A miss is a safe eager fallback, never an online capture.
             return None
+        if self.mixed_graph is not None and not self.mixed_graph.prepare(input_data, bucket):
+            return None
         graph.runtime.num_tokens = n
         graph.static_input[:n].copy_(hidden_states)
         if n < bucket:
@@ -580,5 +596,15 @@ class PiecewiseGraphRunner:
             slots = getattr(input_data, "slot_mapping", None)
             if slots is not None:
                 slots[n:bucket].fill_(-1)
+            if self.mixed_graph is not None and self.mixed_graph.sequences:
+                # Padding tokens sit at position 0: they complete no
+                # compressed block and see no context.
+                input_data.positions[n:bucket].zero_()
+                mrope = getattr(input_data, "mrope_positions", None)
+                if mrope is not None:
+                    mrope[:, n:bucket].zero_()
         graph.capture.replay()
+        if self.mixed_graph is not None and (self.mixed_graph.gdn or self.mixed_graph.sequences):
+            # Snapshot copies are inside the graph; publish them once enqueued.
+            input_data.mark_ssm_snapshot_writes_enqueued()
         return graph.output[:n]

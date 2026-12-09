@@ -50,12 +50,96 @@ _MEMORY_CMDS = (MEMORY_SLEEP_CMD, MEMORY_WAKE_CMD)
 _MEMORY_CMD_NAMES = {"sleep": MEMORY_SLEEP_CMD, "wake_up": MEMORY_WAKE_CMD}
 
 
+def _merge_inputs(packages, translate=None) -> IPCPackage:
+    """One iteration's front-end packages as one. ``translate`` turns a
+    control command into the ``(code, data)`` every TP rank applies."""
+    cum = IPCPackage([])
+    cum.log = None
+    for pkg in packages:
+        cum.schedule_lists.extend(pkg.schedule_lists)
+        cum.abort_ids.extend(pkg.abort_ids)
+        if pkg.log is not None:
+            cum.log = pkg.log
+        if translate is not None and pkg.control_cmd is not None:
+            code, data = translate(pkg.control_cmd)
+            if code != 0:
+                cum.control_cmd_code = code
+                cum.control_data = data
+    return cum
+
+
+# TP fan-out message kinds: nothing this iteration, the front end's own frames
+# plus the driver's decisions, or a pickled package.
+_TP_EMPTY, _TP_FRAMES, _TP_PICKLE = b"", b"F", b"P"
+
+
+def _pack_tp_input(cum: Optional[IPCPackage], frames: List[bytes], refused: List[int]) -> List[bytes]:
+    """The driver's input for its TP peers, as message parts.
+
+    The common case forwards the front end's msgpack frames unchanged with a
+    small header of what the driver decided (refused requests, rewritten
+    output constraints, the translated control command, the log flag); each
+    peer decodes them itself. Disaggregation events and media tensors (which
+    may live in shared memory a peer on another node cannot map) still go as
+    a pickled package.
+    """
+    if cum is None:
+        return [_TP_EMPTY]
+    if cum.disagg_events is not None or any(
+        seq.mm_contents is not None or getattr(seq, "mm_items", None)
+        for seq in cum.schedule_lists
+    ):
+        import pickle
+
+        return [_TP_PICKLE, pickle.dumps(cum, protocol=pickle.HIGHEST_PROTOCOL)]
+    specs = [
+        [seq.seq_id, seq.structured_output.schema, seq.structured_output.tag]
+        for seq in cum.schedule_lists
+        if seq.structured_output is not None
+    ]
+    data = cum.control_data
+    header = [refused, specs, cum.control_cmd_code,
+              list(data) if isinstance(data, tuple) else data, cum.log]
+    return [_TP_FRAMES, wire.encode_raw(header), *frames]
+
+
+def _unpack_tp_input(parts) -> Optional[IPCPackage]:
+    """Inverse of :func:`_pack_tp_input` on received zmq frames."""
+    kind = parts[0].bytes
+    if kind == _TP_EMPTY:
+        return None
+    if kind == _TP_PICKLE:
+        import pickle
+
+        return pickle.loads(parts[1].buffer)
+    refused, specs, code, data, log = wire.decode_raw(parts[1].buffer)
+    cum = _merge_inputs([wire.decode_input(f.buffer) for f in parts[2:]])
+    if refused:
+        drop = set(refused)
+        cum.schedule_lists = [s for s in cum.schedule_lists if s.seq_id not in drop]
+    if specs:
+        import dataclasses
+
+        by_id = {seq.seq_id: seq for seq in cum.schedule_lists}
+        for seq_id, schema, tag in specs:
+            seq = by_id[seq_id]
+            seq.structured_output = dataclasses.replace(
+                seq.structured_output, schema=schema, tag=tag
+            )
+    cum.control_cmd_code = code
+    cum.control_data = tuple(data) if code in _MEMORY_CMDS else data
+    cum.log = log
+    return cum
+
+
 class Worker(TorchProfilerMixin):
     # Sleep/wake command received from the frontend, executed by
     # ``_maybe_run_memory_cmd`` once this column has no work in flight.
     _pending_memory_cmd = None
-    # Path of the front end's media arena (set by ``LLM.build_worker``).
+    # Path of the front end's media arena (set by ``gllm.engine.llm.build_worker``).
     media_arena = None
+    # Encoder-disaggregation coordinator (PP0 TP0 of an LM node only).
+    _disagg_coord = None
 
     def __init__(
         self,
@@ -360,10 +444,17 @@ class Worker(TorchProfilerMixin):
         batch whose sampled tokens are discarded. The dummy references the
         memory manager's dummy pages, so it never touches real KV state.
         """
+        mm = self.model_runner.memory_manager
         seqs = self.model_runner.create_dummy_seqs(size, runtime=True)
+        tables = getattr(mm, "_device_page_tables", None)
+        if tables is not None and tables.core_owned:
+            # The core owns every other row; the reserved row maps the dummy page.
+            tables.set_dummy_page(mm.dummy_page)
+            for seq in seqs:
+                seq._table_row = tables.dummy_row
         dummy = InputData(
             use_buffer=False,
-            memory_manager=self.model_runner.memory_manager,
+            memory_manager=mm,
             max_seq_length=self.model_runner.model_max_length,
         )
         dummy.cal_input(seqs)
@@ -375,7 +466,7 @@ class Worker(TorchProfilerMixin):
         Non-DP: only global rank 0 (unchanged). DP+EP: each DP group's
         ``tp_rank == 0`` is that group's column driver -- it polls its own
         request socket (bound at ``schedule_path_dp{dp_rank}``) and fans the
-        input out to its TP peers via :meth:`zmqComm.broadcast_input_to_tp`.
+        input out to its TP peers via :meth:`zmqComm.send_input_to_tp`.
         """
         if is_dp_attn():
             return get_tp_rank() == 0
@@ -388,7 +479,7 @@ class Worker(TorchProfilerMixin):
         actually polls the frontend socket. The aggregated
         :class:`IPCPackage` (or ``None`` if nothing was waiting) is
         shipped to peer column drivers over a CPU-side zmq fan-out
-        (see :meth:`zmqComm.broadcast_input_to_tp`) so every column
+        (see :meth:`zmqComm.send_input_to_tp`) so every column
         driver adds the same requests / aborts / control commands to
         its local scheduler in lockstep, without consuming NVLink
         bandwidth that would otherwise contend with the model's
@@ -400,29 +491,23 @@ class Worker(TorchProfilerMixin):
             # iteration's events, identically on every rank.
             self.model_runner.disagg_tick()
         cum: Optional[IPCPackage] = None
+        frames: List[bytes] = []
+        refused: List[int] = []
         if self._polls_frontend():
-            cum = IPCPackage([])
-            saw_log_override = False
             while True:
-                ipc_package = self.comm.recv_ipc_package()
-                if ipc_package is None:
+                frame = self.comm.recv_input_frame()
+                if frame is None:
                     break
-                cum.schedule_lists.extend(ipc_package.schedule_lists)
-                cum.abort_ids.extend(ipc_package.abort_ids)
-                if ipc_package.log is not None:
-                    cum.log = ipc_package.log
-                    saw_log_override = True
-                if ipc_package.control_cmd is not None:
-                    code, data = self._translate_control_cmd(
-                        ipc_package.control_cmd
-                    )
-                    if code != 0:
-                        cum.control_cmd_code = code
-                        cum.control_data = data
-            if not saw_log_override:
-                cum.log = None
+                frames.append(frame)
+            cum = _merge_inputs(
+                [wire.decode_input(f) for f in frames], self._translate_control_cmd
+            )
             if cum.schedule_lists:
-                cum.schedule_lists = self._refuse_invalid_requests(cum.schedule_lists)
+                admitted = self._refuse_invalid_requests(cum.schedule_lists)
+                if len(admitted) != len(cum.schedule_lists):
+                    kept = {seq.seq_id for seq in admitted}
+                    refused = [s.seq_id for s in cum.schedule_lists if s.seq_id not in kept]
+                cum.schedule_lists = admitted
 
         # TP0 control plane: drive the disagg coordinator (discovery / meta /
         # notif / dispatch / watchdog) once per iter and attach the resulting
@@ -448,7 +533,10 @@ class Worker(TorchProfilerMixin):
                 cum = None
 
         if get_tp_size() > 1:
-            cum = self.comm.broadcast_input_to_tp(cum)
+            if get_tp_rank() == 0:
+                self.comm.send_input_to_tp(_pack_tp_input(cum, frames, refused))
+            else:
+                cum = _unpack_tp_input(self.comm.recv_input_from_tp())
 
         if cum is None:
             return
@@ -675,7 +763,10 @@ class Worker(TorchProfilerMixin):
             ack.update(bytes=nbytes, seconds=elapsed)
         return ack
 
-    def _dp_forward_barrier(self, real_ntok: int, is_decode: bool):
+    # Set by the last DP barrier: every replica was idle at it.
+    _dp_world_idle = False
+
+    def _dp_forward_barrier(self, real_ntok: int, is_decode: bool, idle: bool = False):
         """Cross-DP lockstep barrier: agree on who runs + the graph decision.
 
         Every replica schedules its *own* shard independently, so the batches
@@ -689,9 +780,10 @@ class Worker(TorchProfilerMixin):
         pass ``True`` so they don't veto the graph path (their 1-token dummy is
         a decode step).
 
-        Returns ``(counts_to_publish, padded_size)``, or ``None`` when *every*
-        group is idle -- the caller then skips the forward in unison (a lone
-        MoE collective would hang). ``counts_to_publish`` is what
+        ``idle`` marks a group with nothing left to run (see
+        ``dp_all_gather_meta``). Returns ``(counts_to_publish, padded_size)``,
+        or ``None`` when *every* group is idle -- the caller then skips the
+        forward in unison (a lone MoE collective would hang). ``counts_to_publish`` is what
         ``set_dp_forward_counts`` (and, under PP, the schedule payload) should
         carry. The published counts tell each MoE layer how to size / slice the
         gather, in two shapes:
@@ -705,7 +797,8 @@ class Worker(TorchProfilerMixin):
           gather (SGLang's SUM_LEN mode); no graph. Idle groups publish their
           1-token dummy size.
         """
-        real_counts, decode_flags = dp_all_gather_meta(real_ntok, is_decode)
+        real_counts, decode_flags, all_idle = dp_all_gather_meta(real_ntok, is_decode, idle)
+        self._dp_world_idle = all_idle
         if sum(real_counts) == 0:
             return None
         # Idle replicas pad to a 1-token dummy so all kernels see >=1 token.
