@@ -196,6 +196,7 @@ class CudaGraphMixin:
         runner = self._piecewise_runner
         if runner is None or not runner.capture_sizes:
             return
+        runner.gdn_graph = self._gdn_graph_metadata(runner.capture_sizes[-1])
 
         sizes = list(reversed(runner.capture_sizes))
         iterator = sizes
@@ -254,6 +255,38 @@ class CudaGraphMixin:
         # and graph-pool reuse are unaffected in the hot capture loop.
         gc.collect()
         torch.cuda.empty_cache()
+
+    def _gdn_graph_metadata(self, max_tokens: int):
+        """Capture GDN cores in mixed buckets when every layer can.
+
+        With MTP the fixed-width prefix is the verify rows; otherwise it is
+        the one-token decode rows of ordinary mixed batches.
+        """
+        layers = [m for m in self.model.modules() if hasattr(m, "_forward_core_graph")]
+        if not layers or not all(m.supports_gdn_graph for m in layers):
+            return None
+        if self.input_hidden_states.dtype not in (torch.bfloat16, torch.float16):
+            return None
+        if self.mtp_enabled:
+            rows = getattr(self.input_data, "ssm_block_table_2d", None)
+            if rows is None:
+                return None
+            width = rows.shape[1]
+        else:
+            rows = getattr(self.input_data, "recurrent_state_slot_per_seq", None)
+            if rows is None:
+                return None
+            width = 1
+        from gllm.runtime.gdn_graph import GdnGraphMetadata
+
+        metadata = GdnGraphMetadata(
+            max_tokens=max_tokens, max_rows=rows.shape[0], width=width, device=rows.device,
+        )
+        logger.info(
+            "GDN cores captured in piecewise graphs (%s rows first)",
+            "MTP verify" if width > 1 else "decode",
+        )
+        return metadata
 
     def _piecewise_input_embeddings(self, num_tokens: int) -> Optional[torch.Tensor]:
         """Return explicit model inputs for a piecewise forward.

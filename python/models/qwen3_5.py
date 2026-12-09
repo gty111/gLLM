@@ -734,6 +734,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return self._finish(core, z)
 
     def forward_piecewise(self, input_data, hidden_states, *passthrough):
+        graph_metadata = getattr(PiecewiseRuntime.current(), "gdn_graph", None)
+        if graph_metadata is not None:
+            # The core is captured with the bucket's fixed-shape metadata: no
+            # eager break, so the projections need no boundary either.
+            if getattr(input_data.memory_manager, "ssm_segment", None) is None:
+                return torch.zeros_like(hidden_states), *passthrough
+            mixed_qkv, a, b, z = self._project(hidden_states)
+            core = self._forward_core_graph(graph_metadata, input_data, mixed_qkv, a, b)
+            return self._finish(core, z), *passthrough
         # Publish the contiguous projections whole: the core slices q/k/v and
         # a/b from them, and the next segment reads z from the published
         # buffer instead of passing a strided slice through the boundary.
@@ -772,6 +781,126 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         z = self._split_qkvzba(published, ba)[3]
         return self._finish(core, z), *bridged
+
+    @property
+    def supports_gdn_graph(self) -> bool:
+        return self._use_flashinfer_prefill
+
+    def _forward_core_graph(self, metadata, input_data, mixed_qkv, a, b):
+        """GDN core of a captured mixed bucket (see ``runtime.gdn_graph``).
+
+        Prefill rows run first: FlashInfer writes only tokens inside its
+        sequences, and the verify/decode kernels then write only the step's
+        own rows. Each partition owns its state slots, so the order is free.
+        """
+        from gllm.layers.ops.fla.prefill import flashinfer_prefill
+        from gllm.layers.ops.state_snapshot import (
+            copy_prefill_history_checkpoints, copy_slot_snapshots,
+        )
+
+        bucket, c_in = mixed_qkv.shape
+        view = metadata.view(bucket)
+        conv_state, ssm_state = self._ssm_state_tensors(input_data)
+        conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), -1)
+        conv_bias = self.conv1d.bias
+        kd = self.key_dim // get_tp_size()
+        vd = self.value_dim // get_tp_size()
+        out = mixed_qkv.new_empty((bucket, self.tp_num_v_heads, self.head_v_dim))
+
+        if view.checkpoint_plan is not None:
+            copy_prefill_history_checkpoints(
+                mixed_qkv, conv_state.transpose(1, 2), view.cu, view.history
+            )
+        conv_out = causal_conv1d_fn(
+            mixed_qkv.transpose(0, 1),
+            conv_weights,
+            conv_bias,
+            activation=self.activation,
+            conv_states=conv_state,
+            has_initial_state=view.has_init,
+            cache_indices=view.slots,
+            query_start_loc=view.cu,
+            seq_lens_cpu=None,
+            program_table=view.conv_table,
+        ).transpose(0, 1)
+        q, k, v = torch.split(conv_out, [kd, kd, vd], dim=-1)
+        flashinfer_prefill(
+            q.view(1, bucket, self.tp_num_k_heads, self.head_k_dim),
+            k.view(1, bucket, self.tp_num_k_heads, self.head_k_dim),
+            v.view(1, bucket, self.tp_num_v_heads, self.head_v_dim),
+            None,
+            None,
+            ssm_state,
+            view.slots,
+            view.cu,
+            self._scale,
+            out=out,
+            gate_inputs=(a, b, self.A_log, self.dt_bias),
+            workspace=self._prefill_input_workspace,
+            checkpoint_plan=view.checkpoint_plan,
+            output_slots=view.out_slots,
+        )
+        copy_slot_snapshots(conv_state, view.snap_src, view.snap_dst)
+        copy_slot_snapshots(ssm_state, view.snap_src, view.snap_dst)
+
+        rows = view.verify_rows
+        if rows and metadata.width == 1:
+            slots = input_data.recurrent_state_slot_per_seq[:rows]
+            decode_qkv = causal_conv1d_update(
+                mixed_qkv[:rows],
+                conv_state,
+                conv_weights,
+                conv_bias,
+                self.activation,
+                conv_state_indices=slots,
+                row_count=metadata.verify_count,
+            )
+            fused_recurrent_gated_delta_rule_packed_decode(
+                mixed_qkv=decode_qkv,
+                a=a[:rows],
+                b=b[:rows],
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                scale=self._scale,
+                initial_state=ssm_state,
+                out=out[:rows].view(rows, 1, self.tp_num_v_heads, self.head_v_dim),
+                ssm_state_indices=slots,
+                use_qk_l2norm_in_kernel=True,
+                row_count=metadata.verify_count,
+            )
+        elif rows:
+            width = metadata.width
+            tokens = rows * width
+            block_table = input_data.ssm_block_table_2d[:rows, :width]
+            num_accepted = input_data.ssm_num_accepted[:rows]
+            verify_out = causal_conv1d_update_paged(
+                mixed_qkv[:tokens].view(rows, width, c_in).transpose(1, 2),
+                conv_state,
+                conv_weights,
+                block_table,
+                num_accepted,
+                bias=conv_bias,
+                activation=self.activation,
+                row_count=metadata.verify_count,
+            ).transpose(1, 2).reshape(tokens, c_in)
+            q, k, v = torch.split(verify_out, [kd, kd, vd], dim=-1)
+            fused_recurrent_gdn_spec(
+                A_log=self.A_log,
+                a=a[:tokens],
+                b=b[:tokens],
+                dt_bias=self.dt_bias,
+                q=q.reshape(rows, width, self.tp_num_k_heads, self.head_k_dim),
+                k=k.reshape(rows, width, self.tp_num_k_heads, self.head_k_dim),
+                v=v.reshape(rows, width, self.tp_num_v_heads, self.head_v_dim),
+                scale=self._scale,
+                state_source=ssm_state,
+                ssm_state_indices=block_table,
+                num_accepted_tokens=num_accepted,
+                use_qk_l2norm_in_kernel=True,
+                out=out[:tokens],
+                row_count=metadata.verify_count,
+            )
+        return out
 
     def _forward_core(self, input_data, mixed_qkv, a, b, *, out=None):
         seq_len = mixed_qkv.shape[0]

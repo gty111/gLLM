@@ -225,7 +225,13 @@ def flashinfer_prefill(
     gate_inputs=None,
     workspace=None,
     checkpoints=None,
+    checkpoint_plan=None,
+    output_slots=None,
 ):
+    """``checkpoint_plan`` replaces the plan derived from ``checkpoints``:
+    device tensors and a fixed interval only, as a graph replays them.
+    ``output_slots`` are the final-state rows when they differ from
+    ``slots``; ``-1`` stores no final state (padding sequences)."""
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
     # FlashInfer's indexed kernel consumes normalized vectors and decay alpha.
@@ -240,7 +246,9 @@ def flashinfer_prefill(
         alpha = g.squeeze(0).exp()
         beta = beta.squeeze(0).contiguous()
     checkpoint_args = {}
-    if checkpoints is not None:
+    if checkpoint_plan is not None:
+        checkpoint_args = dict(checkpoint_plan, state_checkpoints=state)
+    elif checkpoints is not None:
         checkpoint_args = _checkpoint_plan(checkpoints, boundaries)
         if checkpoint_args:
             # The indexed API supports the arena's padded outer slot stride.
@@ -260,6 +268,7 @@ def flashinfer_prefill(
         cu_seqlens=boundaries,
         output=out,
         use_cp=False,
+        **({} if output_slots is None else {"output_state_indices": output_slots}),
         **checkpoint_args,
     )
     return output
