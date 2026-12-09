@@ -136,7 +136,7 @@ class Worker(TorchProfilerMixin):
     # Sleep/wake command received from the frontend, executed by
     # ``_maybe_run_memory_cmd`` once this column has no work in flight.
     _pending_memory_cmd = None
-    # Path of the front end's media arena (set by ``LLM.build_worker``).
+    # Path of the front end's media arena (set by ``gllm.engine.llm.build_worker``).
     media_arena = None
     # Encoder-disaggregation coordinator (PP0 TP0 of an LM node only).
     _disagg_coord = None

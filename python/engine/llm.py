@@ -30,6 +30,53 @@ def _resolve_sampling_param(value, config_value, default):
     return default if config_value is None else config_value
 
 
+
+def node_worker_ranks(config: EngineConfig) -> List[int]:
+    """Global ranks of the workers this node runs, in local-rank order."""
+    if config.launch_mode == "normal":
+        return list(range(config.pp_size * config.tp_size * config.dp_size))
+    if config.worker_ranks is None:
+        raise SystemExit("--ranks is required when the launch mode is master/slave")
+    ranks = [int(i) for i in config.worker_ranks.split(",")]
+    assert ranks, "--ranks is empty"
+    return ranks
+
+
+def rank_layout(rank: int, config: EngineConfig):
+    """``(pp_rank, tp_rank, dp_rank)`` of a global rank.
+
+    With DP the world is a pp x dp x tp grid,
+    ``global_rank = pp * S + dp * tp_size + tp`` with ``S = dp_size * tp_size``
+    (the per-stage size): attention is TP within each DP group and experts are
+    sharded across a stage's S ranks. It reduces to the plain pp x tp layout
+    when ``dp_size == 1``.
+    """
+    stage_size = config.dp_size * config.tp_size
+    within = rank % stage_size
+    return rank // stage_size, within % config.tp_size, within // config.tp_size
+
+
+def ipc_paths(prefix: str):
+    """Front-end socket paths ``(schedule, output, token)`` under ``prefix``."""
+    return tuple(f"ipc:///tmp/{prefix}_gllm_{name}" for name in ("schedule", "output", "token"))
+
+
+def build_worker(config: EngineConfig, model_runner, local_rank: int, rank: int, host,
+                 paths, alive, load_progress, media_arena=None) -> CoreWorker:
+    """The worker object of one global rank (run it with ``run_worker``)."""
+    pp_rank, tp_rank, dp_rank = rank_layout(rank, config)
+    comm = zmqComm(host, config.launch_mode, config.master_addr, *paths,
+                   dp_rank=dp_rank, dp_size=config.dp_size)
+    # The Rust engine core schedules on every first-stage rank.
+    worker = CoreWorker(config, model_runner, local_rank, pp_rank, tp_rank, comm,
+                        alive, load_progress)
+    # DP bookkeeping (logging + is_dp_attn); per-replica, set as attributes
+    # rather than growing the Worker signature.
+    worker.dp_rank = dp_rank
+    worker.dp_size = config.dp_size
+    worker.media_arena = media_arena
+    return worker
+
 class LLM:
     # Sleep mode: while set, newly arrived requests stay in ``wait_lists``
     # (aborts still flow) because the workers' memory is being released or is
@@ -223,18 +270,7 @@ class LLM:
             time.sleep(1)
 
     def init_workers(self):
-        if self.launch_mode != "normal":
-            if self.worker_ranks is None:
-                logger.error(
-                    "Please specify arg --ranks when the launching mode is master/slave"
-                )
-                sys.exit(1)
-            self.act_worker_ranks = [int(i) for i in self.worker_ranks.split(",")]
-            assert len(self.act_worker_ranks) != 0
-        else:
-            self.act_worker_ranks = list(
-                range(self.pp_size * self.tp_size * self.dp_size)
-            )
+        self.act_worker_ranks = node_worker_ranks(self.config)
         self.num_workers = len(self.act_worker_ranks)
 
         self.ctx = mp.get_context("spawn")
@@ -243,9 +279,7 @@ class LLM:
 
         # An external front end picks the prefix and owns the frontend sockets.
         ipc_path_prefix = getattr(self, "ipc_prefix", None) or random_uuid()
-        self.schedule_path = f"ipc:///tmp/{ipc_path_prefix}_gllm_schedule"
-        self.output_path = f"ipc:///tmp/{ipc_path_prefix}_gllm_output"
-        self.token_path = f"ipc:///tmp/{ipc_path_prefix}_gllm_token"
+        self.schedule_path, self.output_path, self.token_path = ipc_paths(ipc_path_prefix)
 
         self._init_frontend_comm()
 
@@ -278,23 +312,12 @@ class LLM:
         # latency. The expensive work (NCCL rendezvous, weight load, CUDA graph
         # capture) already runs concurrently inside the children.
         self.process_list = []
+        paths = (self.schedule_path, self.output_path, self.token_path)
         for local_rank, rank in enumerate(self.act_worker_ranks):
-            if self.dp_size > 1:
-                # (PP x) DP+TP+EP: the world is pp_size*dp_size*tp_size ranks laid
-                # out as a pp x dp x tp grid, global_rank = pp*S + dp*tp_size + tp
-                # with S = dp_size*tp_size (the per-stage size). Attention is TP
-                # *within* each DP group; experts are sharded across a stage's S
-                # ranks. Reduces to the single-stage layout when pp_size == 1.
-                stage_size = self.dp_size * self.tp_size
-                pp_rank = rank // stage_size
-                within = rank % stage_size
-                dp_rank = within // self.tp_size
-                tp_rank = within % self.tp_size
-            else:
-                pp_rank = rank // self.tp_size
-                tp_rank = rank % self.tp_size
-                dp_rank = 0
-            self.build_worker(local_rank, pp_rank, tp_rank, dp_rank)
+            worker = build_worker(self.config, self.model_runner, local_rank, rank, self.host,
+                                  paths, self.mp_alive, self.mp_load_progress,
+                                  self.media_arena)
+            self.process_list.append(self.ctx.Process(target=run_worker, args=(worker,), daemon=True))
 
         if self.num_workers == 1:
             self.process_list[0].start()
@@ -308,43 +331,6 @@ class LLM:
 
         if self.load_format == "auto":
             self.load_progress()
-
-    def build_worker(self, local_rank, pp_rank, tp_rank, dp_rank=0):
-        # The Rust engine core schedules on every first-stage rank.
-        worker_cls = CoreWorker
-        run_target = run_worker
-        comm = zmqComm(
-            self.host,
-            self.launch_mode,
-            self.master_addr,
-            self.schedule_path,
-            self.output_path,
-            self.token_path,
-            dp_rank=dp_rank,
-            dp_size=self.dp_size,
-        )
-        worker = worker_cls(
-            self.config,
-            self.model_runner,
-            local_rank,
-            pp_rank,
-            tp_rank,
-            comm,
-            self.mp_alive,
-            self.mp_load_progress,
-        )
-        # DP bookkeeping (logging + is_dp_attn); per-replica, set as attributes
-        # rather than growing the Worker signature.
-        worker.dp_rank = dp_rank
-        worker.dp_size = self.dp_size
-        worker.media_arena = self.media_arena
-        process = self.ctx.Process(
-            target=run_target,
-            args=(worker,),
-            daemon=True,
-        )
-        self.process_list.append(process)
-        return process
 
     def load_progress(self):
         total_weights = 0

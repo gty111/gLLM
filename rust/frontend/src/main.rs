@@ -1,8 +1,8 @@
 //! gLLM's HTTP front end.
 //!
-//! Starts the Python engine (`gllm.entrypoints.engine_server`), which only
-//! launches and supervises the workers, then serves the OpenAI API and talks
-//! to the workers directly over ZMQ.
+//! Starts the engine's worker processes (`gllm.entrypoints.worker`, one per
+//! local rank) and supervises them, then serves the OpenAI API and talks to the
+//! workers directly over ZMQ.
 
 mod arena;
 mod backend;
@@ -68,7 +68,7 @@ struct Args {
     /// chat-completions request (a JSON file) and exit; no engine is started.
     #[arg(long, hide = true)]
     render_request: Option<std::path::PathBuf>,
-    /// Arguments forwarded to `gllm.entrypoints.engine_server`.
+    /// Engine arguments forwarded to every worker (`gllm.entrypoints.worker`).
     #[arg(last = true)]
     engine_args: Vec<String>,
 }

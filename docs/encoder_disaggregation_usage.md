@@ -429,7 +429,7 @@ not byte-identical (different decoder, see section 6.1).
 
 ```bash
 # Kill the stack (LM / encoder / discovery / monolith) and clean up stray workers
-ps -eo pid,cmd | grep -E "gllm-frontend|engine_server|encoder_server|discovery_server" \
+ps -eo pid,cmd | grep -E "gllm-frontend|engine_server|gllm.entrypoints.worker|encoder_server|discovery_server" \
   | grep -v grep | awk '{print $1}' | xargs -r kill -9
 for w in $(ps -eo pid,ppid,cmd | grep multiprocessing | grep -v grep | awk '$2==1{print $1}'); do
   kill -9 $w

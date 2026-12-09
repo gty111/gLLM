@@ -164,7 +164,7 @@ _arena = None
 def map_media_arena(path: str) -> None:
     """Map the front end's shared-memory media arena into this process.
 
-    Driver workers call it during startup with ``engine_server --media-arena``:
+    Driver workers call it during startup with their ``--media-arena``:
     the front end's open descriptor (``/proc/<pid>/fd/<fd>``), since the file
     itself is unlinked at creation so a crash cannot leave it behind.
     """
