@@ -1000,8 +1000,11 @@ class MtpMixin:
         for bucket in iterator:
             seqs = self._create_dummy_verify_seqs(bucket, qlen)
             self.input_data.cal_and_set_input(seqs=seqs)
-            # warm up JIT (DeepGEMM/FlashInfer per-M-bucket) outside capture
+            # warm up JIT (DeepGEMM/FlashInfer per-M-bucket) outside capture,
+            # the drafter's KV write included: a kernel compiled on its first
+            # call cannot be compiled inside the capture.
             self.forward()
+            self._capture_verify_head_kv(bucket, qlen)
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(cuda_graph=g, pool=memory_pool, stream=stream):
