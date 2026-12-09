@@ -305,7 +305,7 @@ def _paged_gqa(
     K,
     V,
     Table,
-    Indices,
+    IndicesOrPositions,
     Requests,
     O,
     Partial,
@@ -330,6 +330,7 @@ def _paged_gqa(
     SPLITS: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    DIRECT_PREFIX: tl.constexpr = False,
 ):
     row, kv_head, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     h = kv_head * GROUP + tl.arange(0, BM)
@@ -344,14 +345,22 @@ def _paged_gqa(
     maximum = tl.full((BM,), -1.0e30, tl.float32)
     denominator = tl.full((BM,), 0, tl.float32)
     accumulator = tl.full((BM, DIM), 0, tl.float32)
-    for tile in range(split, triton.cdiv(NI, BN), SPLITS):
+    tiles = triton.cdiv(NI, BN)
+    if DIRECT_PREFIX:
+        position = tl.load(IndicesOrPositions + row).to(tl.int32)
+        row_length = tl.minimum(tl.maximum(position + 1, 0), NI)
+        tiles = tl.cdiv(row_length, BN)
+    for tile in range(split, tiles, SPLITS):
         ordinal = tile * BN + n
-        logical = tl.load(Indices + row * NI + ordinal, ordinal < NI, -1)
-        # Short contexts leave most of the selection width unused (-1). A tile
-        # without a valid slot leaves every softmax state unchanged, so skip
-        # its K/V loads and dot products.
-        if tl.max(logical) >= 0:
+        if DIRECT_PREFIX:
+            logical = ordinal
+            valid = ordinal < row_length
+        else:
+            logical = tl.load(IndicesOrPositions + row * NI + ordinal, ordinal < NI, -1)
             valid = (ordinal < NI) & (logical >= 0)
+        # Every tile in a direct prefix has visible K/V; sparse selections
+        # can contain entire padding tiles before the open block's tail.
+        if DIRECT_PREFIX or tl.max(logical) >= 0:
             page = tl.load(
                 Table + request * TS + tl.maximum(logical, 0) // PAGE, valid, 0
             ).to(tl.int64)
@@ -666,8 +675,10 @@ def select_paged_query(
 
 
 def paged_sparse_attention(
-    query, keys, values, table, selected, requests, *, page_size, scale
+    query, keys, values, table, selected, requests, *, page_size, scale,
+    prefill_num_warps=4, causal_positions=None,
 ):
+    """Attend sparse token indices or read a complete causal prefix from the page table."""
     query = query.contiguous()
     output = torch.empty_like(query)
     if query.dtype in (torch.bfloat16, torch.float16) and query.shape[2] in (
@@ -693,7 +704,10 @@ def paged_sparse_attention(
                 else 1
             )
         )
-        splits = min(triton.cdiv(selected.shape[1], 64), target_splits)
+        direct_prefix = causal_positions is not None
+        indices = causal_positions if direct_prefix else selected
+        width = table.shape[1] * page_size if direct_prefix else selected.shape[1]
+        splits = 1 if direct_prefix else min(triton.cdiv(width, 64), target_splits)
         partial = (
             torch.empty(
                 (splits, rows, heads, dim), device=query.device, dtype=torch.float32
@@ -712,7 +726,7 @@ def paged_sparse_attention(
             keys,
             values,
             table,
-            selected,
+            indices,
             requests,
             output,
             partial,
@@ -725,7 +739,7 @@ def paged_sparse_attention(
             table.stride(0),
             rows,
             heads,
-            selected.shape[1],
+            width,
             page_size,
             heads // kv_heads,
             dim,
@@ -733,7 +747,8 @@ def paged_sparse_attention(
             splits,
             max(16, triton.next_power_of_2(heads // kv_heads)),
             64,
-            num_warps=4,
+            DIRECT_PREFIX=direct_prefix,
+            num_warps=prefill_num_warps if splits == 1 else 4,
         )
         if splits > 1:
             _merge_gqa[(rows, heads)](
@@ -748,6 +763,8 @@ def paged_sparse_attention(
                 triton.next_power_of_2(splits),
             )
         return output
+    if causal_positions is not None:
+        raise ValueError("Direct-prefix GQA requires a supported FP16 or BF16 head dimension")
     _paged_sparse[(query.shape[0], query.shape[1])](
         query,
         keys,

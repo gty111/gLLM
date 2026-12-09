@@ -293,6 +293,8 @@ class QsaForwardMetadata:
     plan: Optional[BlockSparsePlan]
     search_context: Optional[int]
     prefill_layout: Optional[tuple] = None
+    prefill_num_warps: int = 4
+    direct_prefix: bool = False
     memo: dict = field(default_factory=dict, repr=False)
 
 
@@ -314,6 +316,14 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
         self.max_context = max_context
         self.dtype = dtype
         self.device = torch.device("cuda", torch.cuda.current_device()) if device is None else device
+        self._tune_sm80_prefill = (
+            self.device.type == "cuda"
+            and torch.version.cuda is not None
+            and dtype == torch.bfloat16
+            and dim == 256
+            and heads == 8 * kv_heads
+            and torch.cuda.get_device_capability(self.device) == (8, 0)
+        )
         self._supported = {}
         self._uniform = ShapePlanCache(BlockSparsePlan, lambda plan: plan.ready_for_capture)
         self._ragged = None
@@ -376,7 +386,23 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
                 rows_each,
             )
         if not self.supported(page_size):
-            return QsaForwardMetadata(None, search_context, None if starts is None else layout)
+            # Two warps reduce the cost of the 64-token tile on SM80
+            # when a BF16 prefill has enough rows to run without split-K.
+            tuned_prefill = (
+                self._tune_sm80_prefill and not capturing and plan.num_decodes < requests
+            )
+            direct_prefix = False
+            if tuned_prefill and sum(lens) * self.kv_heads > 128:
+                context, _ = selection_extent(
+                    self.max_context, search_context,
+                    page_size=page_size, ratio=self.ratio, budget=self.budget,
+                )
+                direct_prefix = context <= self.budget
+            return QsaForwardMetadata(
+                None, search_context, None if starts is None else layout,
+                prefill_num_warps=2 if tuned_prefill else 4,
+                direct_prefix=direct_prefix,
+            )
         seq_lens = input_data.seq_lens[:requests]
         if uniform:
             # Decode / verify: plans are per shape and replayed by graphs.
@@ -421,7 +447,9 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
     ):
         if metadata is None or metadata.plan is None:
             return paged_sparse_attention(
-                query, keys, values, table, selected, requests, page_size=page_size, scale=scale
+                query, keys, values, table, selected, requests, page_size=page_size, scale=scale,
+                prefill_num_warps=4 if metadata is None else metadata.prefill_num_warps,
+                causal_positions=positions if metadata is not None and metadata.direct_prefix else None,
             )
         return block_sparse_attention(
             query,

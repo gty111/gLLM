@@ -644,6 +644,58 @@ def _plan_args(case, page):
     )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0),
+    reason="SM80 required",
+)
+@pytest.mark.parametrize("budget", [128, 2048])
+@torch.inference_mode()
+def test_qsa_sm80_prefill_warp_tuning_matches_default(budget):
+    from types import SimpleNamespace
+
+    from gllm.layers.attention.sparse.qsa import QsaSparseAttentionBackend
+
+    reqs = [(120, 1), (64, 95), (320, 96)]
+    case = _block_sparse_case(reqs, budget=budget)
+    q, table = case["query"], case["table"]
+    backend = QsaSparseAttentionBackend(
+        heads=16, kv_heads=2, dim=256, ratio=4, budget=budget,
+        max_context=2048, dtype=q.dtype,
+    )
+    batch = SimpleNamespace(
+        memory_manager=SimpleNamespace(segment=SimpleNamespace(page_size=case["page"])),
+        block_table_cols=table.shape[1],
+    )
+    plan = SimpleNamespace(query_lens=[length for _, length in reqs], num_decodes=1)
+    metadata = backend.prepare_metadata(batch, plan)
+    assert metadata.prefill_num_warps == 2
+    assert metadata.direct_prefix is (budget == 2048)
+    decode = backend.prepare_metadata(
+        batch, SimpleNamespace(query_lens=[1] * 3, num_decodes=3)
+    )
+    assert decode.prefill_num_warps == 4
+    assert not decode.direct_prefix
+
+    positions = case["positions"]
+    if metadata.direct_prefix:
+        positions = positions.clone()
+        positions[0] = -1
+        logical = torch.arange(budget + 3, device=q.device)
+        selected = torch.where(logical[None, :] <= positions[:, None], logical, -1)
+    else:
+        selected = _expanded_selection(case)
+    args = (
+        q, case["keys"][:, 0], case["values"][:, 0], table,
+        selected, case["requests"], positions,
+    )
+    kwargs = dict(page_size=case["page"], scale=q.shape[2] ** -0.5, layer=0)
+    expected = backend.attend(None, *args, **kwargs)
+    tuned = backend.attend(
+        metadata, *args[:4], None if metadata.direct_prefix else selected, *args[5:], **kwargs,
+    )
+    torch.testing.assert_close(tuned, expected, atol=2e-3, rtol=1e-2)
+
+
 _SM100 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="SM100 required",
