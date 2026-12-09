@@ -1,5 +1,5 @@
 from functools import lru_cache, partial
-from typing import Callable, Literal, Optional, TypedDict, Union
+from typing import TYPE_CHECKING, Callable, Literal, Optional, TypedDict, Union
 
 import torch
 import torch.nn as nn
@@ -25,7 +25,8 @@ from gllm.layers.linear import (
     RowParallelLinear,
 )
 from gllm.utils import cast_overflow_tensors
-from gllm.layers.rotary_embedding import apply_rotary_emb
+from gllm.layers.rotary_embedding import pack_vision_qkv
+from gllm.multimodal.batching import MediaField, MediaLayout
 
 from .mixins import NestedLanguageModelMixin
 from .qwen2 import Qwen2ForCausalLM
@@ -39,6 +40,10 @@ from .weight_loader import (
     hv_qkv_fused_split,
     run_vision_loader,
 )
+
+
+if TYPE_CHECKING:
+    from gllm.layers.ops.flash_attn_compat import FlashInferRaggedPrefillPlan
 
 
 # === Vision Inputs === #
@@ -174,20 +179,6 @@ def all_gather_interleave(local_tensor, hidden_size: int, tp_size: int):
     return result_tensor
 
 
-def apply_rotary_pos_emb_vision(t: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-    t_ = t.float()
-    cos = freqs.cos()
-    sin = freqs.sin()
-    # t_: [seq_len, batch, heads, head_dim], cos/sin: [seq_len, rotary_dim/2]
-    # Need to unsqueeze cos/sin to broadcast: [seq_len, 1, 1, rotary_dim/2]
-    ndim_diff = t_.ndim - cos.ndim
-    for _ in range(ndim_diff - 1):
-        cos = cos.unsqueeze(1)
-        sin = sin.unsqueeze(1)
-    output = apply_rotary_emb(t_, cos, sin).type_as(t)
-    return output
-
-
 class Qwen2_5_VisionAttention(nn.Module):
 
     def __init__(
@@ -249,8 +240,9 @@ class Qwen2_5_VisionAttention(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        rotary_pos_emb: torch.Tensor,
+        rotary_cos_sin: tuple[torch.Tensor, torch.Tensor] | None,
         max_seqlen: Optional[int] = None,  # Only used for Flash Attention
+        flashinfer_plan: Optional["FlashInferRaggedPrefillPlan"] = None,
     ) -> torch.Tensor:
         # [s, b, c] --> [s, b, head * 3 * head_dim]
         x = self.qkv(x)
@@ -259,12 +251,13 @@ class Qwen2_5_VisionAttention(nn.Module):
         q, k, v = self.split_qkv(x)
         batch_size = q.shape[1]
 
-        q, k, v = (rearrange(x, "s b ... -> b s ...").contiguous() for x in (q, k, v))
-        if rotary_pos_emb is not None:
-            q = apply_rotary_pos_emb_vision(q, rotary_pos_emb)
-            k = apply_rotary_pos_emb_vision(k, rotary_pos_emb)
-
-        q, k, v = (rearrange(x, "b s ... -> (b s) ...") for x in [q, k, v])
+        if rotary_cos_sin is None:
+            q, k, v = (
+                rearrange(x.contiguous(), "b s ... -> (b s) ...")
+                for x in (q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))
+            )
+        else:
+            q, k, v = pack_vision_qkv(q, k, v, *rotary_cos_sin)
         
         from gllm.layers.ops.flash_attn_compat import flash_attn_varlen_func
 
@@ -278,6 +271,7 @@ class Qwen2_5_VisionAttention(nn.Module):
             max_seqlen_k=max_seqlen,
             causal=False,
             backend=self.attention_backend,
+            flashinfer_plan=flashinfer_plan,
         )
 
         context_layer = rearrange(output, "(b s) ... -> b s ...", b=batch_size)
@@ -315,13 +309,13 @@ class Qwen2_5_VisionBlock(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        rotary_pos_emb: torch.Tensor,
+        rotary_cos_sin: tuple[torch.Tensor, torch.Tensor],
         max_seqlen: Optional[int] = None,  # Only used for Flash Attention
     ) -> torch.Tensor:
         x = x + self.attn(
             self.norm1(x),
             cu_seqlens=cu_seqlens,
-            rotary_pos_emb=rotary_pos_emb,
+            rotary_cos_sin=rotary_cos_sin,
             max_seqlen=max_seqlen,
         )
 
@@ -663,6 +657,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
         cu_seqlens = cu_seqlens.to(device=self.device, non_blocking=True)
         cu_window_seqlens = cu_window_seqlens.to(device=self.device, non_blocking=True)
         rotary_pos_emb = rotary_pos_emb.to(device=self.device, non_blocking=True)
+        rotary_cos_sin = rotary_pos_emb.cos(), rotary_pos_emb.sin()
         window_index = window_index.to(device=hidden_states.device, non_blocking=True)
 
         hidden_states = hidden_states.reshape(
@@ -684,7 +679,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
             hidden_states = blk(
                 hidden_states,
                 cu_seqlens=cu_seqlens_now,
-                rotary_pos_emb=rotary_pos_emb,
+                rotary_cos_sin=rotary_cos_sin,
                 max_seqlen=max_seqlen_now,
             )
 
@@ -707,6 +702,33 @@ The output embeddings must be one of the following formats:
     each input multimodal data item (e.g, image).
 - A single 3D tensor, with the batch dimension grouping the 2D tensors.
 """
+
+
+def qwen_media_layout(
+    inputs_by_modality: dict, spatial_merge_size: int
+) -> list[MediaLayout]:
+    layouts = []
+    for modality, inputs in inputs_by_modality.items():
+        grid_name = f"{modality}_grid_thw"
+        grid = inputs[grid_name]
+        if not isinstance(grid, torch.Tensor) or grid.device.type != "cpu":
+            return []
+        if grid.ndim != 2 or grid.shape[1] != 3 or not grid.shape[0]:
+            return []
+        patches = grid.prod(-1).tolist()
+        if any(size <= 0 for size in patches):
+            return []
+        data_name = inputs["type"]
+        sizes = (
+            tuple(size // spatial_merge_size**2 for size in patches)
+            if data_name.endswith("_embeds")
+            else tuple(patches)
+        )
+        layouts.append(MediaLayout(modality, sizes, {
+            data_name: MediaField("concat", sizes),
+            grid_name: MediaField("stack"),
+        }))
+    return layouts
 
 
 class Qwen2_5_VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
@@ -948,6 +970,12 @@ class Qwen2_5_VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
                 video_embeddings = self._process_video_input(multimodal_input)
                 multimodal_embeddings += video_embeddings
         return multimodal_embeddings
+
+    def multimodal_batch_layout(self, mm_input: dict) -> list[MediaLayout]:
+        return qwen_media_layout(
+            self._parse_and_validate_multimodal_inputs(**mm_input),
+            self.visual.spatial_merge_size,
+        )
 
     def embed_multimodal_single(self, **mm_input) -> torch.Tensor:
         """Encode exactly one mm item and return its raw visual embedding.

@@ -55,12 +55,15 @@ def _planned_wrapper(
     cu_seqlens_k: torch.Tensor,
     causal: bool,
     softmax_scale: Optional[float],
+    *,
+    cu_seqlens_cpu: Optional[torch.Tensor] = None,
 ) -> BatchPrefillWithRaggedKVCacheWrapper:
-    # Inference-mode metadata has no version counter and may be updated in
-    # place. Always plan against the current lengths; only workspace is reused.
     wrapper = BatchPrefillWithRaggedKVCacheWrapper(
         _workspace(q.device), "NHD", backend="auto"
     )
+    cpu_indptr = {}
+    if cu_seqlens_cpu is not None:
+        cpu_indptr = {"qo_indptr_cpu": cu_seqlens_cpu, "kv_indptr_cpu": cu_seqlens_cpu}
     wrapper.plan(
         qo_indptr=cu_seqlens_q,
         kv_indptr=cu_seqlens_k,
@@ -74,8 +77,43 @@ def _planned_wrapper(
         kv_data_type=k.dtype,
         o_data_type=q.dtype,
         non_blocking=True,
+        **cpu_indptr,
     )
     return wrapper
+
+
+class FlashInferRaggedPrefillPlan:
+    """Reuse a noncausal self-attention plan within one forward.
+
+    The CPU and device sequence boundaries are immutable for this forward.
+    """
+
+    def __init__(self, cu_seqlens: torch.Tensor, cu_seqlens_cpu: torch.Tensor):
+        self._cu_seqlens = cu_seqlens
+        self._cu_seqlens_cpu = cu_seqlens_cpu
+        self._signature = None
+        self._wrapper = None
+
+    def wrapper_for(self, q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale):
+        if (
+            causal
+            or cu_seqlens_q is not self._cu_seqlens
+            or cu_seqlens_k is not self._cu_seqlens
+        ):
+            raise ValueError(
+                "FlashInfer plan requires its original noncausal self-attention boundaries"
+            )
+        signature = (
+            q.device, q.shape[1:], k.shape[1:], v.shape[1:],
+            q.dtype, k.dtype, softmax_scale,
+        )
+        if signature != self._signature:
+            self._wrapper = _planned_wrapper(
+                q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale,
+                cu_seqlens_cpu=self._cu_seqlens_cpu,
+            )
+            self._signature = signature
+        return self._wrapper
 
 
 def flash_attn_varlen_func(
@@ -91,6 +129,7 @@ def flash_attn_varlen_func(
     causal: bool = False,
     softmax_scale: Optional[float] = None,
     return_softmax_lse: bool = False,
+    flashinfer_plan: Optional[FlashInferRaggedPrefillPlan] = None,
     **kwargs,
 ):
     """Run varlen attention with an already resolved backend."""
@@ -202,9 +241,15 @@ def flash_attn_varlen_func(
             k = torch.nn.functional.pad(k, (0, qk_dim - k.shape[-1]))
         if value_dim != vo_dim:
             v = torch.nn.functional.pad(v, (0, vo_dim - value_dim))
-        wrapper = _planned_wrapper(
-            q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale
-        )
+        if flashinfer_plan is None:
+            # Shared inference metadata can change in place between calls.
+            wrapper = _planned_wrapper(
+                q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale
+            )
+        else:
+            wrapper = flashinfer_plan.wrapper_for(
+                q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale
+            )
         result = wrapper.run(q, k, v, return_lse=return_softmax_lse)
         if return_softmax_lse:
             # FlashInfer FA2 reports base-2 LSE; the FA-compatible interface

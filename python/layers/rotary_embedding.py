@@ -50,6 +50,83 @@ def apply_rotary_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, inte
     return out_rot
 
 
+@triton.jit(do_not_specialize=["S", "B"])
+def _pack_vision_qkv(
+    Q, K, V, Cos, Sin, QOut, KOut, VOut,
+    S, B, H: tl.constexpr, D: tl.constexpr,
+    STRIDE_S: tl.constexpr, STRIDE_B: tl.constexpr,
+    STRIDE_H: tl.constexpr, STRIDE_D: tl.constexpr,
+    HALF_ROT: tl.constexpr, ROWS_PER_BLOCK: tl.constexpr, BLOCK_D: tl.constexpr,
+    SINGLE_BATCH: tl.constexpr,
+):
+    row = tl.program_id(0) * ROWS_PER_BLOCK + tl.arange(0, ROWS_PER_BLOCK)
+    head = row % H
+    dim = tl.arange(0, BLOCK_D)
+    if SINGLE_BATCH:
+        seq = row // H
+        base = seq * STRIDE_S + head * STRIDE_H
+        valid_row = seq < S
+    else:
+        seq = row // H % S
+        batch = row // H // S
+        base = seq * STRIDE_S + batch * STRIDE_B + head * STRIDE_H
+        valid_row = batch < B
+    valid = valid_row[:, None] & (dim[None, :] < D)
+    rotate = valid & (dim[None, :] < 2 * HALF_ROT)
+    off = base[:, None] + dim[None, :] * STRIDE_D
+    first_half = dim < HALF_ROT
+    partner = tl.where(first_half, dim + HALF_ROT, dim - HALF_ROT)
+    other = base[:, None] + partner[None, :] * STRIDE_D
+    trig = seq[:, None] * HALF_ROT + (dim % HALF_ROT)[None, :]
+    cos = tl.load(Cos + trig, rotate, other=0).to(tl.float32)
+    sin = tl.load(Sin + trig, rotate, other=0).to(tl.float32)
+    q = tl.load(Q + off, valid, other=0).to(tl.float32)
+    k = tl.load(K + off, valid, other=0).to(tl.float32)
+    q_other = tl.load(Q + other, rotate, other=0).to(tl.float32)
+    k_other = tl.load(K + other, rotate, other=0).to(tl.float32)
+    q_rot = tl.where(first_half[None, :], q * cos - q_other * sin, q * cos + q_other * sin)
+    k_rot = tl.where(first_half[None, :], k * cos - k_other * sin, k * cos + k_other * sin)
+    out = row[:, None] * D + dim[None, :]
+    tl.store(QOut + out, tl.where(rotate, q_rot, q), valid)
+    tl.store(KOut + out, tl.where(rotate, k_rot, k), valid)
+    tl.store(VOut + out, tl.load(V + off, valid, other=0), valid)
+
+
+def pack_vision_qkv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rotate equal-stride Q/K views with contiguous tables and pack Q/K/V."""
+    seq, batch, heads, head_dim = q.shape
+    shape = (batch * seq, heads, head_dim)
+    if not q.is_cuda:
+        cos = cos.unsqueeze(1)
+        sin = sin.unsqueeze(1)
+        q_out, k_out = (
+            apply_rotary_emb(x.transpose(0, 1).float(), cos, sin)
+            .to(x.dtype)
+            .reshape(shape)
+            for x in (q, k)
+        )
+        return q_out, k_out, v.transpose(0, 1).reshape(shape).contiguous()
+    q_out = q.new_empty(shape)
+    k_out = k.new_empty(shape)
+    v_out = v.new_empty(shape)
+    if q.numel():
+        rows_per_block = 4
+        _pack_vision_qkv[(triton.cdiv(batch * seq * heads, rows_per_block),)](
+            q, k, v, cos, sin, q_out, k_out, v_out,
+            seq, batch, heads, head_dim, *q.stride(), cos.shape[-1],
+            rows_per_block, triton.next_power_of_2(head_dim),
+            batch == 1,
+            num_warps=4, enable_fp_fusion=False,
+        )
+    return q_out, k_out, v_out
+
+
 def _rotate_neox(x: torch.Tensor) -> torch.Tensor:
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]

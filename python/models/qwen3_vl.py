@@ -5,6 +5,7 @@ import numpy as np
 
 from collections.abc import Callable
 from functools import partial, lru_cache
+from typing import TYPE_CHECKING
 
 from gllm.runtime.input_data import InputData
 from gllm.layers.vocab_parallel_embedding import ParallelLMHead
@@ -19,6 +20,7 @@ from gllm.models.weight_loader import (
     run_vision_loader,
 )
 from gllm.layers.linear import ColumnParallelLinear, RowParallelLinear
+from gllm.multimodal.batching import MediaLayout
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank, is_last_pp_rank
 
 from .mixins import NestedLanguageModelMixin
@@ -27,8 +29,12 @@ from .qwen2_5_vl import (MultiModalEmbeddings, Qwen2_5_VLVideoEmbeddingInputs, Q
                          Qwen2_5_VisionAttention, Qwen2_5_VisionPatchEmbed,
                          Qwen2_5_VisionRotaryEmbedding,
                          Qwen2_5_VLImageInputs, Qwen2_5_VLImagePixelInputs,
-                         Qwen2_5_VLImageEmbeddingInputs)
+                         Qwen2_5_VLImageEmbeddingInputs, qwen_media_layout)
 from .qwen3 import Qwen3Model, Qwen3ForCausalLM
+
+
+if TYPE_CHECKING:
+    from gllm.layers.ops.flash_attn_compat import FlashInferRaggedPrefillPlan
 
 
 class Qwen3_VisionPatchEmbed(Qwen2_5_VisionPatchEmbed):
@@ -114,14 +120,16 @@ class Qwen3_VisionBlock(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        rotary_pos_emb: torch.Tensor,
+        rotary_cos_sin: tuple[torch.Tensor, torch.Tensor],
         max_seqlen: torch.Tensor,  # Only used for Flash Attention
+        flashinfer_plan: "FlashInferRaggedPrefillPlan | None" = None,
     ) -> torch.Tensor:
         x = x + self.attn(
             self.norm1(x),
             cu_seqlens=cu_seqlens,
-            rotary_pos_emb=rotary_pos_emb,
+            rotary_cos_sin=rotary_cos_sin,
             max_seqlen=max_seqlen,
+            flashinfer_plan=flashinfer_plan,
         )
 
         x = x + self.mlp(self.norm2(x))
@@ -384,13 +392,20 @@ class Qwen3_VisionTransformer(nn.Module):
         hidden_states = hidden_states + pos_embeds
         rotary_pos_emb = self.rot_pos_emb(grid_thw_list)
         rotary_pos_emb = rotary_pos_emb.to(hidden_states.device, non_blocking=True)
+        rotary_cos_sin = rotary_pos_emb.cos(), rotary_pos_emb.sin()
 
         cu_seqlens = np.repeat(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(
             axis=0, dtype=np.int32
         )
         cu_seqlens = np.concatenate([np.zeros(1, dtype=np.int32), cu_seqlens])
         max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max())
-        cu_seqlens = torch.as_tensor(cu_seqlens, device=self.device)
+        cu_seqlens_cpu = torch.from_numpy(cu_seqlens)
+        cu_seqlens = cu_seqlens_cpu.to(self.device)
+        flashinfer_plan = None
+        if self.blocks and self.blocks[0].attn.attention_backend == "flashinfer":
+            from gllm.layers.ops.flash_attn_compat import FlashInferRaggedPrefillPlan
+
+            flashinfer_plan = FlashInferRaggedPrefillPlan(cu_seqlens, cu_seqlens_cpu)
         hidden_states = hidden_states.unsqueeze(1)
 
         deepstack_feature_lists = []
@@ -398,8 +413,9 @@ class Qwen3_VisionTransformer(nn.Module):
             hidden_states = blk(
                 hidden_states,
                 cu_seqlens=cu_seqlens,
-                rotary_pos_emb=rotary_pos_emb,
+                rotary_cos_sin=rotary_cos_sin,
                 max_seqlen=max_seqlen,
+                flashinfer_plan=flashinfer_plan,
             )
             if layer_num in self.deepstack_visual_indexes:
                 deepstack_merger_idx = self.deepstack_visual_indexes.index(layer_num)
@@ -750,6 +766,12 @@ class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
 
         embeddings_tuple = tuple(multimodal_embeddings)
         return embeddings_tuple
+
+    def multimodal_batch_layout(self, mm_input: dict) -> list[MediaLayout]:
+        return qwen_media_layout(
+            self._parse_and_validate_multimodal_inputs(**mm_input),
+            self.visual.spatial_merge_size,
+        )
 
     def _compute_deepstack_embeds(
         self,
