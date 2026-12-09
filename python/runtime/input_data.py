@@ -247,16 +247,22 @@ class InputData:
         plan.materialize(self, CpuInputMetadataMaterializer(seqs))
 
     def cal_input_staged(
-        self, seqs: List[GenerationSequence], step, device, *, num_decodes: int
+        self, seqs: List[GenerationSequence], step, device, *, num_decodes: int,
+        num_mtp_verify_rows: int = 0,
     ):
         """Materialize a step from the engine core's packed input
         (:class:`~gllm.runtime.core_plan.Plan`), whose device section is
         already uploaded (``device``, a ``DeviceStep``) and whose table
-        writes are already applied."""
+        writes are already applied.
+
+        A verify step's leading ``num_mtp_verify_rows`` rows hold the
+        predecessor's upper-bound context and placeholder ids; the caller
+        patches them on the device before the forward."""
         plan = ForwardMetadataPlan(
             materialization=MetadataMaterialization.CPU,
             query_lens=step.meta[:, RowField.QLEN].tolist(),
             num_decodes=num_decodes,
+            num_mtp_verify_rows=num_mtp_verify_rows,
         )
         plan.materialize(self, StagedInputMaterializer(seqs, step, device))
 
@@ -265,8 +271,8 @@ class InputData:
         meta = step.meta
         self.seqs = seqs
         self.embedding_size = 0
-        self.num_mtp_verify_rows = 0
-        self.is_mtp_verify = False
+        self.num_mtp_verify_rows = plan.num_mtp_verify_rows
+        self.is_mtp_verify = 0 < plan.num_mtp_verify_rows == n
         self.num_decodes = plan.num_decodes
         self.num_decode_tokens = plan.num_decodes
         self.num_prefills = n - plan.num_decodes
@@ -925,6 +931,8 @@ class InputData:
         "_ssm_snapshot_candidates",
         "_ssm_checkpoint_rows",
         "_ssm_snapshot_writes_pending",
+        "ssm_block_table_2d_cpu",
+        "ssm_num_accepted_cpu",
     )
     _PREBUILT_MLA_ATTRS = (
         "num_actual_tokens",

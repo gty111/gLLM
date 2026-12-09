@@ -161,18 +161,31 @@ impl BatchPlan {
     /// offsets, and the sampling inputs (temperature and top-p as `f32`,
     /// top-k as `i32`, each a run of rows, packed two to a word).
     ///
+    /// A step is staged when the core names device page-table rows and it
+    /// is either plain or a verify step with prefill rows (a decode-only
+    /// verify step stages its input on the device from the previous step).
+    /// A verify row's ids are `-(req + 1)` and `width - 1` zeros: the
+    /// runner replaces them with the anchor token and the drafts, and its
+    /// `ctx` with the accepted length, on the device.
+    ///
     /// Then the host section: req, row, ctx, qlen, device_input, samples,
     /// tokens, admitted `(req, seq_id)` pairs, page_reset, page_req,
     /// page_offset, page_count, pages, state_req, state_blocks, state ops
     /// `(src, dst)` (`src` -1 for a reset), snapshot, released.
     pub fn encode(&self) -> Vec<u8> {
         let n = self.req.len();
-        let staged = !self.row.is_empty() && self.decode_width == 1;
-        let num_ids: usize = if staged {
-            (0..n).map(|i| if self.device_input[i] { 1 } else { self.qlen[i] as usize }).sum()
-        } else {
-            0
+        let verify = if self.decode_width > 1 { self.num_decode } else { 0 };
+        let staged = !self.row.is_empty() && (self.decode_width == 1 || n > verify);
+        let ids_of = |i: usize| -> usize {
+            if i < verify {
+                self.decode_width
+            } else if self.device_input[i] {
+                1
+            } else {
+                self.qlen[i] as usize
+            }
         };
+        let num_ids: usize = if staged { (0..n).map(ids_of).sum() } else { 0 };
         let mut w: Vec<i64> = Vec::with_capacity(PLAN_HEADER + 24 * n + self.tokens.len() + 2 * num_ids);
         w.extend_from_slice(&[
             PLAN_VERSION,
@@ -214,7 +227,10 @@ impl BatchPlan {
             }
             let mut at = 0usize;
             for i in 0..n {
-                if self.device_input[i] {
+                if i < verify {
+                    w.push(-(self.req[i] as i64 + 1));
+                    w.extend(std::iter::repeat(0).take(self.decode_width - 1));
+                } else if self.device_input[i] {
                     w.push(-(self.req[i] as i64 + 1));
                 } else {
                     let q = self.qlen[i] as usize;

@@ -975,6 +975,9 @@ class ModelRunner(
         # Bumped once per ``_mtp_decode`` so the GPU prep can memoize its
         # per-step staging across the draft and verify phases.
         self._mtp_prep_epoch = 0
+        # ``(plan, DeviceStep)`` of a speculative step the engine core staged,
+        # set by the worker for the duration of its launch.
+        self._mtp_staged_step = None
         if auto_cache:
             torch.cuda.reset_peak_memory_stats()
             allocated_before = torch.cuda.memory_allocated()

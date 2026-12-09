@@ -26,6 +26,7 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.layers.sampler import _joint_top_k_top_p_probs
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
+from gllm.runtime.input_data import InputData
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
 from gllm.speculative.drafter import DraftRequest
@@ -1290,7 +1291,28 @@ class MtpMixin:
 
         self.memory_manager.pre_allocate_page(decode_seqs)
         verify_and_prefill = list(decode_seqs) + extra_prefill_seqs
-        self.prepare_input(verify_and_prefill)
+        staged = self._mtp_staged_step
+        if staged is not None and mixed_gpu_prep is not None:
+            # The engine core packed this step's rows; the verify rows are
+            # patched on the device below.
+            plan, device_step = staged
+            if plan.num_rows != len(verify_and_prefill):
+                raise RuntimeError(
+                    f"staged step of {plan.num_rows} rows, mixed batch of "
+                    f"{len(verify_and_prefill)}"
+                )
+            prebuilt = InputData(
+                use_buffer=False,
+                memory_manager=self.memory_manager,
+                max_seq_length=self.model_max_length,
+            )
+            prebuilt.cal_input_staged(
+                verify_and_prefill, plan, device_step,
+                num_decodes=0, num_mtp_verify_rows=nd,
+            )
+            self.prepare_input(input_data=prebuilt)
+        else:
+            self.prepare_input(verify_and_prefill)
         if mixed_gpu_prep is not None:
             plan = self.input_data.forward_metadata_plan
             if plan is None:

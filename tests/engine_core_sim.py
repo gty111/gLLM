@@ -532,7 +532,9 @@ class RustDriver:
             held = self.device_table.get(row, {})
             assert [held.get(c) for c in range(len(table))] == table, "stale device page-table row"
         staged = plan.get("staged")
-        assert (staged is not None) == (plan["decode_width"] == 1)
+        width = plan["decode_width"]
+        verify = plan["num_decode"] if width > 1 else 0
+        assert (staged is not None) == (width == 1 or len(rows) > verify)
         if staged is None:
             return
         n = len(rows)
@@ -544,7 +546,9 @@ class RustDriver:
             qlen = plan["qlen"][i]
             assert meta[i] == [plan["ctx"][i], qlen, start, rows[i], len(self.tables[r]), 0, 0, 0]
             start += qlen
-            if plan["device_input"][i]:
+            if i < verify:
+                expect.extend([-(r + 1)] + [0] * (width - 1))
+            elif plan["device_input"][i]:
                 expect.append(-(r + 1))
             else:
                 expect.extend(plan["tokens"][at:at + qlen])
