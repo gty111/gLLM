@@ -23,7 +23,7 @@ gLLM is an efficient and versatile inference engine for distributed LLM serving.
 </p>
 
 *Latest News* :fire:
-- [2026/12/08]: gLLM supports Qwen4 for text and multimodal inference, including FP8 checkpoints and MTP speculative decoding. See [Qwen4 MoE support](docs/qwen4_exp_support.md#qwen4-moe) :tada:
+- [2026/12/08]: gLLM supports Qwen4 for text and multimodal inference, including FP8 checkpoints and MTP speculative decoding. See [Qwen4 support](docs/qwen4_exp_support.md#qwen4-moe) :tada:
 - [2026/09/18]: gLLM is used by [YatCC](https://yatcc-ai.com/en/) to power its LLM inference services :rocket:
 - [2026/08/31]: DeepSeek V4 is supported — native mHC hyper-connections, learned C4/C128 KV compression, lightning indexer, and MXFP4 experts, with fused Triton kernels throughout the decode path :tada:
 - [2026/08/25]: Qwen3.8 is supported :tada:
