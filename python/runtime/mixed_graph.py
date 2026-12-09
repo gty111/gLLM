@@ -153,6 +153,7 @@ class MixedGraphLayout:
         self.use_checkpoints = self.gdn and supports_flashinfer_checkpoints()
         P = self.max_prefills
         # Packed int32 layout; every bucket views a prefix of each field.
+        # The gather kernel reads count and prefills as adjacent int32 values.
         sizes = dict(count=1, prefills=1, cu=P + 1)
         if self.gdn:
             sizes.update(
@@ -170,6 +171,9 @@ class MixedGraphLayout:
         self._offsets = {}
         offset = 0
         for name, size in sizes.items():
+            # FlashInfer requires two-int32 alignment for its cumulative arrays.
+            if name in {"cu", "ckpt_starts"}:
+                offset = (offset + 1) & ~1
             self._offsets[name] = (offset, size)
             offset += size
         self._size = offset
