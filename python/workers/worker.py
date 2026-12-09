@@ -445,7 +445,7 @@ class Worker(TorchProfilerMixin):
         memory manager's dummy pages, so it never touches real KV state.
         """
         mm = self.model_runner.memory_manager
-        seqs = self.model_runner.create_dummy_seqs(size, runtime=True)
+        seqs = self.model_runner.create_dummy_seqs(size)
         tables = getattr(mm, "_device_page_tables", None)
         if tables is not None and tables.core_owned:
             # The core owns every other row; the reserved row maps the dummy page.

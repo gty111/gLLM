@@ -1058,18 +1058,19 @@ class ModelRunner(
                 self.input_data.set_mrope_position(mrope_positions)
             self.prepare_input_embeddings(input_embeddings)
 
-    def create_dummy_seqs(self, size, runtime: bool = False):
+    def create_dummy_seqs(self, size):
         """Dummy 1-token decode seqs (graph capture / bucket padding).
 
-        Pass ``runtime=True`` for any dummy batch built while real requests are
-        in flight. The default ``page_table = [seq_id]`` points at pages
-        ``0..size-1``, which are unowned during init-time capture but at runtime
-        belong to *live* sequences -- those rows would then scribble their dummy
-        KV over real sequences' cache (silent output corruption). ``runtime``
-        redirects every row to the reserved ``dummy_page`` instead, which is what
-        ``pad_for_cuda_graph`` already does for the decode-graph padding.
+        Every row writes its dummy KV to the reserved ``dummy_page`` when the
+        arena has one, which is what ``pad_for_cuda_graph`` does for the
+        decode-graph padding. Pages ``0..size-1`` are not safe targets: at
+        runtime they belong to live sequences, and at init they are
+        unallocated pages of the shared cache arena, whose frames other caches
+        (such as SSM state) may own. A draft-graph warm-up that wrote there
+        made later hybrid-model verifies return NaN. Without a reserved page
+        the rows fall back to ``page_table = [seq_id]``.
         """
-        page = self.memory_manager.dummy_page if runtime else None
+        page = self.memory_manager.dummy_page
         seqs = [
             GenerationSequence(idx, [1, 2], [], output_len=1) for idx in range(size)
         ]

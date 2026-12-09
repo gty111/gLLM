@@ -78,6 +78,11 @@ class GenerationSequence:
         self.top_p = top_p
         # Normalize once so ordinary and speculative sampling agree: zero
         # temperature requests are greedy regardless of model sampling defaults.
+        # The front end sends ``top_k <= 0`` for "no top-k limit"; every sampler
+        # here spells that ``-1``. A ``0`` reaching a renorm kernel keeps no
+        # token, which zeroes the MTP draft distribution ``q``.
+        if top_k is None or top_k <= 0:
+            top_k = -1
         self.top_k = 1 if temperature == 0 else top_k
         self.repetition_penalty = repetition_penalty
         # Per-token logprobs (OpenAI ``logprobs``). ``logprobs_enabled`` turns
