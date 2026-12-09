@@ -56,6 +56,8 @@ class Worker(TorchProfilerMixin):
     _pending_memory_cmd = None
     # Path of the front end's media arena (set by ``LLM.build_worker``).
     media_arena = None
+    # Encoder-disaggregation coordinator (PP0 TP0 of an LM node only).
+    _disagg_coord = None
 
     def __init__(
         self,
@@ -675,7 +677,10 @@ class Worker(TorchProfilerMixin):
             ack.update(bytes=nbytes, seconds=elapsed)
         return ack
 
-    def _dp_forward_barrier(self, real_ntok: int, is_decode: bool):
+    # Set by the last DP barrier: every replica was idle at it.
+    _dp_world_idle = False
+
+    def _dp_forward_barrier(self, real_ntok: int, is_decode: bool, idle: bool = False):
         """Cross-DP lockstep barrier: agree on who runs + the graph decision.
 
         Every replica schedules its *own* shard independently, so the batches
@@ -689,9 +694,10 @@ class Worker(TorchProfilerMixin):
         pass ``True`` so they don't veto the graph path (their 1-token dummy is
         a decode step).
 
-        Returns ``(counts_to_publish, padded_size)``, or ``None`` when *every*
-        group is idle -- the caller then skips the forward in unison (a lone
-        MoE collective would hang). ``counts_to_publish`` is what
+        ``idle`` marks a group with nothing left to run (see
+        ``dp_all_gather_meta``). Returns ``(counts_to_publish, padded_size)``,
+        or ``None`` when *every* group is idle -- the caller then skips the
+        forward in unison (a lone MoE collective would hang). ``counts_to_publish`` is what
         ``set_dp_forward_counts`` (and, under PP, the schedule payload) should
         carry. The published counts tell each MoE layer how to size / slice the
         gather, in two shapes:
@@ -705,7 +711,8 @@ class Worker(TorchProfilerMixin):
           gather (SGLang's SUM_LEN mode); no graph. Idle groups publish their
           1-token dummy size.
         """
-        real_counts, decode_flags = dp_all_gather_meta(real_ntok, is_decode)
+        real_counts, decode_flags, all_idle = dp_all_gather_meta(real_ntok, is_decode, idle)
+        self._dp_world_idle = all_idle
         if sum(real_counts) == 0:
             return None
         # Idle replicas pad to a 1-token dummy so all kernels see >=1 token.

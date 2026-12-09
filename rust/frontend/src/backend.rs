@@ -613,8 +613,12 @@ impl Actor {
                     if self.pushes.is_empty() {
                         self.refuse(inputs);
                     } else {
+                        // DP replicas run every forward together, and an idle
+                        // one may be blocked waiting for input: a request
+                        // wakes them all.
+                        let wake = self.dp_size > 1 && inputs.iter().any(|input| !input.requests.is_empty());
                         for (rank, input) in inputs.into_iter().enumerate() {
-                            if !input.is_empty() {
+                            if wake || !input.is_empty() {
                                 self.pushes[rank].send(input.encode().into()).await.context("sending to worker")?;
                             }
                         }

@@ -588,6 +588,14 @@ class zmqComm:
         for sock in self.request_sockets:
             sock.send(data)
 
+    def wait_for_input(self, timeout_ms: int) -> None:
+        """Block until front-end input is waiting or ``timeout_ms`` passes."""
+        self.request_socket.poll(timeout=timeout_ms)
+
+    def wait_for_schedule_payload(self, timeout_ms: int) -> None:
+        """Block until a schedule payload is waiting or ``timeout_ms`` passes."""
+        self.schedule_socket.poll(timeout=timeout_ms)
+
     def recv_ipc_package(self):
         if self.request_socket.poll(timeout=0) != 0:
             return wire.decode_input(self.request_socket.recv(copy=False).buffer)

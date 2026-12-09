@@ -390,25 +390,27 @@ def get_dp_forward_counts():
     return _DP_FWD_COUNTS
 
 
-def dp_all_gather_meta(local_ntok: int, is_decode: bool):
-    """All-gather each DP group's ``(token count, is_decode)`` this iteration.
+def dp_all_gather_meta(local_ntok: int, is_decode: bool, idle: bool = False):
+    """All-gather each DP group's ``(token count, is_decode, idle)`` this iteration.
 
     A single fixed-size collective (one row per DP group) that doubles as the
     per-iter lockstep barrier. ``is_decode`` lets the driver decide whether the
     whole world can take the CUDA-graph path (only when *every* group is a pure
     decode / idle-dummy step; any prefill forces the eager, variable-length
-    gather). Returns ``(counts, decode_flags)`` as two lists of length
-    ``dp_size``.
+    gather). ``idle`` says the group has nothing left to run, so every group
+    may block for input once all of them are. Returns ``(counts,
+    decode_flags, all_idle)``: two lists of length ``dp_size`` and whether
+    every group is idle.
     """
     t = torch.tensor(
-        [local_ntok, 1 if is_decode else 0], dtype=torch.long, device="cuda"
+        [local_ntok, 1 if is_decode else 0, 1 if idle else 0], dtype=torch.long, device="cuda"
     )
-    out = torch.empty(_DP_SIZE, 2, dtype=torch.long, device="cuda")
+    out = torch.empty(_DP_SIZE, 3, dtype=torch.long, device="cuda")
     dist.all_gather_single(out, t, group=_DP_GROUP)
     out = out.tolist()
     counts = [row[0] for row in out]
     decode_flags = [row[1] for row in out]
-    return counts, decode_flags
+    return counts, decode_flags, all(row[2] for row in out)
 
 
 def _dp_counts_uniform(counts) -> bool:

@@ -474,11 +474,21 @@ class LLM:
         ``wait_lists`` / ``abort_ids`` are the snapshots already claimed (and
         cleared from ``self``) by :meth:`send_ipc_package` under the lock.
         """
+        sent = set()
         for seq in wait_lists:
             pkg = IPCPackage([seq])
             pkg.log = log
             self.comm.send_ipc_package_to_dp(pkg, self._dp_rr)
+            sent.add(self._dp_rr)
             self._dp_rr = (self._dp_rr + 1) % self.dp_size
+        if wait_lists:
+            # Replicas run every forward together: wake the ones that got no
+            # request, which may be blocked waiting for input.
+            for rank in range(self.dp_size):
+                if rank not in sent:
+                    wake = IPCPackage([])
+                    wake.log = log
+                    self.comm.send_ipc_package_to_dp(wake, rank)
         if len(abort_ids) != 0:
             logger.warning(
                 f"Abort {len(abort_ids)} request(s) due to loss of network connection"

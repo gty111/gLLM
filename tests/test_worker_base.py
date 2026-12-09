@@ -108,26 +108,28 @@ def _barrier_worker(bucket=8, dp_size=2):
 
 
 def test_dp_barrier_skips_forward_when_every_group_idle(monkeypatch):
-    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", lambda n, d: ([0, 0], [True, True]))
-    assert _barrier_worker()._dp_forward_barrier(0, True) is None
+    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", lambda n, d, idle=False: ([0, 0], [True, True], True))
+    worker = _barrier_worker()
+    assert worker._dp_forward_barrier(0, True, idle=True) is None
+    assert worker._dp_world_idle
 
 
 def test_dp_barrier_publishes_common_bucket_for_pure_decode(monkeypatch):
-    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", lambda n, d: ([2, 3], [True, True]))
+    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", lambda n, d, idle=False: ([2, 3], [True, True], False))
     counts, padded = _barrier_worker()._dp_forward_barrier(2, True)
     assert padded == 8
     assert counts == [8, 8]
 
 
 def test_dp_barrier_pads_idle_group_to_one_token_in_eager_mode(monkeypatch):
-    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", lambda n, d: ([2, 0], [False, True]))
+    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", lambda n, d, idle=False: ([2, 0], [False, True], False))
     counts, padded = _barrier_worker()._dp_forward_barrier(2, False)
     assert padded is None
     assert counts == [2, 1]
 
 
 def test_dp_barrier_falls_back_to_eager_on_bucket_miss(monkeypatch):
-    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", lambda n, d: ([9, 1], [True, True]))
+    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", lambda n, d, idle=False: ([9, 1], [True, True], False))
     counts, padded = _barrier_worker(bucket=8)._dp_forward_barrier(9, True)
     assert padded is None
     assert counts == [9, 1]
