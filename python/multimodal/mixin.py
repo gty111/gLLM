@@ -16,8 +16,9 @@ from attr import dataclass
 from transformers.image_utils import load_images
 from transformers.video_utils import load_video
 
-from gllm.distributed.parallel_state import is_first_pp_rank
+from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
 from gllm.layers.rotary_embedding import MRotaryEmbedding
+from gllm.multimodal.batching import pack_media_items, split_media_items
 from gllm.runtime.sequence import GenerationSequence
 
 
@@ -677,6 +678,106 @@ class MmMixin:
             i = j
         return out
 
+    def _mm_batch_prefill_media(self, works: List[Dict]) -> Dict[int, Optional[tuple]]:
+        """Pack compatible media already scheduled in this step."""
+        describe = getattr(self.model, "multimodal_batch_layout", None)
+        if len(works) < 2 or describe is None:
+            return {}
+
+        resolved: Dict[int, Optional[tuple]] = {}
+        pending = {}
+        leaders = {}
+        aliases = {}
+        for index, work in enumerate(works):
+            if (
+                work["kind"] != "uncached"
+                or work.get("visual_rows") is not None
+                or work.get("mm_embeddings") is not None
+                or not work["mm_input"]
+            ):
+                continue
+            key = work.get("mm_bundle_key")
+            if key is not None and key in leaders:
+                aliases[index] = leaders[key]
+                continue
+            if key is not None:
+                leaders[key] = index
+            cached = self.mm_embed_cache.get(key)
+            resolved[index] = cached
+            if cached is not None:
+                continue
+            inputs = work["mm_input"]
+            items = split_media_items(inputs, describe(inputs))
+            if items:
+                pending[index] = items
+
+        # Stable ordering within a modality keeps each item's original offset
+        # for reassembly, even when its request contains other modalities.
+        ordered = sorted(
+            (
+                (index, offset, item)
+                for index, items in pending.items()
+                for offset, item in enumerate(items)
+            ),
+            key=lambda entry: entry[2].modality,
+        )
+        batches = []
+        group = []
+        cost = 0
+        for entry in ordered:
+            item = entry[2]
+            if group and (
+                not group[0][2].compatible_with(item)
+                or cost + item.cost > self.max_num_batched_tokens
+            ):
+                batches.append(group)
+                group = []
+                cost = 0
+            group.append(entry)
+            cost += item.cost
+        if group:
+            batches.append(group)
+
+        # Keep the regular model call for requests that cannot share a batch.
+        batched = set()
+        for batch in batches:
+            owners = {index for index, _, _ in batch}
+            if len(owners) > 1:
+                batched.update(owners)
+        outputs = {index: [None] * len(pending[index]) for index in batched}
+        for batch in batches:
+            group = [entry for entry in batch if entry[0] in batched]
+            if group:
+                self._mm_encode_media_group(group, outputs)
+
+        for index, items in outputs.items():
+            if all(item is not None for item in items):
+                resolved[index] = tuple(items)
+                self.mm_embed_cache.put(works[index].get("mm_bundle_key"), resolved[index])
+        for index, leader in aliases.items():
+            if resolved[leader] is not None:
+                resolved[index] = resolved[leader]
+        return resolved
+
+    def _mm_encode_media_group(self, group, outputs) -> None:
+        try:
+            encoded = self.model.embed_multimodal(
+                **pack_media_items([item for _, _, item in group])
+            )
+            if encoded is None or len(encoded) != len(group):
+                raise RuntimeError("Batched media encoder returned the wrong number of items")
+            if len(group) > 1:
+                # Cached views must not keep another request's storage alive.
+                encoded = tuple(item.clone() for item in encoded)
+        except torch.OutOfMemoryError:
+            # A single rank in a TP group cannot retry independently.
+            if get_tp_size() != 1:
+                raise
+            # The normal per-request path retries any missing request.
+            return
+        for (index, offset, _), embedding in zip(group, encoded):
+            outputs[index][offset] = embedding
+
     @torch.inference_mode()
     def _mm_prepare_gpu(self, ctx: Dict) -> Optional[torch.Tensor]:
         """GPU phase of :meth:`mm_prepare_inputs`.
@@ -700,7 +801,9 @@ class MmMixin:
         # buffer-write at the end of this method stitches the non-``None``
         # chunks into the right rows of the model's deepstack buffer.
         batch_deepstack: List[Optional[torch.Tensor]] = []
-        for work in ctx["prefill_works"]:
+        works = ctx["prefill_works"]
+        media_embeddings = self._mm_batch_prefill_media(works)
+        for index, work in enumerate(works):
             seq = work["seq"]
             visual_chunk = None
             if work["kind"] == "text":
@@ -721,7 +824,11 @@ class MmMixin:
                     mm_input = work["mm_input"]
                     if visual_rows is None and mm_embeddings is None and mm_input:
                         bundle_key = work.get("mm_bundle_key")
-                        mm_embeddings = self.mm_embed_cache.get(bundle_key)
+                        mm_embeddings = (
+                            media_embeddings[index]
+                            if index in media_embeddings
+                            else self.mm_embed_cache.get(bundle_key)
+                        )
                         if mm_embeddings is None:
                             mm_embeddings = self.model.embed_multimodal(**mm_input)
                             if bundle_key is not None:

@@ -361,20 +361,22 @@ class Qwen4ExpAttention(nn.Module):
         )
         backend = self.sparse_backend
         metadata = backend.forward_metadata(input_data)
-        selected = select_paged_query(
-            iq,
-            index_cache,
-            table,
-            logical_positions,
-            requests,
-            max_context=self.max_context,
-            search_context=backend.search_context(metadata, input_data, segment.page_size),
-            page_size=segment.page_size,
-            ratio=self.ratio,
-            budget=self.budget,
-            block_ids=metadata is not None and metadata.plan is not None,
-            prefill_layout=None if metadata is None else metadata.prefill_layout,
-        )
+        selected = None
+        if metadata is None or not metadata.direct_prefix:
+            selected = select_paged_query(
+                iq,
+                index_cache,
+                table,
+                logical_positions,
+                requests,
+                max_context=self.max_context,
+                search_context=backend.search_context(metadata, input_data, segment.page_size),
+                page_size=segment.page_size,
+                ratio=self.ratio,
+                budget=self.budget,
+                block_ids=metadata is not None and metadata.plan is not None,
+                prefill_layout=None if metadata is None else metadata.prefill_layout,
+            )
         output = backend.attend(
             metadata,
             q,
