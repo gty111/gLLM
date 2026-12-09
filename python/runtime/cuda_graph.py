@@ -286,7 +286,17 @@ class CudaGraphMixin:
         # Models whose per-sequence layers (Qwen4 PLE and QSA) read the
         # padded step layout.
         sequences = bool(getattr(self.model, "mixed_graph_sequences", False))
+        # Dynamic layers left as eager breaks between the graph segments.
+        eager = [
+            name for name, present, captured in (
+                ("GDN", bool(gdn_layers), gdn),
+                ("attention", bool(attention_layers), attention or sequences),
+                ("per-sequence layers", hasattr(self.model, "mixed_graph_sequences"), sequences),
+            ) if present and not captured
+        ]
         if not gdn and not attention and not sequences:
+            if eager:
+                logger.info("Mixed steps: eager %s", ", ".join(eager))
             return None
         width = 1
         if self.mtp_enabled:
@@ -303,15 +313,15 @@ class CudaGraphMixin:
             mrope=bool(getattr(self, "uses_mrope", False)),
             sequences=sequences,
         )
+        captured = [
+            name for name, on in (
+                ("GDN", gdn), ("attention", attention), ("per-sequence layers", sequences)
+            ) if on
+        ]
         logger.info(
-            "Captured in piecewise graphs: %s (%s rows first, up to %d prefill rows)",
-            " and ".join(
-                name for name, on in (
-                    ("GDN", gdn), ("attention", attention), ("per-sequence layers", sequences)
-                ) if on
-            ),
-            "MTP verify" if width > 1 else "decode",
-            layout.max_prefills,
+            "Mixed steps: captured %s (up to %d prefill rows)%s",
+            ", ".join(captured), layout.max_prefills,
+            f"; eager {', '.join(eager)}" if eager else "",
         )
         return layout
 

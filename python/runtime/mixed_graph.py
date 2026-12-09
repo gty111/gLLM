@@ -43,11 +43,14 @@ from typing import Optional
 
 import numpy as np
 import torch
+import triton
+import triton.language as tl
 
 from gllm.layers.ops.fla.prefill import (
     FLASHINFER_CHECKPOINT_ALIGNMENT, supports_flashinfer_checkpoints,
 )
 from gllm.layers.ops.mamba.causal_conv1d_triton import CONV_BLOCK_M
+from gllm.layers.ops.triton_launch import launcher
 
 # Prefill rows per bucket: GDN padding to 256 measured free (2048 cost ~2x).
 # Empty context-attention rows cost in proportion to rows x bucket tokens:
@@ -56,6 +59,74 @@ from gllm.layers.ops.mamba.causal_conv1d_triton import CONV_BLOCK_M
 GDN_MAX_PREFILLS = 256
 ATTENTION_MAX_PREFILLS = 64
 ATTENTION_TOKENS_PER_PREFILL = 32
+# Host staging buffers in flight: a buffer is refilled only after its copy
+# of an earlier step has completed.
+HOST_BUFFERS = 2
+
+
+@triton.jit(do_not_specialize=["R_bound", "P_bound"])
+def _gather_rows_kernel(
+    counts, R_bound, P_bound,
+    seq_lens, block_table, table_stride, table_cols,
+    # per-sequence rows
+    out_lens, out_table, out_table_stride, has_init_src, out_has_init,
+    verify_src, verify_stride, accepted_src, verify_out, accepted_out,
+    # attention rows
+    decode_lens, context_lens, context_table, context_table_stride,
+    context_pages, page_size,
+    SEQUENCES: tl.constexpr, VERIFY: tl.constexpr, WIDTH: tl.constexpr, BLOCK_W: tl.constexpr,
+    ATTENTION: tl.constexpr, BLOCK_COLS: tl.constexpr, BLOCK_P: tl.constexpr,
+):
+    """One program per padded row ``i`` of ``R_bound + P_bound + 1``: the
+    prefix rows, the prefill rows, then the tail row. ``src`` is the step's
+    row it copies, or -1 for padding."""
+    i = tl.program_id(0)
+    # The step's prefix and prefill row counts, written with the host fields.
+    R = tl.load(counts)
+    P = tl.load(counts + 1)
+    is_prefix = i < R_bound
+    j = i - R_bound
+    src = tl.where(is_prefix, tl.where(i < R, i, -1),
+                   tl.where((j >= 0) & (j < P), R + j, -1))
+    live = src >= 0
+    length = tl.load(seq_lens + tl.maximum(src, 0), mask=live, other=0)
+    cols = tl.arange(0, BLOCK_COLS)
+    if SEQUENCES:
+        tl.store(out_lens + i, length)
+        tl.store(out_has_init + i, tl.load(has_init_src + i) != 0)
+        if live:
+            for c in range(0, table_cols, BLOCK_COLS):
+                m = c + cols < table_cols
+                row = tl.load(block_table + src * table_stride + c + cols, mask=m)
+                tl.store(out_table + i * out_table_stride + c + cols, row, mask=m)
+        if VERIFY:
+            if is_prefix:
+                w = tl.arange(0, BLOCK_W)
+                v = tl.load(verify_src + tl.maximum(src, 0) * verify_stride + w,
+                            mask=live & (w < WIDTH), other=0)
+                tl.store(verify_out + i * WIDTH + w, v, mask=w < WIDTH)
+                a = tl.load(accepted_src + tl.maximum(src, 0), mask=live, other=1)
+                tl.store(accepted_out + i, a)
+    if ATTENTION:
+        if is_prefix:
+            tl.store(decode_lens + i, length)
+        elif j < P_bound:
+            tl.store(context_lens + j, length)
+            if live:
+                for c in range(0, table_cols, BLOCK_COLS):
+                    m = c + cols < table_cols
+                    row = tl.load(block_table + src * table_stride + c + cols, mask=m)
+                    tl.store(context_table + j * context_table_stride + c + cols, row, mask=m)
+        else:
+            # The tail program: page prefix sums of the context rows.
+            k = tl.arange(0, BLOCK_P)
+            lens = tl.load(seq_lens + R + k, mask=k < P, other=0)
+            pages = tl.cumsum((lens + page_size - 1) // page_size, axis=0)
+            tl.store(context_pages, 0)
+            tl.store(context_pages + 1 + k, pages, mask=k < P_bound)
+
+
+_gather_rows = launcher(_gather_rows_kernel)
 
 
 class MixedGraphLayout:
@@ -82,7 +153,7 @@ class MixedGraphLayout:
         self.use_checkpoints = self.gdn and supports_flashinfer_checkpoints()
         P = self.max_prefills
         # Packed int32 layout; every bucket views a prefix of each field.
-        sizes = dict(count=1, cu=P + 1)
+        sizes = dict(count=1, prefills=1, cu=P + 1)
         if self.gdn:
             sizes.update(
                 slots=P, out_slots=P, has_init=P, history=2 * P,
@@ -103,6 +174,16 @@ class MixedGraphLayout:
             offset += size
         self._size = offset
         self.buffer = torch.zeros(offset, dtype=torch.int32, device=device)
+        self._hosts = [
+            torch.zeros(offset, dtype=torch.int32, pin_memory=True)
+            for _ in range(HOST_BUFFERS)
+        ]
+        self._host_fields = [
+            {name: self._field(host.numpy(), name) for name in self._offsets}
+            for host in self._hosts
+        ]
+        self._host_done = [None] * HOST_BUFFERS
+        self._host_next = 0
         self.verify_count = self._field(self.buffer, "count")
         self.page_size = int(page_size)
         self.block_table = block_table
@@ -126,6 +207,7 @@ class MixedGraphLayout:
                 (P, block_table.shape[1]), dtype=torch.int32, device=device
             )
         self._views = {}
+        self._gathers = {}
 
     def _field(self, buffer, name, length=None):
         offset, size = self._offsets[name]
@@ -235,10 +317,14 @@ class MixedGraphLayout:
         if P > P_bound or int(qsl[n]) > bucket:
             return False
 
-        host = torch.empty(self._size, dtype=torch.int32, pin_memory=True)
-        h = host.numpy()
-        field = lambda name: self._field(h, name)
+        slot = self._host_next
+        done = self._host_done[slot]
+        if done is not None:
+            done.synchronize()
+        host = self._hosts[slot]
+        field = self._host_fields[slot].__getitem__
         field("count")[0] = R
+        field("prefills")[0] = P
         cu = field("cu")[: P_bound + 1]
         cu[: P + 1] = qsl[R:]
         cu[P + 1:] = qsl[n]
@@ -247,25 +333,63 @@ class MixedGraphLayout:
         if self.sequences:
             self._prepare_sequences(input_data, field, qsl, R, n, R_bound, P_bound, bucket)
         self.buffer.copy_(host, non_blocking=True)
-        if self.sequences:
-            self._prepare_sequence_tensors(input_data, R, n, R_bound, P_bound)
-
-        if self.attention:
-            # Device-side like the eager metadata: the KV lengths and block
-            # table rows are on the device already (an MTP step patches them).
-            seq_lens = input_data.seq_lens
-            self.decode_seq_lens[:R_bound].zero_()
-            self.decode_seq_lens[:R].copy_(seq_lens[:R])
-            self.context_seq_lens[:P_bound].zero_()
-            self.context_seq_lens[:P].copy_(seq_lens[R:n])
-            self.context_block_table[:P].copy_(self.block_table[R:n])
-            pages = torch.div(
-                self.context_seq_lens[:P_bound] + (self.page_size - 1),
-                self.page_size, rounding_mode="floor",
-            )
-            self.context_pages[0].zero_()
-            torch.cumsum(pages, dim=0, out=self.context_pages[1: P_bound + 1])
+        if done is None:
+            done = self._host_done[slot] = torch.cuda.Event()
+        done.record()
+        self._host_next = (slot + 1) % HOST_BUFFERS
+        if self.sequences or self.attention:
+            self._gather(input_data, R_bound, P_bound)
         return True
+
+    def _gather(self, input_data, R_bound, P_bound):
+        """Device-side rows, like the eager metadata: the KV lengths and
+        block table rows are on the device already (an MTP step patches
+        them). One launch fills the per-sequence and attention rows; its
+        arguments are fixed per bucket (the row counts are in the buffer)."""
+        seq = self.sequences
+        verify = seq and self.width > 1
+        sources = (input_data.seq_lens,)
+        if verify:
+            sources += (input_data.ssm_block_table_2d, input_data.ssm_num_accepted)
+        key = (R_bound, P_bound) + tuple(t.data_ptr() for t in sources)
+        launch = self._gathers.get(key)
+        if launch is not None:
+            launch()
+            return
+        table = self.block_table
+        attn = self.attention
+        S = R_bound + P_bound + 1
+        if seq:
+            # Padding rows keep stale table rows; their length 0 reads none.
+            has_init = self._field(self.buffer, "seq_has_init", S)
+        dummy = self.buffer
+        if verify:
+            verify_src, accepted_src = sources[1:]
+        self._gathers[key] = _gather_rows.bound(
+            (S,),
+            self._field(self.buffer, "count"), R_bound, P_bound,
+            sources[0], table, table.stride(0), table.shape[1],
+            self.seq_lens if seq else dummy,
+            self.seq_table if seq else dummy,
+            self.seq_table.stride(0) if seq else 0,
+            has_init if seq else dummy,
+            self.seq_has_init if seq else dummy,
+            verify_src if verify else dummy,
+            verify_src.stride(0) if verify else 0,
+            accepted_src if verify else dummy,
+            self.verify_table if verify else dummy,
+            self.verify_accepted if verify else dummy,
+            self.decode_seq_lens if attn else dummy,
+            self.context_seq_lens if attn else dummy,
+            self.context_block_table if attn else dummy,
+            self.context_block_table.stride(0) if attn else 0,
+            self.context_pages if attn else dummy,
+            self.page_size if attn else 1,
+            SEQUENCES=seq, VERIFY=verify, WIDTH=self.width if verify else 1,
+            BLOCK_W=triton.next_power_of_2(self.width) if verify else 1,
+            ATTENTION=attn, BLOCK_COLS=256,
+            BLOCK_P=triton.next_power_of_2(self.max_prefills),
+        )
 
     def _sequence_rows(self, R, n, R_bound):
         """Padded positions of the step's rows: the prefix, then the prefills."""
@@ -308,24 +432,6 @@ class MixedGraphLayout:
         routes[:total] = starts
         routes[total:] = qsl[n]
 
-    def _prepare_sequence_tensors(self, input_data, R, n, R_bound, P_bound):
-        """Device-side per-sequence rows (on the device already; an MTP
-        step patches them there)."""
-        S = R_bound + P_bound + 1
-        P = n - R
-        lens, table = self.seq_lens[:S], self.seq_table
-        lens.zero_()
-        lens[:R].copy_(input_data.seq_lens[:R])
-        lens[R_bound: R_bound + P].copy_(input_data.seq_lens[R:n])
-        table[:R].copy_(self.block_table[:R])
-        table[R_bound: R_bound + P].copy_(self.block_table[R:n])
-        self.seq_has_init[:S].copy_(self._field(self.buffer, "seq_has_init", S))
-        if self.width > 1:
-            self.verify_table[:R].copy_(input_data.ssm_block_table_2d[:R, : self.width])
-            self.verify_table[R:R_bound].zero_()
-            self.verify_accepted[:R].copy_(input_data.ssm_num_accepted[:R])
-            self.verify_accepted[R:R_bound].fill_(1)
-
     def sequence_input(self, input_data, bucket: int):
         """``input_data`` as the captured per-sequence layers read it."""
         return SequenceInput(input_data, self, bucket)
@@ -362,13 +468,13 @@ class MixedGraphLayout:
             if not self.use_checkpoints:
                 return False
             rows = checkpoints._cpu_view.numpy()[R:n]
-            for j, (offset, slot) in enumerate(rows):
-                if slot < 0:
-                    continue
-                if offset % self.interval:
+            live = np.nonzero(rows[:, 1] >= 0)[0]
+            if live.size:
+                offsets, targets = rows[live, 0], rows[live, 1]
+                if (offsets % self.interval).any():
                     return False
-                history[j] = offset, slot
-                checkpoint_idx[checkpoint_starts[j] + offset // self.interval - 1] = slot
+                history[live] = rows[live]
+                checkpoint_idx[checkpoint_starts[live] + offsets // self.interval - 1] = targets
 
         src = field("snap_src")[:P_bound]
         dst = field("snap_dst")[:P_bound]

@@ -67,6 +67,28 @@ class _Launcher:
         return kernel
 
 
+    def bound(self, grid, *args, **kwargs):
+        """Launch now and return a callable that repeats this exact launch
+        (same grid and arguments; tensors are passed by address) on the
+        then-current stream, skipping the binder."""
+        kernel = self._launch(grid, args, kwargs)
+        hooks = knobs.runtime.launch_enter_hook
+        if hooks is not None and getattr(hooks, "calls", True):
+            return lambda: self._fn[grid](*args, **kwargs)
+        device = driver.active.get_current_device()
+        values = tuple(self._binders[device](*args, **kwargs)[0].values())
+        grid_0 = grid[0]
+        grid_1 = grid[1] if len(grid) > 1 else 1
+        grid_2 = grid[2] if len(grid) > 2 else 1
+        run, function, metadata = kernel.run, kernel.function, kernel.packed_metadata
+        get_stream = driver.active.get_current_stream
+
+        def launch():
+            run(grid_0, grid_1, grid_2, get_stream(device), function, metadata,
+                None, None, None, *values)
+        return launch
+
+
 def launcher(fn) -> _Launcher:
     """Wrap a ``@triton.jit`` kernel for cached launches (see module doc)."""
     return _Launcher(fn)
