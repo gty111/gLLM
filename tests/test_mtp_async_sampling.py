@@ -160,7 +160,7 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
         seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2))
     runner._mtp_can_sample = True
     runner._mtp_async_state = SimpleNamespace(can_remap=lambda ids: True)
-    runner._mtp_gpu_prep_on = runner._mtp_draft_graph = runner._mtp_verify_graph = True
+    runner._mtp_draft_graph = runner._mtp_verify_graph = True
     # Only greedy graphs are available. Sampled rows must not chain through them.
     runner._drafter = (DSparkDrafter(None, kv_base_layer=0, taps=None) if dspark
                        else MtpHeadDrafter(runner))
@@ -342,7 +342,7 @@ def test_sampled_chain_requires_the_matching_graph_family():
     runner = MtpMixin()
     runner._mtp_can_sample = True
     runner._mtp_async_state = SimpleNamespace(can_remap=lambda ids: True)
-    runner._mtp_gpu_prep_on = runner._mtp_draft_graph = runner._mtp_verify_graph = True
+    runner._mtp_draft_graph = runner._mtp_verify_graph = True
     drafter = runner._drafter = MtpHeadDrafter(runner)
     drafter.greedy_graphs = {4: object()}
     runner._verify_size_to_graph = {4: object()}

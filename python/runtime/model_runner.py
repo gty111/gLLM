@@ -1,5 +1,4 @@
 import gc
-import os
 import time
 from contextlib import nullcontext as _nullcontext
 from typing import Dict, List, Optional, Tuple, Union
@@ -915,18 +914,14 @@ class ModelRunner(
         # the per-step Python rebuild of the
         # draft / verify input arrays with persistent pinned staging + a few
         # vectorized CUDA ops writing straight into the static graph buffers.
-        # ``GLLM_MTP_GPUPREP=0`` falls back to the CPU builders (``cal_input``).
         self._mtp_gpu_prep = None
-        self._mtp_gpu_prep_on = (
-            self.mtp_enabled and os.environ.get("GLLM_MTP_GPUPREP", "1") == "1"
-        )
         # Persistent pinned/device staging for the per-seq sampling params (see
         # ``_mtp_sample_params``); lazily allocated on first use.
         self._sp_host_f = None
         self._sp_host_k = None
         self._sp_dev_f = None
         self._sp_dev_k = None
-        if self._mtp_gpu_prep_on:
+        if self.mtp_enabled:
             self._mtp_gpu_prep = MtpGpuPrep(
                 max_bs=max(self.max_running_seqs, 1),
                 page_tables=self.input_data.page_tables,

@@ -237,7 +237,6 @@ class MtpMixin:
             n
             and state is not None
             and state.can_remap([s.seq_id for s in seqs])
-            and self._mtp_gpu_prep_on
             and self._mtp_verify_graph
             and self._drafter.has_graph(n, sampled=sampled, sparse=sparse)
             and any(b >= n for b in self._verify_size_to_graph)
@@ -1028,50 +1027,34 @@ class MtpMixin:
         if bucket is None:
             return None
 
-        # GPU-native prep (default): write the verify batch's per-token arrays
-        # straight into the static graph buffers from the staged per-seq facts +
-        # the GPU draft tensor -- no Python array rebuild, no dummy pad seqs, no
-        # H2D of the token ids. ``drafts_gpu`` is threaded from the draft chain;
-        # the eager draft path leaves it unset, so fall back to a one-shot H2D.
+        # Write the verify batch's per-token arrays straight into the static
+        # graph buffers from the staged per-seq facts + the GPU draft tensor --
+        # no Python array rebuild, no dummy pad seqs, no H2D of the token ids.
+        # ``drafts_gpu`` is threaded from the draft chain; the eager draft path
+        # leaves it unset, so fall back to a one-shot H2D.
         gp = self._mtp_gpu_prep_batch(decode_seqs, ctx_lens, x1, bucket)
-        if gp is not None:
-            dg = getattr(self, "_drafts_gpu", None)
-            if dg is None or tuple(dg.shape) != (nd, kk):
-                dg = (
-                    torch.tensor(
-                        drafts, device=self.input_data.tokens.device, dtype=torch.int64
-                    )
-                    if kk
-                    else self.input_data.tokens.new_zeros((nd, 0))
+        dg = getattr(self, "_drafts_gpu", None)
+        if dg is None or tuple(dg.shape) != (nd, kk):
+            dg = (
+                torch.tensor(
+                    drafts, device=self.input_data.tokens.device, dtype=torch.int64
                 )
-            plan = ForwardMetadataPlan.uniform_gpu(
-                num_rows=bucket,
-                qlen=qlen,
-                is_mtp_verify=True,
+                if kk
+                else self.input_data.tokens.new_zeros((nd, 0))
             )
-            plan.materialize(
-                self.input_data,
-                gp.verify_materializer(
-                    seqs=decode_seqs,
-                    drafts_gpu=dg,
-                ),
-            )
-        else:
-            drafts = self._drafts_host(drafts, nd, kk)
-            for i, s in enumerate(decode_seqs):
-                s.computed_token_num = ctx_lens[i]
-                s.to_compute_token_num = qlen
-                s.to_compute_tokens = [x1[i]] + drafts[i]
-                s._mtp_verify = True
-            pad_seqs = (
-                self._create_dummy_verify_seqs(bucket - nd, qlen) if bucket > nd else []
-            )
-            graph_seqs = list(decode_seqs) + pad_seqs
-            self.prepare_input(graph_seqs)
+        plan = ForwardMetadataPlan.uniform_gpu(
+            num_rows=bucket,
+            qlen=qlen,
+            is_mtp_verify=True,
+        )
+        plan.materialize(
+            self.input_data,
+            gp.verify_materializer(
+                seqs=decode_seqs,
+                drafts_gpu=dg,
+            ),
+        )
         self._verify_size_to_graph[bucket].replay()
-        # Drop the pad dummies' embedding-cache stubs immediately so they can
-        # never shadow a real seq id allocated on a later step.
-        self._drop_dummy_verify_cache()
         num_real = nd * qlen
         v_hidden = self.output_hidden_states[:num_real]
         # Return the raw verify LOGITS, not the argmax: the greedy accept wants
@@ -1105,14 +1088,10 @@ class MtpMixin:
     def _mtp_gpu_prep_batch(self, decode_seqs, ctx_lens, x1, bucket):
         """Stage this MTP step's per-seq facts, returning the prep helper.
 
-        Returns ``None`` when GPU-native prep is disabled (``GLLM_MTP_GPUPREP=0``)
-        so callers fall back to the CPU ``cal_input`` builders. Staging is
-        memoized per (step, bucket), so calling this from both the draft and the
-        verify phase costs one pass.
+        Staging is memoized per (step, bucket), so calling this from both the
+        draft and the verify phase costs one pass.
         """
         gp = self._mtp_gpu_prep
-        if gp is None or not self._mtp_gpu_prep_on:
-            return None
         async_state = None
         if torch.is_tensor(x1):
             candidate = self._mtp_async_state

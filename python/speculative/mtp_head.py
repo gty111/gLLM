@@ -388,39 +388,20 @@ class MtpHeadDrafter(Drafter):
 
         # Fill the static draft-input buffers IN PLACE for this step (the captured
         # graph reads these exact buffers). Padded rows [nd:bucket] are written
-        # as dummy rows by the GPU prep (no throwaway ``GenerationSequence`` objects); the
-        # CPU fallback still builds dummy decode seqs.
+        # as dummy rows by the GPU prep (no throwaway ``GenerationSequence`` objects).
         gp = r._mtp_gpu_prep_batch(decode_seqs, ctx_lens, x1, bucket)
-        if gp is not None:
-            ForwardMetadataPlan.uniform_gpu(
-                num_rows=bucket,
-                qlen=1,
-                is_mtp_verify=False,
-            ).materialize(
-                self.input,
-                gp.draft_materializer(seqs=decode_seqs),
-            )
-        else:
-            # CPU fallback: the builders read the seq state, so put it in the
-            # draft shape first (one new token at ``ctx``). ``_mtp_decode`` left
-            # the seqs in the *verify* shape (1+k speculative tokens) for the
-            # one-shot page allocation.
-            for i, s in enumerate(decode_seqs):
-                s.computed_token_num = ctx_lens[i] + MTP_DRAFT_POS_OFFSET
-                s.to_compute_token_num = 1
-                s.to_compute_tokens = [x1[i]]
-            pad_seqs = (
-                r.create_dummy_seqs(bucket - nd) if bucket > nd else []
-            )
-            graph_seqs = list(decode_seqs) + pad_seqs
-            self.input.cal_and_set_input(graph_seqs)
+        ForwardMetadataPlan.uniform_gpu(
+            num_rows=bucket,
+            qlen=1,
+            is_mtp_verify=False,
+        ).materialize(
+            self.input,
+            gp.draft_materializer(seqs=decode_seqs),
+        )
         self._d_nd = bucket
-        if gp is not None:
-            # x1 already sits in the staged metadata on the device -> D2D copy
-            # instead of another pageable H2D of the host ``x1`` list.
-            self._d_tok[:nd].copy_(gp.x1_gpu(nd))
-        else:
-            self._d_tok[:nd].copy_(torch.tensor(x1, device=dev, dtype=torch.int64))
+        # x1 already sits in the staged metadata on the device -> D2D copy
+        # instead of another pageable H2D of the host ``x1`` list.
+        self._d_tok[:nd].copy_(gp.x1_gpu(nd))
         if bucket > nd:
             self._d_tok[nd:bucket].zero_()
         self._d_hidden[:nd].copy_(hidden)

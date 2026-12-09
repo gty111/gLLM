@@ -210,22 +210,21 @@ class DSparkDrafter(Drafter):
         if bucket is not None:
             # Stages anchor/context/page tables once; the verify graph of the
             # same bucket reuses this staging (memoized per step and bucket).
-            gp = r._mtp_gpu_prep_batch(decode_seqs, req.ctx_lens, req.x1_tokens, bucket)
-            if gp is not None:
-                if not sampled:
-                    graphs[bucket].replay()
-                    return DraftResult(drafts_gpu=self._drafts[:nd])
-                self._temp[:nd, 0].copy_(temps.squeeze(1))
-                self._topk[:nd].copy_(top_ks)
-                self._topp[:nd].copy_(top_ps)
-                if bucket > nd:  # padded rows: neutral, discarded parameters
-                    self._temp[nd:bucket].fill_(1.0)
-                    self._topk[nd:bucket].fill_(1)
-                    self._topp[nd:bucket].fill_(1.0)
+            r._mtp_gpu_prep_batch(decode_seqs, req.ctx_lens, req.x1_tokens, bucket)
+            if not sampled:
                 graphs[bucket].replay()
-                return DraftResult(drafts_gpu=self._sampled_drafts[:nd], q=r._q_sparse(
-                    self._qv[:nd].clone(), self._qi[:nd].clone(), self._qd[:nd].clone(),
-                ))
+                return DraftResult(drafts_gpu=self._drafts[:nd])
+            self._temp[:nd, 0].copy_(temps.squeeze(1))
+            self._topk[:nd].copy_(top_ks)
+            self._topp[:nd].copy_(top_ps)
+            if bucket > nd:  # padded rows: neutral, discarded parameters
+                self._temp[nd:bucket].fill_(1.0)
+                self._topk[nd:bucket].fill_(1)
+                self._topp[nd:bucket].fill_(1.0)
+            graphs[bucket].replay()
+            return DraftResult(drafts_gpu=self._sampled_drafts[:nd], q=r._q_sparse(
+                self._qv[:nd].clone(), self._qi[:nd].clone(), self._qd[:nd].clone(),
+            ))
         async_state = r._mtp_async_state
         if (
             req.x1_is_gpu and async_state is not None
