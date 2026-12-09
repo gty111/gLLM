@@ -196,7 +196,7 @@ class CudaGraphMixin:
         runner = self._piecewise_runner
         if runner is None or not runner.capture_sizes:
             return
-        runner.gdn_graph = self._gdn_graph_metadata(runner.capture_sizes[-1])
+        runner.mixed_graph = self._mixed_graph_layout(runner.capture_sizes[-1])
 
         sizes = list(reversed(runner.capture_sizes))
         iterator = sizes
@@ -256,37 +256,56 @@ class CudaGraphMixin:
         gc.collect()
         torch.cuda.empty_cache()
 
-    def _gdn_graph_metadata(self, max_tokens: int):
-        """Capture GDN cores in mixed buckets when every layer can.
+    def _mixed_graph_layout(self, max_tokens: int):
+        """Capture GDN and attention cores in mixed buckets where they can be.
 
-        With MTP the fixed-width prefix is the verify rows; otherwise it is
-        the one-token decode rows of ordinary mixed batches.
+        GDN needs every GDN layer on FlashInfer prefill; attention needs the
+        FlashInfer paged backend on every QKV layer. With MTP the fixed-width
+        prefix is the verify rows; otherwise it is the one-token decode rows
+        of ordinary mixed batches.
         """
-        layers = [m for m in self.model.modules() if hasattr(m, "_forward_core_graph")]
-        if not layers or not all(m.supports_gdn_graph for m in layers):
-            return None
+        from gllm.layers.attention.qkv_backends import (
+            FlashInferAttentionBackend, find_qkv_attention_layers,
+        )
+        from gllm.runtime.mixed_graph import MixedGraphLayout
+
+        data = self.input_data
         if self.input_hidden_states.dtype not in (torch.bfloat16, torch.float16):
             return None
+        gdn_layers = [m for m in self.model.modules() if hasattr(m, "_forward_core_graph")]
+        gdn = (
+            bool(gdn_layers)
+            and all(m.supports_gdn_graph for m in gdn_layers)
+            and getattr(data, "recurrent_state_slot_per_seq", None) is not None
+            and (not self.mtp_enabled or getattr(data, "ssm_block_table_2d", None) is not None)
+        )
+        attention_layers = find_qkv_attention_layers(self.model)
+        attention = bool(attention_layers) and all(
+            isinstance(layer.backend, FlashInferAttentionBackend) for layer in attention_layers
+        )
+        if not gdn and not attention:
+            return None
+        width = 1
         if self.mtp_enabled:
-            rows = getattr(self.input_data, "ssm_block_table_2d", None)
-            if rows is None:
-                return None
-            width = rows.shape[1]
-        else:
-            rows = getattr(self.input_data, "recurrent_state_slot_per_seq", None)
-            if rows is None:
-                return None
-            width = 1
-        from gllm.runtime.gdn_graph import GdnGraphMetadata
-
-        metadata = GdnGraphMetadata(
-            max_tokens=max_tokens, max_rows=rows.shape[0], width=width, device=rows.device,
+            width += int(getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
+        layout = MixedGraphLayout(
+            max_tokens=max_tokens,
+            max_rows=data.seq_lens.shape[0],
+            width=width,
+            device=data.seq_lens.device,
+            gdn=gdn,
+            attention=attention,
+            page_size=data.page_size,
+            block_table=data.block_table,
+            mrope=bool(getattr(self, "uses_mrope", False)),
         )
         logger.info(
-            "GDN cores captured in piecewise graphs (%s rows first)",
+            "Captured in piecewise graphs: %s (%s rows first, up to %d prefill rows)",
+            " and ".join(name for name, on in (("GDN", gdn), ("attention", attention)) if on),
             "MTP verify" if width > 1 else "decode",
+            layout.max_prefills,
         )
-        return metadata
+        return layout
 
     def _piecewise_input_embeddings(self, num_tokens: int) -> Optional[torch.Tensor]:
         """Return explicit model inputs for a piecewise forward.

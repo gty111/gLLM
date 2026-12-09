@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from gllm.runtime.input_data import InputData
+from gllm.runtime.piecewise_cuda_graph import PiecewiseRuntime
 
 if TYPE_CHECKING:
     from gllm.layers.attention.qkv_backends import QKVAttentionBackend
@@ -80,13 +81,20 @@ class QKVAttention:
             raise RuntimeError(
                 "QKV attention backend was not injected into QKVAttention"
             )
+        extra = {} if out is None else {"out": out.view(q.shape)}
+        layout = getattr(PiecewiseRuntime.current(), "mixed_graph", None)
+        if layout is not None and layout.attention:
+            # Captured in a mixed bucket: the step layout replaces the plan.
+            output = self.backend.forward_graph(
+                q, k_cache, v_cache, layout.view(q.shape[0]).attention, self.scale, **extra
+            )
+            return output.view(-1, output.shape[-2] * output.shape[-1])
         plan = input_data.forward_metadata_plan
         if plan is None or plan.attention_metadata is None:
             raise RuntimeError(
                 "QKV attention metadata plan was not prepared before forward"
             )
         # ``out`` only when given: backends without the hint stay valid.
-        extra = {} if out is None else {"out": out.view(q.shape)}
         output = self.backend.forward(
             q,
             k_cache,

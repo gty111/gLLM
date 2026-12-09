@@ -734,8 +734,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return self._finish(core, z)
 
     def forward_piecewise(self, input_data, hidden_states, *passthrough):
-        graph_metadata = getattr(PiecewiseRuntime.current(), "gdn_graph", None)
-        if graph_metadata is not None:
+        graph_metadata = getattr(PiecewiseRuntime.current(), "mixed_graph", None)
+        if graph_metadata is not None and graph_metadata.gdn:
             # The core is captured with the bucket's fixed-shape metadata: no
             # eager break, so the projections need no boundary either.
             if getattr(input_data.memory_manager, "ssm_segment", None) is None:
@@ -787,7 +787,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return self._use_flashinfer_prefill
 
     def _forward_core_graph(self, metadata, input_data, mixed_qkv, a, b):
-        """GDN core of a captured mixed bucket (see ``runtime.gdn_graph``).
+        """GDN core of a captured mixed bucket (see ``runtime.mixed_graph``).
 
         Prefill rows run first: FlashInfer writes only tokens inside its
         sequences, and the verify/decode kernels then write only the step's
@@ -1217,6 +1217,16 @@ class Qwen3_5FullAttention(nn.Module):
 
     def forward_piecewise(self, input_data, hidden_states, *passthrough):
         q, k, v, gate = self._project(hidden_states)
+        layout = getattr(PiecewiseRuntime.current(), "mixed_graph", None)
+        if layout is not None and layout.attention:
+            # The step layout makes the kernels capturable: no break.
+            rows = q.shape[0]
+            q, k = self.rotary_emb(layout.positions(input_data, rows), q, k)
+            self.attn.store(k, v, input_data, input_data.slot_mapping[:rows])
+            attn_out = self.attn.attend(q, input_data)
+            if gate is not None:
+                attn_out = _apply_strided_attention_output_gate(attn_out, gate)
+            return self.o_proj(attn_out), *passthrough
         gates = () if gate is None else (gate,)
         attn_out, *bridged = piecewise_dynamic_tensor(
             lambda q_, k_, v_: self._core(input_data, q_, k_, v_),

@@ -1,4 +1,4 @@
-"""Fixed-shape GDN kernels and metadata used inside captured mixed buckets."""
+"""Fixed-shape GDN and attention kernels used inside captured mixed buckets."""
 
 from types import SimpleNamespace
 
@@ -126,10 +126,10 @@ def test_spec_row_count_writes_only_live_rows_into_out():
 
 @torch.inference_mode()
 def test_metadata_describes_a_mixed_step_and_refuses_misfits():
-    from gllm.runtime.gdn_graph import GdnGraphMetadata
+    from gllm.runtime.mixed_graph import MixedGraphLayout
 
     width = 4
-    meta = GdnGraphMetadata(max_tokens=512, max_rows=32, width=width, device="cuda",
+    meta = MixedGraphLayout(max_tokens=512, max_rows=32, width=width, device="cuda",
                             max_prefills=4)
     meta.use_checkpoints = True
     bucket = 256
@@ -221,9 +221,9 @@ def test_decode_kernels_row_count_match_the_exact_batch():
 
 @torch.inference_mode()
 def test_metadata_decode_mode_takes_the_decode_prefix():
-    from gllm.runtime.gdn_graph import GdnGraphMetadata
+    from gllm.runtime.mixed_graph import MixedGraphLayout
 
-    meta = GdnGraphMetadata(max_tokens=512, max_rows=16, width=1, device="cuda")
+    meta = MixedGraphLayout(max_tokens=512, max_rows=16, width=1, device="cuda")
     data = SimpleNamespace(
         query_start_loc_cpu=torch.tensor([0, 1, 2, 3, 70], dtype=torch.int32),
         num_mtp_verify_rows=0, num_decodes=3, max_query_len=67,
@@ -243,3 +243,54 @@ def test_metadata_decode_mode_takes_the_decode_prefix():
     data.max_query_len = 1
     data.query_start_loc_cpu = torch.tensor([0, 1], dtype=torch.int32)
     assert not meta.prepare(data, 128)
+
+
+@pytest.mark.parametrize("width", [1, 4])
+@torch.inference_mode()
+def test_attention_layout_matches_the_eager_split(width):
+    from gllm.layers.attention.qkv_backends import FlashInferAttentionBackend
+    from gllm.runtime.mixed_graph import MixedGraphLayout
+
+    torch.manual_seed(9)
+    page, heads, kv_heads, dim, pool = 16, 8, 1, 128, 64
+    backend = FlashInferAttentionBackend(model_max_length=4096, max_running_seqs=32)
+    k_cache = torch.randn(pool, page, kv_heads, dim, device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.randn_like(k_cache)
+    # Two uniform rows, then prefills of 37 and 5 new tokens.
+    prefix_kv, prefill_new, prefill_kv = [40, 70], [37, 5], [37, 90]
+    R, P = len(prefix_kv), len(prefill_new)
+    lengths = [width] * R + prefill_new
+    qsl = [0]
+    for n in lengths:
+        qsl.append(qsl[-1] + n)
+    tokens, bucket = qsl[-1], 128
+    block_table = torch.zeros(32, 8, dtype=torch.int32, device="cuda")
+    block_table[: R + P] = torch.randperm(pool, device="cuda")[: (R + P) * 8].view(R + P, 8).int()
+    seq_lens = torch.zeros(32, dtype=torch.int32, device="cuda")
+    seq_lens[: R + P] = torch.tensor(prefix_kv + prefill_kv, dtype=torch.int32)
+    q = torch.randn(bucket, heads, dim, device="cuda", dtype=torch.bfloat16)
+
+    cum_q = torch.tensor([0] + [qsl[R + i + 1] - qsl[R] for i in range(P)],
+                         dtype=torch.int32, device="cuda")
+    pages = [-(-n // page) for n in prefill_kv]
+    cum_kv = torch.tensor([0, pages[0], sum(pages)], dtype=torch.int32, device="cuda")
+    eager = SimpleNamespace(
+        block_table=block_table[: R + P], seq_lens=seq_lens[: R + P], batch_size=R + P,
+        fast_path_rows=R, fast_path_tokens=R * width, fast_q_len_per_req=width,
+        context_max_query_len=max(prefill_new), cum_seq_lens_q=cum_q, cum_seq_lens_kv=cum_kv,
+    )
+    expected = backend.forward(q[:tokens], k_cache, v_cache, eager, dim ** -0.5)
+
+    layout = MixedGraphLayout(max_tokens=512, max_rows=32, width=width, device="cuda",
+                              gdn=False, attention=True, page_size=page,
+                              block_table=block_table)
+    data = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor(qsl, dtype=torch.int32),
+        num_mtp_verify_rows=R if width > 1 else 0, num_decodes=R if width == 1 else 0,
+        max_query_len=max(lengths), seq_lens=seq_lens,
+    )
+    assert layout.prepare(data, bucket)
+    out = torch.full_like(q, 7.0)
+    backend.forward_graph(q, k_cache, v_cache, layout.view(bucket).attention,
+                          dim ** -0.5, out=out)
+    torch.testing.assert_close(out[:tokens], expected, atol=0, rtol=0)
