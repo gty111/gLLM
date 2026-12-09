@@ -2713,31 +2713,35 @@ class MtpMixin:
                     drafts_gpu = dg.to(vp.dtype)
                 else:
                     drafts_gpu = torch.tensor(drafts, device=dev, dtype=vp.dtype)
-                match = vp[:, :kk] == drafts_gpu  # [nd,kk] bool
-                # cumprod over the bool prefix: 1 until the first mismatch, 0 after
-                # -> sum = length of the leading all-accept prefix.
-                na_gpu = torch.cumprod(match.to(torch.int32), dim=1).sum(dim=1)  # [nd]
             else:
                 drafts_gpu = None
-                na_gpu = torch.zeros(nd, device=dev, dtype=torch.int32)
-            na_l = na_gpu.to(torch.long)
-            # Batch-gather every seq's bonus hidden in ONE op (verify row
-            # ``i*qlen + na``) instead of nd separate per-seq ``.clone()``s.
-            bonus_rows = seq_ar * qlen + na_l
-            bonus_hidden_all = v_hidden.index_select(0, bonus_rows)  # [nd, H]
-            next_bonus = vp[seq_ar, na_l]
+            if not _async_accept:
+                if kk > 0:
+                    match = vp[:, :kk] == drafts_gpu  # [nd,kk] bool
+                    # cumprod over the bool prefix: 1 until the first mismatch,
+                    # 0 after -> sum = length of the leading all-accept prefix.
+                    na_gpu = torch.cumprod(match.to(torch.int32), dim=1).sum(dim=1)
+                else:
+                    na_gpu = torch.zeros(nd, device=dev, dtype=torch.int32)
+                na_l = na_gpu.to(torch.long)
+                # Batch-gather every seq's bonus hidden in ONE op (verify row
+                # ``i*qlen + na``) instead of nd separate per-seq ``.clone()``s.
+                bonus_rows = seq_ar * qlen + na_l
+                bonus_hidden_all = v_hidden.index_select(0, bonus_rows)  # [nd, H]
+                next_bonus = vp[seq_ar, na_l]
+            # The async publish below derives the acceptance itself (one fused
+            # kernel for the count, bonus, relay hidden and completion record).
 
         if _async_accept:
-            if self._mtp_penalties is not None:
-                self._mtp_penalties.commit(penalty_candidates, na_gpu)
+            greedy_accept = not _use_rej
             state = self._mtp_async_state
             seq_ids = tuple(s.seq_id for s in decode_seqs)
             if state is None:
                 state = MtpAsyncBatchState(
                     max_batch_size=self.max_running_seqs,
                     k=kk,
-                    hidden_size=bonus_hidden_all.shape[-1],
-                    hidden_dtype=bonus_hidden_all.dtype,
+                    hidden_size=v_hidden.shape[-1],
+                    hidden_dtype=v_hidden.dtype,
                     device=dev,
                 )
                 self._mtp_async_state = state
@@ -2763,9 +2767,11 @@ class MtpMixin:
                         if drafts_gpu is not None
                         else torch.empty((nd, 0), dtype=torch.int64, device=dev)
                     ),
-                    num_accepted_drafts=na_gpu,
-                    next_bonus=next_bonus,
-                    next_hidden=bonus_hidden_all,
+                    num_accepted_drafts=None if greedy_accept else na_gpu,
+                    next_bonus=None if greedy_accept else next_bonus,
+                    next_hidden=None if greedy_accept else bonus_hidden_all,
+                    verify_argmax=vp if greedy_accept else None,
+                    verify_hidden=v_hidden if greedy_accept else None,
                     producer_stream=torch.cuda.current_stream(),
                     extra_tokens=prefill_tokens_gpu,
                     extra_seq_ids=tuple(s.seq_id for s in extra_prefill_seqs),
@@ -2774,6 +2780,10 @@ class MtpMixin:
                     new_state_tokens=new_state_tokens,
                     new_state_hidden=new_state_hidden,
                 )
+            if self._mtp_penalties is not None:
+                if greedy_accept:
+                    na_gpu = state.num_accepted[:nd]
+                self._mtp_penalties.commit(penalty_candidates, na_gpu)
             # All speculative GenerationSequence mutations are host bookkeeping only;
             # restore them now.  The completion event orders the later CPU
             # finalize after verify/accept and the D2H record.

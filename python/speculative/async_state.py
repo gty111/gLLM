@@ -19,6 +19,58 @@ from dataclasses import dataclass, field
 from typing import List, Sequence as SequenceType, Tuple
 
 import torch
+import triton
+import triton.language as tl
+
+from gllm.layers.ops.triton_launch import launcher
+
+
+@triton.jit
+def _publish_kernel(
+    out_ptr, out_stride, x1_ptr, drafts_ptr, drafts_stride,
+    na_ptr, bonus_ptr, vp_ptr, vp_stride, na_out_ptr,
+    hidden_ptr, hidden_stride, context_ptr, relay_tok_ptr,
+    relay_hidden_ptr, relay_hidden_stride, resume_ptr, H,
+    K: tl.constexpr, BLOCK_K: tl.constexpr, GREEDY: tl.constexpr,
+    QLEN: tl.constexpr, BLOCK_H: tl.constexpr,
+):
+    """One row of an MTP acceptance: completion record + relay state.
+
+    ``GREEDY`` derives the accepted count and bonus from the target argmax
+    ``vp`` (``[n, 1+K]``) and gathers the bonus hidden from verify row
+    ``i * QLEN + na``; otherwise ``na``/``bonus``/``hidden[i]`` are given.
+    """
+    i = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_K)
+    drafts = tl.load(drafts_ptr + i * drafts_stride + cols, mask=cols < K, other=0).to(tl.int64)
+    if GREEDY:
+        target = tl.load(vp_ptr + i * vp_stride + cols, mask=cols < K + 1, other=0).to(tl.int64)
+        rejected = (target != drafts) & (cols < K)
+        na = tl.min(tl.where(rejected, cols, K), axis=0).to(tl.int64)
+        bonus = tl.sum(tl.where(cols == na, target, 0), axis=0)
+        tl.store(na_out_ptr + i, na)
+        hidden_row = i * QLEN + na
+    else:
+        na = tl.load(na_ptr + i).to(tl.int64)
+        bonus = tl.load(bonus_ptr + i).to(tl.int64)
+        hidden_row = i
+    valid = na + 1
+    row = out_ptr + i * out_stride
+    tl.store(row, valid)
+    tl.store(row + 1, tl.load(x1_ptr + i).to(tl.int64))
+    record = tl.where(cols < na, drafts, tl.where(cols == na, bonus, -1))
+    tl.store(row + 2 + cols, record, mask=cols < K + 1)
+    tl.store(context_ptr + i, tl.load(context_ptr + i) + valid)
+    tl.store(relay_tok_ptr + i, bonus)
+    tl.store(resume_ptr + i, valid)
+    src = hidden_ptr + hidden_row * hidden_stride
+    dst = relay_hidden_ptr + i * relay_hidden_stride
+    for h in range(0, H, BLOCK_H):
+        offs = h + tl.arange(0, BLOCK_H)
+        tl.store(dst + offs, tl.load(src + offs, mask=offs < H), mask=offs < H)
+
+
+_publish = launcher(_publish_kernel)
 
 
 @dataclass
@@ -112,10 +164,10 @@ class MtpAsyncBatchState:
         self.resume_num_accepted = torch.ones(
             max_batch_size, dtype=torch.int64, device=device
         )
-        # Read-only draft-column ids are reused by every acceptance pack.
-        self._draft_cols = torch.arange(
-            k, dtype=torch.int64, device=device
-        ).unsqueeze(0)
+        # Accepted draft counts of the latest greedy publish.
+        self.num_accepted = torch.zeros(
+            max_batch_size, dtype=torch.int64, device=device
+        )
 
         # Persistent row-remap storage. Cohort compaction is infrequent, but it
         # sits exactly on the async launch boundary; keeping indices and gather
@@ -296,10 +348,12 @@ class MtpAsyncBatchState:
         *,
         current_x1: torch.Tensor,
         drafts: torch.Tensor,
-        num_accepted_drafts: torch.Tensor,
-        next_bonus: torch.Tensor,
-        next_hidden: torch.Tensor,
         producer_stream: torch.cuda.Stream,
+        num_accepted_drafts: torch.Tensor | None = None,
+        next_bonus: torch.Tensor | None = None,
+        next_hidden: torch.Tensor | None = None,
+        verify_argmax: torch.Tensor | None = None,
+        verify_hidden: torch.Tensor | None = None,
         extra_tokens: torch.Tensor | None = None,
         extra_seq_ids: SequenceType[int] = (),
         new_state_seq_ids: SequenceType[int] = (),
@@ -307,7 +361,13 @@ class MtpAsyncBatchState:
         new_state_tokens: torch.Tensor | None = None,
         new_state_hidden: torch.Tensor | None = None,
     ) -> MtpAsyncCompletion:
-        """Advance GPU relay/context state and enqueue a nonblocking D2H record."""
+        """Advance GPU relay/context state and enqueue a nonblocking D2H record.
+
+        The acceptance comes either decided (``num_accepted_drafts``,
+        ``next_bonus``, ``next_hidden``) or, for a greedy target, as the verify
+        argmax ``[n, 1+k]`` and hidden rows; ``num_accepted`` then holds the
+        accepted draft counts for the caller.
+        """
         n = self.batch_size
         if n == 0:
             raise RuntimeError("MTP async batch is not installed")
@@ -317,32 +377,32 @@ class MtpAsyncBatchState:
         self._next_slot = 1 - slot
         self._busy[slot] = True
 
-        na = num_accepted_drafts[:n].to(torch.int64)
-        valid = na + 1
         out = self._device[slot][:n]
-        out[:, 0].copy_(valid)
-        out[:, 1].copy_(current_x1[:n].to(torch.int64))
-        grid = out[:, 2:]
-        grid.fill_(-1)
-        if self.k:
-            accepted = self._draft_cols < na.unsqueeze(1)
-            grid[:, : self.k].copy_(
-                torch.where(
-                    accepted,
-                    drafts[:n, : self.k].to(torch.int64),
-                    torch.full_like(
-                        drafts[:n, : self.k], -1, dtype=torch.int64
-                    ),
-                )
-            )
-        grid.scatter_(1, na.unsqueeze(1), next_bonus[:n].to(torch.int64).unsqueeze(1))
-
+        greedy = verify_argmax is not None
+        if greedy:
+            if verify_hidden is None or verify_hidden.stride(-1) != 1:
+                raise ValueError("greedy publish needs contiguous verify hidden rows")
+            hidden = verify_hidden
+        else:
+            if num_accepted_drafts is None or next_bonus is None or next_hidden is None:
+                raise ValueError("publish needs the acceptance or the verify argmax")
+            hidden = next_hidden
+        if self.k and drafts.shape[1] < self.k:
+            raise ValueError("publish drafts are narrower than k")
         # These tensors are the authoritative inputs for the next iteration;
         # no CPU acceptance result is needed to advance the model pipeline.
-        self.context_lens[:n].add_(valid)
-        self.relay_tokens[:n].copy_(next_bonus[:n])
-        self.relay_hidden[:n].copy_(next_hidden[:n])
-        self.resume_num_accepted[:n].copy_(valid)
+        _publish[(n,)](
+            out, out.stride(0), current_x1, drafts, drafts.stride(0),
+            num_accepted_drafts if not greedy else self.num_accepted,
+            next_bonus if not greedy else self.relay_tokens,
+            verify_argmax if greedy else out, (
+                verify_argmax.stride(0) if greedy else 0),
+            self.num_accepted, hidden, hidden.stride(0), self.context_lens,
+            self.relay_tokens, self.relay_hidden, self.relay_hidden.stride(0),
+            self.resume_num_accepted, hidden.shape[-1],
+            K=self.k, BLOCK_K=triton.next_power_of_2(self.k + 1),
+            GREEDY=greedy, QLEN=self.k + 1, BLOCK_H=1024,
+        )
 
         # A prefill row whose prompt completes in this mixed forward already
         # has exactly the relay MTP needs: its final prompt hidden predicts the
