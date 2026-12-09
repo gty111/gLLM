@@ -444,10 +444,17 @@ class Worker(TorchProfilerMixin):
         batch whose sampled tokens are discarded. The dummy references the
         memory manager's dummy pages, so it never touches real KV state.
         """
+        mm = self.model_runner.memory_manager
         seqs = self.model_runner.create_dummy_seqs(size, runtime=True)
+        tables = getattr(mm, "_device_page_tables", None)
+        if tables is not None and tables.core_owned:
+            # The core owns every other row; the reserved row maps the dummy page.
+            tables.set_dummy_page(mm.dummy_page)
+            for seq in seqs:
+                seq._table_row = tables.dummy_row
         dummy = InputData(
             use_buffer=False,
-            memory_manager=self.model_runner.memory_manager,
+            memory_manager=mm,
             max_seq_length=self.model_runner.model_max_length,
         )
         dummy.cal_input(seqs)

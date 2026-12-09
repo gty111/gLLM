@@ -115,7 +115,8 @@ class DevicePageTables:
         return row
 
     def end(self, rows: np.ndarray) -> None:
-        self._last_used[rows] = self._step
+        # The dummy row (a DP filler's) is never recycled, so it has no age.
+        self._last_used[rows[rows < self.capacity]] = self._step
 
     def flush(self) -> None:
         """Write the queued entries into the device table (stream-ordered)."""
