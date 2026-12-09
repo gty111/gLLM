@@ -9,6 +9,7 @@ from gllm.layers.repetition_penalty import apply_scaling_penalties
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.sequence import GenerationSequence
+from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.repetition_penalty import (
     SpeculativeRepetitionPenalty, apply_speculative_penalties,
 )
@@ -172,8 +173,8 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
     # History [0, 1]: one cached token before the uncached x1 = 1.
     args = ([SimpleNamespace()], [1], [1], torch.zeros(1, 2, device='cuda'))
     if sampled:
-        drafts, q = ModelRunner._draft_chain_eager_sampled(
-            runner, *args, k=3, nd=1, gen=torch.Generator(device='cuda').manual_seed(7),
+        drafts, q = MtpHeadDrafter(runner)._chain_eager(
+            *args, k=3, nd=1, gen=torch.Generator(device='cuda').manual_seed(7),
         )
         mask = history.clone()
         for pos, token in enumerate([1] + drafts[0][:-1]):
@@ -182,6 +183,6 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
             apply_scaling_penalties(expected, mask)
             torch.testing.assert_close(q.dense[:, pos], expected.softmax(-1))
     else:
-        drafts = ModelRunner._draft_chain_eager(runner, *args, k=3, nd=1)
+        drafts = MtpHeadDrafter(runner)._chain_eager(*args, k=3, nd=1)
         assert drafts == [[2, 3, 0]]
     torch.testing.assert_close(history, torch.tensor([[2., 1., 1., 1.]], device='cuda'))

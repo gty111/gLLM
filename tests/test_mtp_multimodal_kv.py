@@ -6,7 +6,7 @@ import torch
 
 from gllm.runtime.model_runner import EmbeddingInfo
 from gllm.runtime.sequence import GenerationSequence
-from gllm.speculative import mtp
+from gllm.speculative import mtp, mtp_head
 
 
 def image_seq(sid=2):
@@ -54,7 +54,7 @@ def test_shifted_visual_span_and_final_chunk_release(make_mm_runner, start, end)
 @torch.inference_mode()
 def test_mixed_refresh_keeps_text_and_image_rows_aligned(make_mm_runner, monkeypatch):
     monkeypatch.setattr(mtp, 'is_last_pp_rank', lambda: True)
-    monkeypatch.setattr(mtp, 'is_first_pp_rank', lambda: True)
+    monkeypatch.setattr(mtp_head, 'is_first_pp_rank', lambda: True)
     monkeypatch.setattr(mtp, 'is_dp_attn', lambda: False)
     runner, weight, _ = make_mm_runner(False, True)
     runner.mtp_enabled = True
@@ -87,6 +87,7 @@ def test_mixed_refresh_keeps_text_and_image_rows_aligned(make_mm_runner, monkeyp
     runner._mtp_staging = SimpleNamespace(refresh_tokens=torch.empty(6, dtype=torch.long),
                                            capacity=2, patch_shifted_tokens=patch)
     runner._prepare_attention_metadata = lambda _: None
+    runner._drafter = mtp_head.MtpHeadDrafter(runner)
     runner._mtp_sync_kv(data, torch.zeros(6, 4), tail_seqs=[media, text],
                         tail_next_tokens=torch.tensor([50, 51]))
     expected_image = torch.stack([visual[2, :4], weight[20], visual[3, :4]])

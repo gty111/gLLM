@@ -1232,7 +1232,7 @@ def test_dspark_backend_reserves_the_shared_verify_window(decodes, width):
 
     runner = SimpleNamespace(
         speculative_num_draft_tokens=7, model=SimpleNamespace(mtp=None),
-        _dspark_drafter=object(), mtp_max_batch=0, max_num_batched_tokens=2048,
+        _drafter=object(), mtp_max_batch=0, max_num_batched_tokens=2048,
     )
     backend = select_speculative_backend(dspark_enabled=True, mtp_enabled=True)
     assert backend.name == "dspark"

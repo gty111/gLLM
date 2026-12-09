@@ -7,6 +7,7 @@ import gllm.runtime.model_runner as runner_module
 from gllm.runtime.input_data import InputData
 from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.sequence import GenerationSequence
+from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.staging import MtpStagingBuffers
 
 
@@ -58,8 +59,8 @@ def test_eager_mtp_draft_prepares_attention_metadata_each_step():
     runner, mtp = _runner_stub()
     seqs, ctx_lens, first_tokens, hidden = _inputs()
 
-    drafts = ModelRunner._draft_chain_eager(
-        runner, seqs, ctx_lens, first_tokens, hidden, k=3, nd=2
+    drafts = MtpHeadDrafter(runner)._chain_eager(
+        seqs, ctx_lens, first_tokens, hidden, k=3, nd=2
     )
 
     assert mtp.forward_calls == 3
@@ -70,8 +71,7 @@ def test_sampled_eager_mtp_draft_prepares_attention_metadata_each_step():
     runner, mtp = _runner_stub()
     seqs, ctx_lens, first_tokens, hidden = _inputs()
 
-    drafts, q_dist = ModelRunner._draft_chain_eager_sampled(
-        runner,
+    drafts, q_dist = MtpHeadDrafter(runner)._chain_eager(
         seqs,
         ctx_lens,
         first_tokens,
@@ -154,7 +154,7 @@ def test_eager_draft_keeps_new_request_in_decode_partition(
     ctx = [len(s) - 1 for s in seqs]
     prompts = [s.prompt_len for s in seqs]
     histories = [s.token_ids[:] for s in seqs]
-    drafts = runner._draft_chain_eager(
+    drafts = MtpHeadDrafter(runner)._chain_eager(
         seqs, ctx, [s[-1] for s in seqs], torch.zeros((2, 4)), k=k, nd=2
     )
     assert drafts == [[3] * k, [3] * k]

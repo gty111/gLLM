@@ -118,14 +118,16 @@ def test_padding_slot_writes_nothing():
     assert all(torch.equal(a, k) for a, (k, _) in zip(before, views))
 
 
-def _sampler_runner():
+def _sampler_drafter():
+    from gllm.speculative.dspark_drafter import DSparkDrafter
     from gllm.speculative.mtp import MtpMixin
 
     runner = SimpleNamespace(_mtp_tie_overflow=torch.zeros((), device="cuda", dtype=torch.int64))
-    for name in ("_mtp_sparse_probs", "_mtp_probs_static", "_gumbel_argmax",
-                 "_dspark_sparse_pick", "_dspark_dense_pick"):
+    for name in ("_mtp_sparse_probs", "_mtp_probs_static", "_gumbel_argmax"):
         setattr(runner, name, getattr(MtpMixin, name).__get__(runner))
-    return runner
+    drafter = DSparkDrafter(None, kv_base_layer=0, taps=None)
+    drafter.attach(runner)
+    return drafter
 
 
 def test_propose_with_argmax_matches_greedy_proposals():
@@ -151,7 +153,7 @@ def test_sampled_pick_records_the_distribution_it_draws_from(sparse):
     """Every draw lies in q's support and ``drawn`` is q at the drawn token;
     the empirical draw frequencies match q."""
     torch.manual_seed(0)
-    runner = _sampler_runner()
+    drafter = _sampler_drafter()
     vocab, rows = 128, 4096
     logits = torch.randn(1, vocab, device="cuda").repeat(rows, 1) * 3
     temps = torch.full((rows, 1), 0.8, device="cuda")
@@ -159,10 +161,10 @@ def test_sampled_pick_records_the_distribution_it_draws_from(sparse):
     top_ps = torch.full((rows,), 0.9, device="cuda")
     record = []
     if sparse:
-        pick = runner._dspark_sparse_pick(temps, top_ks, top_ps, 72, record)
+        pick = drafter._sparse_pick(temps, top_ks, top_ps, 72, record)
     else:
         dense = torch.empty((rows, 1, vocab), device="cuda")
-        pick = runner._dspark_dense_pick(temps, top_ks, top_ps, dense)
+        pick = drafter._dense_pick(temps, top_ks, top_ps, dense)
     tokens = pick(logits)
     if sparse:
         vals, idx, drawn = record[0]
@@ -289,3 +291,16 @@ def test_graph_replays_refresh_tap_sink_and_draft_kv():
         written = slots // page_size, slots % page_size
         assert all(k[written].abs().sum() > 0 for k, _ in drafter.kv_views)
         previous = replayed
+
+
+def test_draft_model_attribute_leaves_pipeline_methods_reachable():
+    """``DSparkDrafter.draft`` is the draft model; the pipeline's calls must
+    not resolve to it."""
+    from gllm.speculative.drafter import Drafter
+    from gllm.speculative.dspark_drafter import DSparkDrafter
+
+    drafter = DSparkDrafter(object(), kv_base_layer=0, taps=None)
+    for name, member in vars(Drafter).items():
+        if callable(member) and not name.startswith("_"):
+            assert getattr(type(drafter), name) is not None
+            assert name not in vars(drafter), name

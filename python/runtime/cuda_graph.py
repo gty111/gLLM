@@ -163,18 +163,17 @@ class CudaGraphMixin:
                         ):
                             self.forward()
                         self.size_to_graph[size] = g
-                # MTP: capture the draft-step graph per bucket on the same
-                # stream/pool (inside the custom-AR capture context) so replay in
-                # ``_draft_chain_graph`` agrees on stream + IPC handles.
-                if self._mtp_draft_graph:
-                    self._capture_draft_graphs(memory_pool, stream)
-                # MTP: capture the full verify forward per bucket (same stream/
-                # pool/AR-context). This is the dominant MTP cost; replay in
-                # ``_mtp_decode`` collapses the ~250ms eager forward to a graph.
+                # MTP: the drafter's graphs, then the full verify forward per
+                # bucket -- the order a speculative step replays them in, on
+                # the same stream/pool (inside the custom-AR capture context)
+                # so replays agree on stream + IPC handles. Each drafter
+                # decides which graphs it can use. Verify is the dominant MTP
+                # cost; replay in ``_mtp_decode`` collapses the ~250ms eager
+                # forward to a graph.
+                if getattr(self, "_drafter", None) is not None:
+                    self._drafter.capture_graphs(memory_pool, stream)
                 if self._mtp_verify_graph:
                     self._capture_verify_graphs(memory_pool, stream)
-                    if getattr(self, "_dspark_drafter", None) is not None:
-                        self._capture_dspark_draft_graphs(memory_pool, stream)
                 if self._piecewise_runner is not None:
                     self._capture_piecewise_graphs(stream)
         finally:

@@ -399,7 +399,7 @@ class MtpGpuPrep:
         The query lands at ``ctx + MTP_DRAFT_POS_OFFSET`` -- the position of the
         target hidden state the head consumes -- and carries ``token[ctx]``.
         The token ids themselves are not written here: the captured draft graph
-        feeds the MTP head from ``ModelRunner._d_tok`` instead. The SSM
+        feeds the MTP head from ``MtpHeadDrafter._d_tok`` instead. The SSM
         metadata is also skipped: the MTP head is a single *full-attention*
         block (Qwen3.5) or an MLA block (DeepSeek), so no GDN layer reads it
         during a draft.
