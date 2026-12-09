@@ -35,7 +35,7 @@ class IPCPackage:
         self.control_cmd = None  # optional control command (e.g., start/stop profile)
         # ``control_cmd_code`` and ``control_data`` are populated by the
         # rank-0 worker before it broadcasts an :class:`IPCPackage` to its
-        # TP peers via :meth:`zmqComm.broadcast_input_to_tp`. They carry
+        # TP peers via :meth:`zmqComm.send_input_to_tp`. They carry
         # the post-translation form of ``control_cmd`` (e.g. the
         # profile_session_dir) so that every TP rank applies an
         # *identical* command -- otherwise each rank would mint its own
@@ -144,7 +144,7 @@ class zmqComm:
         # ``SchedulePayload`` to *its own column's* PP-other ranks. New
         # requests / aborts / control commands arrive at rank 0 from the
         # frontend and are fanned out to PP=0 TP peers via zmq PUSH/PULL
-        # (:meth:`broadcast_input_to_tp`). The fan-out deliberately avoids
+        # (:meth:`send_input_to_tp`). The fan-out deliberately avoids
         # NCCL: a NCCL broadcast shares NVLink with the model's per-layer
         # all-reduce and produced 5-9 ms decode-AR tail spikes on ~1 % of
         # decode iters; zmq stays on the CPU and never touches NVLink.
@@ -237,7 +237,7 @@ class zmqComm:
                         )
                         self.schedule_other_sockets.append(socket)
             # PP-0 TP fan-out (replaces the NCCL flag broadcast in
-            # :meth:`broadcast_input_to_tp`). For tp_size==1 the
+            # :meth:`send_input_to_tp`). For tp_size==1 the
             # broadcast short-circuits and we never touch any of
             # these sockets, so skip the setup entirely.
             if tp_size > 1:
@@ -389,7 +389,7 @@ class zmqComm:
 
         With the per-column scheduler design each PP-0 TP rank runs its
         own deterministic scheduler and fans new front-end work out via
-        :meth:`broadcast_input_to_tp`. The only zmq schedule traffic that
+        :meth:`send_input_to_tp`. The only zmq schedule traffic that
         remains is the PP=0 TP=k -> PP=p TP=k path for ``p > 0``, which
         still benefits from the delta-style payload because we don't have
         a CPU-side group covering "this column" cheaply.
@@ -413,7 +413,7 @@ class zmqComm:
 
         Used by the profiler-start/stop plumbing on each PP-0 TP rank
         (every column driver fires this independently after the
-        :meth:`broadcast_input_to_tp` step in the schedule loop has
+        :meth:`send_input_to_tp` step in the schedule loop has
         agreed that a control command needs forwarding to PP-other
         followers). For PP=1 the socket list is empty and this is a
         no-op.
@@ -468,47 +468,26 @@ class zmqComm:
             # its own sampled tokens within its own TP subgroup).
             self._tp_bcast_src_rank = get_rank() - get_tp_rank()
 
-    def broadcast_input_to_tp(
-        self, ipc_package: Optional["IPCPackage"]
-    ) -> Optional["IPCPackage"]:
-        """Rank-0-driven fan-out of an :class:`IPCPackage` to PP=0 TP peers.
+    def send_input_to_tp(self, parts) -> None:
+        """Rank-0-driven fan-out of one iteration's input to PP=0 TP peers.
 
-        Single-shot zmq PUSH/PULL: rank 0 ``send_pyobj`` once per
-        peer, every other PP=0 TP rank ``recv_pyobj``s exactly once.
-        ``ipc_package`` may be ``None`` -- that's the steady-state
-        decode case where the front-end has nothing pending; rank 0
-        still sends the ``None`` so peers stay in lockstep without
-        any per-iter NCCL traffic.
+        Single-shot zmq PUSH/PULL of the message ``parts`` (see
+        ``gllm.workers.worker._pack_tp_input``): the driver sends exactly one
+        message per peer per iteration, possibly the empty one, so the peers
+        stay in lockstep without any per-iter NCCL traffic.
 
-        Caller contract:
-        * Must be called on every PP=0 TP rank every iteration in the
-          same order (lock-step with the schedule loop).
-        * Must NOT be called from PP-other ranks (their column gets
-          updates over :meth:`send_schedule_payload` instead).
-
-        See the section comment above for why this does not ride NCCL.
+        Caller contract: every PP=0 TP rank calls this (the driver) or
+        :meth:`recv_input_from_tp` (a peer) every iteration in the same
+        order; PP-other ranks never do (their column gets updates over
+        :meth:`send_schedule_payload`). See the section comment above for
+        why this does not ride NCCL.
         """
-        if get_tp_size() <= 1:
-            return ipc_package
+        for sock in self._input_tp_sockets:
+            sock.send_multipart(parts, copy=False)
 
-        if get_tp_rank() == 0:
-            # ``send_pyobj`` pickles + sends; we accept the per-peer
-            # pickle cost (3 pickles for tp_size=4) because pickling
-            # ``None`` or an empty IPCPackage is < 1 us each and the
-            # send itself is ~1 us over ipc://. zmq sockets are not
-            # thread-safe across threads, but each socket is only
-            # touched from the main worker thread here so the direct
-            # ``send_pyobj`` is safe (no need for the
-            # ``_get_sender`` background-thread pattern that the
-            # PP-other schedule fan-out uses).
-            for sock in self._input_tp_sockets:
-                sock.send_pyobj(ipc_package)
-            return ipc_package
-
-        # PP=0 TP=k>0: blocking recv. Rank 0 sends every iter so this
-        # is bounded by zmq ipc round-trip latency (~1 us once the
-        # socket is warm).
-        return self._input_tp_recv_socket.recv_pyobj()
+    def recv_input_from_tp(self):
+        """A peer's blocking receive of the driver's :meth:`send_input_to_tp`."""
+        return self._input_tp_recv_socket.recv_multipart(copy=False)
 
     def broadcast_tokens_to_tp(
         self, next_tokens: Optional[List[int]]
@@ -540,7 +519,7 @@ class zmqComm:
         src = self._tp_bcast_src_rank
         # Tokens are small; reuse the dedicated IPC group so we don't
         # serialize behind forward AR (same reasoning as
-        # :meth:`broadcast_input_to_tp`).
+        # :meth:`send_input_to_tp`).
         tp_group = get_ipc_tp_group()
         device = torch.device("cuda", torch.cuda.current_device())
 
@@ -596,8 +575,8 @@ class zmqComm:
         """Block until a schedule payload is waiting or ``timeout_ms`` passes."""
         self.schedule_socket.poll(timeout=timeout_ms)
 
-    def recv_ipc_package(self):
+    def recv_input_frame(self):
+        """The next front-end message (undecoded), or ``None``."""
         if self.request_socket.poll(timeout=0) != 0:
-            return wire.decode_input(self.request_socket.recv(copy=False).buffer)
-        else:
-            return None
+            return self.request_socket.recv(copy=False).buffer
+        return None

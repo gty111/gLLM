@@ -7,8 +7,16 @@ from types import SimpleNamespace
 import pytest
 
 import gllm.workers.worker as worker_mod
+from gllm.distributed import wire
 from gllm.distributed.comm import IPCPackage
-from gllm.workers.worker import Worker, run_worker
+from gllm.runtime.sequence import GenerationSequence
+from gllm.workers.worker import (
+    Worker,
+    _merge_inputs,
+    _pack_tp_input,
+    _unpack_tp_input,
+    run_worker,
+)
 
 
 def make_worker(**attrs):
@@ -193,43 +201,64 @@ def _ipc_worker(monkeypatch, tp_size=1, pp_size=1):
     return worker, admitted, aborted, applied, logs
 
 
-def test_recv_ipc_package_non_poller_applies_broadcast(monkeypatch):
-    worker, admitted, aborted, applied, _ = _ipc_worker(monkeypatch, tp_size=2)
+class _Frame:
+    """A received zmq frame (``copy=False``)."""
+
+    def __init__(self, data):
+        self.bytes = bytes(data)
+        self.buffer = memoryview(self.bytes)
+
+
+def _seq(seq_id):
+    return GenerationSequence(seq_id, [1, 2, 3], [0], 8, temperature=0)
+
+
+def _frame(seqs=(), aborts=(), control=None, log=None):
+    pkg = IPCPackage(list(seqs))
+    pkg.abort_ids = list(aborts)
+    pkg.control_cmd = control
+    pkg.log = log
+    return wire.encode_input(pkg)
+
+
+def test_recv_ipc_package_non_poller_applies_the_drivers_fan_out(monkeypatch):
+    worker, admitted, aborted, applied, logs = _ipc_worker(monkeypatch, tp_size=2)
+    monkeypatch.setattr(worker_mod, "get_tp_rank", lambda: 1)
     worker.rank = 1  # not the coordinator rank; skips the disagg poll
-    package = IPCPackage([])
-    package.log = None
-    package.schedule_lists = ["seq"]
-    package.abort_ids = [11]
-    worker.comm = SimpleNamespace(broadcast_input_to_tp=lambda cum: package)
+    frames = [_frame([_seq(7), _seq(8)], aborts=[11]), _frame(log=True)]
+    driver = _merge_inputs([wire.decode_input(f) for f in frames])
+    driver.control_cmd_code, driver.control_data = 2, None
+    parts = [_Frame(p) for p in _pack_tp_input(driver, frames, refused=[8])]
+    worker.comm = SimpleNamespace(recv_input_from_tp=lambda: parts)
     worker._polls_frontend = lambda: False
     worker.recv_ipc_package()
-    assert admitted == [["seq"]]
+    # The driver refused seq 8: the peer drops it from the same frames.
+    assert [[s.seq_id for s in seqs] for seqs in admitted] == [[7]]
     assert aborted == [[11]]
-    assert applied == []
+    assert logs == [True]
+    assert applied == [(2, None)]
+
+
+def test_tp_fan_out_of_an_empty_iteration_is_one_part():
+    assert _unpack_tp_input([_Frame(p) for p in _pack_tp_input(None, [], [])]) is None
 
 
 def test_recv_ipc_package_poller_aggregates_and_translates(monkeypatch):
     worker, admitted, aborted, applied, logs = _ipc_worker(monkeypatch)
-    p1 = IPCPackage([])
-    p1.log = None
-    p1.schedule_lists = ["seq"]
-    p1.control_cmd = "stop_profile"
-    p2 = IPCPackage([])
-    p2.log = "lvl"
-    p2.abort_ids = [5]
-    incoming = iter([p1, p2, None])
-    worker.comm = SimpleNamespace(recv_ipc_package=lambda: next(incoming))
+    worker._refuse_invalid_requests = lambda seqs: seqs
+    incoming = iter([_frame([_seq(3)], control="stop_profile"), _frame(aborts=[5], log=True), None])
+    worker.comm = SimpleNamespace(recv_input_frame=lambda: next(incoming))
     worker._polls_frontend = lambda: True
     worker.recv_ipc_package()
-    assert admitted == [["seq"]]
+    assert [[s.seq_id for s in seqs] for seqs in admitted] == [[3]]
     assert aborted == [[5]]
     assert applied == [(2, None)]  # stop_profile -> code 2
-    assert logs == ["lvl"]  # the one log override survives aggregation
+    assert logs == [True]  # the one log override survives aggregation
 
 
 def test_recv_ipc_package_drops_empty_poll(monkeypatch):
     worker, admitted, aborted, applied, _ = _ipc_worker(monkeypatch)
-    worker.comm = SimpleNamespace(recv_ipc_package=lambda: None)
+    worker.comm = SimpleNamespace(recv_input_frame=lambda: None)
     worker._polls_frontend = lambda: True
     worker.recv_ipc_package()
     assert admitted == [] and aborted == [] and applied == []

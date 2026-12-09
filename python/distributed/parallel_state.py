@@ -542,7 +542,7 @@ def get_pp_group():
 
 
 def get_ipc_tp_group():
-    """Process group used by :meth:`zmqComm.broadcast_input_to_tp`.
+    """Process group used by :meth:`zmqComm.send_input_to_tp`.
 
     Same ranks as :func:`get_tp_group` but a different NCCL
     communicator -- see ``_IPC_TP_GROUP`` for why this matters.

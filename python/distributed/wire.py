@@ -294,6 +294,15 @@ def encode_input(pkg) -> bytes:
     ))
 
 
+def encode_raw(obj) -> bytes:
+    """Plain msgpack of builtin values (lists, ints, strings, None)."""
+    return _encoder.encode(obj)
+
+
+def decode_raw(data):
+    return msgspec.msgpack.decode(data)
+
+
 def decode_input(data: bytes):
     """Decode into the :class:`IPCPackage` the driver worker consumes."""
     from gllm.distributed.comm import IPCPackage

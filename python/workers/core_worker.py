@@ -330,13 +330,15 @@ class CoreWorker(Worker):
                 float(seq.top_p),
                 1 if greedy else (seq.top_k if seq.top_k != -1 else mr.memory_manager.vocab_size),
             )
+            # The core converts the id sequences itself (any integer type);
+            # a Python-level copy here cost ~40 us per 1k prompt tokens.
             self.core.add_request(
                 seq.seq_id,
-                [int(t) for t in seq.token_ids],
-                [int(t) for t in seq.finish_tokens],
+                seq.token_ids,
+                seq.finish_tokens,
                 int(seq.output_len),
                 bool(seq.ignore_eos),
-                hash_prompt=None if hash_prompt is None else [int(t) for t in hash_prompt],
+                hash_prompt=hash_prompt,
                 prompt_logprobs=bool(seq.prompt_logprobs_enabled),
                 sampling=sampling,
             )
