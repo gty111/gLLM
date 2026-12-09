@@ -324,8 +324,7 @@ class _Runner:
                 self.future_map.last[req] = tok
         return tok
 
-    def create_dummy_seqs(self, size, runtime=False):
-        assert runtime
+    def create_dummy_seqs(self, size):
         seqs = [GenerationSequence(i, [1, 2], [], output_len=1) for i in range(size)]
         for seq in seqs:
             seq.page_table = [self.dummy]

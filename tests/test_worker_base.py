@@ -165,7 +165,7 @@ def test_build_dummy_input_uses_runtime_dummy_seqs(monkeypatch):
     runner = SimpleNamespace(
         memory_manager=mm,
         model_max_length=16,
-        create_dummy_seqs=lambda n, runtime=True: ["d"] * n,
+        create_dummy_seqs=lambda n: ["d"] * n,
     )
     worker = make_worker(model_runner=runner)
     dummy = worker._build_dummy_input(3)

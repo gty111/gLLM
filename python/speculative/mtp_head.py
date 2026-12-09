@@ -405,7 +405,7 @@ class MtpHeadDrafter(Drafter):
                 s.to_compute_token_num = 1
                 s.to_compute_tokens = [x1[i]]
             pad_seqs = (
-                r.create_dummy_seqs(bucket - nd, runtime=True) if bucket > nd else []
+                r.create_dummy_seqs(bucket - nd) if bucket > nd else []
             )
             graph_seqs = list(decode_seqs) + pad_seqs
             self.input.cal_and_set_input(graph_seqs)
