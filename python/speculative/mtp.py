@@ -1039,24 +1039,18 @@ class MtpMixin:
     ):
         """CUDA-graph k-step MTP draft chain.
 
-        Replays the per-bucket draft-step graph (captured lazily by
-        ``_capture_draft_graphs``) k times. Between replays, tok/hidden/
-        positions/slot_mapping/seq_lens are advanced **in place on the GPU**
-        (no Python/H2D/.item()), so the whole chain has zero per-step host
-        overhead. The captured graph runs ``mtp.forward`` with the MTP head's
-        ``prev_hidden``/``input_ids`` aliased to the static buffers
-        ``self._d_hidden``/``self._d_tok``; its output token lands in
-        ``self._d_next_tok`` and post-block hidden in ``self._d_out_hidden``.
+        The captured graphs (``_capture_draft_graphs``) read static buffers:
+        ``mtp.forward`` takes the head's ``prev_hidden``/``input_ids`` from
+        ``self._d_hidden``/``self._d_tok`` and writes its token to
+        ``self._d_next_tok`` and post-block hidden to ``self._d_out_hidden``.
+        Between draft positions tok/hidden/positions/slot_mapping/seq_lens
+        advance **in place on the GPU** (``_draft_chain_steps``).
 
-        Two modes, sharing the bucket pick, the static-buffer fill and the
-        replay-advance loop (all host-side code; the captured graph content
-        was fixed at capture time):
-
-        * **greedy** (``sampled=False``): replays the argmax draft step.
-          Returns ``None`` and stashes the GPU draft tensor in
-          ``self._drafts_gpu`` -- materializing it here is a blocking D2H
-          (~0.55 ms at nd=64); host-side readers go through
-          :meth:`_drafts_host`.
+        * **greedy** (``sampled=False``): one graph holds all k steps and
+          their advances, so the chain is a single replay. Returns ``None``
+          and stashes the GPU draft tensor in ``self._drafts_gpu`` --
+          materializing it here is a blocking D2H (~0.55 ms at nd=64);
+          host-side readers go through :meth:`_drafts_host`.
         * **sampled** (rejection mode): replays the Gumbel-max sampled draft
           step (top-k-sparse variant when ``sparse``). Between replays the
           drawn token is broadcast across TP (host side, OUTSIDE the graph):
@@ -1070,7 +1064,6 @@ class MtpMixin:
         back to the eager chain when no captured bucket fits.
         """
         dev = hidden.device
-        page_sz = self.memory_manager.page_size
 
         # Smallest captured bucket >= nd (sorted() ascending, take the first
         # match). ``sparse``: every request restricts top_k, so the batch can
@@ -1167,63 +1160,46 @@ class MtpMixin:
                 self._d_topk[nd:bucket].fill_(1)
                 self._d_topp[nd:bucket].fill_(1.0)
 
-        base_pos = self._d_base_pos[:bucket]
-        base_pos.copy_(self._draft_input.positions[:bucket])
-        block_table = self._draft_input.block_table[:bucket]
-        row_idx = self._d_row_idx[:bucket]
-
-        def _slot_for(pos):
-            blk = block_table[row_idx, (pos // page_sz)]
-            return blk.to(torch.int64) * page_sz + (pos % page_sz)
+        if not sampled:
+            # The greedy graph holds the whole k-step chain (see
+            # ``_draft_chain_steps``): one replay drafts every position.
+            g.replay()
+            self._drafts_gpu = self._d_drafts[:nd, :k]
+            return None
 
         step_qv, step_qi, step_qd = [], [], []
-        if sampled and not sparse:
+        if not sparse:
             # Written step by step: stacking k per-step copies would hold q twice.
             q_all = torch.empty(
                 (nd, k, self.memory_manager.vocab_size), dtype=torch.float32, device=dev
             )
-        for j in range(k):
-            if j > 0:
-                self._d_tok[:bucket].copy_(self._d_next_tok[:bucket])
-                self._d_hidden[:bucket].copy_(self._d_out_hidden[:bucket])
-                new_pos = base_pos + j
-                self._draft_input.positions[:bucket].copy_(new_pos)
-                self._draft_input.slot_mapping[:bucket].copy_(_slot_for(new_pos))
-                # ``decode_seq_lens`` is MLA-only metadata (set in
-                # ``_cal_mla_metadata``); non-MLA models advance only
-                # ``seq_lens``, which the GDN/full-attn decode kernels read.
-                if self.use_mla:
-                    self._draft_input.decode_seq_lens[:bucket].add_(1)
-                self._draft_input.seq_lens[:bucket].add_(1)
+
+        def step(j):
             g.replay()
-            if sampled:
-                # TP-sync the drawn token (Gumbel RNG isn't guaranteed identical
-                # across ranks); broadcast BEFORE it seeds the next step's
-                # forward.
-                self._mtp_bcast_tp(self._d_next_tok[:bucket])
+            # TP-sync the drawn token (Gumbel RNG isn't guaranteed identical
+            # across ranks); broadcast BEFORE it seeds the next step's forward.
+            self._mtp_bcast_tp(self._d_next_tok[:bucket])
             self._d_drafts[:nd, j].copy_(self._d_next_tok[:nd])
-            if sampled:
-                if sparse:
-                    step_qv.append(self._d_qv[:nd].clone())
-                    step_qi.append(self._d_qi[:nd].clone())
-                    # The broadcast above can replace this rank's drawn token
-                    # with rank 0's, so re-derive the drawn probability by token
-                    # id rather than trusting the in-graph ``_d_qd`` column
-                    # lookup.
-                    step_qd.append(
-                        (
-                            self._d_qv[:nd]
-                            * (self._d_qi[:nd] == self._d_next_tok[:nd].unsqueeze(1))
-                        ).sum(dim=1)
-                    )
-                else:
-                    q_all[:, j].copy_(self._d_q[:nd])
+            if sparse:
+                step_qv.append(self._d_qv[:nd].clone())
+                step_qi.append(self._d_qi[:nd].clone())
+                # The broadcast above can replace this rank's drawn token with
+                # rank 0's, so re-derive the drawn probability by token id
+                # rather than trusting the in-graph ``_d_qd`` column lookup.
+                step_qd.append(
+                    (
+                        self._d_qv[:nd]
+                        * (self._d_qi[:nd] == self._d_next_tok[:nd].unsqueeze(1))
+                    ).sum(dim=1)
+                )
+            else:
+                q_all[:, j].copy_(self._d_q[:nd])
+
+        self._draft_chain_steps(bucket, k, step)
 
         # Stash the GPU draft tensor so the verify prep / accept step can take
         # the tokens straight from the device.
         self._drafts_gpu = self._d_drafts[:nd, :k]
-        if not sampled:
-            return None
         if sparse:
             q = self._q_sparse(
                 torch.stack(step_qv, dim=1),  # [nd, k, k_pad]
@@ -1236,6 +1212,44 @@ class MtpMixin:
         # Reading them here would wait for the entire draft chain and break
         # launch-current/collect-previous overlap before target verification.
         return None, q
+
+    def _draft_chain_steps(self, bucket, k, step):
+        """Run ``step(j)`` for the k draft positions, advancing the static
+        draft inputs on the device between steps.
+
+        Shared by the greedy chain capture (the whole loop becomes one graph)
+        and the sampled replay loop (one graph per step, host work between).
+        """
+        page_sz = self.memory_manager.page_size
+        inp = self._draft_input
+        base_pos = self._d_base_pos[:bucket]
+        base_pos.copy_(inp.positions[:bucket])
+        block_table = inp.block_table[:bucket]
+        row_idx = self._d_row_idx[:bucket]
+        for j in range(k):
+            if j > 0:
+                self._d_tok[:bucket].copy_(self._d_next_tok[:bucket])
+                self._d_hidden[:bucket].copy_(self._d_out_hidden[:bucket])
+                pos = base_pos + j
+                inp.positions[:bucket].copy_(pos)
+                blk = block_table[row_idx, pos // page_sz]
+                inp.slot_mapping[:bucket].copy_(
+                    blk.to(torch.int64) * page_sz + pos % page_sz
+                )
+                # ``decode_seq_lens`` is MLA-only metadata (set in
+                # ``_cal_mla_metadata``); non-MLA models advance only
+                # ``seq_lens``, which the GDN/full-attn decode kernels read.
+                if self.use_mla:
+                    inp.decode_seq_lens[:bucket].add_(1)
+                inp.seq_lens[:bucket].add_(1)
+            step(j)
+
+    def _draft_chain_greedy(self, bucket, forward):
+        """Greedy k-step draft chain over the static buffers (captured)."""
+        def step(j):
+            forward()
+            self._d_drafts[:bucket, j].copy_(self._d_next_tok[:bucket])
+        self._draft_chain_steps(bucket, self.speculative_num_draft_tokens, step)
 
     @torch.inference_mode()
     def _ensure_draft_buffers(self):
@@ -1250,10 +1264,9 @@ class MtpMixin:
         self._d_hidden = torch.zeros((B, H), dtype=dt, device=dev)
         self._d_next_tok = torch.zeros(B, dtype=torch.int64, device=dev)
         self._d_out_hidden = torch.zeros((B, H), dtype=dt, device=dev)
-        # Host orchestration replays one captured draft step ``k`` times. Keep
-        # the chain outputs and position helpers persistent so the hot path does
-        # not allocate k clones, a stack output, a base-position clone, or a new
-        # arange tensor on every speculative step.
+        # Chain outputs and position helpers are persistent: the captured
+        # chain reads fixed addresses, and the per-step sampled loop must not
+        # allocate k clones, a base-position clone or an arange every step.
         self._d_drafts = torch.empty((B, self.speculative_num_draft_tokens), dtype=torch.int64, device=dev)
         self._d_base_pos = torch.empty(B, dtype=torch.long, device=dev)
         self._d_row_idx = torch.arange(B, dtype=torch.int64, device=dev)
@@ -1307,17 +1320,30 @@ class MtpMixin:
             )
         for bucket in iterator:
             seqs = self.create_dummy_seqs(bucket)
-            self._draft_input.cal_and_set_input(seqs)
             self._d_nd = bucket
-            self._d_tok[:bucket].zero_()
-            self._d_hidden[:bucket].zero_()
-            # warm up JIT outside capture
-            self._draft_step_forward()
-            torch.cuda.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(cuda_graph=g, pool=memory_pool, stream=stream):
-                self._draft_step_forward()
-            self._draft_size_to_graph[bucket] = g
+
+            def reset_inputs():
+                # A chain run advances positions / slots / lengths in place;
+                # restart every warm-up and capture from the dummy batch.
+                self._draft_input.cal_and_set_input(seqs)
+                self._d_tok[:bucket].zero_()
+                self._d_hidden[:bucket].zero_()
+
+            def capture_chain(forward):
+                reset_inputs()
+                # warm up JIT outside capture
+                self._draft_chain_greedy(bucket, forward)
+                torch.cuda.synchronize()
+                reset_inputs()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(cuda_graph=graph, pool=memory_pool, stream=stream):
+                    self._draft_chain_greedy(bucket, forward)
+                reset_inputs()
+                return graph
+
+            # Greedy drafts need no host work between positions, so the graph
+            # holds all k steps; the sampled variants below stay per-step.
+            self._draft_size_to_graph[bucket] = capture_chain(self._draft_step_forward)
 
             # Also capture the sampled (rejection) draft step when enabled, so
             # sampling requests get a graphed draft too (Gumbel-max, graph-safe).
@@ -1357,6 +1383,9 @@ class MtpMixin:
             try:
                 for mode, forward in variants:
                     self._d_penalty_history[:bucket].fill_(1.0)
+                    if mode == "greedy":
+                        self._draft_penalty_graphs[mode][bucket] = capture_chain(forward)
+                        continue
                     if mode == "sparse":
                         self._d_topk[:bucket].fill_(self._sparse_kpad_capture - self._SPARSE_TIE_MARGIN)
                     forward()
@@ -2684,31 +2713,35 @@ class MtpMixin:
                     drafts_gpu = dg.to(vp.dtype)
                 else:
                     drafts_gpu = torch.tensor(drafts, device=dev, dtype=vp.dtype)
-                match = vp[:, :kk] == drafts_gpu  # [nd,kk] bool
-                # cumprod over the bool prefix: 1 until the first mismatch, 0 after
-                # -> sum = length of the leading all-accept prefix.
-                na_gpu = torch.cumprod(match.to(torch.int32), dim=1).sum(dim=1)  # [nd]
             else:
                 drafts_gpu = None
-                na_gpu = torch.zeros(nd, device=dev, dtype=torch.int32)
-            na_l = na_gpu.to(torch.long)
-            # Batch-gather every seq's bonus hidden in ONE op (verify row
-            # ``i*qlen + na``) instead of nd separate per-seq ``.clone()``s.
-            bonus_rows = seq_ar * qlen + na_l
-            bonus_hidden_all = v_hidden.index_select(0, bonus_rows)  # [nd, H]
-            next_bonus = vp[seq_ar, na_l]
+            if not _async_accept:
+                if kk > 0:
+                    match = vp[:, :kk] == drafts_gpu  # [nd,kk] bool
+                    # cumprod over the bool prefix: 1 until the first mismatch,
+                    # 0 after -> sum = length of the leading all-accept prefix.
+                    na_gpu = torch.cumprod(match.to(torch.int32), dim=1).sum(dim=1)
+                else:
+                    na_gpu = torch.zeros(nd, device=dev, dtype=torch.int32)
+                na_l = na_gpu.to(torch.long)
+                # Batch-gather every seq's bonus hidden in ONE op (verify row
+                # ``i*qlen + na``) instead of nd separate per-seq ``.clone()``s.
+                bonus_rows = seq_ar * qlen + na_l
+                bonus_hidden_all = v_hidden.index_select(0, bonus_rows)  # [nd, H]
+                next_bonus = vp[seq_ar, na_l]
+            # The async publish below derives the acceptance itself (one fused
+            # kernel for the count, bonus, relay hidden and completion record).
 
         if _async_accept:
-            if self._mtp_penalties is not None:
-                self._mtp_penalties.commit(penalty_candidates, na_gpu)
+            greedy_accept = not _use_rej
             state = self._mtp_async_state
             seq_ids = tuple(s.seq_id for s in decode_seqs)
             if state is None:
                 state = MtpAsyncBatchState(
                     max_batch_size=self.max_running_seqs,
                     k=kk,
-                    hidden_size=bonus_hidden_all.shape[-1],
-                    hidden_dtype=bonus_hidden_all.dtype,
+                    hidden_size=v_hidden.shape[-1],
+                    hidden_dtype=v_hidden.dtype,
                     device=dev,
                 )
                 self._mtp_async_state = state
@@ -2734,9 +2767,11 @@ class MtpMixin:
                         if drafts_gpu is not None
                         else torch.empty((nd, 0), dtype=torch.int64, device=dev)
                     ),
-                    num_accepted_drafts=na_gpu,
-                    next_bonus=next_bonus,
-                    next_hidden=bonus_hidden_all,
+                    num_accepted_drafts=None if greedy_accept else na_gpu,
+                    next_bonus=None if greedy_accept else next_bonus,
+                    next_hidden=None if greedy_accept else bonus_hidden_all,
+                    verify_argmax=vp if greedy_accept else None,
+                    verify_hidden=v_hidden if greedy_accept else None,
                     producer_stream=torch.cuda.current_stream(),
                     extra_tokens=prefill_tokens_gpu,
                     extra_seq_ids=tuple(s.seq_id for s in extra_prefill_seqs),
@@ -2745,6 +2780,10 @@ class MtpMixin:
                     new_state_tokens=new_state_tokens,
                     new_state_hidden=new_state_hidden,
                 )
+            if self._mtp_penalties is not None:
+                if greedy_accept:
+                    na_gpu = state.num_accepted[:nd]
+                self._mtp_penalties.commit(penalty_candidates, na_gpu)
             # All speculative GenerationSequence mutations are host bookkeeping only;
             # restore them now.  The completion event orders the later CPU
             # finalize after verify/accept and the D2H record.

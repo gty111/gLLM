@@ -276,3 +276,60 @@ def test_staged_rows_feed_the_per_row_block_table():
     prep.push_meta(seqs, 2, epoch=2, ctx_lens=[41, 17], x1=[13, 14], dummy_page=99)
     torch.cuda.synchronize()
     assert block_table[1].tolist() == [9, 4, 0, 0, 0, 0]
+
+
+def _publish_reference(x1, drafts, na, bonus, hidden, k):
+    """Completion rows and relay state an acceptance must publish."""
+    rows, tokens, ctx_add = [], [], []
+    for i in range(len(x1)):
+        n = int(na[i])
+        rec = [d if c < n else -1 for c, d in enumerate(drafts[i])] + [-1]
+        rec[n] = int(bonus[i])
+        rows.append([n + 1, int(x1[i])] + rec)
+        tokens.append(int(bonus[i]))
+        ctx_add.append(n + 1)
+    return rows, tokens, ctx_add, hidden
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("greedy", [True, False])
+@pytest.mark.parametrize("k", [0, 1, 3])
+def test_publish_matches_reference(greedy, k):
+    dev = torch.device("cuda")
+    n, hidden_size, qlen = 37, 1100, k + 1
+    gen = torch.Generator(device=dev).manual_seed(k)
+    state = MtpAsyncBatchState(max_batch_size=64, k=k, hidden_size=hidden_size,
+                               hidden_dtype=torch.bfloat16, device=dev)
+    state.install(tuple(range(n)), torch.arange(n, device=dev) + 100,
+                  torch.zeros(n, dtype=torch.int64, device=dev),
+                  torch.zeros((n, hidden_size), dtype=torch.bfloat16, device=dev))
+    x1 = torch.randint(0, 50, (n,), device=dev, generator=gen)
+    drafts = torch.randint(0, 4, (n, k), device=dev, generator=gen)
+    verify_hidden = torch.randn((n * qlen, hidden_size), device=dev, generator=gen).bfloat16()
+    if greedy:
+        vp = torch.randint(0, 4, (n, qlen), device=dev, generator=gen)
+        vp[:5, :k] = drafts[:5]  # some rows accept everything
+        match = (vp[:, :k] == drafts).int()
+        na = match.cumprod(1).sum(1) if k else torch.zeros(n, dtype=torch.int64, device=dev)
+        bonus = vp[torch.arange(n, device=dev), na]
+        hidden = verify_hidden[torch.arange(n, device=dev) * qlen + na]
+        completion = state.publish(current_x1=x1, drafts=drafts, verify_argmax=vp,
+                                   verify_hidden=verify_hidden,
+                                   producer_stream=torch.cuda.current_stream())
+    else:
+        na = torch.randint(0, k + 1, (n,), device=dev, generator=gen).int()
+        bonus = torch.randint(0, 50, (n,), device=dev, generator=gen)
+        hidden = verify_hidden[:n]
+        completion = state.publish(current_x1=x1, drafts=drafts, num_accepted_drafts=na,
+                                   next_bonus=bonus, next_hidden=hidden,
+                                   producer_stream=torch.cuda.current_stream())
+    torch.cuda.synchronize()
+    rows, tokens, ctx_add, ref_hidden = _publish_reference(
+        x1.tolist(), drafts.tolist(), na.tolist(), bonus.tolist(), hidden, k)
+    assert state._device[completion.slot][:n].tolist() == rows
+    assert state.relay_tokens[:n].tolist() == tokens
+    assert state.context_lens[:n].tolist() == [100 + i + a for i, a in enumerate(ctx_add)]
+    assert state.resume_num_accepted[:n].tolist() == ctx_add
+    assert torch.equal(state.relay_hidden[:n], ref_hidden)
+    if greedy:
+        assert state.num_accepted[:n].tolist() == na.tolist()
