@@ -24,7 +24,7 @@ from gllm.distributed.parallel_state import (
     is_dp_attn,
     is_last_pp_rank,
 )
-from gllm.layers.sampler import _joint_top_k_top_p_probs
+from gllm.layers.sampler import _joint_top_k_top_p_renorm
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sequence import GenerationSequence
@@ -543,13 +543,16 @@ class MtpMixin:
         torch.cuda.synchronize()
         del q, v_logits
 
-    # Planning allowance for the full-sort target transform, including float
-    # buffers and int64 indices. This is not a measured CUDA allocator bound:
-    # arena profiling must exercise the same transform and residual lifetimes.
-    # One complete request is the minimum block even if it exceeds this budget.
+    # Planning allowance for the target transforms, per element of a chunk's
+    # ``[rows, vocab]`` logits: the dense one holds the scaled logits, the
+    # float probabilities, two threshold masks and its result; the compact one
+    # the scaled logits, the probabilities and a comparison mask. This is not
+    # a measured CUDA allocator bound: arena profiling must exercise the same
+    # transforms and residual lifetimes. One complete request is the minimum
+    # block even if it exceeds this budget.
     _DENSE_P_CHUNK_BYTES = 512 << 20
-    _TARGET_P_WORK_BYTES_PER_ELEMENT = 128
-    _COMPACT_P_WORK_BYTES_PER_ELEMENT = 64
+    _TARGET_P_WORK_BYTES_PER_ELEMENT = 32
+    _COMPACT_P_WORK_BYTES_PER_ELEMENT = 16
 
     @staticmethod
     def _mtp_accepted_prefix(p_d, q_d, u):
@@ -605,17 +608,20 @@ class MtpMixin:
         determined once for the logical verify batch, before probability
         chunking; each chunk must retain that same ordinary-sampler gate.
         """
-        # Match ordinary sampling's in-place temperature rounding and softmax
-        # dtype without modifying verify logits shared by later consumers.
-        scaled = logits.clone()
-        if need_temperature:
-            scaled.div_(temps)
+        # Match ordinary sampling's in-place temperature rounding (in the
+        # logits dtype) and softmax dtype without modifying verify logits
+        # shared by later consumers.
+        scaled = logits.clone().div_(temps) if need_temperature else logits
+        best = scaled.argmax(dim=1, keepdim=True)
         probs = torch.softmax(scaled, dim=-1).float()
-        result = _joint_top_k_top_p_probs(probs, top_ks, top_ps)
+        del scaled
+        result = _joint_top_k_top_p_renorm(probs, top_ks, top_ps)
         # Ordinary mixed batches take argmax after in-place temperature
         # rounding. A BF16 scaling tie can change the lowest winning token ID.
-        greedy = torch.zeros_like(probs).scatter_(1, scaled.argmax(dim=1, keepdim=True), 1.)
-        return torch.where((top_ks == 1).unsqueeze(1), greedy, result)
+        greedy = (top_ks == 1).unsqueeze(1)
+        kept = result.gather(1, best)
+        result.masked_fill_(greedy, 0.)
+        return result.scatter_(1, best, torch.where(greedy, 1., kept))
 
     def _mtp_dense_accept(
         self, logits, temps, top_ks, top_ps, drafts, q_d, u, *,
@@ -662,26 +668,6 @@ class MtpMixin:
         return min(largest + self._SPARSE_TIE_MARGIN, self.memory_manager.vocab_size)
 
     @staticmethod
-    def _mtp_candidate_cumsum(values, vocab):
-        """Match the dense FP32 scan over candidate ranks."""
-        rows, width = values.shape
-        scan_width = vocab
-        if (rows > 1 and values.is_cuda and torch.version.cuda is not None
-                and torch.__version__.split("+", 1)[0] == "2.13.0"):
-            # PyTorch 2.13 ScanUtils.cuh uses a Sklansky tree in the innermost
-            # multi-row CUDA scan. Prefixes within the first tile have the
-            # same addition order at any tile size. Choose the shortest
-            # power-of-two row width whose first tile holds every candidate.
-            # Tile log2 is 1 + clamp((9 + row_log2 - batch_log2) // 2, 4, 9).
-            candidate_log2 = (width - 1).bit_length()
-            batch_log2 = (rows - 1).bit_length()
-            scan_log2 = max(candidate_log2, 2 * candidate_log2 + batch_log2 - 11)
-            scan_width = min(vocab, 1 << scan_log2)
-        if scan_width != width:
-            values = torch.nn.functional.pad(values, (0, scan_width - width))
-        return values.cumsum(1)
-
-    @staticmethod
     def _mtp_compact_target_stats(
         logits, temps, top_ks, top_ps, capacity, *,
         need_temperature=True, has_greedy=True,
@@ -689,8 +675,9 @@ class MtpMixin:
         """Find joint cutoffs and normalizers without materializing filtered rows.
 
         The original probabilities stay in the softmax dtype until consumed.
-        The candidate scan preserves cutoff rounding from the dense helper.
-        A full-width normalization preserves ties beyond the candidate window.
+        The kept tokens are the ``count`` most probable: the candidate window
+        plus, when the cutoff group runs past it, ``count - width`` more at
+        the cutoff probability.
         """
         scaled = logits
         if need_temperature:
@@ -703,7 +690,7 @@ class MtpMixin:
         starts = torch.cat((torch.ones_like(values[:, :1], dtype=torch.bool),
                             values[:, 1:] != values[:, :-1]), dim=1)
         groups = torch.where(starts, ranks, 0).cummax(1).values
-        cumulative = MtpMixin._mtp_candidate_cumsum(values, vocab)
+        cumulative = values.cumsum(1)
         above = cumulative.gather(1, (groups - 1).clamp_min_(0))
         above.masked_fill_(groups == 0, 0.)
         del cumulative
@@ -712,10 +699,8 @@ class MtpMixin:
                  | (above < top_ps[:, None]))
         cutoff = torch.where(keep, values, torch.inf).amin(1, keepdim=True)
         count = (probs >= cutoff).sum(1, keepdim=True, dtype=torch.int32)
-        head = torch.where(keep, values, 0.)
-        tail_ranks = torch.arange(width, vocab, device=probs.device, dtype=torch.int32)[None, :]
-        tail = torch.where(tail_ranks < count, cutoff, 0.)
-        mass = torch.cat((head, tail), dim=1).sum(1, keepdim=True)
+        mass = torch.where(keep, values, 0.).sum(1, keepdim=True)
+        mass += cutoff * (count - width).clamp_min_(0)
         greedy_ids = None
         if has_greedy:
             greedy_ids = torch.where(top_ks == 1, scaled.argmax(-1), -1).unsqueeze(1)

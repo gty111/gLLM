@@ -295,20 +295,6 @@ def test_compact_target_matches_dense_and_independent_groups(device, dtype, top_
         assert p[1, 0] == 1
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-@pytest.mark.parametrize("rows,width,vocab", [(1, 84, 4099), (4, 84, 248320),
-                                             (32, 128, 248320), (129, 96, 4099)])
-def test_candidate_cumsum_matches_dense_cuda_rounding(rows, width, vocab):
-    from gllm.speculative.mtp import MtpMixin
-
-    generator = torch.Generator(device="cuda").manual_seed(358)
-    values = torch.exp2(-24 * torch.rand(rows, width, device="cuda", generator=generator))
-    values = values.sort(dim=1, descending=True).values
-    dense = torch.nn.functional.pad(values, (0, vocab - width)).cumsum(1)
-    actual = MtpMixin._mtp_candidate_cumsum(values, vocab)
-    torch.testing.assert_close(actual[:, :width], dense[:, :width], atol=0, rtol=0)
-
-
 @pytest.mark.parametrize("k", [None, -1, 0, 1, 20, 64, 65])
 @pytest.mark.parametrize("temperature", [0., 1e-6, 1e-5, 1.00001e-5, .6])
 def test_target_capacity_routes_from_host_effective_parameters(k, temperature):
@@ -391,3 +377,26 @@ def test_residual_threshold_keeps_original_vocab_reduction():
         expected = torch.where(expected.sum(1, keepdim=True) > 1e-12, expected, p)
         actual = MtpMixin._mtp_target_residual(p, q, torch.tensor([False]))
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("k", [-1, 0, 20, 5000])
+@pytest.mark.parametrize("p", [.5, .95, 1.])
+def test_threshold_target_matches_sorted_reference(k, p):
+    if sampler.top_p_renorm_probs is None:
+        pytest.skip("FlashInfer unavailable")
+    generator = torch.Generator(device="cuda").manual_seed(377)
+    logits = torch.randn(32, 248320, device="cuda", generator=generator) * 2.5
+    logits[:, :50] += 6
+    probs = logits.softmax(-1)
+    ks = torch.full((32,), k, device="cuda")
+    ps = torch.full((32,), p, device="cuda")
+    expected = sampler._joint_top_k_top_p_probs(probs, ks, ps)
+    actual = sampler._joint_top_k_top_p_renorm(probs, ks, ps)
+    # Supports may differ only by a token on the top-p boundary, whose
+    # cumulative mass equals p up to float rounding.
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
+    differ = (actual > 0) != (expected > 0)
+    assert differ.sum(1).le(1).all()
+    if p >= 1:
+        assert not differ.any()
