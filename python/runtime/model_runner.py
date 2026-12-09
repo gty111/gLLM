@@ -73,6 +73,7 @@ from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.async_state import MtpAsyncBatchState
 from gllm.speculative.dspark_drafter import DSparkDrafter
+from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.backend import select_speculative_backend
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
@@ -623,7 +624,9 @@ class ModelRunner(
         self.mtp_enabled = bool(
             self.speculative_num_draft_tokens > 0 and getattr(self.model, "mtp", None) is not None
         )
-        self._dspark_drafter = None
+        # The drafter behind the shared speculative pipeline: DSpark, or the
+        # target's own MTP head.
+        self._drafter = None
         if self.dspark_enabled:
             # DSpark drives the shared MTP pipeline through a drafter: its K/V
             # are extra layers of the target segment, fed from hidden taps that
@@ -636,11 +639,14 @@ class ModelRunner(
                 dtype=self.model_loader.dtype, device="cuda",
             )
             text.model.set_hidden_tap_sink(layer_ids, taps)
-            self._dspark_drafter = DSparkDrafter(
+            self._drafter = DSparkDrafter(
                 self.dspark,
                 kv_base_layer=getattr(self.model, "num_kv_layers", self.model.num_layers),
                 taps=taps,
             )
+            self._drafter.attach(self)
+        elif self.mtp_enabled:
+            self._drafter = MtpHeadDrafter(self)
         if self.config.speculative_backend == "mtp" and not self.mtp_enabled:
             raise ValueError("mtp requires a loaded compatible MTP head")
         if (
@@ -685,8 +691,8 @@ class ModelRunner(
             self.model, "dsv4_kv_cache_config", None
         )
         kv_num_layers = getattr(self.model, "num_kv_layers", self.model.num_layers)
-        if self._dspark_drafter is not None:
-            kv_num_layers += self._dspark_drafter.num_kv_layers
+        if isinstance(self._drafter, DSparkDrafter):
+            kv_num_layers += self._drafter.num_kv_layers
         # Disaggregated peers register the entire backing buffer for RDMA.
         auto_cache = torch.version.cuda is not None and self.config.disagg_config is None
         if not auto_cache and self.gpu_memory_util is None:
@@ -775,36 +781,18 @@ class ModelRunner(
         self.output_residual = torch.zeros(
             (self.max_num_batched_tokens, self.hidden_size), device=device
         )
-        # MTP draft-step CUDA-graph buffers. A draft step is a batch x 1-token
-        # decode of the MTP head; we capture one graph per decode bucket and
-        # replay it k times, advancing tok/hidden/positions/seq_lens/slot in
-        # place on the GPU (no Python / H2D / .item() per step). Gated on MTP
-        # active + graphs enabled; DP-attention is excluded until its phase
-        # counts are coordinated. Buffers + the aliasing
-        # ``_draft_input`` are lazily built in ``_init_draft_graph_state`` after
-        # the model + memory manager exist.
+        # MTP-head draft CUDA graphs (``MtpHeadDrafter.capture_graphs``). Gated
+        # on MTP active + graphs enabled; DP-attention is excluded until its
+        # phase counts are coordinated. Works for both MLA (DeepSeek) and
+        # non-MLA (Qwen3.5 GDN): the draft step captures ``mtp.forward`` (a
+        # single decoder layer, no dynamic ops / host sync).
         self._mtp_draft_graph = (
             self.speculative_backend.capabilities.cuda_graph
-            and self.mtp_enabled
-            and self._dspark_drafter is None  # MTP-head draft graphs
+            and isinstance(self._drafter, MtpHeadDrafter)
             and not is_dp_attn()
             and not self.disable_cuda_graph
-            # Works for both MLA (DeepSeek) and non-MLA (Qwen3.5 GDN): the draft
-            # step captures ``mtp.forward`` (a single decoder layer, no dynamic
-            # ops / host sync). The only MLA-specific replay op (advancing
-            # ``decode_seq_lens``) is guarded in ``_draft_chain_graph``.
         )
-        self._draft_size_to_graph: Dict[int, torch.cuda.CUDAGraph] = {}
-        # Separate captured graphs for the sampled (rejection) draft step, which
-        # runs Gumbel-max sampling + q-dist stash instead of argmax.
-        self._draft_size_to_graph_sampled: Dict[int, torch.cuda.CUDAGraph] = {}
-        # Sparse (top-k) sampled-draft graphs; see
-        # ``_draft_step_forward_sampled_sparse``.
-        self._draft_size_to_graph_sampled_sparse: Dict[int, torch.cuda.CUDAGraph] = {}
-        self._draft_penalty_graphs = {mode: {} for mode in ("greedy", "dense", "sparse")}
-        self._capture_draft_penalty = False
         self._mtp_penalties = None
-        self._draft_input = None
         # MTP verify CUDA graph: capture the full target verify forward (over the
         # uniform 1+k query per decode seq) per bucket at init and replay it. The
         # verify forward is 99% of MTP step time and is pure eager per-layer launch
@@ -1010,8 +998,8 @@ class ModelRunner(
         lookahead = self.speculative_num_draft_tokens if self.mtp_enabled else 0
         if not auto_cache:
             self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
-        if self._dspark_drafter is not None:
-            self._dspark_drafter.bind_kv(self.memory_manager.segment)
+        if isinstance(self._drafter, DSparkDrafter):
+            self._drafter.bind_kv(self.memory_manager.segment)
 
         # Graph capture cannot create the fused all-reduce workspace.
         prepare_fused_allreduce_norm(

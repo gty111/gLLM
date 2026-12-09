@@ -40,11 +40,7 @@ class MtpBackend(TargetBackend):
         if not eligible or num_decodes <= 0 or dp_attention:
             return 1
         k = int(getattr(runner, "speculative_num_draft_tokens", 0) or 0)
-        has_drafter = (
-            getattr(runner.model, "mtp", None) is not None
-            or getattr(runner, "_dspark_drafter", None) is not None
-        )
-        if k <= 0 or not has_drafter:
+        if k <= 0 or getattr(runner, "_drafter", None) is None:
             return 1
         max_batch = int(getattr(runner, "mtp_max_batch", 0) or 0)
         if max_batch > 0 and num_decodes > max_batch:

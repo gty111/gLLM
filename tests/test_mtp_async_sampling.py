@@ -6,9 +6,26 @@ import torch
 
 from gllm.speculative import mtp as mtp_module
 from gllm.speculative.async_state import MtpAsyncCompletion
+from gllm.speculative.drafter import DraftResult
+from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
+from gllm.speculative.mtp_head import MtpHeadDrafter
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+
+
+class _StubDrafter:
+    """Drafter whose ``propose`` stub stashes ``runner._drafts_gpu`` and
+    returns ``(drafts, q)`` for sampled requests."""
+
+    def __init__(self, runner, propose):
+        self.runner, self.propose = runner, propose
+
+    def draft_step(self, req):
+        out = self.propose(req.seqs, req.ctx_lens, req.x1_tokens, req.hidden, req.k, req.nd,
+                           sampled=req.sampled, sparse=req.sparse)
+        return DraftResult(drafts_gpu=self.runner._drafts_gpu,
+                           q=out[1] if isinstance(out, tuple) else None)
 
 
 def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
@@ -46,8 +63,6 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
     runner._mtp_rng = None
     runner._mtp_step = 0
     runner._mtp_draft_graph = True
-    runner._draft_size_to_graph_sampled_sparse = {n: object()}
-    runner._draft_size_to_graph_sampled = {n: object()}
     runner._record_mtp_metrics = lambda *args: None
     runner.sampler = SimpleNamespace(_structured=None)
     drafts = torch.ones(n, k, device="cuda", dtype=torch.int64)
@@ -66,7 +81,7 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
             return None, MtpQDist(vals=vals, idx=idx, drawn=q[:, :, 1])
         return None, MtpQDist(dense=q)
 
-    runner._draft_chain_graph = draft
+    runner._drafter = _StubDrafter(runner, draft)
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden, None, [])
     runner._mtp_sample_params = lambda *args, **kwargs: (
         torch.ones(n, 1, device="cuda"), torch.full((n,), 2, device="cuda"),
@@ -147,14 +162,10 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     runner._mtp_async_state = SimpleNamespace(can_remap=lambda ids: True)
     runner._mtp_gpu_prep_on = runner._mtp_draft_graph = runner._mtp_verify_graph = True
     # Only greedy graphs are available. Sampled rows must not chain through them.
-    runner._draft_size_to_graph = {4: object()}
-    runner._draft_size_to_graph_sampled_sparse = {}
-    runner._draft_size_to_graph_sampled = {}
+    runner._drafter = (DSparkDrafter(None, kv_base_layer=0, taps=None) if dspark
+                       else MtpHeadDrafter(runner))
+    runner._drafter.greedy_graphs = {4: object()}
     runner._verify_size_to_graph = {4: object()}
-    if dspark:
-        runner._dspark_drafter = object()
-        runner._dspark_draft_graphs = {4: object()}
-        runner._dspark_sampled_graphs = {}
     flags = Sampler._get_sampling_flags(SimpleNamespace(seqs=seqs))
     assert runner.mtp_async_can_chain(seqs) == flags["is_all_greedy"]
 
@@ -193,10 +204,7 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
         runner._drafts_gpu = drafts
         return drafts if backend == "dspark" else None
 
-    runner._draft_chain_graph = runner._draft_chain_eager = propose
-    if backend == "dspark":
-        runner._dspark_drafter = object()
-        runner._dspark_propose = propose
+    runner._drafter = _StubDrafter(runner, propose)
 
     def sampled_path(*args, **kwargs):
         pytest.fail("An ordinary all-greedy batch entered rejection sampling")
@@ -270,7 +278,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
         runner._drafts_gpu = drafts
         return None, q
 
-    runner._draft_chain_graph = propose
+    runner._drafter = _StubDrafter(runner, propose)
     accept, seen = runner._mtp_target_accept, []
 
     def inspect(values, temps, ks, ps, *args, capacity, **kwargs):
@@ -335,17 +343,16 @@ def test_sampled_chain_requires_the_matching_graph_family():
     runner._mtp_can_sample = True
     runner._mtp_async_state = SimpleNamespace(can_remap=lambda ids: True)
     runner._mtp_gpu_prep_on = runner._mtp_draft_graph = runner._mtp_verify_graph = True
-    runner._draft_size_to_graph = {4: object()}
-    runner._draft_size_to_graph_sampled_sparse = {}
-    runner._draft_size_to_graph_sampled = {}
+    drafter = runner._drafter = MtpHeadDrafter(runner)
+    drafter.greedy_graphs = {4: object()}
     runner._verify_size_to_graph = {4: object()}
     seqs = [SimpleNamespace(seq_id=1, temperature=1.0, top_k=20)]
     assert not runner.mtp_async_can_chain(seqs)
-    runner._draft_size_to_graph_sampled_sparse[4] = object()
+    drafter.sampled_sparse_graphs[4] = object()
     assert runner.mtp_async_can_chain(seqs)
     seqs[0].top_k = -1
     assert not runner.mtp_async_can_chain(seqs)
-    runner._draft_size_to_graph_sampled[4] = object()
+    drafter.sampled_graphs[4] = object()
     assert runner.mtp_async_can_chain(seqs)
     runner._mtp_verify_graph = False
     assert not runner.mtp_async_can_chain(seqs)
@@ -606,7 +613,7 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
         return result
     runner._mtp_compact_target_stats = inspect
     runner._mtp_target_accept = inspect_accept
-    draft_original = runner._draft_chain_graph
+    draft_original = runner._drafter.propose
     proposals = []
     def draft(*args, **kwargs):
         result = draft_original(*args, **kwargs)
@@ -615,7 +622,7 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
                  if getattr(q, name) is not None}
         proposals.append((q, saved))
         return result
-    runner._draft_chain_graph = draft
+    runner._drafter.propose = draft
     runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
     assert len(seen) == 3
     torch.testing.assert_close(torch.cat([x[0] for x in seen]), data.temperature[:, None].repeat_interleave(4, 0),
