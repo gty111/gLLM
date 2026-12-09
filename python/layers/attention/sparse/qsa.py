@@ -357,6 +357,11 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
         self._graph_plans = {}
         self._fallback_shapes = set()
 
+    @property
+    def verify_direct_prefix_budget(self) -> int:
+        """Largest whole prefix served by the SM80 direct verify graph."""
+        return self.count * self.ratio if self._tune_sm80_prefill else 0
+
     def supported(self, page_size):
         if page_size not in self._supported:
             self._supported[page_size] = torch.cuda.is_available() and block_sparse_supported(
@@ -397,6 +402,8 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
         segment = getattr(input_data.memory_manager, "segment", None)
         if segment is None:
             return None
+        if getattr(input_data, "qsa_verify_direct_prefix", False):
+            return QsaForwardMetadata(None, None, direct_prefix=True)
         page_size = segment.page_size
         capturing = torch.cuda.is_current_stream_capturing()
         search_context = None if capturing else input_data.block_table_cols * page_size

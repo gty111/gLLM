@@ -810,6 +810,8 @@ class ModelRunner(
             # by copy_to_input_buffer), so it is graph-capturable for both.
         )
         self._verify_size_to_graph: Dict[int, torch.cuda.CUDAGraph] = {}
+        self._verify_prefix_size_to_graph: Dict[int, torch.cuda.CUDAGraph] = {}
+        self._verify_prefix_budget = 0
         # Fused MTP is the only MTP execution mode: one target forward (verify)
         # per step. Every target forward that samples a seq's next token also
         # keeps the hidden state that predicted it; that hidden seeds the next

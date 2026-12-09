@@ -55,6 +55,22 @@ def _inputs():
     return seqs, ctx_lens, first_tokens, hidden
 
 
+def test_verify_graph_reserves_the_full_qsa_prefix_window():
+    sparse_graph, prefix_graph = object(), object()
+    runner = SimpleNamespace(
+        speculative_num_draft_tokens=3,
+        _verify_size_to_graph={4: sparse_graph, 8: sparse_graph},
+        _verify_prefix_size_to_graph={4: prefix_graph},
+        _verify_prefix_budget=2048,
+    )
+    select = ModelRunner._select_verify_graph
+
+    assert select(runner, 2, 4, [17, 2044]) == (4, prefix_graph)
+    assert select(runner, 2, 4, [17, 2045]) == (4, sparse_graph)
+    assert select(runner, 5, 4, [17] * 5) == (8, sparse_graph)
+    assert select(runner, 2, 3, [17, 2044]) is None
+
+
 def test_eager_mtp_draft_prepares_attention_metadata_each_step():
     runner, mtp = _runner_stub()
     seqs, ctx_lens, first_tokens, hidden = _inputs()

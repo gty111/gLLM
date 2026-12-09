@@ -112,7 +112,7 @@ class MtpHeadDrafter(Drafter):
 
     def sync_kv(self, input_data, target_hidden, num_tokens, *,
                 num_verify_rows, tail_seqs, tail_next_tokens):
-        """Replay the head over a target batch to refresh its KV layer.
+        """Refresh the draft head's KV layer from a target batch.
 
         The head reuses the batch's existing positions / ``slot_mapping`` /
         page tables, so the only thing rebuilt is the token stream it consumes:
@@ -127,7 +127,7 @@ class MtpHeadDrafter(Drafter):
           Their last position takes the next prompt token at a chunk boundary,
           or the token the target just sampled once the prompt is finished.
 
-        The head's logits are discarded; the sole effect is its KV write.
+        The head's forward output is unused; only its cache updates matter.
         """
         r = self.runner
         ntok = num_tokens
@@ -175,27 +175,25 @@ class MtpHeadDrafter(Drafter):
                 shifted, patches, gpu_next, gpu_pairs
             )
 
-        # A replayed CUDA graph leaves the plan's python-side attention object
-        # empty; re-prepare it before this eager single-layer pass.
-        r._prepare_attention_metadata(input_data)
+        head = r.model.mtp
+        write_kv = getattr(head, "write_kv", None)
+        if write_kv is None:
+            # A replayed graph leaves the Python-side attention plan empty.
+            r._prepare_attention_metadata(input_data)
+            write_kv = head.forward
         visual_inputs = r._mtp_shifted_visual_inputs(input_data)
         if visual_inputs is None:
-            r.model.mtp.forward(input_data, target_hidden[:ntok], shifted)
+            write_kv(input_data, target_hidden[:ntok], shifted)
         else:
-            r.model.mtp.forward(
-                input_data, target_hidden[:ntok], shifted, visual_inputs=visual_inputs
-            )
+            write_kv(input_data, target_hidden[:ntok], shifted, visual_inputs=visual_inputs)
         r._mtp_prefill_visual = {}
 
     def capture_verify_kv(self, input_data, target_hidden, bucket, qlen):
         """Fold the post-verify head KV pass into the verify graph.
 
-        Running it eagerly costs a full extra decoder-layer launch sequence
-        plus an attention re-plan on every speculative step -- measurably more
-        than the acceptance it buys.  Everything it needs is already static:
-        the verify token buffer, the target hidden buffer the verify forward
-        just wrote, and the batch's own attention metadata.  So capture it as
-        part of the same graph and pay only its arithmetic.
+        The verify token buffer, target hidden buffer and attention metadata
+        are already static. Capture the head's cache update in the same graph
+        to avoid launching it separately on every speculative step.
 
         The shift is exact inside a row; the value landing on each row's last
         column is a don't-care (that position is at or past the acceptance
@@ -209,7 +207,9 @@ class MtpHeadDrafter(Drafter):
         shifted = r._mtp_staging.refresh_tokens[:ntok].view(bucket, qlen)
         shifted[:, :-1].copy_(src[:, 1:])
         shifted[:, -1].fill_(1)
-        r.model.mtp.forward(input_data, target_hidden[:ntok], shifted.reshape(-1))
+        head = r.model.mtp
+        write_kv = getattr(head, "write_kv", head.forward)
+        write_kv(input_data, target_hidden[:ntok], shifted.reshape(-1))
 
     # Draft chains
     @torch.inference_mode()
