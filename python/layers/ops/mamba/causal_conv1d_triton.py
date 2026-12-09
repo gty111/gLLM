@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from gllm.layers.ops.triton_launch import launcher
+
 PAD_SLOT_ID = -1
 
 
@@ -375,6 +377,9 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         tl.store(o_ptrs, acc, mask=mask_1d)
 
 
+_fwd_launch = launcher(_causal_conv1d_fwd_kernel)
+
+
 def causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -505,6 +510,7 @@ def causal_conv1d_fn(
     # CPU time on long-prefill workloads (5k+ ``aten::item`` calls per run).
     # ``Tensor.amax().item()`` reduces to a single C++ kernel + one host
     # readback.
+    block_m, block_n = 8, 256
     if isinstance(seq_lens_cpu, torch.Tensor):
         max_seq_len_int = int(seq_lens_cpu.amax().item())
         batch_size_int = seq_lens_cpu.numel()
@@ -516,15 +522,13 @@ def causal_conv1d_fn(
     # may report lengths that include cached history, which cannot contribute
     # any additional convolution tiles or fit in the CUDA grid's Y dimension.
     max_seq_len_int = min(max_seq_len_int, cu_seqlen)
+    grid = (
+        batch_size_int,
+        (max_seq_len_int + block_m - 1) // block_m,
+        triton.cdiv(dim, block_n),
+    )
 
-    def grid(META):
-        return (
-            batch_size_int,
-            (max_seq_len_int + META["BLOCK_M"] - 1) // META["BLOCK_M"],
-            triton.cdiv(dim, META["BLOCK_N"]),
-        )
-
-    _causal_conv1d_fwd_kernel[grid](
+    _fwd_launch[grid](
         # Pointers to matrices
         x,
         weight,
@@ -552,17 +556,17 @@ def causal_conv1d_fn(
         stride_o_token,
         # others
         pad_slot_id,
-        # META
-        HAS_BIAS=bias is not None,
-        KERNEL_WIDTH=width,
-        SILU_ACTIVATION=activation in ["silu", "swish"],
-        HAS_INITIAL_STATES=has_initial_state is not None,
-        HAS_CACHE=conv_states is not None,
-        IS_CONTINUOUS_BATCHING=cache_indices is not None,
-        USE_PAD_SLOT=pad_slot_id is not None,
-        NP2_STATELEN=np2_statelen,
-        BLOCK_M=8,
-        BLOCK_N=256,
+        # META, positional: per-launch host time is exposed in eager steps.
+        bias is not None,                       # HAS_BIAS
+        width,                                  # KERNEL_WIDTH
+        activation in ["silu", "swish"],        # SILU_ACTIVATION
+        has_initial_state is not None,          # HAS_INITIAL_STATES
+        conv_states is not None,                # HAS_CACHE
+        cache_indices is not None,              # IS_CONTINUOUS_BATCHING
+        pad_slot_id is not None,                # USE_PAD_SLOT
+        np2_statelen,                           # NP2_STATELEN
+        block_m,                                # BLOCK_M
+        block_n,                                # BLOCK_N
         num_stages=2,
     )
     return out
@@ -1180,6 +1184,9 @@ def _causal_conv1d_update_paged_kernel(
                 tl.store(dest + 4 * stride_state_token, col4, mask=feat_mask)
 
 
+_paged_update_launch = launcher(_causal_conv1d_update_paged_kernel)
+
+
 def causal_conv1d_update_paged(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1218,7 +1225,7 @@ def causal_conv1d_update_paged(
 
     out = torch.empty_like(x)
     grid = (batch, triton.cdiv(dim, 256))
-    _causal_conv1d_update_paged_kernel[grid](
+    _paged_update_launch[grid](
         x,
         weight,
         bias,
@@ -1242,10 +1249,10 @@ def causal_conv1d_update_paged(
         out.stride(0),
         out.stride(1),
         out.stride(2),
-        HAS_BIAS=bias is not None,
-        KERNEL_WIDTH=width,
-        SILU_ACTIVATION=activation in ("silu", "swish"),
-        BLOCK_N=256,
+        bias is not None,                       # HAS_BIAS
+        width,                                  # KERNEL_WIDTH
+        activation in ("silu", "swish"),        # SILU_ACTIVATION
+        256,                                    # BLOCK_N
     )
     return out
 

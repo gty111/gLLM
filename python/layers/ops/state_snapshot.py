@@ -5,6 +5,8 @@ import math
 import triton
 import triton.language as tl
 
+from gllm.layers.ops.triton_launch import launcher
+
 
 @triton.jit
 def _copy_slots(
@@ -24,9 +26,12 @@ def _copy_slots(
         tl.store(State + target * STRIDE + columns, value, columns < WIDTH)
 
 
+_copy_launch = launcher(_copy_slots)
+
+
 def copy_slot_snapshots(state, sources, targets):
     width = math.prod(state.shape[1:])
-    _copy_slots[(sources.numel(), triton.cdiv(width, 256))](
+    _copy_launch[(sources.numel(), triton.cdiv(width, 256))](
         state, sources, targets, state.stride(0), width, 256
     )
 
