@@ -148,6 +148,7 @@ def test_metadata_describes_a_mixed_step_and_refuses_misfits():
     view = meta.view(bucket)
     assert view.verify_rows == min(bucket // width, 32)
     assert meta.verify_count.item() == 2
+    assert view.cu.data_ptr() % 8 == 0
     assert view.cu.tolist() == [8, 138, 141, 141, 141]
     assert view.slots.tolist() == [21, 22, 0, 0]
     # Padding sequences read the dummy slot and store no final state.
@@ -158,6 +159,7 @@ def test_metadata_describes_a_mixed_step_and_refuses_misfits():
     assert all(row == [-1, -1] for row in table[18:])
     assert view.history.tolist() == [[128, 40], [-1, -1], [-1, -1], [-1, -1]]
     plan = view.checkpoint_plan
+    assert plan["checkpoint_cu_starts"].data_ptr() % 8 == 0
     assert plan["checkpoint_cu_starts"].tolist() == [0, 2, 2, 2, 2]
     assert plan["checkpoint_state_indices"].tolist()[:2] == [-1, 40]
     assert view.snap_src.tolist() == [22, -1, -1, -1]
