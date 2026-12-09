@@ -9,7 +9,7 @@ portable path (other GPUs/dtypes, and forwards prepared without metadata).
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 import torch
@@ -73,6 +73,9 @@ class BlockSparsePlan:
         # Set once a graph captured this plan: its addresses must then stay.
         self.captured = False
         self.kept_states = []
+        # Rows past the routes are padding: zero them instead of leaving them
+        # unwritten (set for plans whose routes cover only part of the rows).
+        self.zero_padding = False
 
     def prepare(
         self,
@@ -89,9 +92,16 @@ class BlockSparsePlan:
         table_cols,
         device,
         uniform=None,
+        routes=None,
     ):
+        """``routes=(qo_indptr, rows)`` plans a fixed route capacity over
+        ``rows`` query rows; the caller rewrites the device ``qo_indptr``
+        (padded with empty routes) before each run."""
         max_kv = min(max_context, table_cols * page_size)
-        layout = uniform if uniform is not None else query_start_cpu.numpy().tobytes()
+        if routes is not None:
+            layout = ("routes", routes[0].data_ptr(), routes[0].numel(), routes[1])
+        else:
+            layout = uniform if uniform is not None else query_start_cpu.numpy().tobytes()
         key = (heads, kv_heads, dim, ratio, page_size, count, max_kv, layout)
         # Sequence lengths stay on the device: a chained speculative step only
         # knows them there, and the host copy may lag the accepted tokens.
@@ -100,7 +110,11 @@ class BlockSparsePlan:
             return self
         if self.captured:
             raise RuntimeError("a captured block-sparse plan cannot be re-planned")
-        if uniform is not None:
+        if routes is not None:
+            group = BLOCK_SPARSE_GROUP
+            self.qo_indptr, rows = routes
+            self.zero_padding = True
+        elif uniform is not None:
             requests, group = uniform
             rows = requests * group
             self.qo_indptr = torch.arange(0, rows + 1, group, device=device, dtype=torch.int32)
@@ -231,7 +245,11 @@ def block_sparse_attention(
         keys.shape[3],
     )
     rows = plan.rows
-    output = torch.empty_like(query) if rows == query.shape[0] else torch.zeros_like(query)
+    output = (
+        torch.empty_like(query)
+        if rows == query.shape[0] and not plan.zero_padding
+        else torch.zeros_like(query)
+    )
     all_keys, rows_per_entry = all_layer_view(keys, layer)
     all_values, value_rows = all_layer_view(values, layer)
     if all_keys is None or all_values is None or rows_per_entry != value_rows:
@@ -286,16 +304,25 @@ class QsaForwardMetadata:
     ``plan`` is the block-sparse plan, or ``None`` for the per-row kernel.
     ``search_context`` bounds the selection scan (``None``: full width, as
     graphs require); with a plan, selection returns block ids.
-    ``prefill_layout`` is ``(query_start_loc, max_query_len)`` of an eager
-    ragged batch, letting index scoring share key loads within a request.
+    ``prefill_layout`` is ``(query_start_loc, max_query_len)`` of a ragged
+    batch, letting index scoring share key loads within a request.
+    A ragged plan is prepared on the host when a layer first reads it, so a
+    forward replayed from a mixed-step graph does not pay for it.
     """
 
-    plan: Optional[BlockSparsePlan]
+    _plan: Optional[BlockSparsePlan]
     search_context: Optional[int]
     prefill_layout: Optional[tuple] = None
     prefill_num_warps: int = 4
     direct_prefix: bool = False
     memo: dict = field(default_factory=dict, repr=False)
+    _prepare: Optional[Callable[[], BlockSparsePlan]] = field(default=None, repr=False)
+
+    @property
+    def plan(self) -> Optional[BlockSparsePlan]:
+        if self._prepare is not None:
+            self._plan, self._prepare = self._prepare(), None
+        return self._plan
 
 
 class QsaSparseAttentionBackend(SparseAttentionBackend):
@@ -327,6 +354,7 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
         self._supported = {}
         self._uniform = ShapePlanCache(BlockSparsePlan, lambda plan: plan.ready_for_capture)
         self._ragged = None
+        self._graph_plans = {}
         self._fallback_shapes = set()
 
     def supported(self, page_size):
@@ -428,12 +456,33 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
             return QsaForwardMetadata(None, search_context)
         if self._ragged is None:
             self._ragged = BlockSparsePlan()
-        self._ragged.prepare(
-            torch.from_numpy(starts),
-            seq_lens,
-            **self._plan_args(input_data, page_size, search_context),
+        plan_args = self._plan_args(input_data, page_size, search_context)
+        ragged = self._ragged
+        return QsaForwardMetadata(
+            None, search_context, layout,
+            _prepare=lambda: ragged.prepare(torch.from_numpy(starts), seq_lens, **plan_args),
         )
-        return QsaForwardMetadata(self._ragged, search_context, layout)
+
+    def graph_metadata(self, input_data, sequences, bucket, page_size):
+        """Metadata of a captured mixed bucket (``runtime.mixed_graph``):
+        full-width selection, request-tiled scoring over the padded sequence
+        rows, and a block-sparse plan over the bucket's route capacity."""
+        layout = (sequences.cu, bucket)
+        if not self.supported(page_size):
+            return QsaForwardMetadata(None, None, layout)
+        plan = self._graph_plans.get(bucket)
+        if plan is None:
+            plan = self._graph_plans[bucket] = BlockSparsePlan()
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
+            if not plan.ready_for_capture:
+                raise RuntimeError("QSA graph plan was not prepared by a warmup run")
+            plan.captured = True
+        plan.prepare(
+            None, sequences.seq_lens, routes=(sequences.routes, bucket),
+            **self._plan_args(input_data, page_size, None),
+        )
+        return QsaForwardMetadata(plan, None, layout)
 
     def search_context(self, metadata, input_data, page_size):
         if metadata is not None:

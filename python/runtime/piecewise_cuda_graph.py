@@ -596,8 +596,15 @@ class PiecewiseGraphRunner:
             slots = getattr(input_data, "slot_mapping", None)
             if slots is not None:
                 slots[n:bucket].fill_(-1)
+            if self.mixed_graph is not None and self.mixed_graph.sequences:
+                # Padding tokens sit at position 0: they complete no
+                # compressed block and see no context.
+                input_data.positions[n:bucket].zero_()
+                mrope = getattr(input_data, "mrope_positions", None)
+                if mrope is not None:
+                    mrope[:, n:bucket].zero_()
         graph.capture.replay()
-        if self.mixed_graph is not None and self.mixed_graph.gdn:
+        if self.mixed_graph is not None and (self.mixed_graph.gdn or self.mixed_graph.sequences):
             # Snapshot copies are inside the graph; publish them once enqueued.
             input_data.mark_ssm_snapshot_writes_enqueued()
         return graph.output[:n]

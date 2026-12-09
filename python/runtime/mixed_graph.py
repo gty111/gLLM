@@ -17,6 +17,14 @@ GDN (``gdn``):
   the step's offsets;
 * snapshot copies are padded with target ``-1`` (skipped).
 
+Per-sequence state (``sequences``), for layers that index the step by
+request (Qwen4 PLE and QSA): a padded copy of the step's sequence arrays with
+a fixed row count. Prefix rows are padded to the bucket's bound, then the
+prefill rows, empty padding rows, and one tail row owning the padding tokens.
+Padding rows have no KV, read and write the dummy state slot 0, and snapshot
+nowhere. QSA attention also gets fixed-capacity query routes (groups of a
+request's rows), padded with empty routes.
+
 Paged attention (``attention``):
 
 * the uniform prefix runs the decode kernel over the bucket's row bound,
@@ -54,14 +62,21 @@ class MixedGraphLayout:
     def __init__(self, *, max_tokens: int, max_rows: int, width: int, device,
                  gdn: bool = True, attention: bool = False, page_size: int = 0,
                  block_table: Optional[torch.Tensor] = None, mrope: bool = False,
-                 max_prefills: Optional[int] = None):
+                 max_prefills: Optional[int] = None, sequences: bool = False,
+                 route_group: int = 8):
         self.width = int(width)
         self.max_rows = int(max_rows)
         self.gdn = bool(gdn)
         self.attention = bool(attention)
         self.mrope = bool(mrope)
-        limit = ATTENTION_MAX_PREFILLS if self.attention else GDN_MAX_PREFILLS
-        self._scaled = self.attention and max_prefills is None
+        self.sequences = bool(sequences)
+        self.route_group = int(route_group)
+        limit = (
+            ATTENTION_MAX_PREFILLS if self.attention or sequences else GDN_MAX_PREFILLS
+        )
+        # Empty rows of request-tiled kernels (context attention, QSA
+        # scoring) cost with the bucket; scale their bound with it.
+        self._scaled = (self.attention or self.sequences) and max_prefills is None
         self.max_prefills = min(self.max_rows, limit if max_prefills is None else int(max_prefills))
         self.interval = FLASHINFER_CHECKPOINT_ALIGNMENT
         self.use_checkpoints = self.gdn and supports_flashinfer_checkpoints()
@@ -75,6 +90,12 @@ class MixedGraphLayout:
                 ckpt_idx=max_tokens // self.interval + P,
                 conv_table=2 * (max_tokens // CONV_BLOCK_M + P),
             )
+        if self.sequences:
+            S = self.max_rows + P + 1
+            sizes.update(
+                seq_cu=S + 1, seq_slots=S, seq_has_init=S, seq_snap_dst=S,
+                seq_ckpt=2 * S, routes=max_tokens // self.route_group + S + 1,
+            )
         self._offsets = {}
         offset = 0
         for name, size in sizes.items():
@@ -83,9 +104,21 @@ class MixedGraphLayout:
         self._size = offset
         self.buffer = torch.zeros(offset, dtype=torch.int32, device=device)
         self.verify_count = self._field(self.buffer, "count")
+        self.page_size = int(page_size)
+        self.block_table = block_table
+        if self.sequences:
+            S = self.max_rows + P + 1
+            self.seq_lens = torch.zeros(S, dtype=torch.int32, device=device)
+            self.seq_table = torch.zeros(
+                (S, block_table.shape[1]), dtype=torch.int32, device=device
+            )
+            self.seq_has_init = torch.zeros(S, dtype=torch.bool, device=device)
+            if self.width > 1:
+                self.verify_table = torch.zeros(
+                    (self.max_rows, self.width), dtype=torch.int32, device=device
+                )
+                self.verify_accepted = torch.ones(self.max_rows, dtype=torch.int32, device=device)
         if self.attention:
-            self.page_size = int(page_size)
-            self.block_table = block_table
             self.decode_seq_lens = torch.zeros(self.max_rows, dtype=torch.int32, device=device)
             self.context_seq_lens = torch.zeros(P, dtype=torch.int32, device=device)
             self.context_pages = torch.zeros(P + 1, dtype=torch.int32, device=device)
@@ -97,6 +130,16 @@ class MixedGraphLayout:
     def _field(self, buffer, name, length=None):
         offset, size = self._offsets[name]
         return buffer[offset: offset + (size if length is None else length)]
+
+    def sequence_rows(self, bucket: int) -> int:
+        R, P = self.bounds(bucket)
+        return R + P + 1
+
+    def route_capacity(self, bucket: int) -> int:
+        """Query routes planned for a bucket: each row's tokens in groups of
+        ``route_group``, so at most one partial group per row, and never more
+        routes than tokens."""
+        return min(bucket // self.route_group + self.sequence_rows(bucket), bucket)
 
     def bounds(self, bucket: int):
         """``(fixed-width rows, prefill rows)`` launched for ``bucket`` tokens."""
@@ -134,6 +177,23 @@ class MixedGraphLayout:
                         "checkpoint_cu_starts": f("ckpt_starts", P + 1),
                         "checkpoint_state_indices": f("ckpt_idx", bucket // self.interval + P),
                     }
+            if self.sequences:
+                S = rows + P + 1
+                routes = self.route_capacity(bucket)
+                view.sequences = SimpleNamespace(
+                    rows=S,
+                    prefix_rows=rows,
+                    cu=f("seq_cu", S + 1),
+                    slots=f("seq_slots", S),
+                    has_init=self.seq_has_init[:S],
+                    snapshot_targets=f("seq_snap_dst", S),
+                    checkpoints=f("seq_ckpt", 2 * S).view(S, 2),
+                    routes=f("routes", routes + 1),
+                    seq_lens=self.seq_lens[:S],
+                    block_table=self.seq_table[:S],
+                    verify_table=self.verify_table[:rows] if self.width > 1 else None,
+                    verify_accepted=self.verify_accepted[:rows] if self.width > 1 else None,
+                )
             if self.attention:
                 view.attention = SimpleNamespace(
                     rows=rows,
@@ -184,7 +244,11 @@ class MixedGraphLayout:
         cu[P + 1:] = qsl[n]
         if self.gdn and not self._prepare_gdn(input_data, field, qsl, R, n, P, P_bound, bucket):
             return False
+        if self.sequences:
+            self._prepare_sequences(input_data, field, qsl, R, n, R_bound, P_bound, bucket)
         self.buffer.copy_(host, non_blocking=True)
+        if self.sequences:
+            self._prepare_sequence_tensors(input_data, R, n, R_bound, P_bound)
 
         if self.attention:
             # Device-side like the eager metadata: the KV lengths and block
@@ -202,6 +266,69 @@ class MixedGraphLayout:
             self.context_pages[0].zero_()
             torch.cumsum(pages, dim=0, out=self.context_pages[1: P_bound + 1])
         return True
+
+    def _sequence_rows(self, R, n, R_bound):
+        """Padded positions of the step's rows: the prefix, then the prefills."""
+        return np.concatenate((np.arange(R), R_bound + np.arange(n - R)))
+
+    def _prepare_sequences(self, input_data, field, qsl, R, n, R_bound, P_bound, bucket):
+        S = R_bound + P_bound + 1
+        rows = self._sequence_rows(R, n, R_bound)
+        cu = field("seq_cu")[: S + 1]
+        cu[: R + 1] = qsl[: R + 1]
+        cu[R + 1: R_bound + 1] = qsl[R]
+        cu[R_bound: R_bound + n - R + 1] = qsl[R:]
+        cu[R_bound + n - R + 1: S] = qsl[n]
+        cu[S] = bucket
+
+        def per_row(name, values, pad):
+            out = field(name)[:S]
+            out[:] = pad
+            out[rows] = values
+            return out
+
+        per_row("seq_slots", input_data.recurrent_state_slot_per_seq_cpu.numpy()[:n], 0)
+        per_row("seq_has_init", input_data.has_initial_state_per_seq_cpu.numpy()[:n], 0)
+        targets = getattr(input_data, "ssm_snapshot_write_slot_per_seq_cpu", None)
+        per_row("seq_snap_dst", -1 if targets is None else targets.numpy()[:n], -1)
+        checkpoints = field("seq_ckpt")[: 2 * S].reshape(S, 2)
+        checkpoints[:] = -1
+        chunk = getattr(input_data, "ssm_chunk_checkpoints", None)
+        if chunk is not None:
+            checkpoints[rows] = chunk._cpu_view.numpy()[:n]
+
+        # Query routes: up to ``route_group`` rows of one request each.
+        lengths = np.diff(qsl)
+        per = (lengths + self.route_group - 1) // self.route_group
+        total = int(per.sum())
+        starts = np.repeat(qsl[:-1], per) + self.route_group * (
+            np.arange(total) - np.repeat(np.cumsum(per) - per, per)
+        )
+        routes = field("routes")[: self.route_capacity(bucket) + 1]
+        routes[:total] = starts
+        routes[total:] = qsl[n]
+
+    def _prepare_sequence_tensors(self, input_data, R, n, R_bound, P_bound):
+        """Device-side per-sequence rows (on the device already; an MTP
+        step patches them there)."""
+        S = R_bound + P_bound + 1
+        P = n - R
+        lens, table = self.seq_lens[:S], self.seq_table
+        lens.zero_()
+        lens[:R].copy_(input_data.seq_lens[:R])
+        lens[R_bound: R_bound + P].copy_(input_data.seq_lens[R:n])
+        table[:R].copy_(self.block_table[:R])
+        table[R_bound: R_bound + P].copy_(self.block_table[R:n])
+        self.seq_has_init[:S].copy_(self._field(self.buffer, "seq_has_init", S))
+        if self.width > 1:
+            self.verify_table[:R].copy_(input_data.ssm_block_table_2d[:R, : self.width])
+            self.verify_table[R:R_bound].zero_()
+            self.verify_accepted[:R].copy_(input_data.ssm_num_accepted[:R])
+            self.verify_accepted[R:R_bound].fill_(1)
+
+    def sequence_input(self, input_data, bucket: int):
+        """``input_data`` as the captured per-sequence layers read it."""
+        return SequenceInput(input_data, self, bucket)
 
     def _prepare_gdn(self, input_data, field, qsl, R, n, P, P_bound, bucket) -> bool:
         slots = field("slots")[:P_bound]
@@ -254,3 +381,68 @@ class MixedGraphLayout:
             src[: rows.size] = slots[rows]
             dst[: rows.size] = targets[rows]
         return True
+
+
+class SequenceInput:
+    """A step's inputs with the padded per-sequence rows of a bucket.
+
+    Exposes the accessors the per-sequence layers use; anything else falls
+    through to the real ``input_data``. The step reads as a mixed one: the
+    snapshot copies take the per-row (source, target) pairs, padded with
+    target ``-1``.
+    """
+
+    max_query_len = 2
+
+    def __init__(self, input_data, layout: MixedGraphLayout, bucket: int):
+        self._data = input_data
+        self._bucket = bucket
+        self._view = layout.view(bucket).sequences
+        self._mrope = layout.mrope
+        self.num_mtp_verify_rows = self._view.prefix_rows if layout.width > 1 else 0
+        self.ssm_chunk_checkpoints = self._view.checkpoints
+        self.seq_lens = self._view.seq_lens
+        self.block_table = self._view.block_table
+
+    def __getattr__(self, name):
+        return getattr(self._data, name)
+
+    def get_tokens(self):
+        return self._data.tokens[: self._bucket]
+
+    def get_position(self):
+        if self._mrope:
+            return self._data.mrope_positions[:, : self._bucket]
+        return self._data.positions[: self._bucket]
+
+    def get_slot_mapping(self):
+        return self._data.slot_mapping[: self._bucket]
+
+    def get_query_start_loc(self):
+        return self._view.cu
+
+    def get_seq_lens(self):
+        return self._view.seq_lens
+
+    def get_block_table(self):
+        return self._view.block_table
+
+    def get_recurrent_state_slot_per_seq(self):
+        return self._view.slots
+
+    def get_has_initial_state_per_seq(self):
+        return self._view.has_init
+
+    def get_ssm_block_table_2d(self):
+        return self._view.verify_table
+
+    def get_ssm_num_accepted(self):
+        return self._view.verify_accepted
+
+    def get_ssm_snapshot_write_slot_per_seq(self):
+        return self._view.snapshot_targets
+
+    def get_ssm_snapshot_copy_indices(self, row_start: int = 0):
+        if row_start:
+            raise NotImplementedError("captured snapshot copies start at row 0")
+        return self._view.slots, self._view.snapshot_targets

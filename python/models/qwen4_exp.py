@@ -177,6 +177,12 @@ def validate_tp_config(config, size: int) -> None:
         raise ValueError("KV heads must divide or be divided by TP size")
 
 
+def _sequence_layout():
+    """The mixed-step layout when capturing per-sequence layers in a graph."""
+    layout = getattr(PiecewiseRuntime.current(), "mixed_graph", None)
+    return layout if layout is not None and layout.sequences else None
+
+
 def _ple_source_slots(input_data):
     slots = input_data.get_recurrent_state_slot_per_seq().long().clone()
     count = int(getattr(input_data, "num_mtp_verify_rows", 0))
@@ -298,6 +304,17 @@ class Qwen4ExpAttention(nn.Module):
         return self.o_proj(output)
 
     def forward_piecewise(self, input_data, hidden, *passthrough):
+        layout = _sequence_layout()
+        if layout is not None:
+            # Captured with the padded step layout: no break.
+            bucket = hidden.shape[0]
+            output = self._forward_core(
+                layout.sequence_input(input_data, bucket),
+                self.qkv_proj(hidden),
+                self.indexer.index_qk_proj(hidden),
+                graph=layout.view(bucket).sequences,
+            )
+            return self.o_proj(output), *passthrough
         qkv = project_into_boundary(self.qkv_proj, hidden, 0)
         index_qk = project_into_boundary(self.indexer.index_qk_proj, hidden, 1)
         output, *bridged = piecewise_dynamic_tensor(
@@ -309,7 +326,7 @@ class Qwen4ExpAttention(nn.Module):
         )
         return self.o_proj(output), *bridged
 
-    def _forward_core(self, input_data, qkv, index_qk):
+    def _forward_core(self, input_data, qkv, index_qk, graph=None):
         gate = qkv[:, : 2 * self.q_size].reshape(-1, self.num_heads, 2 * self.head_dim)[
             ..., self.head_dim :
         ]
@@ -360,7 +377,12 @@ class Qwen4ExpAttention(nn.Module):
             eps=self.indexer.k_layernorm.variance_epsilon,
         )
         backend = self.sparse_backend
-        metadata = backend.forward_metadata(input_data)
+        if graph is None:
+            metadata = backend.forward_metadata(input_data)
+        else:
+            metadata = backend.graph_metadata(
+                input_data, graph, qkv.shape[0], segment.page_size
+            )
         selected = None
         if metadata is None or not metadata.direct_prefix:
             selected = select_paged_query(
@@ -491,9 +513,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
     def forward(self, input_data, streams):
         if self.ple is not None:
-            streams = piecewise_dynamic_tensor(
-                lambda x: self._ple_block(input_data, x), streams
-            )
+            layout = _sequence_layout()
+            if layout is not None:
+                streams = self._ple_block(
+                    layout.sequence_input(input_data, streams.shape[0]), streams
+                )
+            else:
+                streams = piecewise_dynamic_tensor(
+                    lambda x: self._ple_block(input_data, x), streams
+                )
         hidden, residual = self.attn_hyper_connection.mix(streams)
         attention = self.self_attn if self.self_attn is not None else self.linear_attn
         if PiecewiseRuntime.current() is not None:
@@ -580,9 +608,15 @@ class Qwen4ExpModel(nn.Module):
         )
         for layer in self.layers:
             streams = layer(input_data, streams)
-        streams = piecewise_dynamic_tensor(
-            lambda x: self._finish_states(input_data, x), streams
-        )
+        layout = _sequence_layout()
+        if layout is not None:
+            streams = self._finish_states(
+                layout.sequence_input(input_data, streams.shape[0]), streams
+            )
+        else:
+            streams = piecewise_dynamic_tensor(
+                lambda x: self._finish_states(input_data, x), streams
+            )
         if getattr(self.config, "mtp_enabled", False):
             return streams
         hidden, _ = self.hyper_connection_mixer.mix(streams)
@@ -636,6 +670,16 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
     supports_full_cuda_graph = True
     supports_piecewise_cuda_graph = True
     supports_mtp_verify_cuda_graph = True
+
+    @property
+    def mixed_graph_sequences(self) -> bool:
+        """PLE and QSA run inside mixed-step graphs. Padding tokens at
+        position 0 must complete no compressed index block."""
+        return all(
+            layer.self_attn.ratio > 1
+            for layer in self.model.layers
+            if layer.self_attn is not None
+        )
 
     @property
     def ssm_prefill_checkpoint_alignment(self) -> int:
@@ -896,6 +940,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.output_hidden_size = (
             config.text_config.hidden_size if lm is None else lm.output_hidden_size
         )
+
+    @property
+    def mixed_graph_sequences(self) -> bool:
+        lm = self.language_model
+        return lm is not None and lm.mixed_graph_sequences
 
     @property
     def mtp(self):

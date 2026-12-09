@@ -283,7 +283,10 @@ class CudaGraphMixin:
         attention = bool(attention_layers) and all(
             isinstance(layer.backend, FlashInferAttentionBackend) for layer in attention_layers
         )
-        if not gdn and not attention:
+        # Models whose per-sequence layers (Qwen4 PLE and QSA) read the
+        # padded step layout.
+        sequences = bool(getattr(self.model, "mixed_graph_sequences", False))
+        if not gdn and not attention and not sequences:
             return None
         width = 1
         if self.mtp_enabled:
@@ -298,10 +301,15 @@ class CudaGraphMixin:
             page_size=data.page_size,
             block_table=data.block_table,
             mrope=bool(getattr(self, "uses_mrope", False)),
+            sequences=sequences,
         )
         logger.info(
             "Captured in piecewise graphs: %s (%s rows first, up to %d prefill rows)",
-            " and ".join(name for name, on in (("GDN", gdn), ("attention", attention)) if on),
+            " and ".join(
+                name for name, on in (
+                    ("GDN", gdn), ("attention", attention), ("per-sequence layers", sequences)
+                ) if on
+            ),
             "MTP verify" if width > 1 else "decode",
             layout.max_prefills,
         )

@@ -116,6 +116,8 @@ def _prepare_qsa(
         d = tl.arange(0, BD)
         tl.store(Q + (row * HEADS + head) * DIM + d, q, d < DIM)
     slot = tl.load(Slots + row).to(tl.int64)
+    # Graph padding rows carry slot -1 and store nothing.
+    live = slot >= 0
     page, offset = slot // PAGE, slot % PAGE
     if head < KV_HEADS:
         k = _norm_rope(
@@ -141,8 +143,8 @@ def _prepare_qsa(
             d < DIM,
             0,
         )
-        tl.store(KCache + page * K0 + offset * K1 + head * K2 + d, k, d < DIM)
-        tl.store(VCache + page * V0 + offset * V1 + head * V2 + d, v, d < DIM)
+        tl.store(KCache + page * K0 + offset * K1 + head * K2 + d, k, (d < DIM) & live)
+        tl.store(VCache + page * V0 + offset * V1 + head * V2 + d, v, (d < DIM) & live)
     if head < INDEX_HEADS:
         iq = _norm_rope(
             Index,
@@ -180,7 +182,7 @@ def _prepare_qsa(
             0,
         )
         entry = tl.where(d < IDIM, raw, tl.where(d >= 2 * IDIM, rotary, 0))
-        tl.store(ICache + page * I0 + offset * I1 + d, entry, d < ENTRY)
+        tl.store(ICache + page * I0 + offset * I1 + d, entry, (d < ENTRY) & live)
         low, high = 0, REQUESTS
         while low < high:
             mid = (low + high) // 2

@@ -294,3 +294,123 @@ def test_attention_layout_matches_the_eager_split(width):
     backend.forward_graph(q, k_cache, v_cache, layout.view(bucket).attention,
                           dim ** -0.5, out=out)
     torch.testing.assert_close(out[:tokens], expected, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_sequence_layout_pads_prefix_and_prefill_rows():
+    from gllm.runtime.mixed_graph import MixedGraphLayout
+
+    width, bucket = 4, 64
+    block_table = torch.arange(32 * 4, dtype=torch.int32, device="cuda").view(32, 4)
+    layout = MixedGraphLayout(max_tokens=128, max_rows=8, width=width, device="cuda",
+                              gdn=False, sequences=True, page_size=16, block_table=block_table)
+    qsl = [0, 4, 8, 18, 21]
+    seq_lens = torch.zeros(32, dtype=torch.int32, device="cuda")
+    seq_lens[:4] = torch.tensor([40, 50, 10, 7], dtype=torch.int32)
+    ssm_table = torch.arange(32 * width, dtype=torch.int32, device="cuda").view(32, width) + 100
+    data = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor(qsl, dtype=torch.int32),
+        num_mtp_verify_rows=2, num_decodes=2, max_query_len=10, seq_lens=seq_lens,
+        recurrent_state_slot_per_seq_cpu=torch.tensor([5, 6, 7, 9], dtype=torch.int32),
+        has_initial_state_per_seq_cpu=torch.tensor([True, True, False, True]),
+        ssm_snapshot_write_slot_per_seq_cpu=torch.tensor([-1, -1, 30, -1], dtype=torch.int32),
+        ssm_chunk_checkpoints=None,
+        ssm_block_table_2d=ssm_table,
+        ssm_num_accepted=torch.tensor([2, 3] + [9] * 30, dtype=torch.int32, device="cuda"),
+    )
+    assert layout.prepare(data, bucket)
+    view = layout.view(bucket).sequences
+    R_bound, S = 8, view.rows
+    assert S == R_bound + 8 + 1
+    # Prefix rows padded to the bound, then the prefills, empty rows, and a
+    # tail row that owns the padding tokens.
+    assert view.cu.tolist() == [0, 4] + [8] * 7 + [18, 21] + [21] * 6 + [bucket]
+    rows = [0, 1, R_bound, R_bound + 1]
+    expected_slots = [0] * S
+    for row, slot in zip(rows, [5, 6, 7, 9]):
+        expected_slots[row] = slot
+    assert view.slots.tolist() == expected_slots
+    assert view.has_init.nonzero().flatten().tolist() == [0, 1, R_bound + 1]
+    assert view.snapshot_targets.tolist() == [-1] * R_bound + [30] + [-1] * (S - R_bound - 1)
+    assert view.seq_lens.tolist() == [40, 50] + [0] * 6 + [10, 7] + [0] * (S - 10)
+    assert view.block_table[R_bound].tolist() == block_table[2].tolist()
+    assert view.verify_table[:2].tolist() == ssm_table[:2].tolist()
+    assert view.verify_table[2:].abs().sum().item() == 0
+    assert view.verify_accepted.tolist() == [2, 3] + [1] * 6
+    # Routes of at most eight rows of one request, padded with empty routes.
+    assert view.routes.tolist() == [0, 4, 8, 16, 18] + [21] * (view.routes.numel() - 5)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="SM100 required",
+)
+@torch.inference_mode()
+def test_block_sparse_route_plan_replays_new_layouts():
+    """A fixed route capacity, padded with empty routes, matches the exact
+    ragged plan and replays a captured graph over a different layout."""
+    from flashinfer.attention.prims_ts import make_q_token_kv_block_sparse_qo_indptr
+
+    from gllm.layers.attention.sparse.qsa import BlockSparsePlan, block_sparse_attention
+    from test_sparse_attention_fused import _block_sparse_case, _plan_args
+
+    page, bucket, capacity = 16, 256, 64
+    layouts = [[(700, 1), (40, 1), (300, 90), (0, 37)], [(1200, 1), (5, 120), (900, 8)]]
+    # One arena holds both layouts' requests; each step uses its own.
+    union = _block_sparse_case(layouts[0] + layouts[1], layers=1, page=page)
+    keys, values = union["keys"][:, 0], union["values"][:, 0]
+    count, cols = union["count"], union["table"].shape[1]
+    routes = torch.zeros(capacity + 1, dtype=torch.int32, device="cuda")
+    query = torch.zeros(bucket, 16, 256, device="cuda", dtype=torch.bfloat16)
+    ids = torch.full((bucket, count), -1, dtype=torch.int32, device="cuda")
+    requests = torch.zeros(bucket, dtype=torch.int32, device="cuda")
+    positions = torch.zeros(bucket, dtype=union["positions"].dtype, device="cuda")
+    lengths = torch.zeros(8, dtype=torch.int32, device="cuda")
+    table = torch.zeros(8, cols, dtype=torch.int32, device="cuda")
+
+    def step(index):
+        first = len(layouts[0]) if index else 0
+        reqs = layouts[index]
+        lo = sum(q for _, q in (layouts[0] if index else []))
+        n = sum(q for _, q in reqs)
+        starts = torch.tensor([0] + [q for _, q in reqs]).cumsum(0).int()
+        case = dict(
+            query=union["query"][lo: lo + n], block_ids=union["block_ids"][lo: lo + n],
+            requests=union["requests"][lo: lo + n] - first,
+            positions=union["positions"][lo: lo + n], starts=starts,
+            lengths=union["lengths"][first: first + len(reqs)].contiguous(),
+            table=union["table"][first: first + len(reqs)].contiguous(),
+        )
+        exact = make_q_token_kv_block_sparse_qo_indptr(starts, n, group_size=8, device="cpu")
+        routes.fill_(n)
+        routes[: exact.numel()] = exact.cuda()
+        query.zero_(); ids.fill_(-1); requests.zero_(); positions.zero_(); lengths.zero_()
+        query[:n], ids[:n], requests[:n], positions[:n] = (
+            case["query"], case["block_ids"], case["requests"], case["positions"])
+        lengths[: len(reqs)] = case["lengths"]
+        table[: len(reqs)] = case["table"]
+        return n, case
+
+    args = _plan_args(dict(union, table=table), page)
+    plan = BlockSparsePlan().prepare(None, lengths, routes=(routes, bucket), **args)
+    scale = 256 ** -0.5
+    run = lambda: block_sparse_attention(query, keys, values, table, ids, requests, positions,
+                                         plan, page_size=page, ratio=4, scale=scale, layer=0)
+    step(0)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        run()
+        plan.captured = True
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = run()
+    for index in (1, 0):
+        n, case = step(index)
+        graph.replay()
+        exact = BlockSparsePlan().prepare(
+            case["starts"], case["lengths"], **_plan_args(dict(union, table=case["table"]), page))
+        expected = block_sparse_attention(
+            case["query"], keys, values, case["table"], case["block_ids"], case["requests"],
+            case["positions"], exact, page_size=page, ratio=4, scale=scale, layer=0)
+        torch.testing.assert_close(out[:n], expected, atol=0, rtol=0)
+        assert out[n:].abs().max().item() == 0
