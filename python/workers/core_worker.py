@@ -766,9 +766,8 @@ class CoreWorker(Worker):
         with torch.cuda.stream(forward_stream):
             forward_stream.wait_stream(default_stream)
             if plan.staged:
-                # A verify step with prefill rows: its input and page-table
-                # writes come in the step's one copy (``_apply`` left the
-                # writes to it).
+                # The step's input and page-table writes come in its one
+                # copy (``_apply`` left the writes to it).
                 step = self._staging.upload(plan, forward_stream)
                 if step.writes is not None:
                     self._page_tables.apply_device_writes(step.writes)

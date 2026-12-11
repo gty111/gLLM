@@ -20,6 +20,7 @@ from gllm.runtime.cache_arena import (
 from gllm.runtime.sequence import GenerationSequence
 from gllm.runtime.sleep_mode import KV_CACHE_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
+from gllm.runtime.state_reset import slot_bytes, zero_slots
 from gllm.utils import async_tensor_h2d, get_dtype_bytes
 
 # DeepSeek Sparse Attention FP8 MLA cache: the nope latent is quantized in
@@ -592,6 +593,7 @@ class SSMSegment(RecurrentStateSegment):
             state_cache.tensor("temporal_state"),
             *self.auxiliary_states.values(),
         ]
+        self._slot_bytes = [slot_bytes(state) for state in self._slot_states]
 
         self._reserve_dummy_slot()
 
@@ -621,13 +623,13 @@ class SSMSegment(RecurrentStateSegment):
     def reset_blocks(self, blocks: list) -> None:
         """Zero several blocks on the current stream.
 
-        A block is one contiguous entry per state tensor, so a fill per block
-        runs near write bandwidth; a single indexed fill over all blocks is
-        several times slower for multi-megabyte entries.
+        A block is one contiguous entry per state tensor. One kernel per state
+        writes every listed entry at bandwidth; an indexed fill was several
+        times slower for multi-megabyte entries, and a fill per block costs a
+        launch per block and state.
         """
-        for block in blocks:
-            for state in self._slot_states:
-                state[block].zero_()
+        if blocks:
+            zero_slots(self._slot_bytes, list(blocks))
 
     def allocate_block_table(self, n: int) -> Optional[list]:
         """Borrow ``n`` blocks for a sequence's SSM state block table.

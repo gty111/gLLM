@@ -161,9 +161,7 @@ impl BatchPlan {
     /// offsets, and the sampling inputs (temperature and top-p as `f32`,
     /// top-k as `i32`, each a run of rows, packed two to a word).
     ///
-    /// A step is staged when the core names device page-table rows and it
-    /// is either plain or a verify step with prefill rows (a decode-only
-    /// verify step stages its input on the device from the previous step).
+    /// A step is staged when the core names device page-table rows.
     /// A verify row's ids are `-(req + 1)` and `width - 1` zeros: the
     /// runner replaces them with the anchor token and the drafts, and its
     /// `ctx` with the accepted length, on the device.
@@ -175,7 +173,7 @@ impl BatchPlan {
     pub fn encode(&self) -> Vec<u8> {
         let n = self.req.len();
         let verify = if self.decode_width > 1 { self.num_decode } else { 0 };
-        let staged = !self.row.is_empty() && (self.decode_width == 1 || n > verify);
+        let staged = !self.row.is_empty();
         let ids_of = |i: usize| -> usize {
             if i < verify {
                 self.decode_width

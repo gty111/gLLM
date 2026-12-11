@@ -534,9 +534,7 @@ class RustDriver:
         staged = plan.get("staged")
         width = plan["decode_width"]
         verify = plan["num_decode"] if width > 1 else 0
-        assert (staged is not None) == (width == 1 or len(rows) > verify)
-        if staged is None:
-            return
+        assert staged is not None, "a step with device rows is staged"
         n = len(rows)
         meta = np.frombuffer(staged[0], dtype=np.int64).reshape(n, 8).tolist()
         ids = np.frombuffer(staged[1], dtype=np.int64).tolist()

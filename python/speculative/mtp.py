@@ -9,6 +9,7 @@ original meaning.
 import contextlib
 from typing import List, Optional
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from attr import dataclass
@@ -27,6 +28,7 @@ from gllm.distributed.parallel_state import (
 from gllm.layers.sampler import _joint_top_k_top_p_renorm
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData
+from gllm.runtime.input_kernels import RowField
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
 from gllm.speculative.drafter import DraftRequest
@@ -69,6 +71,10 @@ class MtpVerifyResult:
 
 class MtpMixin:
     """MTP speculative-decoding methods mixed into ``ModelRunner``."""
+
+    # ``(plan, DeviceStep)`` of a speculative step the engine core staged,
+    # set by the worker for the duration of its launch.
+    _mtp_staged_step = None
 
     def mtp_speculate_batch(self, num_decodes: int) -> bool:
         """Should this step speculate, given the decode batch size?
@@ -397,6 +403,61 @@ class MtpMixin:
         if float(top_ps.min().item()) < 1.0:
             probs = top_p_renorm_prob(probs, top_ps)
         return probs
+
+    def _mtp_staged_sampling(self, nd: int):
+        """A staged step's sampling inputs of its ``nd`` verify rows, on the
+        host (``temps, top_ks`` arrays) and the device (``temps[nd, 1],
+        top_ks, top_ps`` in the target's dtypes), or ``None``.
+
+        The core packs what ordinary sampling reads: temperature (1 when at
+        most 1e-5), top-p, and top-k (1 for temperature 0, the vocabulary
+        size for -1)."""
+        staged = self._mtp_staged_step
+        if staged is None:
+            return None
+        plan, device = staged
+        n = plan.num_rows
+        host = plan.sampling
+        dtype = self.memory_manager.dtype
+        dev = device.sampling
+        return (
+            host[:nd].view(np.float32), host[2 * n:2 * n + nd],
+            dev[:nd].view(torch.float32).to(dtype).unsqueeze(1),
+            dev[2 * n:2 * n + nd],
+            dev[n:n + nd].view(torch.float32).to(dtype),
+        )
+
+    def _mtp_any_sampled(self, seqs) -> bool:
+        """Whether a row of this step samples (neither greedy nor top-k 1)."""
+        staged = self._mtp_staged_step
+        if staged is None:
+            return any(s.temperature != 0 and s.top_k != 1 for s in seqs)
+        plan = staged[0]
+        n = plan.num_rows
+        return bool((plan.sampling[2 * n:2 * n + len(seqs)] != 1).any())
+
+    def _mtp_target_sampling(self, seqs, dev):
+        """Target p's inputs: ``(temps, top_ks, top_ps)`` on the device, and
+        the host routing of the batch -- whether a row is greedy, the compact
+        support capacity (``None`` for dense) and whether any row scales by
+        temperature (as ``Sampler._get_sampling_flags``, resolved once so
+        chunking cannot change a row's transform)."""
+        staged = self._mtp_staged_sampling(len(seqs))
+        if staged is None:
+            temps, top_ks, top_ps = self._mtp_sample_params(seqs, dev, target=True)
+            has_greedy = any(s.temperature == 0 or s.top_k == 1 for s in seqs)
+            need_temperature = any(
+                s.temperature > 1e-5 and abs(s.temperature - 1.0) > 1e-5 for s in seqs
+            )
+            return (temps, top_ks, top_ps, has_greedy,
+                    self._mtp_target_capacity(seqs), need_temperature)
+        host_temps, host_ks, temps, top_ks, top_ps = staged
+        capacity = None
+        if ((host_ks > 0) & (host_ks <= self._TARGET_TOP_K_LIMIT)).all():
+            capacity = min(int(host_ks.max()) + self._SPARSE_TIE_MARGIN,
+                           self.memory_manager.vocab_size)
+        return (temps, top_ks, top_ps, bool((host_ks == 1).any()), capacity,
+                bool((np.abs(host_temps - 1.0) > 1e-5).any()))
 
     def _mtp_sample_params(self, seqs, dev, *, target=False):
         """Per-seq ``(temps[n,1], top_ks[n], top_ps[n])`` on the device.
@@ -1085,6 +1146,17 @@ class MtpMixin:
             out.append(int(delta) if delta is not None else 0)
         return out
 
+    def _mtp_staged_rows(self, nd: int):
+        """The engine core's row meta (``[nd, ROW_W]``, host) of this step's
+        verify rows, when the step is staged."""
+        staged = self._mtp_staged_step
+        if staged is None:
+            return None
+        plan = staged[0]
+        if plan.num_decode != nd:
+            raise RuntimeError(f"staged step verifies {plan.num_decode} rows, MTP step {nd}")
+        return plan.meta[:nd]
+
     def _mtp_gpu_prep_batch(self, decode_seqs, ctx_lens, x1, bucket):
         """Stage this MTP step's per-seq facts, returning the prep helper.
 
@@ -1108,6 +1180,7 @@ class MtpMixin:
             # authoritative context/x1/resume column is overwritten D2D below.
             x1=([0] * len(decode_seqs) if torch.is_tensor(x1) else x1),
             dummy_page=self.memory_manager.dummy_page,
+            row_meta=self._mtp_staged_rows(len(decode_seqs)),
             mrope_deltas=self._mtp_mrope_deltas(decode_seqs),
             ctx_lens_gpu=(async_state.context_lens if async_state else None),
             x1_gpu=(
@@ -1474,9 +1547,7 @@ class MtpMixin:
         # batch samples take the lossless rejection path. Match ordinary
         # sampling's all-greedy predicate before temperature scaling: BF16
         # scaling can round distinct logits to a tie. No env flag.
-        _rej_active = self._mtp_can_sample and any(
-            s.temperature != 0 and s.top_k != 1 for s in decode_seqs
-        )
+        _rej_active = self._mtp_can_sample and self._mtp_any_sampled(decode_seqs)
         self._mtp_sampling_seen |= _rej_active
         # Greedy and sampled batches share the same GPU completion contract.  The
         # completion carries variable-width decode commits followed by the
@@ -1490,8 +1561,13 @@ class MtpMixin:
         orig_tokens = [s.token_ids for s in decode_seqs]
         # Cached context per seq: everything before the uncached x1. Under
         # overlap these lengths include optimistic placeholders and therefore
-        # bound the device-side context from above.
-        ctx_lens = [len(tokens) - 1 for tokens in orig_tokens]
+        # bound the device-side context from above. A staged step carries
+        # them, with each row's device page-table row and page count.
+        row_meta = self._mtp_staged_rows(nd)
+        if row_meta is not None:
+            ctx_lens = row_meta[:, RowField.CTX].tolist()
+        else:
+            ctx_lens = [len(tokens) - 1 for tokens in orig_tokens]
         orig_ctn = [s.computed_token_num for s in decode_seqs]
         orig_tctn = [s.to_compute_token_num for s in decode_seqs]
         orig_compute_tokens = [s.to_compute_tokens for s in decode_seqs]
@@ -1503,9 +1579,11 @@ class MtpMixin:
         # Doing it here (instead of once per phase) also freezes every seq's page
         # table for the rest of the step, which is what lets the GPU-native prep
         # stage the page tables a single time (see ``_mtp_gpu_prep_batch``).
-        self.memory_manager.pre_allocate_page_for_lengths(
-            decode_seqs, [ctx + 1 + k for ctx in ctx_lens]
-        )
+        # A staged step's pages are the core's, already reserved for the window.
+        if row_meta is None:
+            self.memory_manager.pre_allocate_page_for_lengths(
+                decode_seqs, [ctx + 1 + k for ctx in ctx_lens]
+            )
 
         # --- Hybrid GDN recurrent-state: block-table column commit ---
         # The verify forward (GDN ``_forward_mtp_verify``) wrote each of the
@@ -1630,16 +1708,9 @@ class MtpMixin:
         p_dense = None
         target_capacity = None
         if _use_rej:
-            target_has_greedy = any(s.temperature == 0 or s.top_k == 1 for s in decode_seqs)
-            target_capacity = self._mtp_target_capacity(decode_seqs)
             num_v = nd * (1 + kk)
-            # Match Sampler._get_sampling_flags for this logical verify batch.
-            # Resolve on host once: chunking must not change a row's transform.
-            target_need_temperature = any(
-                s.temperature > 1e-5 and abs(s.temperature - 1.0) > 1e-5
-                for s in decode_seqs
-            )
-            temps, top_ks, top_ps = self._mtp_sample_params(decode_seqs, dev, target=True)
+            (temps, top_ks, top_ps, target_has_greedy, target_capacity,
+             target_need_temperature) = self._mtp_target_sampling(decode_seqs, dev)
             rep = 1 + kk
             p_dense = (
                 v_logits[:num_v], temps.repeat_interleave(rep, dim=0),
