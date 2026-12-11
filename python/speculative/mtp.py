@@ -31,6 +31,7 @@ from gllm.runtime.input_data import InputData
 from gllm.runtime.input_kernels import RowField
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
+from gllm.speculative.compact_target import accept_and_select, window_cutoff_mass
 from gllm.speculative.drafter import DraftRequest
 from gllm.speculative.repetition_penalty import SpeculativeRepetitionPenalty
 from gllm.utils import async_tensor_h2d
@@ -67,6 +68,10 @@ class MtpVerifyResult:
     new_state_context_lens: Optional[torch.Tensor] = None
     new_state_tokens: Optional[torch.Tensor] = None
     new_state_hidden: Optional[torch.Tensor] = None
+
+
+def _unit_stride(x: torch.Tensor) -> torch.Tensor:
+    return x if x.stride(-1) == 1 else x.contiguous()
 
 
 class MtpMixin:
@@ -606,13 +611,13 @@ class MtpMixin:
     # Planning allowance for the target transforms, per element of a chunk's
     # ``[rows, vocab]`` logits: the dense one holds the scaled logits, the
     # float probabilities, two threshold masks and its result; the compact one
-    # the scaled logits, the probabilities and a comparison mask. This is not
-    # a measured CUDA allocator bound: arena profiling must exercise the same
-    # transforms and residual lifetimes. One complete request is the minimum
+    # only the scaled logits and the probabilities (its kernels read them in
+    # place). This is not a measured CUDA allocator bound: arena profiling
+    # must exercise the same transforms and residual lifetimes. One complete request is the minimum
     # block even if it exceeds this budget.
     _DENSE_P_CHUNK_BYTES = 512 << 20
     _TARGET_P_WORK_BYTES_PER_ELEMENT = 32
-    _COMPACT_P_WORK_BYTES_PER_ELEMENT = 16
+    _COMPACT_P_WORK_BYTES_PER_ELEMENT = 4
 
     @staticmethod
     def _mtp_accepted_prefix(p_d, q_d, u):
@@ -746,21 +751,8 @@ class MtpMixin:
         vocab = probs.shape[-1]
         width = min(capacity, vocab)
         values = probs.topk(width, dim=-1, sorted=True).values.float()
-        ranks = torch.arange(width, device=probs.device).expand_as(values)
-        starts = torch.cat((torch.ones_like(values[:, :1], dtype=torch.bool),
-                            values[:, 1:] != values[:, :-1]), dim=1)
-        groups = torch.where(starts, ranks, 0).cummax(1).values
-        cumulative = values.cumsum(1)
-        above = cumulative.gather(1, (groups - 1).clamp_min_(0))
-        above.masked_fill_(groups == 0, 0.)
-        del cumulative
-        keep = (groups < top_ks[:, None]) & (values > 0)
-        keep &= ((top_ps[:, None] <= 0) | (top_ps[:, None] >= 1)
-                 | (above < top_ps[:, None]))
-        cutoff = torch.where(keep, values, torch.inf).amin(1, keepdim=True)
-        count = (probs >= cutoff).sum(1, keepdim=True, dtype=torch.int32)
-        mass = torch.where(keep, values, 0.).sum(1, keepdim=True)
-        mass += cutoff * (count - width).clamp_min_(0)
+        cutoff, mass = window_cutoff_mass(probs, values, top_ks, top_ps)
+        cutoff, mass = cutoff[:, None], mass[:, None]
         greedy_ids = None
         if has_greedy:
             greedy_ids = torch.where(top_ks == 1, scaled.argmax(-1), -1).unsqueeze(1)
@@ -783,7 +775,6 @@ class MtpMixin:
                   (self._COMPACT_P_WORK_BYTES_PER_ELEMENT * vocab * width), 1)
         accepted = torch.empty(nd, dtype=torch.int64, device=logits.device)
         p_row = torch.empty((nd, vocab), dtype=torch.float32, device=logits.device)
-        token_ids = torch.arange(vocab, device=logits.device) if has_greedy else None
         for a in range(0, nd, per):
             b = min(a + per, nd)
             rows = slice(a * width, b * width)
@@ -791,26 +782,13 @@ class MtpMixin:
                 logits[rows], temps[rows], top_ks[rows], top_ps[rows], capacity,
                 need_temperature=need_temperature, has_greedy=has_greedy,
             )
-            draft_ids = drafts[a:b]
-            weights = probs.view(b-a, width, vocab)[:, :k].gather(
-                2, draft_ids.unsqueeze(-1)
-            ).squeeze(-1).float()
-            draft_cutoff = cutoff.view(b-a, width)[:, :k]
-            draft_mass = mass.view(b-a, width)[:, :k]
-            p_d = torch.where(weights >= draft_cutoff, weights / draft_mass, 0.)
-            if greedy_ids is not None:
-                draft_greedy_ids = greedy_ids.view(b-a, width)[:, :k]
-                p_d = torch.where(draft_greedy_ids >= 0, draft_ids == draft_greedy_ids, p_d)
-            na = self._mtp_accepted_prefix(p_d, q_d[a:b], u[a:b])
-            index = torch.arange(b-a, device=probs.device) * width + na
-            selected = probs[index].float()
-            selected_p = torch.where(selected >= cutoff[index], selected / mass[index], 0.)
-            if greedy_ids is not None:
-                best = greedy_ids[index]
-                selected_p = torch.where(best >= 0, token_ids == best, selected_p)
-            accepted[a:b] = na
-            p_row[a:b] = selected_p
-            del probs, cutoff, mass, greedy_ids, selected, selected_p
+            accept_and_select(
+                probs, cutoff.view(-1), mass.view(-1),
+                None if greedy_ids is None else greedy_ids.view(-1),
+                _unit_stride(drafts[a:b]), _unit_stride(q_d[a:b]), _unit_stride(u[a:b]),
+                accepted[a:b], p_row[a:b],
+            )
+            del probs, cutoff, mass, greedy_ids
         return accepted, p_row
 
     @staticmethod

@@ -14,6 +14,14 @@ from gllm.speculative.mtp_head import MtpHeadDrafter
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
 
+def _assert_target_p(actual, expected):
+    """Target p matches ordinary sampling's: the same support, and values
+    within two FP32 ulps (the compact kernels sum the kept mass in their
+    own order)."""
+    assert torch.equal(actual > 0, expected > 0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=2.5e-7)
+
+
 class _StubDrafter:
     """Drafter whose ``propose`` stub stashes ``runner._drafts_gpu`` and
     returns ``(drafts, q)`` for sampled requests."""
@@ -289,7 +297,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
         torch.testing.assert_close(ks, data.top_k.repeat_interleave(4), atol=0, rtol=0)
         torch.testing.assert_close(ps, data.top_p.repeat_interleave(4), atol=0, rtol=0)
         result = accept(values, temps, ks, ps, *args, capacity=capacity, **kwargs)
-        torch.testing.assert_close(result[1], expected, atol=0, rtol=0)
+        _assert_target_p(result[1], expected)
         seen.append(capacity)
         return result
 
@@ -632,7 +640,7 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
     torch.testing.assert_close(torch.cat([x[2] for x in seen]), data.top_p.repeat_interleave(4),
                                atol=0, rtol=0)
     assert len(selected) == 1
-    torch.testing.assert_close(selected[0], expected, atol=0, rtol=0)
+    _assert_target_p(selected[0], expected)
     assert proposals
     for q, saved in proposals:
         for name, value in saved.items():
