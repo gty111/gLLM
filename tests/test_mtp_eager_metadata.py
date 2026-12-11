@@ -28,7 +28,10 @@ class _MtpStub:
 
 def _runner_stub():
     mtp = _MtpStub()
-    runner = SimpleNamespace(model=SimpleNamespace(mtp=mtp), input_data=None)
+    runner = SimpleNamespace(
+        model=SimpleNamespace(mtp=mtp), input_data=None,
+        _mtp_borrow_seqs=lambda seqs: None,
+    )
 
     def prepare_input(_seqs, *, num_decodes):
         assert num_decodes == len(_seqs)

@@ -80,6 +80,9 @@ class MtpMixin:
     # ``(plan, DeviceStep)`` of a speculative step the engine core staged,
     # set by the worker for the duration of its launch.
     _mtp_staged_step = None
+    # ``(seqs, views)`` saved by :meth:`_mtp_borrow_seqs` until the step
+    # hands the sequences back.
+    _mtp_borrowed = None
 
     def mtp_speculate_batch(self, num_decodes: int) -> bool:
         """Should this step speculate, given the decode batch size?
@@ -1124,6 +1127,36 @@ class MtpMixin:
             out.append(int(delta) if delta is not None else 0)
         return out
 
+    def _mtp_borrow_seqs(self, seqs) -> None:
+        """Save the scheduler-owned view of ``seqs`` before rewriting it.
+
+        Eager drafts and the prepared verify forward set each sequence's
+        position and tokens to the rows they compute; the graph paths leave
+        the sequences alone, so they never pay for the save and restore.
+        ``token_ids`` itself is never rewritten.
+        """
+        if self._mtp_borrowed is None:
+            self._mtp_borrowed = (seqs, [
+                (s.computed_token_num, s.to_compute_token_num, s.to_compute_tokens)
+                for s in seqs
+            ])
+
+    def _mtp_return_seqs(self) -> None:
+        """Restore the views :meth:`_mtp_borrow_seqs` saved, if any."""
+        borrowed = self._mtp_borrowed
+        if borrowed is None:
+            return
+        self._mtp_borrowed = None
+        # NOTE: deliberately do NOT restore page_table. The verify forward
+        # wrote each committed token's KV into the pages allocated during
+        # verify; the scheduler will commit ``m`` tokens and must keep those
+        # exact pages so the next decode step reads valid KV.
+        for s, (ctn, tctn, tokens) in zip(*borrowed):
+            s.computed_token_num = ctn
+            s.to_compute_token_num = tctn
+            s.to_compute_tokens = tokens
+            s._mtp_verify = False
+
     def _mtp_staged_rows(self, nd: int):
         """The engine core's row meta (``[nd, ROW_W]``, host) of this step's
         verify rows, when the step is staged."""
@@ -1298,6 +1331,7 @@ class MtpMixin:
         else:
             drafts = self._drafts_host(drafts, nd, kk)
 
+        self._mtp_borrow_seqs(decode_seqs)
         for i, seq in enumerate(decode_seqs):
             seq.computed_token_num = ctx_lens[i]
             seq.to_compute_token_num = 1 + kk
@@ -1532,11 +1566,6 @@ class MtpMixin:
         # one-token prefill samples, while freshly completed prefills are also
         # appended to the live request-id keyed relay state.
         _async_accept = self._mtp_async_publish
-        # Preserve the scheduler-owned sequence view while draft/verify uses
-        # compact ``to_compute_tokens`` suffixes. ``token_ids`` itself remains
-        # untouched: copying every request's full context each step made host
-        # preparation slower as generation progressed.
-        orig_tokens = [s.token_ids for s in decode_seqs]
         # Cached context per seq: everything before the uncached x1. Under
         # overlap these lengths include optimistic placeholders and therefore
         # bound the device-side context from above. A staged step carries
@@ -1545,10 +1574,7 @@ class MtpMixin:
         if row_meta is not None:
             ctx_lens = row_meta[:, RowField.CTX].tolist()
         else:
-            ctx_lens = [len(tokens) - 1 for tokens in orig_tokens]
-        orig_ctn = [s.computed_token_num for s in decode_seqs]
-        orig_tctn = [s.to_compute_token_num for s in decode_seqs]
-        orig_compute_tokens = [s.to_compute_tokens for s in decode_seqs]
+            ctx_lens = [len(s.token_ids) - 1 for s in decode_seqs]
         self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(self.memory_manager, decode_seqs)
         self._mtp_prep_epoch += 1
         # Pre-allocate the KV pages for the WHOLE speculative window once: the
@@ -1583,20 +1609,6 @@ class MtpMixin:
         # accept path below promotes to column zero. Whatever step runs next
         # (verify or plain decode) consumes the bonus exactly once.
 
-        def restore():
-            # NOTE: deliberately do NOT restore page_table. The verify forward
-            # wrote each committed token's KV into the pages allocated during
-            # verify; the scheduler will commit ``m`` tokens and must keep those
-            # exact pages so the next decode step reads valid KV. Restoring the
-            # page_table here would orphan the verify pages and let the scheduler
-            # hand out different physical slots (garbage KV) -> divergence.
-            for i, s in enumerate(decode_seqs):
-                # Restore the scheduler-owned view; token_ids was never mutated.
-                s.token_ids = orig_tokens[i]
-                s.computed_token_num = orig_ctn[i]
-                s.to_compute_token_num = orig_tctn[i]
-                s.to_compute_tokens = orig_compute_tokens[i]
-                s._mtp_verify = False
 
         # --- 1. Draft k tokens per seq. ---
         # The drafter proposes on the device when its graphs cover the batch;
@@ -1621,7 +1633,7 @@ class MtpMixin:
         self._drafts_gpu = proposal.drafts_gpu
         drafts = proposal.drafts
         q_dists = proposal.q
-        restore()
+        self._mtp_return_seqs()
 
         # --- 2. Verify: one base forward over [x1, d1..dk] per seq. ---
         kk = (k if drafts is None else len(drafts[0])) if nd else 0
@@ -1675,7 +1687,7 @@ class MtpMixin:
                 rows = host.tolist()
                 structured_active = self.sampler._structured.mask_speculative(
                     v_logits, decode_seqs,
-                    None if x1_is_gpu else [t[:-1] for t in orig_tokens],
+                    None if x1_is_gpu else [s.token_ids[:-1] for s in decode_seqs],
                     [row[1:] for row in rows], positions=[row[0] for row in rows],
                 )
 
@@ -1874,7 +1886,7 @@ class MtpMixin:
             # finalize after verify/accept and the D2H record.
             if structured_active:
                 self.sampler._structured.record_speculative(structured_active, completion)
-            restore()
+            self._mtp_return_seqs()
             return completion
 
         # Synchronous fallback: ONE D2H per step carries everything the
@@ -1941,7 +1953,7 @@ class MtpMixin:
                 # column 0, so next step's num_accepted is neutral (1).
                 decode_seqs[i].ssm_num_accepted = 1
 
-        restore()
+        self._mtp_return_seqs()
         return results + prefill_tokens
 
     def step_once_mtp_async(self) -> MtpAsyncCompletion:

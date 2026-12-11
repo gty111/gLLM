@@ -255,16 +255,15 @@ class MtpGpuPrep:
         self.pt_cols = max(int(counts_np.max()) if nd else 1, 1)
         w = self.bt_width
         bt = h_bt.numpy() if w else None
-        accepted: List[int] = []
-        for i, seq in enumerate(seqs):
-            accepted.append(getattr(seq, "ssm_num_accepted", 1) or 1)
-            if w:
-                ssm_row = seq.ssm_block_table
-                if ssm_row is not None:
-                    bt[i, :w] = ssm_row
-                else:
-                    bt[i, :w] = 0
-                    bt[i, 0] = seq.recurrent_state_slot or 0
+        if w and nd:
+            ssm_rows = [seq.ssm_block_table for seq in seqs]
+            if None in ssm_rows:
+                ssm_rows = [
+                    row if row is not None
+                    else [seq.recurrent_state_slot or 0] + [0] * (w - 1)
+                    for seq, row in zip(seqs, ssm_rows)
+                ]
+            bt[:nd, :w] = ssm_rows
 
         meta = h_rows.numpy()
         meta[:bucket] = 0
@@ -272,7 +271,10 @@ class MtpGpuPrep:
         meta[:nd, RowField.TABLE] = rows_np
         meta[:nd, RowField.PAGES] = counts_np
         meta[:nd, RowField.X1] = x1
-        meta[:nd, RowField.NUM_ACCEPTED] = accepted
+        # The host commits each accepted column to column 0 (see
+        # ``_mtp_decode``), so a host-staged row always resumes from it; a
+        # chained step overwrites this from the device state below.
+        meta[:nd, RowField.NUM_ACCEPTED] = 1
         if mrope_deltas is not None:
             meta[:nd, RowField.DELTA] = mrope_deltas
         if bucket > nd:

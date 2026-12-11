@@ -284,6 +284,7 @@ class MtpHeadDrafter(Drafter):
                 q_steps.append(tok)
                 return tok
 
+        r._mtp_borrow_seqs(decode_seqs)
         for j in range(k):
             for i, s in enumerate(decode_seqs):
                 s.computed_token_num = (
