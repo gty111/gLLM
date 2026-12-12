@@ -1063,7 +1063,7 @@ class MtpMixin:
         return None
 
     @torch.inference_mode()
-    def _verify_forward_graph(self, decode_seqs, x1, drafts, nd, kk):
+    def _verify_forward_graph(self, decode_seqs, ctx_lens, x1, drafts, nd, kk):
         """Run the verify forward via a captured graph if the batch fits a bucket.
 
         Sets up ``decode_seqs`` as the uniform ``1+kk`` verify batch, selects the
@@ -1262,7 +1262,7 @@ class MtpMixin:
         ):
             with torch.profiler.record_function("gllm::mtp_target_verify_graph"):
                 graph_result = self._verify_forward_graph(
-                    decode_seqs, x1_tokens, drafts, nd, kk
+                    decode_seqs, ctx_lens, x1_tokens, drafts, nd, kk
                 )
             if graph_result is not None:
                 logits, _, hidden = graph_result
