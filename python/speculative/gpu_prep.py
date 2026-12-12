@@ -238,11 +238,9 @@ class MtpGpuPrep:
             self._host_copy_done[slot].synchronize()
         h_rows = self._host_slots[slot]
 
-        # Page-table rows (only their growth is uploaded) and the SSM resume
-        # column / block table per row.
-        tables = self.page_tables
-        tables.set_dummy_page(dummy_page)
-        tables.flush()
+        # Page-table rows (the plan's writes are already applied) and the SSM
+        # resume column / block table per row.
+        self.page_tables.set_dummy_page(dummy_page)
         rows_np, counts_np = row_meta[:, RowField.TABLE], row_meta[:, RowField.PAGES]
         self.pt_cols = max(int(counts_np.max()) if nd else 1, 1)
         w = self.bt_width

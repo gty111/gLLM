@@ -16,7 +16,7 @@ from tqdm import tqdm
 
 from gllm.distributed.parallel_state import get_local_rank, is_first_pp_rank
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
-from gllm.runtime.input_data import InputData
+from gllm.runtime.input_data import InputData, RowLayout
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
 from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import apply_speculative_penalties
@@ -284,6 +284,9 @@ class MtpHeadDrafter(Drafter):
                 q_steps.append(tok)
                 return tok
 
+        # The draft rows read and write KV through the requests' own rows,
+        # which the step's plan names, and cover its verify window.
+        layout = RowLayout.of_plan(r._mtp_staged(nd)[0], nd)
         for j in range(k):
             # One query per request at its shifted draft position. That
             # position can lie inside a request's prompt on its first decode,
@@ -291,7 +294,7 @@ class MtpHeadDrafter(Drafter):
             r.prepare_input(decode_seqs, num_decodes=nd, lead=(
                 [ctx_lens[i] + j + MTP_DRAFT_POS_OFFSET for i in range(nd)],
                 [[x1[i] if j == 0 else drafts_cols[i][-1]] for i in range(nd)],
-            ))
+            ), layout=layout)
             # ``mtp.forward`` reaches the same attention backend as an ordinary
             # model forward.  The graph path prepares its static draft plan in
             # ``_step_forward*``; eager fallback must prepare the dynamic

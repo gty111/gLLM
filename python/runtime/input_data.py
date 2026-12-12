@@ -1,6 +1,6 @@
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
 import numpy as np
 import torch
@@ -36,6 +36,24 @@ def pack_sampling(seqs, vocab_size: int) -> np.ndarray:
     sampling[1].view(np.float32)[:] = [v[1] for v in values]
     sampling[2] = [v[2] for v in values]
     return sampling
+
+
+class RowLayout(NamedTuple):
+    """Where a host-built step's rows live: each row's device page-table
+    row and page count, and its recurrent-state blocks (``[n, w]``, or
+    ``None`` without recurrent state)."""
+
+    table: np.ndarray
+    pages: np.ndarray
+    state: Optional[np.ndarray] = None
+
+    @classmethod
+    def of_plan(cls, plan, n: Optional[int] = None) -> "RowLayout":
+        """The first ``n`` rows (all by default) of an engine-core plan."""
+        meta = plan.meta[:n]
+        state = plan.state
+        return cls(meta[:, RowField.TABLE], meta[:, RowField.PAGES],
+                   None if state is None else state[:n])
 
 
 @dataclass(frozen=True)
@@ -223,7 +241,7 @@ class InputData:
 
     def stage_sequences(
         self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
-        num_mtp_verify_rows: int = 0, lead=None,
+        num_mtp_verify_rows: int = 0, lead=None, layout: Optional[RowLayout] = None,
         stream: Optional[torch.cuda.Stream] = None,
     ):
         """Materialize ``seqs`` as a staged step built on the host, for the
@@ -290,40 +308,51 @@ class InputData:
             )
         stream = torch.cuda.current_stream() if stream is None else stream
         tables = mm._device_page_tables
-        with torch.cuda.stream(stream):
-            rows_np, pages_np = tables.sync(seqs)
-        meta[:, RowField.TABLE] = rows_np
-        meta[:, RowField.PAGES] = pages_np
+        if layout is None:
+            layout = self._dummy_layout(meta)
+        if len(layout.table) != n:
+            raise ValueError(f"row layout of {len(layout.table)} rows, batch of {n}")
+        meta[:, RowField.TABLE] = layout.table
+        meta[:, RowField.PAGES] = layout.pages
         staging = shared_host_plan_staging(mm, tables.table.device)
         plan = staging.load(encode_rows(
             meta, np.asarray(ids, dtype=np.int64), pack_sampling(seqs, mm.vocab_size),
-            state=self._host_state_blocks(seqs)))
+            state=layout.state))
         step = staging.upload(plan, stream)
         self.cal_input_staged(
             seqs, plan, step, num_decodes=num_decodes,
             num_mtp_verify_rows=num_mtp_verify_rows,
         )
-        # Rows this side of the table assigned (before the engine core owns
-        # it) stay valid only until one is recycled.
-        self.staged_table_epoch = None if tables.core_owned else tables.epoch
 
-    def _host_state_blocks(self, seqs) -> Optional[np.ndarray]:
-        """Each row's recurrent-state blocks as the sequences record them,
-        for a step built on the host; ``None`` without recurrent state."""
+    def _dummy_layout(self, meta) -> RowLayout:
+        """Rows of a step no request owns (warmup, graph capture, padding):
+        every row reads and writes KV through the page table's dummy row,
+        which maps the reserved dummy page, and keeps its state on the
+        padding block 0."""
+        tables = self.memory_manager._device_page_tables
+        dummy_page = self.memory_manager.dummy_page
+        if dummy_page is not None:
+            tables.set_dummy_page(dummy_page)
+        n = meta.shape[0]
+        end = meta[:, RowField.CTX] + meta[:, RowField.QLEN]
+        page_size = self.memory_manager.page_size
+        pages = np.minimum(np.maximum(-(-end // page_size), 1), tables.table.shape[1])
+        return RowLayout(np.full(n, tables.dummy_row, dtype=np.int64), pages,
+                         self._host_state(n))
+
+    def state_width(self) -> int:
+        """Recurrent-state blocks per row: the committed block, plus one per
+        draft token with speculative decoding; 0 without recurrent state."""
         if self.use_ssm_cache:
-            width = 1 + (getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
-        elif self.use_recurrent_state:
-            width = 1
-        else:
-            return None
-        state = np.zeros((len(seqs), width), dtype=np.int64)
-        for i, seq in enumerate(seqs):
-            blocks = seq.ssm_block_table
-            if blocks is not None and len(blocks) == width:
-                state[i] = blocks
-            else:
-                state[i, 0] = seq.recurrent_state_slot or 0
-        return state
+            return 1 + (getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
+        return 1 if self.use_recurrent_state else 0
+
+    def _host_state(self, n: int) -> Optional[np.ndarray]:
+        """State blocks of a step built on the host (warmup, graph capture,
+        padding): every row on the padding block 0, which no request owns.
+        ``None`` without recurrent state."""
+        width = self.state_width()
+        return np.zeros((n, width), dtype=np.int64) if width else None
 
     def cal_input_staged(
         self, seqs: List[GenerationSequence], step, device, *, num_decodes: int,
@@ -370,7 +399,6 @@ class InputData:
         self.num_prefills = n - plan.num_decodes
         # Views of the pinned plan; the device section is on its way.
         self.staged_dev = device
-        self.staged_table_epoch = None
         self.row_meta_cpu = meta
         self.tokens_cpu = torch.from_numpy(step.ids)
         self.mrope_positions_cpu = None
@@ -523,23 +551,19 @@ class InputData:
 
     def stage_and_set_input(
         self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
-        num_mtp_verify_rows: int = 0, lead=None,
+        num_mtp_verify_rows: int = 0, lead=None, layout: Optional[RowLayout] = None,
     ):
         """:meth:`stage_sequences` into this input's buffers."""
         self.stage_sequences(
             seqs, num_decodes=num_decodes,
-            num_mtp_verify_rows=num_mtp_verify_rows, lead=lead,
+            num_mtp_verify_rows=num_mtp_verify_rows, lead=lead, layout=layout,
         )
         self.copy_to_input_buffer()
 
     def _derive_device_metadata(self) -> None:
         """Positions, KV slots, seq lens and block table from per-row facts."""
         num_rows = len(self.seqs)
-        # The step's table writes were applied or queued when it was staged.
-        tables = self.page_tables
-        if self.staged_table_epoch not in (None, tables.epoch):
-            raise RuntimeError("a staged step's page-table rows were recycled before it ran")
-        tables.flush()
+        # The step's table writes were applied when it was uploaded.
         meta_dev = self.staged_dev.meta
         derive_token_metadata(
             meta_dev,
@@ -729,7 +753,6 @@ class InputData:
         "seqs",
         "row_meta_cpu",
         "staged_dev",
-        "staged_table_epoch",
         "tokens_cpu",
         "mrope_positions_cpu",
         "row_ctx_cpu",

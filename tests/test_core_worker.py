@@ -31,6 +31,7 @@ from engine_core_sim import (  # noqa: E402
 
 from gllm.runtime.sequence import GenerationSequence  # noqa: E402
 from gllm.runtime import core_plan  # noqa: E402
+from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
 from gllm.workers.core_worker import CoreWorker  # noqa: E402
 
@@ -39,7 +40,7 @@ from gllm.workers.core_worker import CoreWorker  # noqa: E402
 def encode_plan(*, step=0, num_decode=0, decode_width=1, chain=False, req=(), row=(),
                 ctx=None, qlen=None, device_input=None, samples=None, tokens=(),
                 admitted=(), page_reset=(), page_req=(), page_offset=(), page_count=(),
-                pages=(), state_req=(), state_blocks=(), state_ops=(), snapshot=(),
+                pages=(), state_ops=(), snapshot=(),
                 snapshot_end=None, released=(), **_) -> bytes:
     """An unstaged plan with the given fields (host section only)."""
     n = len(req)
@@ -48,16 +49,14 @@ def encode_plan(*, step=0, num_decode=0, decode_width=1, chain=False, req=(), ro
     device_input = [False] * n if device_input is None else device_input
     samples = [False] * n if samples is None else samples
     header = [core_plan.VERSION, step, num_decode, decode_width, int(chain), n, len(tokens), 0, 0, 0,
-              len(admitted), len(page_reset), len(page_req), len(pages), len(state_req),
-              len(state_blocks), len(state_ops), len(snapshot), len(released), len(row), 0]
+              len(admitted), len(page_reset), len(page_req), len(pages), len(state_ops), len(snapshot), len(released), len(row), 0]
     words = header + [r + 1 for r in req]
     for field in (req, row, ctx, qlen, [int(x) for x in device_input],
                   [int(x) for x in samples], tokens):
         words += list(field)
     for pair in admitted:
         words += list(pair)
-    for field in (page_reset, page_req, page_offset, page_count, pages, state_req,
-                  state_blocks):
+    for field in (page_reset, page_req, page_offset, page_count, pages):
         words += list(field)
     for pair in state_ops:
         words += list(pair)
@@ -70,29 +69,38 @@ class _InputData:
 
     def __init__(self, memory_manager=None, **_):
         self.seqs = None
+        self.memory_manager = memory_manager
         self.segment = getattr(memory_manager, "segment", None)
 
     def cal_input_staged(self, seqs, plan, step, *, num_decodes, num_mtp_verify_rows=0):
         # The rows run as the step's packed input says, not as the records
         # (left alone between steps when the runner reads them on demand).
         assert plan.staged and plan.num_rows == len(seqs)
+        self.memory_manager._device_page_tables.bind(seqs, plan)
         meta, ids = plan.meta, plan.ids.tolist()
         for seq, (ctx, qlen, start) in zip(seqs, meta[:, :3].tolist()):
             seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
             seq.to_compute_tokens = ids[start:start + qlen]
-        self._stage(seqs, num_decodes, plan.view("snapshot").tolist())
+        state = None if plan.state is None else plan.state[:, 0].tolist()
+        self._stage(seqs, num_decodes, plan.view("snapshot").tolist(), state)
 
     def stage_sequences(self, seqs, *, num_decodes=None, num_mtp_verify_rows=0, lead=None,
-                        stream=None):
-        self._stage(seqs, num_decodes, ())
+                        layout=None, stream=None):
+        # A step no request owns: every row on the dummy page.
+        for seq in seqs:
+            self.memory_manager._device_page_tables.pages[seq.seq_id] = [
+                self.memory_manager.dummy_page]
+        self._stage(seqs, num_decodes, (), None)
 
-    def _stage(self, seqs, num_decodes, snapshots):
+    def _stage(self, seqs, num_decodes, snapshots, state_blocks):
         if num_decodes is None:
             # A later pipeline stage: the records' progress says which rows decode.
             num_decodes = sum(1 for s in seqs if s.computed_prompt)
         assert all(s.computed_prompt for s in seqs[:num_decodes])
         assert not any(s.computed_prompt for s in seqs[num_decodes:])
         self.seqs = list(seqs)
+        # Each row's committed state block, as the plan names it.
+        self.state_blocks = state_blocks
         # The plan names each prefill row's snapshot block, if any.
         self.ssm_snapshot_write_slot_per_seq_cpu = torch.full((len(seqs),), -1, dtype=torch.int32)
         for i, block in enumerate(snapshots):
@@ -105,16 +113,32 @@ class _InputData:
 
 
 class _Tables:
-    """The engine core's side of the device page table, without a device:
-    the fake runner reads each record's host page table instead."""
+    """The device page table on the host, written only by the plans'
+    writes, as the runner's is."""
 
     capacity = 256
+    dummy_row = capacity
 
-    def bind_core(self):
-        pass
+    def __init__(self):
+        self.rows = {}
+        # Each request's pages as its last step's device row held them.
+        self.pages = {}
 
     def apply_device_writes(self, writes):
-        assert writes.shape[0] == 3
+        for row, col, page in zip(*writes.tolist()):
+            assert 0 <= row < self.capacity
+            self.rows.setdefault(row, {})[col] = page
+
+    def bind(self, seqs, plan):
+        """Record the pages each row's device row holds, which the fake
+        runner reads and writes KV through."""
+        meta = plan.meta
+        for seq, row, pages in zip(seqs, meta[:, RowField.TABLE].tolist(),
+                                   meta[:, RowField.PAGES].tolist()):
+            held = self.rows.get(row, {})
+            table = [held.get(c) for c in range(pages)]
+            assert None not in table, f"device row {row} misses a page"
+            self.pages[seq.seq_id] = table
 
 
 
@@ -216,6 +240,9 @@ class _Runner:
             free_rep_slot=lambda seq: None, ssm_segment=self.ssm, dsv4_state_segment=None,
             segment=SimpleNamespace(), ssm_snapshot_stride=1,
         )
+        # The worker takes the device page table from here at start.
+        self.input_data = SimpleNamespace(page_tables=_Tables())
+        self.memory_manager._device_page_tables = self.input_data.page_tables
         self.mtp_enabled = spec_k > 0
         self.speculative_num_draft_tokens = spec_k
         self._mtp_max_batch = 0
@@ -241,8 +268,6 @@ class _Runner:
         self.forward_stream = SimpleNamespace(device=torch.device("cpu"))
         self.next_tokens_bufs = [torch.zeros(64, dtype=torch.long) for _ in range(4)]
         self._buf = 0
-        # The worker takes the device page table from here at start.
-        self.input_data = SimpleNamespace(page_tables=_Tables())
         self.freed = []
         # Graph bucket per forward (DP attention), and filler steps run.
         self.forwards = []
@@ -299,6 +324,7 @@ class _Runner:
 
     def _verify(self, decode, prefill):
         k = self.speculative_num_draft_tokens
+        self.memory_manager._device_page_tables.bind(decode + prefill, self._mtp_staged_step[0])
         rows = []
         for seq in decode:
             req = seq._core_req
@@ -350,12 +376,17 @@ class _Runner:
 
     # ---- one row --------------------------------------------------------
 
+    def _pages(self, seq):
+        return self.memory_manager._device_page_tables.pages[seq.seq_id]
+
     def _write(self, seq, pos, tok):
-        assert pos < len(seq.page_table) * PAGE_SIZE, f"request {seq.seq_id}: no page at {pos}"
-        self.kv[(seq.page_table[pos // PAGE_SIZE], pos % PAGE_SIZE)] = tok
+        pages = self._pages(seq)
+        assert pos < len(pages) * PAGE_SIZE, f"request {seq.seq_id}: no page at {pos}"
+        self.kv[(pages[pos // PAGE_SIZE], pos % PAGE_SIZE)] = tok
 
     def _read(self, seq, end):
-        return [self.kv[(seq.page_table[p // PAGE_SIZE], p % PAGE_SIZE)] for p in range(end)]
+        pages = self._pages(seq)
+        return [self.kv[(pages[p // PAGE_SIZE], p % PAGE_SIZE)] for p in range(end)]
 
     def _resolve(self, seq, req):
         inputs = list(seq.to_compute_tokens)
@@ -371,7 +402,7 @@ class _Runner:
         A pipeline stage before the last one only writes its inputs and
         state; the last stage takes its inputs as activations.
         """
-        assert seq.page_table[0] != self.dummy
+        assert self._pages(seq)[0] != self.dummy
         if inputs is None:
             inputs = self._resolve(seq, req)
         assert len(inputs) == seq.to_compute_token_num
@@ -381,7 +412,7 @@ class _Runner:
         end = ctx + len(inputs)
         context = self._read(seq, end)
         if self.ssm is not None:
-            slot = seq.recurrent_state_slot
+            slot = self.input_data.state_blocks[i]
             assert slot, f"request {seq.seq_id} has no state block"
             state = self.ssm.state.get(slot)
             assert state == fold_all(context[:ctx]), f"request {seq.seq_id}: stale state"
@@ -405,7 +436,6 @@ class _Runner:
     def create_dummy_seqs(self, size):
         seqs = [GenerationSequence(i, [1, 2], [], output_len=1) for i in range(size)]
         for seq in seqs:
-            seq.page_table = [self.dummy]
             seq.prompt_len = seq.computed_token_num = seq.to_compute_token_num = 1
         return seqs
 
@@ -418,7 +448,7 @@ class _Runner:
         buf = self._buf
         if rows == [-1]:
             # A DP filler step: the dummy page, and a sample nobody reads.
-            assert [s.page_table for s in seqs] == [[self.dummy]]
+            assert [self._pages(s) for s in seqs] == [[self.dummy]]
             self._buf = (buf + 1) % len(self.next_tokens_bufs)
             self.dummies += 1
             return _Event(), 1, [], buf, None
@@ -680,35 +710,6 @@ def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
     assert follower.follower_store.active_count() == 0
     if hybrid and seed < 0:
         assert follower.model_runner.ssm.restores > 0
-
-
-def test_pipeline_page_reset_rebuilds_follower_table(monkeypatch):
-    """A preempted request may come back with at least as many pages as it
-    had (a prefix hit); the later stage must still start a new table."""
-    monkeypatch.setattr(core_worker, "InputData", _InputData)
-    pipe = _pipeline(monkeypatch, 64, False)
-    w, follower = pipe.leader, pipe.follower
-    w.admit([GenerationSequence(7, list(range(3, 40)), [EOS], 4, temperature=0)])
-
-    def plan(**kw):
-        from gllm.runtime.core_plan import Plan
-
-        base = dict(page_req=[0], page_offset=[0], req=[0])
-        base.update(kw)
-        return Plan(encode_plan(**base))
-
-    seq = w._waiting[7]
-    for p in (plan(admitted=[(0, 7)], page_count=[2], pages=[5, 6]),
-              plan(page_reset=[0], page_count=[3], pages=[9, 10, 11])):
-        w._apply(p)
-        seq.computed_token_num, seq.to_compute_token_num = 0, 16
-        seq.to_compute_tokens = seq.token_ids[:16]
-        w._send_plan(p, [seq])
-        pipe.stage = 1
-        follower._recv_plan()
-        pipe.stage = 0
-        mirror = follower.follower_store.get(7)
-        assert mirror.page_table == seq.page_table
 
 
 def test_core_worker_encoder_disagg(monkeypatch):

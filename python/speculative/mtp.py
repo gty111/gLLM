@@ -27,7 +27,7 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.layers.sampler import _joint_top_k_top_p_renorm
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
-from gllm.runtime.input_data import InputData
+from gllm.runtime.input_data import InputData, RowLayout
 from gllm.runtime.input_kernels import RowField
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
@@ -897,11 +897,9 @@ class MtpMixin:
         ``to_compute_token_num=qlen``, so staging them as verify rows builds
         the exact uniform 1+k shape the captured graph expects.
         """
-        dummy_page = self.memory_manager.dummy_page
-        # Dummy SSM block table (all point at the dummy block 0) so the verify
-        # metadata (2D block table) is built during graph capture with the same
-        # shape as a real verify batch. num_accepted stays 1 (resume col 0).
-        k1 = 1 + self.speculative_num_draft_tokens
+        # Host staging puts every dummy row on the page table's dummy row and
+        # its state on the padding block 0, with a real verify batch's 1+k
+        # columns.
         # Dummy seq ids are offset high to avoid the common case of colliding
         # with a live request id, but correctness does NOT rely on that: we only
         # seed an embedding-cache stub when the id is currently ABSENT, remember
@@ -921,16 +919,8 @@ class MtpMixin:
             # embeddings for a text-only dummy). Staging them as verify rows
             # still forces the verify (prefill-with-context) attention shape.
             s.prompt_len = ctx
-            npages = (ctx + qlen + self.page_size - 1) // self.page_size
-            s.page_table = [dummy_page] * npages
             s.computed_token_num = ctx
             s.to_compute_token_num = qlen
-            if self.memory_manager.ssm_segment is not None and self.speculative_num_draft_tokens > 0:
-                s.ssm_block_table = [0] * k1
-            if self.memory_manager.recurrent_segment is not None:
-                # The dummy row borrows the padding slot, which no live request
-                # owns.
-                s.recurrent_state_slot = 0
             # Seed a minimal embedding-cache stub so the VL mrope decode branch
             # (``mm_prepare_inputs``) finds a position delta for this dummy --
             # but ONLY if this id isn't already a live entry (never clobber).
@@ -1291,6 +1281,7 @@ class MtpMixin:
             self.prepare_input(
                 verify_and_prefill, num_mtp_verify_rows=nd,
                 lead=(ctx_lens, [[x1[i]] + drafts[i] for i in range(nd)]),
+                layout=RowLayout.of_plan(self._mtp_staged(nd)[0]),
             )
         if mixed_gpu_prep is not None:
             plan = self.input_data.forward_metadata_plan

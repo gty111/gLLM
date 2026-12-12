@@ -1606,21 +1606,6 @@ class MemoryManager:
             self.v_scale,
         )
 
-    def pre_allocate_page(self, seqs: List[GenerationSequence]):
-        """Grow page tables to ``seq_len``; only before the engine core
-        seals the arena (warmup and graph capture)."""
-        for seq in seqs:
-            num_page = (seq.seq_len + self.page_size - 1) // self.page_size - len(
-                seq.page_table
-            )
-            for _ in range(num_page):
-                seq.page_table.append(self.segment.allocate())
-
-    def free(self, seq: GenerationSequence):
-        self.segment.free_many(seq.page_table)
-        self.free_recurrent_slot(seq)
-        self.free_rep_slot(seq)
-
     def _ensure_rep_pool(self) -> None:
         if self._rep_pool is not None:
             return
@@ -1773,52 +1758,6 @@ class MemoryManager:
         token_t = input_data.tokens[:num_decodes].index_select(0, row_t)
         self._rep_pool[slot_t, token_t] = penalty_t
         mask[row_t, token_t] = penalty_t
-
-    # No-ops for models without per-request recurrent state
-    # (``recurrent_segment is None``). Otherwise the scheduler calls
-    # ``allocate_recurrent_slot`` on a sequence's first schedule (mirroring how
-    # KV pages are pre-allocated) and ``free_recurrent_slot`` when it finishes
-    # or is aborted/preempted.
-
-    def allocate_recurrent_slot(self, seq: GenerationSequence) -> bool:
-        segment = self.recurrent_segment
-        if segment is None:
-            return True
-        if self.ssm_segment is not None and self.speculative_num_draft_tokens > 0:
-            # MTP on: give the sequence a fixed 1+k block table (column 0 is
-            # rolling state; the remaining columns are verify checkpoints).
-            if seq.ssm_block_table is not None:
-                return True
-            bt = self.ssm_segment.allocate_block_table(1 + self.speculative_num_draft_tokens)
-            if bt is None:
-                return False  # arena exhausted; scheduler gates admission
-            seq.ssm_block_table = bt
-            # Column 0 is also the sequence's committed-state slot, shared by
-            # ordinary decode and prefix-cache snapshot restore.
-            seq.recurrent_state_slot = bt[0]
-            return True
-        else:
-            if seq.recurrent_state_slot is not None:
-                return True
-            slot = segment.allocate_block()
-            if slot is None:
-                return False
-            seq.recurrent_state_slot = slot
-            return True
-
-    def free_recurrent_slot(self, seq: GenerationSequence) -> None:
-        segment = self.recurrent_segment
-        if segment is None:
-            return
-        if seq.ssm_block_table is not None:
-            self.ssm_segment.free_block_table(seq.ssm_block_table)
-            seq.ssm_block_table = None
-            seq.recurrent_state_slot = None
-            return
-        if seq.recurrent_state_slot is None:
-            return
-        segment.free_block(seq.recurrent_state_slot)
-        seq.recurrent_state_slot = None
 
     def get_num_free_pages(self):
         return self.segment.get_num_free_pages()

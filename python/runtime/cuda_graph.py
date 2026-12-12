@@ -222,8 +222,6 @@ class CudaGraphMixin:
                 seq.prompt_len = bucket
                 seq.computed_token_num = 0
                 seq.to_compute_token_num = bucket
-                self.memory_manager.pre_allocate_page([seq])
-                self.memory_manager.allocate_recurrent_slot(seq)
                 try:
                     # Dynamic Attention/SSM boundaries are not executed while
                     # capturing, so graph-resident regions only need a correctly
@@ -237,7 +235,6 @@ class CudaGraphMixin:
                         capture_hidden,
                     )
                 finally:
-                    self.memory_manager.free(seq)
                     self.embedding_cache.pop(seq_id, None)
                     self._disagg_free(seq_id)
 

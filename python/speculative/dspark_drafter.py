@@ -18,6 +18,7 @@ operations:
 
 import torch
 
+from gllm.runtime.input_kernels import RowField
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
 
 
@@ -235,12 +236,13 @@ class DSparkDrafter(Drafter):
             context_lens = torch.tensor(
                 req.ctx_lens, dtype=torch.int32
             ).to(dev, non_blocking=True)
-        # Block table straight from the shared device page tables.
-        tables = r.input_data.page_tables
-        rows, counts = tables.sync(decode_seqs)
-        block_table = torch.empty((nd, int(counts.max())), dtype=torch.int32, device=dev)
-        tables.gather_block_table(
-            torch.from_numpy(rows).to(dev), torch.from_numpy(counts).to(dev), block_table
+        # Block table straight from the shared device page tables, at the
+        # rows and page counts the step's plan names (already on the device).
+        plan, step = r._mtp_staged(nd)
+        width = int(plan.meta[:nd, RowField.PAGES].max())
+        block_table = torch.empty((nd, width), dtype=torch.int32, device=dev)
+        r.input_data.page_tables.gather_block_table(
+            step.meta[:nd, RowField.TABLE], step.meta[:nd, RowField.PAGES], block_table
         )
         anchors = req.x1_gpu[:nd]
         if not sampled:

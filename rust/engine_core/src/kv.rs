@@ -283,7 +283,6 @@ impl KvCache {
         }
         req.state.clear();
         req.state_alloc.clear();
-        req.state_sent = false;
         Ok(())
     }
 
@@ -304,7 +303,6 @@ impl KvCache {
         }
         req.state = slots.into_iter().map(|b| b as u32).collect();
         req.state_alloc = req.state.clone();
-        req.state_sent = false;
         Ok(true)
     }
 

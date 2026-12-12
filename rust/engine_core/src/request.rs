@@ -66,8 +66,7 @@ pub struct Request {
     pub hashes: Vec<u64>,
     /// No further rows or output; pages may still be awaiting release.
     pub retired: bool,
-    /// Page-table delta cursor for plans: pages and epoch already sent.
-    pub sent_pages: usize,
+    /// The page-table epoch the runner has seen.
     pub sent_epoch: Option<u64>,
     /// Device page-table row, and how many pages it holds.
     pub table_row: Option<u32>,
@@ -86,8 +85,6 @@ pub struct Request {
     /// The same blocks in allocation order, which freeing follows: a
     /// verify reorders `state`.
     pub state_alloc: Vec<u32>,
-    /// `state` was sent to the runner.
-    pub state_sent: bool,
     pub extras: Extras,
     /// Prefill may not go past this position yet (multimodal embeddings
     /// computed elsewhere that have not arrived).
@@ -119,7 +116,6 @@ impl Request {
             epoch: 0,
             hashes: Vec::new(),
             retired: false,
-            sent_pages: 0,
             sent_epoch: None,
             table_row: None,
             table_sent: 0,
@@ -128,7 +124,6 @@ impl Request {
             pending_boundary: None,
             state: Vec::new(),
             state_alloc: Vec::new(),
-            state_sent: false,
             extras,
             prefill_limit: None,
         }

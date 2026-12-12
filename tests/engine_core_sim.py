@@ -478,10 +478,10 @@ class RustDriver:
         self.policy = Policy()
         self.trace = Trace()
         self.results: Dict[int, List[List[int]]] = {}
-        # Runner-side views rebuilt only from plan deltas.
+        # Runner-side views rebuilt only from plans.
         self.seq_of: Dict[int, int] = {}
+        # Each launched row's page table, read from the device table.
         self.tables: Dict[int, List[int]] = {}
-        self.blocks: Dict[int, tuple] = {}
         # The runner's device page table, written only by the plans' writes.
         self.device_table: Dict[int, Dict[int, int]] = {}
 
@@ -489,28 +489,13 @@ class RustDriver:
         for r in plan["released"]:
             self.seq_of.pop(r)
             self.tables.pop(r, None)
-            self.blocks.pop(r, None)
         for r, sid in plan["admitted"]:
             assert r not in self.seq_of, "slot reused before release"
             self.seq_of[r] = sid
-            self.tables[r] = []
-        for r in plan["page_reset"]:
-            self.tables[r] = []
-        at = 0
-        for r, off, n in zip(plan["page_req"], plan["page_offset"], plan["page_count"]):
-            table = self.tables[r]
-            assert len(table) == off, "page delta out of order"
-            table.extend(plan["pages"][at:at + n])
-            at += n
-        reqs, blocks = plan["state_req"], plan["state_blocks"]
-        if reqs:
-            w = len(blocks) // len(reqs)
-            for i, r in enumerate(reqs):
-                self.blocks[r] = tuple(blocks[i * w:(i + 1) * w])
 
     def _check_staging(self, plan):
-        """Device page-table rows and the packed step input agree with the
-        page tables rebuilt from plan deltas."""
+        """Each row's device page-table row holds every page the row names,
+        and the packed step input agrees with the plan."""
         import numpy as np
 
         writes = plan.get("table_writes")
@@ -521,16 +506,17 @@ class RustDriver:
                 self.device_table.setdefault(row, {})[col] = page
         rows = plan["row"]
         assert len(rows) == len(plan["req"]) and len(set(rows)) == len(rows), "rows shared in a step"
-        for row, r in zip(rows, plan["req"]):
-            table = self.tables[r]
-            held = self.device_table.get(row, {})
-            assert [held.get(c) for c in range(len(table))] == table, "stale device page-table row"
         staged = plan.get("staged")
         width = plan["decode_width"]
         verify = plan["num_decode"] if width > 1 else 0
         assert staged is not None, "a step with device rows is staged"
         n = len(rows)
         meta = np.frombuffer(staged[0], dtype=np.int64).reshape(n, 8).tolist()
+        for i, (row, r) in enumerate(zip(rows, plan["req"])):
+            held = self.device_table.get(row, {})
+            table = [held.get(c) for c in range(meta[i][4])]
+            assert None not in table, "device page-table row misses a page"
+            self.tables[r] = table
         ids = np.frombuffer(staged[1], dtype=np.int64).tolist()
         start = at = 0
         expect = []
@@ -546,9 +532,6 @@ class RustDriver:
                 expect.extend(plan["tokens"][at:at + qlen])
                 at += qlen
         assert ids == expect, "staged input ids"
-        if self.blocks:
-            assert plan.state.tolist() == [list(self.blocks[r]) for r in plan["req"]], \
-                "staged state blocks"
 
     # ---- runner ----
 
@@ -559,6 +542,8 @@ class RustDriver:
         self._apply(plan)
         self._check_staging(plan)
         verify_width = plan["decode_width"] > 1
+        # Each row's working state blocks, as the plan names them.
+        state = None if plan.state is None else plan.state.tolist()
         rows, at = [], 0
         for i, r in enumerate(plan["req"]):
             ctx, qlen = plan["ctx"][i], plan["qlen"][i]
@@ -572,7 +557,7 @@ class RustDriver:
             snapshot_end = plan["snapshot_end"][i] if plan["snapshot"] else 0
             rows.append((self.seq_of[r], ctx, qlen, inputs, list(self.tables[r]),
                          plan["samples"][i], device and verify_width,
-                         self.blocks.get(r, ()), snapshot, snapshot_end))
+                         () if state is None else tuple(state[i]), snapshot, snapshot_end))
         ops = tuple(tuple(op) for op in plan["state_ops"])
         self.trace.plans.append(_plan_record(rows, ops))
         assert plan["step"] not in self.results

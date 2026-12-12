@@ -814,6 +814,19 @@ def test_target_taps_reject_invalid_input_before_forward(invalid):
     assert all(layer.calls == 0 for layer in model.layers)
 
 
+def _record_state(manager, seq):
+    """Give ``seq`` working state blocks, as the engine core would: ``1+k``
+    with speculative decoding, else one. Recorded on the sequence for
+    :class:`RecordedInputData`."""
+    k = manager.speculative_num_draft_tokens
+    if k:
+        seq.state_blocks = manager.ssm_segment.allocate_block_table(1 + k)
+        seq.state_slot = None if seq.state_blocks is None else seq.state_blocks[0]
+    else:
+        seq.state_slot = manager.ssm_segment.allocate_block()
+    return seq.state_slot is not None
+
+
 def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16):
     """Real tiny hybrid target and independent request-owned arena states."""
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
@@ -823,7 +836,7 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
 
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
     from gllm.runtime.cache_arena import CacheArena, select_physical_page_bytes
-    from gllm.runtime.input_data import InputData
+    from staged_steps import RecordedInputData as InputData
     from gllm.runtime.memory_manager import MemoryManager, Segment, SSMSegment
     from gllm.runtime.sequence import GenerationSequence
 
@@ -904,7 +917,7 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
         seq.page_table = [
             manager.segment.allocate() for _ in range((len(tokens) + 15) // 16)
         ]
-        assert manager.allocate_recurrent_slot(seq)
+        assert _record_state(manager, seq)
         seq.to_compute_token_num = len(tokens)
         data = InputData(True, manager, max_seq_length=64, max_running_seqs=1)
         data.stage_and_set_input([seq])
@@ -952,8 +965,8 @@ def test_target_taps_match_hf_hybrid_residual_stream():
             )
     for name in ("conv_state", "temporal_state"):
         torch.testing.assert_close(
-            getattr(collected_manager.ssm_segment, name)[:, collected_seq.recurrent_state_slot],
-            getattr(ordinary_manager.ssm_segment, name)[:, ordinary_seq.recurrent_state_slot],
+            getattr(collected_manager.ssm_segment, name)[:, collected_seq.state_slot],
+            getattr(ordinary_manager.ssm_segment, name)[:, ordinary_seq.state_slot],
             atol=0, rtol=0,
         )
     collected_manager.free(collected_seq)
@@ -1148,7 +1161,7 @@ def test_paged_batch_rope_keeps_each_request_absolute_positions():
 @pytest.mark.parametrize("batch", [2, 4])
 @torch.no_grad()
 def test_target_taps_packed_batch_matches_independent_hybrid_states(batch):
-    from gllm.runtime.input_data import InputData
+    from staged_steps import RecordedInputData as InputData
     from gllm.runtime.sequence import GenerationSequence
 
     model, _, make_input = _hybrid_target_fixture()
@@ -1158,7 +1171,7 @@ def test_target_taps_packed_batch_matches_independent_hybrid_states(batch):
     for index, tokens in enumerate(token_rows[1:], start=2):
         seq = GenerationSequence(index, list(tokens), [], output_len=8, temperature=0)
         seq.page_table = [manager.segment.allocate()]
-        assert manager.allocate_recurrent_slot(seq)
+        assert _record_state(manager, seq)
         seq.to_compute_token_num = len(tokens)
         seqs.append(seq)
 
@@ -1212,8 +1225,8 @@ def test_target_taps_packed_batch_matches_independent_hybrid_states(batch):
             torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-3)
         for name in ("conv_state", "temporal_state"):
             torch.testing.assert_close(
-                getattr(manager.ssm_segment, name)[:, seq.recurrent_state_slot],
-                getattr(reference_manager.ssm_segment, name)[:, reference_seq.recurrent_state_slot],
+                getattr(manager.ssm_segment, name)[:, seq.state_slot],
+                getattr(reference_manager.ssm_segment, name)[:, reference_seq.state_slot],
                 rtol=1e-2, atol=2e-3,
             )
         reference_manager.free(reference_seq)

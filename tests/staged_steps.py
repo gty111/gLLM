@@ -3,8 +3,50 @@ import numpy as np
 import torch
 
 from gllm.runtime.core_plan import DeviceStep, Plan, encode_rows
-from gllm.runtime.input_data import pack_sampling
+from gllm.runtime.input_data import InputData, RowLayout, pack_sampling
 from gllm.runtime.input_kernels import ROW_W, RowField
+
+
+def recorded_state(seqs, width):
+    """``[n, width]`` recurrent-state blocks that tests record on their
+    sequences (``state_blocks``, or the single ``state_slot``), as the
+    engine core's plan would name them; padding block 0 where none is
+    recorded. ``None`` when ``width`` is 0."""
+    if not width:
+        return None
+    state = np.zeros((len(seqs), width), dtype=np.int64)
+    for i, seq in enumerate(seqs):
+        blocks = getattr(seq, "state_blocks", None)
+        if blocks is not None and len(blocks) == width:
+            state[i] = blocks
+        else:
+            state[i, 0] = getattr(seq, "state_slot", None) or 0
+    return state
+
+
+def recorded_layout(data, seqs) -> RowLayout:
+    """The rows of ``seqs`` as an engine core would lay them out, from the
+    pages (``page_table``) and state blocks tests record on their sequences:
+    row ``i`` of the device page table holds row ``i``'s pages."""
+    tables = data.memory_manager._device_page_tables
+    pages = np.asarray([len(s.page_table) for s in seqs], dtype=np.int64)
+    for i, seq in enumerate(seqs):
+        if seq.page_table:
+            tables.table[i, :len(seq.page_table)] = torch.tensor(
+                seq.page_table, dtype=torch.int32)
+    return RowLayout(np.arange(len(seqs), dtype=np.int64), pages,
+                     recorded_state(seqs, data.state_width()))
+
+
+class RecordedInputData(InputData):
+    """Host staging whose rows use the pages and state blocks the test
+    recorded on each sequence, for tests that drive the runner without an
+    engine core."""
+
+    def stage_sequences(self, seqs, *, layout=None, **kwargs):
+        if layout is None:
+            layout = recorded_layout(self, seqs)
+        return super().stage_sequences(seqs, layout=layout, **kwargs)
 
 
 def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
@@ -18,7 +60,7 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
     meta[:, RowField.CTX] = [len(s.token_ids) - 1 for s in seqs] if ctx is None else ctx
     meta[:, RowField.QLEN] = width
     meta[:, RowField.PAGES] = 1
-    blocks = [getattr(s, "ssm_block_table", None) for s in seqs]
+    blocks = [getattr(s, "state_blocks", None) for s in seqs]
     state = (np.asarray(blocks, dtype=np.int64)
              if blocks and all(b is not None for b in blocks) else None)
     plan = Plan(encode_rows(

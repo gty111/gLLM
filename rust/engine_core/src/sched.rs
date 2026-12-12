@@ -137,7 +137,6 @@ const NEW_TOKEN_RATIO_DECAY: f64 = 0.002;
 fn commit_state_column(req: &mut Request, col: usize) {
     if col > 0 && col < req.state.len() {
         req.state.swap(0, col);
-        req.state_sent = false;
     }
 }
 
@@ -1191,20 +1190,10 @@ impl Core {
                 plan.admitted.push((r, req.seq_id));
             }
             if req.sent_epoch != Some(req.epoch) {
-                if req.sent_epoch.is_some() {
-                    plan.page_reset.push(r);
-                }
+                // A new page table (preemption): its device row is rewritten
+                // from the first column.
                 req.sent_epoch = Some(req.epoch);
-                req.sent_pages = 0;
                 req.table_sent = 0;
-            }
-            if req.page_table.len() > req.sent_pages {
-                let new = &req.page_table[req.sent_pages..];
-                plan.page_req.push(r);
-                plan.page_offset.push(req.sent_pages as u32);
-                plan.page_count.push(new.len() as u32);
-                plan.pages.extend_from_slice(new);
-                req.sent_pages = req.page_table.len();
             }
             if self.cfg.table_rows > 0 {
                 let row = match req.table_row {
@@ -1238,11 +1227,6 @@ impl Core {
                 }
             }
             let req = self.reqs[r as usize].as_mut().unwrap();
-            if !req.state.is_empty() && !req.state_sent {
-                plan.state_req.push(r);
-                plan.state_blocks.extend_from_slice(&req.state);
-                req.state_sent = true;
-            }
             // A chunk's progress moved on when it was scheduled; every other
             // row starts from the request's progress at launch, which a
             // speculative step collected since scheduling may have changed.

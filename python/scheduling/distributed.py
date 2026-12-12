@@ -181,11 +181,10 @@ class FollowerSeq:
                          if n not in ("prompt_token_ids", "needs_token_id_accumulation")),
         # What the plans set.
         "computed_token_num", "to_compute_token_num", "to_compute_tokens",
-        "recurrent_state_slot", "ssm_block_table",
-        "structured_output_history", "page_table", "_req", "_table_row",
+        "structured_output_history", "_req",
         # Stage-local.
         "token_ids", "_keeps_token_ids", "prompt_logprobs_data", "rep_slot",
-        "rep_filled", "_device_page_row",
+        "rep_filled",
     )
 
     def __init__(self, reg: SeqRegister, mm_needs_token_ids: bool = False):
@@ -195,12 +194,8 @@ class FollowerSeq:
         self.computed_token_num = 0
         self.to_compute_token_num = 0
         self.to_compute_tokens = None
-        self.recurrent_state_slot = None
-        self.ssm_block_table = None
         self.structured_output_history = None
-        self.page_table: List[int] = []
         self._req = None
-        self._table_row = None
         # The history is read by the repetition-penalty mask, by
         # ``_mm_prepare_cpu`` on every prefill of a multimodal model (m-rope
         # positions read ``token_ids`` even for a text-only prompt), and by

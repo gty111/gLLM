@@ -7,7 +7,7 @@ def test_follower_history_takes_only_new_tokens():
     request = GenerationSequence(1, list(range(10, 74)), [], output_len=3,
                                  repetition_penalty=1.2)
     mirror = FollowerSeqStore().register(build_register(request))
-    assert mirror.token_ids == list(range(10, 74)) and mirror.page_table == []
+    assert mirror.token_ids == list(range(10, 74))
     # Prompt chunks it already holds add nothing; a decode row adds its input.
     mirror.advance(0, 32, list(range(10, 42)))
     mirror.advance(32, 32, list(range(42, 74)))

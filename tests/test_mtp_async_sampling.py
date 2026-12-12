@@ -57,7 +57,6 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
         seq_id=i, token_ids=[4, 5], computed_token_num=1,
         to_compute_token_num=1, to_compute_tokens=[5], temperature=1.0,
         top_k=2 if sparse else -1, top_p=1.0, repetition_penalty=1.05,
-        ssm_block_table=[10*i+j for j in range(4)], recurrent_state_slot=10*i,
     ) for i in range(n)]
     runner.input_data = SimpleNamespace(num_decodes=n, seqs=seqs)
     runner.model = SimpleNamespace(mtp=object())
@@ -171,8 +170,6 @@ def test_sampled_acceptance_matches_sync_without_reading_gpu_on_host(monkeypatch
     torch.testing.assert_close(state.relay_tokens, expected_bonus)
     torch.testing.assert_close(state.relay_hidden, vhidden[torch.arange(3, device="cuda")*4+counts-1])
     torch.testing.assert_close(runner.penalty_commits[0][1], counts-1)
-    # CPU GDN tables stay unchanged until drain; GPU resume columns carry the decision.
-    assert seqs[1].ssm_block_table == [10, 11, 12, 13]
 
 
 @pytest.mark.parametrize("dspark", [False, True])

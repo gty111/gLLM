@@ -12,14 +12,13 @@ from typing import Optional
 import numpy as np
 import torch
 
-HEADER = 21
-VERSION = 2
+HEADER = 16
+VERSION = 4
 ROW_W = 8
 
 # Header word of each count.
 (_VERSION, _STEP, _NUM_DECODE, _WIDTH, _CHAIN, _ROWS, _TOKENS, _STAGED, _IDS,
- _WRITES, _ADMITTED, _RESETS, _DELTAS, _PAGES, _STATE_REQ, _STATE_BLOCKS,
- _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS, _STATE_WIDTH) = range(HEADER)
+ _WRITES, _ADMITTED, _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS, _STATE_WIDTH) = range(HEADER)
 
 
 class Plan:
@@ -71,10 +70,7 @@ class Plan:
         for name, size in (
             ("req", n), ("row", h[_TABLE_ROWS]), ("ctx", n), ("qlen", n),
             ("device_input", n), ("samples", n), ("tokens", h[_TOKENS]),
-            ("admitted", 2 * h[_ADMITTED]), ("page_reset", h[_RESETS]),
-            ("page_req", h[_DELTAS]), ("page_offset", h[_DELTAS]),
-            ("page_count", h[_DELTAS]), ("pages", h[_PAGES]),
-            ("state_req", h[_STATE_REQ]), ("state_blocks", h[_STATE_BLOCKS]),
+            ("admitted", 2 * h[_ADMITTED]),
             ("state_ops", 2 * h[_STATE_OPS]), ("snapshot", h[_SNAPSHOT]),
             ("snapshot_end", h[_SNAPSHOT]),
             ("released", h[_RELEASED]),

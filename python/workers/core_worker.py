@@ -59,6 +59,7 @@ from gllm.distributed.parallel_state import (
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.input_data import InputData, sampling_params
+from gllm.runtime.input_kernels import RowField
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.runtime.sequence import GenerationSequence
 from gllm.scheduling.distributed import (
@@ -216,7 +217,6 @@ class CoreWorker(Worker):
             table_rows=tables.capacity,
             **hybrid,
         )
-        tables.bind_core()
         self._page_tables = tables
         # The runner reads a request's record (progress, token history) only
         # through the paths below. Without them a plain step's input is staged
@@ -515,39 +515,13 @@ class CoreWorker(Worker):
             seq._core_req = None
             # Skipped when a speculative completion materializes its state.
             seq._overlap_freed = True
-            seq.recurrent_state_slot = None
-            seq.ssm_block_table = None
 
     def _apply(self, plan) -> None:
         self._release(plan["released"])
         for req, seq_id in plan["admitted"]:
             seq = self._waiting[seq_id]
             seq._core_req = req
-            seq.page_table = []
             self._by_req[req] = seq
-        for req in plan["page_reset"]:
-            # A new list: device page-table rows are keyed on its identity.
-            seq = self._by_req[req]
-            seq.page_table = []
-            # Later stages rebuild their page tables from scratch.
-            seq._cache_epoch += 1
-        at = 0
-        pages = plan["pages"]
-        for req, offset, count in zip(plan["page_req"], plan["page_offset"], plan["page_count"]):
-            table = self._by_req[req].page_table
-            if len(table) != offset:
-                raise RuntimeError(f"page delta for req {req} at {offset}, table has {len(table)}")
-            table.extend(pages[at:at + count])
-            at += count
-        reqs, blocks = plan["state_req"], plan["state_blocks"]
-        if reqs:
-            width = len(blocks) // len(reqs)
-            for i, req in enumerate(reqs):
-                seq = self._by_req[req]
-                run = blocks[i * width:(i + 1) * width]
-                seq.recurrent_state_slot = run[0]
-                if width > 1:
-                    seq.ssm_block_table = list(run)
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 
@@ -590,10 +564,10 @@ class CoreWorker(Worker):
             return
         tokens = plan.view("tokens")
         page_size = self.model_runner.memory_manager.page_size
+        pages = plan.meta[:, RowField.PAGES].tolist()
         at = 0
-        rows = plan["row"] or [None] * len(reqs)
-        for i, (seq, req, row, ctx, qlen, device_input, samples) in enumerate(zip(
-            seqs, reqs, rows, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
+        for i, (seq, req, ctx, qlen, device_input, samples) in enumerate(zip(
+            seqs, reqs, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
             plan.view("device_input").tolist(), plan.view("samples").tolist(),
         )):
             if not seq._tracked:
@@ -601,7 +575,6 @@ class CoreWorker(Worker):
                 if not device_input:
                     at += qlen
                 continue
-            seq._table_row = row
             seq.computed_token_num = ctx
             if speculative and i < num_decode:
                 # The runner reads the verify context from the placeholders:
@@ -611,7 +584,7 @@ class CoreWorker(Worker):
                         f"verify row of req {req} at {ctx}, width {qlen}: "
                         f"record holds {len(seq.token_ids)} tokens"
                     )
-                if len(seq.page_table) * page_size < ctx + width:
+                if pages[i] * page_size < ctx + width:
                     raise RuntimeError(f"verify window of req {req} has no pages")
                 seq.to_compute_token_num = 1
                 seq.to_compute_tokens = None
@@ -877,9 +850,7 @@ class CoreWorker(Worker):
             mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
         )
         # Rows of the device page table are the first stage's core's.
-        tables = mr.input_data.page_tables
-        tables.bind_core()
-        self._page_tables = tables
+        self._page_tables = mr.input_data.page_tables
         self._by_req: Dict[int, object] = {}
         self._staging = PlanStaging(mr.forward_stream.device)
         # Launched steps, kept until the sampled tokens are copied out.
@@ -927,39 +898,16 @@ class CoreWorker(Worker):
             seq = self.follower_store.get(seq_id)
             seq._req = req
             by_req[req] = seq
-        for req in plan.view("page_reset").tolist():
-            by_req[req].page_table = []
-        at = 0
-        pages = plan.view("pages").tolist()
-        for req, offset, count in zip(plan.view("page_req").tolist(),
-                                      plan.view("page_offset").tolist(),
-                                      plan.view("page_count").tolist()):
-            table = by_req[req].page_table
-            if len(table) != offset:
-                raise RuntimeError(f"page delta for req {req} at {offset}, table has {len(table)}")
-            table.extend(pages[at:at + count])
-            at += count
-        reqs, blocks = plan["state_req"], plan["state_blocks"]
-        if reqs:
-            width = len(blocks) // len(reqs)
-            for i, req in enumerate(reqs):
-                seq = by_req[req]
-                run = blocks[i * width:(i + 1) * width]
-                seq.recurrent_state_slot = run[0]
-                if width > 1:
-                    seq.ssm_block_table = list(run)
         reqs = plan.view("req").tolist()
         seqs = [by_req[req] for req in reqs]
         histories = payload.histories or {}
         tokens = plan.view("tokens")
         num_decode = plan.num_decode
-        rows = plan["row"] or [None] * len(reqs)
         at = 0
-        for i, (seq, req, row, ctx, qlen, device_input, samples) in enumerate(zip(
-            seqs, reqs, rows, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
+        for i, (seq, req, ctx, qlen, device_input, samples) in enumerate(zip(
+            seqs, reqs, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
             plan.view("device_input").tolist(), plan.view("samples").tolist(),
         )):
-            seq._table_row = row
             if device_input:
                 inputs = [-(req + 1)]
             else:

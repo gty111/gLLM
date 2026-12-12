@@ -22,11 +22,13 @@ def _rows(prep, seqs, ctx_lens):
 
     from gllm.runtime.input_kernels import ROW_W
 
-    rows, pages = prep.page_tables.sync(seqs)
+    table = prep.page_tables.table
+    for i, seq in enumerate(seqs):
+        table[i, :len(seq.page_table)] = torch.tensor(seq.page_table, dtype=torch.int32)
     meta = np.zeros((len(seqs), ROW_W), dtype=np.int64)
     meta[:, RowField.CTX] = ctx_lens
-    meta[:, RowField.TABLE] = rows
-    meta[:, RowField.PAGES] = pages
+    meta[:, RowField.TABLE] = np.arange(len(seqs))
+    meta[:, RowField.PAGES] = [len(s.page_table) for s in seqs]
     return meta
 
 
@@ -264,10 +266,8 @@ def test_staged_rows_feed_the_per_row_block_table():
     )
     block_table = prep.enable_block_table()
     seqs = [
-        SimpleNamespace(seq_id=1, page_table=[5, 6, 7],
-                        ssm_block_table=None, recurrent_state_slot=None),
-        SimpleNamespace(seq_id=2, page_table=[9],
-                        ssm_block_table=None, recurrent_state_slot=None),
+        SimpleNamespace(seq_id=1, page_table=[5, 6, 7]),
+        SimpleNamespace(seq_id=2, page_table=[9]),
     ]
     prep.push_meta(seqs, 4, epoch=1, row_meta=_rows(prep, seqs, [40, 3]), x1=[11, 12], dummy_page=99)
     torch.cuda.synchronize()

@@ -28,18 +28,29 @@ class _MtpStub:
         return logits
 
 
+def _staged(rows):
+    """The step's staged plan: each row's device page-table row and pages."""
+    meta = np.zeros((rows, 8), dtype=np.int64)
+    meta[:, 3] = np.arange(rows) + 10
+    meta[:, 4] = 2
+    return SimpleNamespace(meta=meta, state=None), None
+
+
 def _runner_stub():
     mtp = _MtpStub()
     runner = SimpleNamespace(model=SimpleNamespace(mtp=mtp), input_data=None)
 
-    def prepare_input(_seqs, *, num_decodes, lead):
+    def prepare_input(_seqs, *, num_decodes, lead, layout):
         assert num_decodes == len(_seqs) == len(lead[0]) == len(lead[1])
+        # The draft rows use the requests' own page-table rows.
+        assert layout.table.tolist() == [10 + i for i in range(num_decodes)]
         runner.input_data = SimpleNamespace(attention_prepared=False)
 
     def prepare_attention(input_data):
         input_data.attention_prepared = True
 
     runner.prepare_input = prepare_input
+    runner._mtp_staged = _staged
     runner._prepare_attention_metadata = prepare_attention
     runner._mtp_probs_from_logits = lambda logits, _seqs: torch.softmax(logits, dim=-1)
     runner._mtp_bcast_tp = lambda token: token
@@ -137,7 +148,7 @@ def test_eager_draft_keeps_new_request_in_decode_partition(
         data.num_prefills = 0
         data.attention_prepared = False
 
-    def stage(seqs, *, num_decodes=None, num_mtp_verify_rows=0, lead=None):
+    def stage(seqs, *, num_decodes=None, num_mtp_verify_rows=0, lead=None, layout=None):
         ctx, ids = lead
         seen.append(tuple(ctx))
         data.row_ctx_cpu = np.asarray(ctx, dtype=np.int32)
@@ -163,6 +174,7 @@ def test_eager_draft_keeps_new_request_in_decode_partition(
         current.attention_prepared = True
 
     runner._prepare_attention_metadata = attention
+    runner._mtp_staged = _staged
     fresh = GenerationSequence(1, [1, 2, 3], [], output_len=32)
     fresh.append(4)
     old = GenerationSequence(2, [1, 2, 3, 4], [], output_len=32)

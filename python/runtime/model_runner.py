@@ -980,14 +980,14 @@ class ModelRunner(
             transient_peak = torch.cuda.max_memory_allocated() - allocated_before
             reserve_growth = torch.cuda.max_memory_reserved() - reserved_before
             warmup_pages += sum(
-                len(seq.page_table)
+                -(-seq.seq_len // self.page_size)
                 for seq in self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
             )
             if self._full_cuda_graph_on:
                 warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
             torch.cuda.reset_peak_memory_stats()
         self.memory_manager.init(
-            reserve_dummy_page=self._full_cuda_graph_on, auto_cache=auto_cache,
+            reserve_dummy_page=True, auto_cache=auto_cache,
             warmup_kv_pages=warmup_pages,
         )
         lookahead = self.speculative_num_draft_tokens if self.mtp_enabled else 0
@@ -1025,14 +1025,16 @@ class ModelRunner(
     def prepare_input(
         self, seqs: List[GenerationSequence] = None, input_data: InputData = None,
         *, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
-        lead=None,
+        lead=None, layout=None,
     ):
         """Stage ``seqs`` (see :meth:`InputData.stage_sequences` for the
-        partition and ``lead`` rows) or install a prebuilt input."""
+        partition, ``lead`` rows and row ``layout``) or install a prebuilt
+        input."""
         # An explicit partition is only for caller-owned sequence metadata.
         # Prebuilt inputs already carry their own immutable partition.
         if input_data is not None and (
             num_decodes is not None or num_mtp_verify_rows or lead is not None
+            or layout is not None
         ):
             raise ValueError("prebuilt input already owns its decode partition")
         if input_data is not None:
@@ -1041,7 +1043,7 @@ class ModelRunner(
             assert seqs is not None
             self.input_data.stage_and_set_input(
                 seqs, num_decodes=num_decodes,
-                num_mtp_verify_rows=num_mtp_verify_rows, lead=lead,
+                num_mtp_verify_rows=num_mtp_verify_rows, lead=lead, layout=layout,
             )
         if self.use_mm and is_first_pp_rank():
             # Verify rows embed and position like decode rows.
@@ -1060,21 +1062,17 @@ class ModelRunner(
     def create_dummy_seqs(self, size):
         """Dummy 1-token decode seqs (graph capture / bucket padding).
 
-        Every row writes its dummy KV to the reserved ``dummy_page`` when the
-        arena has one, which is what ``pad_for_cuda_graph`` does for the
-        decode-graph padding. Pages ``0..size-1`` are not safe targets: at
-        runtime they belong to live sequences, and at init they are
-        unallocated pages of the shared cache arena, whose frames other caches
-        (such as SSM state) may own. A draft-graph warm-up that wrote there
-        made later hybrid-model verifies return NaN. Without a reserved page
-        the rows fall back to ``page_table = [seq_id]``.
+        Host staging puts every row on the page table's dummy row, so its
+        dummy KV goes to the reserved ``dummy_page``, as ``pad_for_cuda_graph``
+        does for the decode-graph padding. Any other page is unsafe: at
+        runtime it belongs to a live sequence, and at init it is an
+        unallocated page of the shared cache arena, whose frames other caches
+        (such as SSM state) may own.
         """
-        page = self.memory_manager.dummy_page
         seqs = [
             GenerationSequence(idx, [1, 2], [], output_len=1) for idx in range(size)
         ]
         for seq in seqs:
-            seq.page_table.append(seq.seq_id if page is None else page)
             seq.prompt_len = 1
             seq.computed_token_num = 1
             seq.to_compute_token_num = 1
@@ -1097,8 +1095,8 @@ class ModelRunner(
 
         Attention is skipped during profiling (the KV segment is only built in
         ``MemoryManager.init`` afterwards -- see ``QKVAttention.forward`` /
-        ``MLAAttention.forward``), so the page-table / slot indices below are
-        only used to build ``input_data`` and never dereference a real cache.
+        ``MLAAttention.forward``), so the rows' page-table and slot indices
+        never dereference a real cache.
         """
         total_tokens = max(1, int(total_tokens))
         # Cap each dummy sequence at the context window so RoPE positions stay
@@ -1106,7 +1104,6 @@ class ModelRunner(
         # token count, not how it is split across sequences).
         per_seq = max(1, min(total_tokens, self.model_max_length))
         seqs = []
-        next_page = 0
         remaining = total_tokens
         idx = 0
         while remaining > 0:
@@ -1115,9 +1112,6 @@ class ModelRunner(
             seq.prompt_len = length
             seq.computed_token_num = 0
             seq.to_compute_token_num = length
-            num_pages = (length + self.page_size - 1) // self.page_size
-            seq.page_table.extend(range(next_page, next_page + num_pages))
-            next_page += num_pages
             seqs.append(seq)
             remaining -= length
             idx += 1
