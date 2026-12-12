@@ -19,7 +19,6 @@ from gllm.runtime.cache_arena import (
 )
 from gllm.runtime.sequence import GenerationSequence
 from gllm.runtime.sleep_mode import KV_CACHE_TAG, SleepAllocator
-from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.runtime.state_reset import slot_bytes, zero_slots
 from gllm.utils import async_tensor_h2d, get_dtype_bytes
 
@@ -975,10 +974,14 @@ class MemoryManager:
         )
 
     def init(
-        self, reserve_dummy_page: bool = False,
-        *, auto_cache: bool = False, warmup_kv_pages: int = 1,
+        self, reserve_dummy_page: bool = False, *, warmup_kv_pages: int = 1,
     ):
-        """Allocate one arena and register every persistent model cache."""
+        """Reserve one arena and register every persistent model cache.
+
+        The arena's address range covers the memory budget, but only the
+        pages warmup touches are mapped; :meth:`finalize_auto_capacity` maps
+        the rest once the runtime headroom is measured.
+        """
         layouts = self._cache_layouts()
         physical_page_bytes, padded = self._agree_page_grid(layouts)
         kv_layout = layouts["kv_cache"]
@@ -989,40 +992,31 @@ class MemoryManager:
             * physical_page_bytes
         )
         self._kv_slot_bytes = kv_slot_bytes
-        if auto_cache:
-            allocator = SleepAllocator.get()
-            budget = free_mem
-            if self.gpu_memory_util is not None:
-                budget = int(free_mem * self.gpu_memory_util)
-            budget = budget // allocator.granularity * allocator.granularity
-            num_kv_slots = self._common_slots(budget // kv_slot_bytes)
-            # Slot zero is reserved for graph padding. Piecewise capture also
-            # borrows one request's states before releasing them again.
-            recurrent_bytes = 0
-            for name in ("ssm_state", "dsv4_state"):
-                if name not in layouts:
-                    continue
-                entry = layouts[name].entry_bytes
-                stride = (entry + physical_page_bytes - 1) // physical_page_bytes * physical_page_bytes
-                slots = 2 + self.speculative_num_draft_tokens if name == "ssm_state" else 2
-                recurrent_bytes += slots * stride
-            warmup_slots = warmup_kv_pages
-            if recurrent_bytes:
-                # Slot alignment can leave a partial KV slot between groups.
-                warmup_slots += 1 + (recurrent_bytes + kv_slot_bytes - 1) // kv_slot_bytes
-            warmup_slots = self._common_slots(warmup_slots, reduce=max)
-            if warmup_slots > num_kv_slots:
-                raise RuntimeError("Not enough GPU memory to warm up the cache arena")
-            committed_bytes = warmup_slots * kv_slot_bytes
-            backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
-        else:
-            utilization = self.gpu_memory_util if self.gpu_memory_util is not None else 0.9
-            num_kv_slots = self._common_slots(int(free_mem * utilization) // kv_slot_bytes)
-            committed_bytes = num_kv_slots * kv_slot_bytes
-            if committed_bytes <= 0:
-                raise RuntimeError("not enough GPU memory for one cache arena page")
-            with sleep_memory_pool(KV_CACHE_TAG):
-                backing = torch.empty(committed_bytes, dtype=torch.uint8, device="cuda")
+        allocator = SleepAllocator.get()
+        budget = free_mem
+        if self.gpu_memory_util is not None:
+            budget = int(free_mem * self.gpu_memory_util)
+        budget = budget // allocator.granularity * allocator.granularity
+        num_kv_slots = self._common_slots(budget // kv_slot_bytes)
+        # Slot zero is reserved for graph padding. Piecewise capture also
+        # borrows one request's states before releasing them again.
+        recurrent_bytes = 0
+        for name in ("ssm_state", "dsv4_state"):
+            if name not in layouts:
+                continue
+            entry = layouts[name].entry_bytes
+            stride = (entry + physical_page_bytes - 1) // physical_page_bytes * physical_page_bytes
+            slots = 2 + self.speculative_num_draft_tokens if name == "ssm_state" else 2
+            recurrent_bytes += slots * stride
+        warmup_slots = warmup_kv_pages
+        if recurrent_bytes:
+            # Slot alignment can leave a partial KV slot between groups.
+            warmup_slots += 1 + (recurrent_bytes + kv_slot_bytes - 1) // kv_slot_bytes
+        warmup_slots = self._common_slots(warmup_slots, reduce=max)
+        if warmup_slots > num_kv_slots:
+            raise RuntimeError("Not enough GPU memory to warm up the cache arena")
+        committed_bytes = warmup_slots * kv_slot_bytes
+        backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
         arena = CacheArena(
             backing, physical_page_bytes=physical_page_bytes, committed_bytes=committed_bytes,
         )
@@ -1098,7 +1092,7 @@ class MemoryManager:
         logger.info(
             "%s cache arena: %.2f GiB, physical page %.2f KB; registered caches: "
             "%s; KV=%d pages (%d tokens/page, %.2f KB/token)",
-            "Warmup" if auto_cache else "Fixed",
+            "Warmup",
             committed_bytes / (1 << 30),
             physical_page_bytes / 1024,
             cache_names,

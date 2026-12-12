@@ -696,11 +696,6 @@ class ModelRunner(
         kv_num_layers = getattr(self.model, "num_kv_layers", self.model.num_layers)
         if isinstance(self._drafter, DSparkDrafter):
             kv_num_layers += self._drafter.num_kv_layers
-        # Disaggregated peers register the entire backing buffer for RDMA.
-        auto_cache = torch.version.cuda is not None and self.config.disagg_config is None
-        if not auto_cache and self.gpu_memory_util is None:
-            self.gpu_memory_util = 0.9
-            logger.info("Automatic CUDA cache arena unavailable; using gpu-memory-util=0.9")
         self.memory_manager = MemoryManager(
             gpu_memory_util=self.gpu_memory_util,
             num_layers=kv_num_layers,
@@ -978,29 +973,17 @@ class ModelRunner(
         # Bumped once per ``_mtp_decode`` so the GPU prep can memoize its
         # per-step staging across the draft and verify phases.
         self._mtp_prep_epoch = 0
-        if auto_cache:
-            torch.cuda.reset_peak_memory_stats()
-            allocated_before = torch.cuda.memory_allocated()
-            reserved_before = torch.cuda.memory_reserved()
-        self.profile_run()
-        warmup_pages = 1
-        if auto_cache:
-            transient_peak = torch.cuda.max_memory_allocated() - allocated_before
-            reserve_growth = torch.cuda.max_memory_reserved() - reserved_before
-            warmup_pages += sum(
-                -(-seq.seq_len // self.page_size)
-                for seq in self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
-            )
-            if self._full_cuda_graph_on:
-                warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
-            torch.cuda.reset_peak_memory_stats()
-        self.memory_manager.init(
-            reserve_dummy_page=True, auto_cache=auto_cache,
-            warmup_kv_pages=warmup_pages,
+        # The arena reserves its whole address range but maps only the pages
+        # the warmup forwards touch; the rest is mapped once their peak is
+        # known (``finalize_auto_capacity``).
+        warmup_pages = 1 + sum(
+            -(-seq.seq_len // self.page_size)
+            for seq in self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
         )
+        if self._full_cuda_graph_on:
+            warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
+        self.memory_manager.init(reserve_dummy_page=True, warmup_kv_pages=warmup_pages)
         lookahead = self.speculative_num_draft_tokens if self.mtp_enabled else 0
-        if not auto_cache:
-            self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
         if isinstance(self._drafter, DSparkDrafter):
             self._drafter.bind_kv(self.memory_manager.segment)
 
@@ -1008,21 +991,20 @@ class ModelRunner(
         prepare_fused_allreduce_norm(
             self.hidden_size, self.output_hidden_states.dtype
         )
+        # The peak forward (and graph capture) measures the runtime headroom
+        # the rest of the arena must leave.
+        # Peaks are taken above what stays resident (graph pools included),
+        # which the free memory seen afterwards already accounts for.
+        torch.cuda.reset_peak_memory_stats()
         if self._full_cuda_graph_on or self._piecewise_runner is not None:
             self.capture_graph()
-        elif auto_cache:
-            # The first profile skips attention because there are no cache views yet.
+        else:
             with self.flashinfer_autotune():
                 self.profile_run()
-        if auto_cache:
-            transient_peak = max(
-                transient_peak, torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated(),
-            )
-            reserve_growth = max(
-                reserve_growth, torch.cuda.max_memory_reserved() - torch.cuda.memory_reserved(),
-            )
-            self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
-            self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
+        transient_peak = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
+        reserve_growth = torch.cuda.max_memory_reserved() - torch.cuda.memory_reserved()
+        self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
+        self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
 
     def prepare_input_embeddings(self, hidden_states=None):
         if hidden_states is not None:
