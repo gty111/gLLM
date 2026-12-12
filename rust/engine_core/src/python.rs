@@ -285,6 +285,13 @@ impl EngineCore {
         self.core.num_preempted
     }
 
+    /// `(speculative launches, drains leaving speculation, microseconds in
+    /// those drains)`.
+    #[getter]
+    fn spec_stats(&self) -> (u64, u64, u64) {
+        self.core.spec_stats
+    }
+
     #[getter]
     fn cache_stats(&self) -> (usize, usize) {
         (self.core.kv.num_allocated_pages, self.core.kv.num_hit_pages)

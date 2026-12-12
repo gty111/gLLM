@@ -114,6 +114,9 @@ pub struct Core {
     blocked: Vec<u32>,
     recovery_ids: BTreeSet<u64>,
     pub num_preempted: usize,
+    /// Speculative steps launched, times a plain step had to wait for the
+    /// speculative step in flight, and the microseconds spent collecting it.
+    pub spec_stats: (u64, u64, u64),
     barrier_epoch: u64,
     follower_frees: Vec<u64>,
 
@@ -181,6 +184,7 @@ impl Core {
             blocked: Vec::new(),
             recovery_ids: BTreeSet::new(),
             num_preempted: 0,
+            spec_stats: (0, 0, 0),
             barrier_epoch: 0,
             follower_frees: Vec::new(),
             in_flight: VecDeque::new(),
@@ -1474,6 +1478,7 @@ impl Core {
         let rows = self.running.front().unwrap().rows.clone();
         let step = self.next_step();
         let plan = self.make_plan(step, &rows, verify, width, chain)?;
+        self.spec_stats.0 += 1;
         let snapshots = self.enqueue(&plan, rn)?;
         self.note_launched(&rows)?;
         let mut release_after = std::mem::take(&mut self.pending_frees);
@@ -1501,7 +1506,10 @@ impl Core {
         if !self.spec_flight.is_empty() && spec.is_none() {
             // Leaving speculation: one-token inputs are host-derived, so the
             // in-flight window must land first.
+            let start = std::time::Instant::now();
             self.drain_spec(rn)?;
+            self.spec_stats.1 += 1;
+            self.spec_stats.2 += start.elapsed().as_micros() as u64;
             self.refresh_prefetched();
             if self.running.is_empty() {
                 return self.build(rn);

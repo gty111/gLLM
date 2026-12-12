@@ -482,6 +482,10 @@ class CoreWorker(Worker):
         )
         if self.model_runner.enable_prefix_caching:
             line += " cache_hit_rate: %5.2f %%" % (100.0 * hit / max(looked_up, 1))
+        if self.model_runner.mtp_enabled:
+            launched, leaves, waited = core.spec_stats
+            line += " spec_steps: %d spec_exits: %d exit_wait_ms: %.1f" % (
+                launched, leaves, waited / 1000.0)
         logger.info(line)
 
     # ---- runner protocol (called by EngineCore.tick) ---------------------
