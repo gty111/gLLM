@@ -112,6 +112,7 @@ class InputData:
         # this plan instead of independently inferring decode/verify/prefill
         # splits from their own staging buffers.
         self.forward_metadata_plan: Optional[ForwardMetadataPlan] = None
+        self.qsa_verify_direct_prefix = False
 
         if self.use_mla:
             self.chunked_prefill_workspace_size = 128 * 1024

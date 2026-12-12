@@ -326,17 +326,10 @@ class Qwen4ExpAttention(nn.Module):
         )
         return self.o_proj(output), *bridged
 
-    def _forward_core(self, input_data, qkv, index_qk, graph=None):
-        gate = qkv[:, : 2 * self.q_size].reshape(-1, self.num_heads, 2 * self.head_dim)[
-            ..., self.head_dim :
-        ]
+    def _prepare_qsa_cache(self, input_data, qkv, index_qk, segment):
         positions = input_data.get_position()
         if getattr(self.rotary_emb, "mrope_section", None):
             positions = input_data.mrope_positions[:, : qkv.shape[0]]
-        segment = input_data.memory_manager.segment
-        if segment is None:
-            # Startup profiles activations before allocating the cache arena.
-            return qkv.new_zeros((qkv.shape[0], self.q_size))
         key_cache = segment.k_cache[self.kv_layer_id]
         value_cache = segment.v_cache[self.kv_layer_id]
         index_cache = segment.index_k_cache[self.kv_layer_id]
@@ -376,6 +369,26 @@ class Qwen4ExpAttention(nn.Module):
             rotary_dim=self.rotary_emb.rotary_dim,
             eps=self.indexer.k_layernorm.variance_epsilon,
         )
+        return q, iq, requests, logical_positions, table, key_cache, value_cache, index_cache
+
+    def write_kv(self, input_data, hidden):
+        segment = input_data.memory_manager.segment
+        if segment is not None:
+            self._prepare_qsa_cache(
+                input_data, self.qkv_proj(hidden), self.indexer.index_qk_proj(hidden), segment
+            )
+
+    def _forward_core(self, input_data, qkv, index_qk, graph=None):
+        segment = input_data.memory_manager.segment
+        if segment is None:
+            # Startup profiles activations before allocating the cache arena.
+            return qkv.new_zeros((qkv.shape[0], self.q_size))
+        gate = qkv[:, : 2 * self.q_size].reshape(-1, self.num_heads, 2 * self.head_dim)[
+            ..., self.head_dim :
+        ]
+        (
+            q, iq, requests, logical_positions, table, key_cache, value_cache, index_cache,
+        ) = self._prepare_qsa_cache(input_data, qkv, index_qk, segment)
         backend = self.sparse_backend
         if graph is None:
             metadata = backend.forward_metadata(input_data)
@@ -894,7 +907,7 @@ class Qwen4ExpMTP(nn.Module):
             return "mtp.layers.0." + name.removeprefix("mtp_block.")
         return "mtp." + name
 
-    def forward(self, input_data, prev_hidden, input_ids, *, visual_inputs=None):
+    def _input_streams(self, prev_hidden, input_ids, visual_inputs):
         embedded = self._parent[0].embed_input_ids(input_ids)
         if visual_inputs is not None:
             indices, visual = visual_inputs
@@ -903,8 +916,18 @@ class Qwen4ExpMTP(nn.Module):
         streams = self.pre_fc_norm_hidden(prev_hidden).unflatten(
             -1, (self.hc_count, self.hidden_size)
         )
-        streams = (self.fc_hidden(streams) + embedded[:, None]).flatten(-2)
+        return (self.fc_hidden(streams) + embedded[:, None]).flatten(-2)
+
+    def forward(self, input_data, prev_hidden, input_ids, *, visual_inputs=None):
+        streams = self._input_streams(prev_hidden, input_ids, visual_inputs)
         return self.mtp_block(input_data, streams)
+
+    def write_kv(self, input_data, prev_hidden, input_ids, *, visual_inputs=None):
+        # The single draft block is QSA-only with no PLE. Once its attention
+        # caches have been written, the rest of the block has no state to update.
+        streams = self._input_streams(prev_hidden, input_ids, visual_inputs)
+        hidden, _ = self.mtp_block.attn_hyper_connection.mix(streams)
+        self.mtp_block.self_attn.write_kv(input_data, hidden)
 
     def logits_from_hidden(self, hidden_states):
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)

@@ -997,31 +997,45 @@ class MtpMixin:
         """
         qlen = 1 + self.speculative_num_draft_tokens
         verify_capture_sizes = self._verify_capture_sizes()
+        sparse_backend = getattr(self.model, "sparse_attention_backend", None)
+        self._verify_prefix_budget = getattr(sparse_backend, "verify_direct_prefix_budget", 0)
+        graph_sets = [(self._verify_size_to_graph, False)]
+        if self._verify_prefix_budget:
+            graph_sets.append((self._verify_prefix_size_to_graph, True))
         iterator = verify_capture_sizes
         if get_local_rank() == 0:
             logger.info(
                 f"Capturing MTP verify CUDA graphs (qlen={qlen}) for bucket sizes: "
                 f"{list(reversed(verify_capture_sizes))}"
             )
+            if self._verify_prefix_budget:
+                logger.info(
+                    "Capturing direct-prefix QSA verify graphs for up to %d tokens",
+                    self._verify_prefix_budget,
+                )
             iterator = tqdm(
                 verify_capture_sizes,
                 desc="Capturing MTP Verify Graphs",
                 ncols=100,
             )
-        for bucket in iterator:
-            seqs = self._create_dummy_verify_seqs(bucket, qlen)
-            self.input_data.stage_and_set_input(seqs, num_mtp_verify_rows=bucket)
-            # warm up JIT (DeepGEMM/FlashInfer per-M-bucket) outside capture,
-            # the drafter's KV write included: a kernel compiled on its first
-            # call cannot be compiled inside the capture.
-            self.forward()
-            self._capture_verify_head_kv(bucket, qlen)
-            torch.cuda.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(cuda_graph=g, pool=memory_pool, stream=stream):
-                self.forward()
-                self._capture_verify_head_kv(bucket, qlen)
-            self._verify_size_to_graph[bucket] = g
+        try:
+            for bucket in iterator:
+                seqs = self._create_dummy_verify_seqs(bucket, qlen)
+                self.input_data.stage_and_set_input(seqs, num_mtp_verify_rows=bucket)
+                for graphs, direct_prefix in graph_sets:
+                    self.input_data.qsa_verify_direct_prefix = direct_prefix
+                    # Warm up the target and the drafter's KV write outside capture.
+                    self.forward()
+                    self._capture_verify_head_kv(bucket, qlen)
+                    torch.cuda.synchronize()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(cuda_graph=graph, pool=memory_pool, stream=stream):
+                        self.forward()
+                        self._capture_verify_head_kv(bucket, qlen)
+                    graphs[bucket] = graph
+                self._drop_dummy_verify_cache()
+        finally:
+            self.input_data.qsa_verify_direct_prefix = False
             self._drop_dummy_verify_cache()
 
     def _capture_verify_head_kv(self, bucket: int, qlen: int) -> None:
@@ -1031,6 +1045,22 @@ class MtpMixin:
         self._drafter.capture_verify_kv(
             self.input_data, self.output_hidden_states, bucket, qlen
         )
+
+    def _select_verify_graph(self, nd, qlen, ctx_lens):
+        if qlen != 1 + self.speculative_num_draft_tokens:
+            return None
+        for bucket in sorted(self._verify_size_to_graph):
+            if bucket >= nd:
+                graph = self._verify_size_to_graph[bucket]
+                # Host context lengths bound the live device lengths from above
+                # during overlap. Include all candidates in the verify window.
+                if (
+                    self._verify_prefix_budget
+                    and max(ctx_lens) + qlen <= self._verify_prefix_budget
+                ):
+                    graph = self._verify_prefix_size_to_graph.get(bucket, graph)
+                return bucket, graph
+        return None
 
     @torch.inference_mode()
     def _verify_forward_graph(self, decode_seqs, x1, drafts, nd, kk):
@@ -1043,15 +1073,10 @@ class MtpMixin:
         bucket fits (caller falls back to eager).
         """
         qlen = 1 + kk
-        if qlen != 1 + self.speculative_num_draft_tokens:
-            return None  # only the captured qlen is supported
-        bucket = None
-        for b in sorted(self._verify_size_to_graph.keys()):
-            if b >= nd:
-                bucket = b
-                break
-        if bucket is None:
+        selected = self._select_verify_graph(nd, qlen, ctx_lens)
+        if selected is None:
             return None
+        bucket, graph = selected
 
         # Write the verify batch's per-token arrays straight into the static
         # graph buffers from the staged per-seq facts + the GPU draft tensor --
@@ -1080,7 +1105,7 @@ class MtpMixin:
                 drafts_gpu=dg,
             ),
         )
-        self._verify_size_to_graph[bucket].replay()
+        graph.replay()
         num_real = nd * qlen
         v_hidden = self.output_hidden_states[:num_real]
         # Return the raw verify LOGITS, not the argmax: the greedy accept wants

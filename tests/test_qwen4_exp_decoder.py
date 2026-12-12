@@ -502,6 +502,66 @@ def mtp_model(tmp_path):
 
 
 @torch.inference_mode()
+def test_mtp_kv_graph_reproduces_full_head_cache_and_next_logits(mtp_model):
+    model = mtp_model
+    manager, data = make_inputs(model, speculative_num_draft_tokens=3)
+    seq = make_request(manager, 0, list(range(1, 49)))
+    manager.ssm_segment.free_block_table(seq.ssm_block_table)
+    seq.ssm_block_table = manager.ssm_segment.allocate_block_table(4)
+    seq.recurrent_state_slot = seq.ssm_block_table[0]
+
+    head = model.mtp
+    layer = head.mtp_block.self_attn.kv_layer_id
+    segment = manager.segment
+    caches = [segment.k_cache[layer], segment.v_cache[layer], segment.index_k_cache[layer]]
+    for cache in caches:
+        cache.zero_()
+
+    seq.to_compute_token_num = 14
+    data.cal_and_set_input([seq])
+    head(data, model(data), torch.arange(2, 16, device="cuda"))
+    seq.computed_token_num = 14
+    seq._mtp_verify = True
+    seq.to_compute_token_num = 4
+    data.cal_and_set_input([seq])
+    hidden = model(data)
+    shifted = torch.tensor([16, 17, 18, 1], device="cuda")
+    before = [cache.clone() for cache in caches]
+    head(data, hidden, shifted)
+    expected = [cache.clone() for cache in caches]
+
+    def restore(state):
+        for cache, saved in zip(caches, state):
+            cache.copy_(saved)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        restore(before)
+        head.write_kv(data, hidden, shifted)
+    torch.cuda.current_stream().wait_stream(stream)
+    restore(before)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        head.write_kv(data, hidden, shifted)
+    restore(before)
+    graph.replay()
+    for cache, saved in zip(caches, expected):
+        assert torch.equal(cache.view(torch.uint8), saved.view(torch.uint8))
+
+    # Resume after rejecting the last candidate and compare the next draft.
+    seq._mtp_verify = False
+    seq.computed_token_num = 17
+    seq.to_compute_token_num = 1
+    data.cal_and_set_input([seq])
+    next_token = torch.tensor([22], device="cuda")
+    actual = head.logits_from_hidden(head(data, hidden[2:3], next_token))
+    restore(expected)
+    reference = head.logits_from_hidden(head(data, hidden[2:3], next_token))
+    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+@torch.inference_mode()
 def test_mtp_carries_all_hidden_streams(mtp_model):
     manager, data = make_inputs(mtp_model, speculative_num_draft_tokens=2)
     seq = make_request(manager, 0, list(range(1, 17)))
@@ -565,8 +625,9 @@ def test_verify_ple_state_matches_accepted_prefix(mtp_model, accepted):
     torch.testing.assert_close(actual, expected, rtol=0.04, atol=0.04)
 
 
+@pytest.mark.parametrize("direct_prefix", [False, True])
 @torch.inference_mode()
-def test_verify_graph_replays_candidates_and_resume_columns(mtp_model):
+def test_verify_graph_replays_candidates_and_resume_columns(mtp_model, direct_prefix):
     model = mtp_model
     manager, data = make_inputs(model, speculative_num_draft_tokens=2)
     seq = make_request(manager, 0, list(range(1, 33)))
@@ -587,6 +648,9 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model):
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
+    data.qsa_verify_direct_prefix = direct_prefix
+    if direct_prefix:
+        data.forward_metadata_plan.prepare_sparse_attention(model.sparse_attention_backend, data)
     with torch.cuda.stream(stream):
         model(data)
     torch.cuda.current_stream().wait_stream(stream)
@@ -594,6 +658,7 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual = model(data)
+    data.qsa_verify_direct_prefix = False
     restore()
     for accepted in (1, 2, 3):
         seq.to_compute_tokens = [12 + accepted, 17, 19]
