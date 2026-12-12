@@ -506,9 +506,9 @@ def test_mtp_kv_graph_reproduces_full_head_cache_and_next_logits(mtp_model):
     model = mtp_model
     manager, data = make_inputs(model, speculative_num_draft_tokens=3)
     seq = make_request(manager, 0, list(range(1, 49)))
-    manager.ssm_segment.free_block_table(seq.ssm_block_table)
-    seq.ssm_block_table = manager.ssm_segment.allocate_block_table(4)
-    seq.recurrent_state_slot = seq.ssm_block_table[0]
+    return_blocks(manager.ssm_segment, seq.state_blocks)
+    seq.state_blocks = take_blocks(manager.ssm_segment, 4)
+    seq.state_slot = seq.state_blocks[0]
 
     head = model.mtp
     layer = head.mtp_block.self_attn.kv_layer_id
@@ -518,12 +518,12 @@ def test_mtp_kv_graph_reproduces_full_head_cache_and_next_logits(mtp_model):
         cache.zero_()
 
     seq.to_compute_token_num = 14
-    data.cal_and_set_input([seq])
+    data.stage_and_set_input([seq])
     head(data, model(data), torch.arange(2, 16, device="cuda"))
     seq.computed_token_num = 14
-    seq._mtp_verify = True
     seq.to_compute_token_num = 4
-    data.cal_and_set_input([seq])
+    seq.to_compute_tokens = seq.token_ids[14:18]
+    data.stage_and_set_input([seq], num_mtp_verify_rows=1)
     hidden = model(data)
     shifted = torch.tensor([16, 17, 18, 1], device="cuda")
     before = [cache.clone() for cache in caches]
@@ -550,10 +550,10 @@ def test_mtp_kv_graph_reproduces_full_head_cache_and_next_logits(mtp_model):
         assert torch.equal(cache.view(torch.uint8), saved.view(torch.uint8))
 
     # Resume after rejecting the last candidate and compare the next draft.
-    seq._mtp_verify = False
     seq.computed_token_num = 17
     seq.to_compute_token_num = 1
-    data.cal_and_set_input([seq])
+    seq.to_compute_tokens = None
+    data.stage_and_set_input([seq])
     next_token = torch.tensor([22], device="cuda")
     actual = head.logits_from_hidden(head(data, hidden[2:3], next_token))
     restore(expected)
