@@ -490,11 +490,10 @@ class CoreWorker(Worker):
             if between_plans and self._pipelined:
                 # A plan's own releases reach the later stages with it.
                 self._follower_frees.append(seq.seq_id)
-            mr.free_follower_state(seq.seq_id)
+            mr.free_follower_state(seq.seq_id, req)
             mr.memory_manager.free_rep_slot(seq)
+            # A speculative completion materializes no state for it.
             seq._core_req = None
-            # Skipped when a speculative completion materializes its state.
-            seq._overlap_freed = True
 
     def _apply(self, plan) -> None:
         self._release(plan["released"])

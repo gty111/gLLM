@@ -77,6 +77,7 @@ from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.backend import select_speculative_backend
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
 from gllm.speculative.staging import MtpStagingBuffers
+from gllm.speculative.relay import DraftSeeds
 from gllm.tokenizers.mixin import TokenizerMixin
 
 # Upper bound on the float32 logprob matrix materialized per LM-head call when
@@ -812,8 +813,8 @@ class ModelRunner(
         # Fused MTP is the only MTP execution mode: one target forward (verify)
         # per step. Every target forward that samples a seq's next token also
         # keeps the hidden state that predicted it; that hidden seeds the next
-        # draft. ``_mtp_relay`` maps seq_id -> (ctx:int, seed_hidden:tensor[H]),
-        # valid while position ``ctx`` holds the seq's single uncached token.
+        # draft. ``_mtp_seeds`` keeps it per engine-core request slot, with the
+        # context ``ctx`` whose single uncached token it predicts.
         # Piecewise graphs split a dynamic forward at model-declared
         # Attention/SSM boundaries. ``auto`` (None) preserves the historical
         # behavior by enabling them only for MTP mixed forwards; explicit True
@@ -879,7 +880,8 @@ class ModelRunner(
                 piecewise_capture_limit,
                 piecewise_capture_sizes,
             )
-        self._mtp_relay: Dict[int, tuple] = {}
+        self._mtp_seeds = DraftSeeds(
+            self.max_running_seqs, torch.device("cuda", torch.cuda.current_device()))
         # Set only while the worker launches a greedy MTP step.  The accept
         # path publishes its fixed-width result into this GPU/pinned-host ring
         # instead of synchronizing on ``Tensor.cpu()`` in the launch call.
@@ -1493,15 +1495,17 @@ class ModelRunner(
             self.output_residual[:num_cal_tokens],
         )
 
-    def free_follower_state(self, seq_id: int) -> None:
+    def free_follower_state(self, seq_id: int, req: Optional[int] = None) -> None:
         """Drop a released request's per-seq runner state; pages and state
         blocks belong to the engine core.
 
-        Releases the MTP relay hidden and, for VL on the first PP rank, the
-        ``embedding_cache`` row (otherwise each finished VL request leaks a
-        multimodal-embedding tensor).
+        Drops the draft seed of the request's slot ``req`` (when it held
+        one) and, for VL on the first PP rank, the ``embedding_cache`` row
+        (otherwise each finished VL request leaks a multimodal-embedding
+        tensor).
         """
-        self._mtp_relay.pop(seq_id, None)
+        if req is not None and self.mtp_enabled:
+            self._mtp_seeds.release(req)
         if self.use_mm and is_first_pp_rank():
             self.embedding_cache.pop(seq_id, None)
             self._disagg_free(seq_id)

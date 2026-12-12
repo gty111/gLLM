@@ -414,6 +414,10 @@ class InputData:
         self.max_query_len = int(qlen.max())
         self.row_ctx_cpu = ctx
         self.row_qlen_cpu = qlen
+        # Each row's request slot and whether it samples (a host-built step
+        # names no requests and samples no row).
+        self.row_req_cpu = step.view("req")
+        self.row_samples_cpu = step.view("samples")
         pages = meta[:, RowField.PAGES].astype(np.int32)
         self.row_pages_cpu = pages
         self.block_table_cols = max(1, int(pages.max()))
@@ -757,6 +761,8 @@ class InputData:
         "mrope_positions_cpu",
         "row_ctx_cpu",
         "row_qlen_cpu",
+        "row_req_cpu",
+        "row_samples_cpu",
         "row_pages_cpu",
         "block_table_cols",
         "max_seq_len",

@@ -149,59 +149,53 @@ class MtpMixin:
     def mtp_relay_ready(self, seqs) -> bool:
         """Whether every seq has a draft seed for its uncached last token.
 
-        A relay entry ``(ctx, hidden)`` holds the target hidden state that
-        predicted the token at position ``ctx``. It seeds the draft for that
-        token only while it is still the seq's single uncached input. Rows of
-        the live overlap cohort keep the same seed on the device.
+        A seed holds the target hidden state that predicted the token at
+        position ``ctx``. It seeds the draft for that token only while it is
+        still the seq's single uncached input. Rows of the live overlap cohort
+        keep the same seed on the device.
         """
         state = self._mtp_async_state
         live = set(state.seq_ids) if state is not None else ()
-        return all(
-            seq.seq_id in live or self._mtp_host_relay_ready(seq) for seq in seqs
-        )
+        host = [s for s in seqs if s.seq_id not in live]
+        return not host or self._mtp_host_relay_ready(host).all()
 
-    def _mtp_host_relay_ready(self, seq) -> bool:
-        entry = self._mtp_relay.get(seq.seq_id)
-        return entry is not None and entry[0] == len(seq.token_ids) - 1
+    def _mtp_host_relay_ready(self, seqs):
+        reqs = [s._core_req for s in seqs]
+        if any(r is None for r in reqs):
+            return np.zeros(len(seqs), dtype=bool)
+        return self._mtp_seeds.ready(reqs, [len(s.token_ids) - 1 for s in seqs])
 
     def _mtp_relay_inputs(self, seqs):
-        """Host x1 tokens and stacked draft seeds for a relay-ready batch."""
-        missing = [s.seq_id for s in seqs if not self._mtp_host_relay_ready(s)]
-        if missing:
+        """Host x1 tokens and gathered draft seeds for a relay-ready batch."""
+        ready = self._mtp_host_relay_ready(seqs)
+        if not ready.all():
+            missing = [s.seq_id for s, ok in zip(seqs, ready) if not ok]
             raise RuntimeError(f"MTP step scheduled without draft seeds for {missing}")
         x1 = [seq.token_ids[-1] for seq in seqs]
-        hidden = torch.stack([self._mtp_relay[seq.seq_id][1] for seq in seqs], dim=0)
-        return x1, hidden
+        return x1, self._mtp_seeds.gather([s._core_req for s in seqs])
 
     def _mtp_record_relay(self, input_data, hidden) -> None:
         """Remember each sampled row's final hidden state as its draft seed.
 
-        Every target forward that samples a token for a seq (prefill completion,
-        plain decode, a mixed batch) leaves that token uncached at position
-        ``computed + to_compute``. The hidden state of the row that sampled it
-        is exactly the seed the next MTP step needs, so speculation can resume
-        without another target forward.
+        Every target forward that samples a token for a request (prefill
+        completion, plain decode, a mixed batch) leaves that token uncached at
+        position ``ctx + qlen`` of its row. The hidden state of the row's last
+        token is exactly the seed the next MTP step needs, so speculation can
+        resume without another target forward. The rows come from the
+        engine core's plan.
         """
         if not self.mtp_enabled or not is_last_pp_rank():
             return
-        qsl = input_data.query_start_loc_cpu
-        seqs = input_data.seqs
-        if qsl is None or qsl.shape[0] < len(seqs) + 1:
+        reqs = getattr(input_data, "row_req_cpu", None)
+        if reqs is None:
+            return  # a filler or warmup step
+        rows = np.flatnonzero(input_data.row_samples_cpu)
+        if not rows.size:
             return
-        rows, ids, ctxs = [], [], []
-        for i, seq in enumerate(seqs):
-            end = seq.computed_token_num + seq.to_compute_token_num
-            if end < seq.prompt_len:
-                continue  # an intermediate prompt chunk samples nothing
-            rows.append(int(qsl[i + 1]) - 1)
-            ids.append(seq.seq_id)
-            ctxs.append(end)
-        if not rows:
-            return
-        index = async_tensor_h2d(rows, torch.int64, hidden.device, True)
-        seeds = hidden.index_select(0, index)
-        for j, seq_id in enumerate(ids):
-            self._mtp_relay[seq_id] = (ctxs[j], seeds[j])
+        ends = input_data.row_ctx_cpu[rows] + input_data.row_qlen_cpu[rows]
+        last = input_data.query_start_loc_cpu.numpy()[rows + 1] - 1
+        index = async_tensor_h2d(last.tolist(), torch.int64, hidden.device, True)
+        self._mtp_seeds.record(reqs[rows].tolist(), ends.tolist(), hidden.index_select(0, index))
 
     @staticmethod
     def mtp_sampling_compatible(seqs) -> bool:
@@ -1362,22 +1356,18 @@ class MtpMixin:
                 stream=self.copy_stream if async_accept else None,
             )
 
-            completed = [
-                i
-                for i, seq in enumerate(extra_prefill_seqs)
-                if seq.computed_token_num + seq.to_compute_token_num
-                >= seq.prompt_len
-            ]
+            # The prefill rows whose prompt completes sample a token; the
+            # plan's rows after the ``nd`` verify rows name them.
+            plan = self._mtp_staged(nd)[0]
+            num_rows = nd + len(extra_prefill_seqs)
+            row_ends = (plan.view("ctx") + plan.view("qlen"))[nd:num_rows]
+            completed = np.flatnonzero(plan.view("samples")[nd:num_rows]).tolist()
             if async_accept:
                 if completed:
                     new_state_seq_ids = tuple(
                         extra_prefill_seqs[i].seq_id for i in completed
                     )
-                    completed_contexts = [
-                        extra_prefill_seqs[i].computed_token_num
-                        + extra_prefill_seqs[i].to_compute_token_num
-                        for i in completed
-                    ]
+                    completed_contexts = row_ends[completed].tolist()
                     completed_gpu, new_state_context_lens = (
                         self._mtp_staging.stage_completed_prefills(
                             completed, completed_contexts
@@ -1391,12 +1381,12 @@ class MtpMixin:
                 prefill_tokens = prefill_tokens_gpu.cpu().tolist()
                 # A completed prompt's final hidden predicts its sampled token;
                 # keep it as that request's draft seed.
-                for i in completed:
-                    seq = extra_prefill_seqs[i]
-                    self._mtp_relay[seq.seq_id] = (
-                        seq.computed_token_num + seq.to_compute_token_num,
-                        prefill_hidden[i],
-                    )
+                if completed:
+                    rows = plan.view("req")[nd:num_rows][completed]
+                    index = async_tensor_h2d(completed, torch.int64, prefill_hidden.device, True)
+                    self._mtp_seeds.record(
+                        rows.tolist(), row_ends[completed].tolist(),
+                        prefill_hidden.index_select(0, index))
         else:
             verify_logits = self.model.logits_from_hidden(verify_hidden)
 
@@ -1614,7 +1604,6 @@ class MtpMixin:
         # decode/verify (no real non-decode seqs), so there is no tail to fill.
         results = [None] * nd
         n_accepted = [0] * nd  # accepted DRAFT tokens per seq (excludes x1)
-        new_relay = {}
 
         if _use_rej:
             # --- 3b. Rejection-sampling accept (distribution-lossless). ---
@@ -1796,9 +1785,6 @@ class MtpMixin:
             n_accepted[i] = na
             accepted = drafts_cpu[i][:na] if na else []
             results[i] = accepted + [bonus_cpu2[i]]
-            # The bonus sits at position ctx + 1 + na. Its predecessor's hidden
-            # (row i of the batched gather) seeds the next draft.
-            new_relay[s.seq_id] = (ctx_lens[i] + 1 + na, bonus_hidden_all[i])
 
         if self._mtp_penalties is not None:
             self._mtp_penalties.commit(penalty_candidates, na_gpu)
@@ -1812,9 +1798,15 @@ class MtpMixin:
                 [results[i][-1] for i in range(nd)],
             )
 
-        # Rows absent from this batch keep their entries: each entry names the
-        # context it belongs to, so a stale one can never be mistaken for a hit.
-        self._mtp_relay.update(new_relay)
+        # The bonus sits at position ctx + 1 + na. Its predecessor's hidden
+        # (row i of the batched gather) seeds the next draft. Requests absent
+        # from this batch keep their seeds: each names the context it belongs
+        # to, so a stale one can never be mistaken for a hit.
+        self._mtp_seeds.record(
+            [s._core_req for s in decode_seqs],
+            [ctx_lens[i] + 1 + na_cpu[i] for i in range(nd)],
+            bonus_hidden_all,
+        )
 
         # The verify forward wrote token t's post-state into state block t;
         # the engine core makes the block of the last consumed token each
@@ -1907,7 +1899,7 @@ class MtpMixin:
             # One batched copy is paid only at a real drain boundary, not once
             # per speculative iteration.
             state_n = state.batch_size
-            relay_hidden = state.relay_hidden[:state_n].clone()
+            relay_hidden = state.relay_hidden[:state_n]
             contexts = state.context_lens[:state_n].cpu().tolist()
             candidates = list(materialize_seqs or seqs)
             by_id = {s.seq_id: s for s in candidates}
@@ -1916,11 +1908,14 @@ class MtpMixin:
                 raise RuntimeError(
                     f"cannot materialize MTP async state; missing seq ids {missing}"
                 )
-            for i, seq_id in enumerate(state.seq_ids):
-                seq = by_id[seq_id]
-                if getattr(seq, "_overlap_freed", False):
-                    continue
-                self._mtp_relay[seq.seq_id] = (int(contexts[i]), relay_hidden[i])
+            # A request released since keeps no seed: its slot may be reused.
+            keep = [i for i, seq_id in enumerate(state.seq_ids)
+                    if by_id[seq_id]._core_req is not None]
+            if keep:
+                index = async_tensor_h2d(keep, torch.int64, relay_hidden.device, True)
+                self._mtp_seeds.record(
+                    [by_id[state.seq_ids[i]]._core_req for i in keep],
+                    [int(contexts[i]) for i in keep], relay_hidden.index_select(0, index))
             # The GPU state resumes from the block of each request's last
             # consumed token; the engine core makes that block the first one
             # at this drain. Invalidate the state so a later async run starts

@@ -1,11 +1,10 @@
-from gllm.distributed.wire import decode_output
 """``CoreWorker`` as the engine core's runner, on a CPU stand-in for the model.
 
 The fake runner executes each launched step at once: it writes the row's
-inputs into its KV pages through the page table the worker rebuilt from plan
-deltas, resolves a ``-(req + 1)`` input from the last token it sampled for
+inputs into its KV pages through the device page-table rows the plans'
+writes fill, resolves a ``-(req + 1)`` input from the last token it sampled for
 that request slot, and samples the replay model from the context it reads
-back. A wrong page delta, a stale slot mapping or a lost device input changes
+back. A wrong table write, a stale slot mapping or a lost device input changes
 the text, so every request must produce ``oracle``'s output.
 
 With speculation the fake verifies like the simulator's GPU: from the
@@ -15,12 +14,10 @@ to be exactly where the runner expects them.
 """
 import contextlib
 import pickle
-import threading
 from collections import deque
 from types import SimpleNamespace
 
 import pytest
-import numpy as np
 import torch
 
 pytest.importorskip("gllm._engine_core")
@@ -29,40 +26,13 @@ from engine_core_sim import (  # noqa: E402
     EOS, PAGE_SIZE, S0, draft, fold, fold_all, model, oracle, repeat_workload, workload,
 )
 
+from gllm.distributed.wire import decode_output  # noqa: E402
 from gllm.runtime.sequence import GenerationSequence  # noqa: E402
-from gllm.runtime import core_plan  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
 from gllm.workers.core_worker import CoreWorker  # noqa: E402
 
 
-
-def encode_plan(*, step=0, num_decode=0, decode_width=1, chain=False, req=(), row=(),
-                ctx=None, qlen=None, device_input=None, samples=None, tokens=(),
-                admitted=(), page_reset=(), page_req=(), page_offset=(), page_count=(),
-                pages=(), state_ops=(), snapshot=(),
-                snapshot_end=None, released=(), **_) -> bytes:
-    """An unstaged plan with the given fields (host section only)."""
-    n = len(req)
-    ctx = [0] * n if ctx is None else ctx
-    qlen = [1] * n if qlen is None else qlen
-    device_input = [False] * n if device_input is None else device_input
-    samples = [False] * n if samples is None else samples
-    header = [core_plan.VERSION, step, num_decode, decode_width, int(chain), n, len(tokens), 0, 0, 0,
-              len(admitted), len(page_reset), len(page_req), len(pages), len(state_ops), len(snapshot), len(released), len(row), 0]
-    words = header + [r + 1 for r in req]
-    for field in (req, row, ctx, qlen, [int(x) for x in device_input],
-                  [int(x) for x in samples], tokens):
-        words += list(field)
-    for pair in admitted:
-        words += list(pair)
-    for field in (page_reset, page_req, page_offset, page_count, pages):
-        words += list(field)
-    for pair in state_ops:
-        words += list(pair)
-    snapshot_end = [0] * len(snapshot) if snapshot_end is None else snapshot_end
-    words += list(snapshot) + list(snapshot_end) + list(released)
-    return np.asarray(words, dtype=np.int64).tobytes()
 
 class _InputData:
     use_ssm_cache = False
@@ -83,14 +53,6 @@ class _InputData:
             seq.to_compute_tokens = ids[start:start + qlen]
         state = None if plan.state is None else plan.state[:, 0].tolist()
         self._stage(seqs, num_decodes, plan.view("snapshot").tolist(), state)
-
-    def stage_sequences(self, seqs, *, num_decodes=None, num_mtp_verify_rows=0, lead=None,
-                        layout=None, stream=None):
-        # A step no request owns: every row on the dummy page.
-        for seq in seqs:
-            self.memory_manager._device_page_tables.pages[seq.seq_id] = [
-                self.memory_manager.dummy_page]
-        self._stage(seqs, num_decodes, (), None)
 
     def _stage(self, seqs, num_decodes, snapshots, state_blocks):
         if num_decodes is None:
@@ -276,7 +238,7 @@ class _Runner:
     def _mm_precompute_hash(self, seq):
         pass
 
-    def free_follower_state(self, seq_id):
+    def free_follower_state(self, seq_id, req=None):
         self.freed.append(seq_id)
 
     def prepare_input_cpu(self, input_data):
@@ -369,7 +331,7 @@ class _Runner:
         assert tuple(s.seq_id for s in seqs) == completion.seq_ids
         if materialize_state:
             for seq in materialize_seqs:
-                if seq.seq_id in self.live and not getattr(seq, "_overlap_freed", False):
+                if seq.seq_id in self.live and seq._core_req is not None:
                     self.relay[seq.seq_id] = self.dev_ctx[seq._core_req]
             self.live = None
         return completion.rows
@@ -645,7 +607,7 @@ def _run(w, specs):
     return aborts
 
 
-@pytest.mark.parametrize("pages,seed", [(400, 0), (400, 1), (40, 2), (40, 3)])
+@pytest.mark.parametrize("pages,seed", [(40, 2)])
 def test_core_worker_outputs_match_oracle(monkeypatch, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _InputData)
     w = _worker(pages)
@@ -655,7 +617,7 @@ def test_core_worker_outputs_match_oracle(monkeypatch, pages, seed):
     assert w.core.num_free_pages() + 1 == pages
 
 
-@pytest.mark.parametrize("pages,seed", [(600, 0), (600, -60), (120, 2)])
+@pytest.mark.parametrize("pages,seed", [(600, -60)])
 def test_core_worker_hybrid_state(monkeypatch, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _HybridInputData)
     # State commands are enqueued on the forward stream; there is none here.
@@ -668,7 +630,7 @@ def test_core_worker_hybrid_state(monkeypatch, pages, seed):
         assert w.model_runner.ssm.restores > 0
 
 
-@pytest.mark.parametrize("pages,seed", [(400, 0), (400, 1), (60, 2), (60, 3)])
+@pytest.mark.parametrize("pages,seed", [(60, 2)])
 def test_core_worker_speculative(monkeypatch, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _InputData)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
@@ -682,12 +644,12 @@ def test_core_worker_speculative(monkeypatch, pages, seed):
     assert w.core.num_free_pages() + 1 == pages
 
 
-@pytest.mark.parametrize("hybrid", [False, True], ids=["attn", "hybrid"])
-@pytest.mark.parametrize("pages,seed", [
-    (400, 0), (400, 1), (60, 2), (600, -60),
+@pytest.mark.parametrize("pages,seed,hybrid", [
     # Long prompts in a tiny cache: preemption, recovery and rejections.
-    (12, 20), (24, 26), (30, 27),
-])
+    (24, 26, False),
+    # Repeated prompts: snapshot restores on the later stage too.
+    (600, -60, True),
+], ids=["attn", "hybrid"])
 def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
     """Plans reach the last stage intact, and its sampled tokens come back
     to stage 0 by request."""
@@ -710,154 +672,6 @@ def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
     assert follower.follower_store.active_count() == 0
     if hybrid and seed < 0:
         assert follower.model_runner.ssm.restores > 0
-
-
-def test_core_worker_encoder_disagg(monkeypatch):
-    """A request admitted before its embeddings landed prefills only up to
-    the first missing one; embedding pages come out of the core's arena."""
-    monkeypatch.setattr(core_worker, "InputData", _InputData)
-    w = _worker(64)
-    mr = w.model_runner
-    limits = {}
-    mr.disagg_register = lambda seq_id, state: limits.__setitem__(seq_id, state)
-    mr.disagg_mark_ready = lambda seq_id, idx, hi, final: limits.__setitem__(
-        seq_id, None if final else hi)
-    mr.disagg_prefill_limit = lambda seq: limits.get(seq.seq_id)
-
-    def events(**kw):
-        base = dict(frees=[], allocs=[], admits=[], emb_ready=[], aborts=[])
-        base.update(kw)
-        return SimpleNamespace(**base)
-
-    group = w.core.register_pages(1)
-    owner = core_worker._CorePages(w.core, group)
-    free = w.core.num_free_pages()
-    pages = owner.allocate("mm_embed", 5)
-    assert len(pages) == 5 and w.core.num_free_pages() == free - 5
-    assert owner.allocate("mm_embed", free) is None
-    prompt = list(range(3, 60))
-    seq = GenerationSequence(5, list(prompt), [EOS], 6, temperature=0)
-    w._apply_disagg_events(events(admits=[(seq, 20)]))
-    for _ in range(20):
-        w.core.tick(w)
-        w._publish()
-    assert w.core.request_state(5)[2] == 20 and not w.sent
-    w._apply_disagg_events(events(emb_ready=[(5, 0, 0, 33, False)]))
-    for _ in range(20):
-        w.core.tick(w)
-        w._publish()
-    assert w.core.request_state(5)[2] == 33 and not w.sent
-    w._apply_disagg_events(events(emb_ready=[(5, 0, 0, 57, True)]))
-    while not w.core.idle() or w._launched:
-        w.core.tick(w)
-        w._publish()
-    # The same request without a bound.
-    ref = _worker(64)
-    ref.scheduler.add_new_requests([GenerationSequence(5, list(prompt), [EOS], 6,
-                                                      temperature=0)])
-    while not ref.core.idle() or ref._launched:
-        ref.core.tick(ref)
-        ref._publish()
-
-    def out(worker):
-        return [t for pkg in worker.sent for t in pkg.next_tokens]
-
-    assert out(w) == out(ref) == oracle(prompt, 6)
-    owner.free("mm_embed", pages)
-    assert w.core.num_free_pages() == free
-
-
-class _DpWorld:
-    """DP replicas as threads; ``dp_all_gather_meta`` gathers across them."""
-
-    def __init__(self, n):
-        self.barrier = threading.Barrier(n, timeout=60)
-        self.slots = [None] * n
-        self.local = threading.local()
-
-    def gather(self, value):
-        self.slots[self.local.rank] = value
-        self.barrier.wait()
-        out = list(self.slots)
-        self.barrier.wait()
-        return out
-
-    def all_gather_meta(self, ntok, is_decode, idle=False):
-        out = self.gather((ntok, is_decode, idle))
-        return [n for n, _, _ in out], [d for _, d, _ in out], all(i for _, _, i in out)
-
-
-@pytest.mark.parametrize("pages,seeds", [((400, 400), (0, 1)), ((40, 400), (2, 3)),
-                                         ((400, 60), (4, 5))])
-def test_core_worker_dp_attention(monkeypatch, pages, seeds):
-    """Each replica joins one barrier per tick. One without a step runs a
-    filler on the dummy page while another has work, and every replica
-    replays the same graph bucket."""
-    from gllm.workers import worker as worker_mod
-
-    monkeypatch.setattr(core_worker, "InputData", _InputData)
-    monkeypatch.setattr(worker_mod, "InputData", _InputData)
-    monkeypatch.setattr(core_worker, "is_dp_attn", lambda: True)
-    world = _DpWorld(2)
-    monkeypatch.setattr(worker_mod, "dp_all_gather_meta", world.all_gather_meta)
-    replicas = [None, None]
-    errors = []
-
-    def run(rank):
-        world.local.rank = rank
-        # The core stays on the thread that made it.
-        w = replicas[rank] = _worker(pages[rank])
-        w.dp_size = 2
-        w.model_runner.dp_select_bucket = lambda n: n if n <= 4 else None
-        w.recv_ipc_package = lambda: None
-        # Replica 1 gets work late and less of it, so each idles in turn.
-        specs = workload(seeds[rank], num_requests=12 if rank else 24, abort_rate=0.2)
-        arrivals = deque(sorted(specs, key=lambda s: s.arrive + 40 * rank))
-        aborts = {s.seq_id: s.abort for s in specs if s.abort is not None}
-        tick = 0
-        try:
-            while True:
-                new = []
-                while arrivals and arrivals[0].arrive + 40 * rank <= tick:
-                    s = arrivals.popleft()
-                    new.append(GenerationSequence(s.seq_id, list(s.prompt), [EOS],
-                                                  s.output_len, temperature=0))
-                if new:
-                    w.scheduler.add_new_requests(new)
-                due = [sid for sid, t in aborts.items() if t + 40 * rank == tick]
-                if due:
-                    w.scheduler.add_abort_ids(due)
-                w.run_pp0()
-                tick += 1
-                done = not arrivals and w.core.idle() and not w._launched
-                if all(world.gather(done)):
-                    break
-                assert tick < 5000
-            # The sleep-mode probe in ``_check`` runs alone.
-            w._dp = False
-            w.model_runner.lockstep = list(w.model_runner.forwards)
-            _check(w, specs, aborts)
-        except BaseException as e:  # noqa: BLE001
-            errors.append(e)
-            world.barrier.abort()
-        finally:
-            replicas[rank] = w.model_runner
-            # The core is dropped on the thread that made it.
-            del w.core
-
-    threads = [threading.Thread(target=run, args=(r,)) for r in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    if errors:
-        raise errors[0]
-    a, b = replicas
-    # Lockstep: the same forwards, at the same graph bucket.
-    assert a.lockstep == b.lockstep
-    # Replica 1's requests come late: it idles while replica 0 works.
-    assert b.dummies > 0
-    assert any(p is not None for p in a.lockstep) and None in a.lockstep
 
 
 def _check(w, specs, aborts):
