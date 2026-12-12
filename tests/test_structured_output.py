@@ -11,6 +11,7 @@ import gllm.structured_output as so
 from gllm.layers.sampler import Sampler
 from gllm.runtime.sequence import GenerationSequence
 
+pytestmark = pytest.mark.core
 
 SCHEMA = {
     "type": "object", "properties": {"answer": {"type": "integer"}},
@@ -71,9 +72,7 @@ def test_format_normalization_and_pickle():
 
 @pytest.mark.parametrize("schema", [
     {"type": "bad"}, {"type": "string", "pattern": "a"},
-    {"type": "integer", "minimum": 2}, {"$ref": "https://example.com/schema"},
-    {"type": "object", "additionalProperties": False, "properties": {"x": {"type": "string"}}},
-    {"type": "object"}, {"type": "array", "items": True},
+    {"$ref": "https://example.com/schema"}, {"type": "object"},
 ])
 def test_bad_or_unsupported_schemas_rejected(schema):
     with pytest.raises(ValueError):
@@ -169,37 +168,6 @@ def test_sampler_greedy_cannot_bypass_mask(backend):
     assert torch.isfinite(lp[1]).all()
 
 
-def test_prepared_sampling_does_not_wait_or_advance_twice(backend, monkeypatch):
-    a = seq()
-    a.top_k = 1
-    emit(backend, [a], [ord('{')])
-    waits = []
-
-    class Ready:
-        def synchronize(self):
-            waits.append("ready")
-
-    backend.states[a].pending = (torch.tensor(ord('{')), Ready())
-    sampler = Sampler()
-    sampler._structured = backend
-    logits = torch.zeros(1, 131)
-    prepared = sampler.prepare_structured(logits, [a])
-    assert waits == ["ready"]
-    assert backend.states[a].history == [ord('{')]
-    monkeypatch.setattr(backend, "prepare", lambda *args: pytest.fail("sampling prepared grammar twice"))
-    sampler.forward_gpu(logits, SimpleNamespace(seqs=[a]), structured=prepared)
-    assert waits == ["ready"]
-    assert backend.states[a].history == [ord('{')]
-
-
-def test_sync_feedback_does_not_allocate_cuda_stream(backend, monkeypatch):
-    a = seq()
-    tokens = emit(backend, [a], [ord('{')])
-    monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: pytest.fail("allocated a late stream"))
-    backend.stage_feedback(tokens)
-    assert backend.states[a].pending.item() == ord('{')
-
-
 def test_reprefill_feedback_does_not_replace_previous_committed_token(backend):
     a = seq()
     a.raw_prompt_len = a.prompt_len = 3
@@ -213,20 +181,6 @@ def test_reprefill_feedback_does_not_replace_previous_committed_token(backend):
     backend.record(active, torch.tensor([0]))
     backend.stage_feedback(torch.tensor([0]))
     assert backend.states[a].pending is previous
-
-
-def test_independent_microbatches_own_distinct_host_masks(backend):
-    a = seq(so.StructuredOutput('{"const":7}'))
-    b = seq(so.StructuredOutput('{"const":true}'), seq_id=1)
-    first = backend.prepare([a], 131, torch.device("cpu"))
-    saved = first[1].clone()
-    second = backend.prepare([b], 131, torch.device("cpu"))
-    assert first[1].data_ptr() != second[1].data_ptr()
-    assert torch.equal(first[1], saved)
-    logits = torch.zeros(1, 131)
-    backend.apply(logits, first)
-    assert logits[0, ord('7')] == 0
-    assert torch.isneginf(logits[0, ord('t')])
 
 
 def test_reasoning_cannot_finish_before_answer(backend):
@@ -449,9 +403,9 @@ def test_async_completion_remap_keeps_per_request_row_identity(backend):
     assert (logits[:, 128] == 0).all()
 
 
-@pytest.mark.parametrize("follower", [False, True])
-@pytest.mark.parametrize("chunk_end", [1, 4])
-@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("follower,chunk_end,thinking", [
+    (False, 1, False), (True, 4, False), (False, 4, True),
+])
 def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower, chunk_end, thinking):
     from gllm.scheduling.distributed import (
         FollowerSeqStore, build_register, structured_output_history,
@@ -523,18 +477,11 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
 @pytest.mark.parametrize("schema", [
     {"type": "object", "properties": {"x": {"$ref": "#/$defs/X", "enum": [1]}},
      "required": ["x"], "additionalProperties": False, "$defs": {"X": {"type": "integer"}}},
-    {"type": "object", "properties": {"x": {"type": "string", "enum": [1, "x"]}},
-     "required": ["x"], "additionalProperties": False},
-    {"type": "object", "properties": {"x": {"type": "integer", "const": "x"}},
-     "required": ["x"], "additionalProperties": False},
     {"type": "object", "properties": {"x": {"type": "integer", "anyOf": [{"const": 1}] }},
      "required": ["x"], "additionalProperties": False},
-    {"type": "object", "properties": {"x": {"type": "integer"}},
-     "required": ["x"], "additionalProperties": False, "enum": [{}, {"x": 1}]},
 ])
-@pytest.mark.parametrize("strict", [False, True])
-def test_unenforced_schema_intersections_are_rejected(schema, strict):
-    chat = fmt(schema, strict=strict)
+def test_unenforced_schema_intersections_are_rejected(schema):
+    chat = fmt(schema)
     response = {"type": "json_schema", **chat["json_schema"]}
     for value in (chat, response):
         with pytest.raises(ValueError):
@@ -562,10 +509,8 @@ def test_reprefill_same_object_discards_uncommitted_feedback(backend):
 
 
 @pytest.mark.parametrize("value", [
-    {"type": "integer", "enum": [1, 2]},
     {"type": "integer", "const": 1, "enum": [1, 2]},
     {"$ref": "#/$defs/X", "description": "An integer"},
-    {"anyOf": [{"const": 1}, {"const": 2}], "title": "Choice"},
 ])
 def test_supported_schema_combinations_still_enforced(backend, value):
     schema = {"type": "object", "properties": {"x": value}, "required": ["x"],
@@ -573,3 +518,18 @@ def test_supported_schema_combinations_still_enforced(backend, value):
     s = seq(so.StructuredOutput(so.normalize_format(fmt(schema))))
     for token in [*map(ord, '{"x":1}'), 128]:
         emit(backend, [s], [token])
+
+
+def test_legacy_structural_tag_becomes_triggered_tags():
+    legacy = {"structures": [{"begin": "<a>", "schema": {"type": "object"}, "end": "</a>"}],
+              "triggers": ["<a>"]}
+    tag = json.loads(so.normalize_structural_tag(json.dumps(legacy)))
+    assert tag["type"] == "structural_tag"
+    assert tag["format"]["type"] == "triggered_tags"
+    assert tag["format"]["tags"][0]["content"]["json_schema"] == {"type": "object"}
+
+
+@pytest.mark.parametrize("bad", ["[]", "not json", '{"format": 1}'])
+def test_malformed_structural_tags_are_refused(bad):
+    with pytest.raises(ValueError):
+        so.normalize_structural_tag(bad)

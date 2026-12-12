@@ -19,6 +19,24 @@ from engine_core_sim import (
 METHODS = ["chunked_prefill", "split_pd", "token_throttling"]
 # (draft tokens, largest batch that speculates; 0 = any)
 SPEC = [(0, 0), (3, 0), (2, 3)]
+# Every method with every speculative config, and two rotations that pair
+# each method with one config: the cases below sample the full cross
+# product so that every method, config, prefix setting, stride, pipeline
+# depth and tight-memory seed still runs.
+GRID = [(m, s) for m in METHODS for s in SPEC]
+ROT = list(zip(METHODS, SPEC))
+ROT2 = list(zip(METHODS, SPEC[1:] + SPEC[:1]))
+
+
+def _id(value):
+    if isinstance(value, tuple) and len(value) == 2 and all(isinstance(v, int) for v in value):
+        return f"k{value[0]}b{value[1]}"
+    return str(value)
+
+
+def _case(*values, core=False):
+    return pytest.param(*values, id="-".join(_id(v) for v in values),
+                        marks=[pytest.mark.core] if core else [])
 
 
 def _check_oracle(trace, specs, *, aborted=()):
@@ -52,15 +70,20 @@ def _assert_identical(ref, rs, specs):
     assert ref["errors"] == got["errors"]
 
 
-@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("prefix", [False, True])
-@pytest.mark.parametrize("pages,seed,heavy", [
-    (400, 1, False), (400, 2, False), (40, 3, False), (24, 4, False), (24, 5, False),
+IDENTICAL = (
+    [_case(m, s, True, 400, 1, False) for m, s in GRID]
+    + [_case(m, s, False, 400, 2, False) for m, s in ROT]
+    + [_case(m, s, False, 24, 4, False) for m, s in ROT2]
+    + [_case(*ROT2[0], True, 40, 3, False), _case(*ROT2[1], False, 24, 5, False)]
     # Long prompts in a tiny cache: preemption, stalled-prefill recovery and
     # requests rejected because they cannot fit alone.
-    (8, 21, True), (10, 22, True), (12, 23, True),
-])
+    + [_case(*ROT[i % 3], i % 2 == 0, pages, seed, True, core=j == 0)
+       for i, (j, pages, seed) in enumerate(
+           (j, pages, seed) for pages, seed in ((8, 21), (10, 22), (12, 23)) for j in (0, 1))]
+)
+
+
+@pytest.mark.parametrize("method,spec,prefix,pages,seed,heavy", IDENTICAL)
 def test_identical_steps_and_outputs(spec, method, prefix, pages, seed, heavy):
     specs = (workload(seed, num_requests=16, max_prompt=140, max_output=60)
              if heavy else workload(seed))
@@ -70,12 +93,13 @@ def test_identical_steps_and_outputs(spec, method, prefix, pages, seed, heavy):
     _assert_identical(reference(kw, specs), rs, specs)
 
 
-@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("prefix", [False, True])
 # Seed 35 cancels a prefill that is scheduled but not yet launched while a
 # later request hits its prompt pages.
-@pytest.mark.parametrize("pages,seed", [(400, 11), (40, 12), (24, 13), (400, 35)])
+@pytest.mark.parametrize("method,spec,prefix,pages,seed", (
+    [_case(m, s, False, 24, 13, core=i == 0) for i, (m, s) in enumerate(ROT)]
+    + [_case(m, s, True, 400, 35, core=i == 0) for i, (m, s) in enumerate(ROT2)]
+    + [_case(*GRID[2], True, 400, 11), _case(*GRID[6], False, 40, 12)]
+))
 def test_aborts_keep_outputs_and_return_every_page(spec, method, prefix, pages, seed):
     specs = workload(seed, abort_rate=0.4)
     aborted = {s.seq_id for s in specs if s.abort is not None}
@@ -87,9 +111,11 @@ def test_aborts_keep_outputs_and_return_every_page(spec, method, prefix, pages, 
     assert driver.num_free_pages() == pages
 
 
-@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("pages,seed", [(400, 50), (400, 53), (40, 59), (400, -60)])
+@pytest.mark.parametrize("method,spec,pages,seed", (
+    [_case(m, s, 400, 50) for m, s in ROT]
+    + [_case(m, s, 400, -60) for m, s in ROT2]
+    + [_case(*GRID[1], 40, 59), _case(*GRID[3], 400, 53)]
+))
 def test_later_turns_hit_only_written_pages(spec, method, pages, seed):
     """A page enters the prefix index only once its last slot is written,
     including a page closed by a request's final token. A negative seed
@@ -101,22 +127,21 @@ def test_later_turns_hit_only_written_pages(spec, method, pages, seed):
     _assert_identical(reference(kw, specs), rs, specs)
 
 
-# Snapshot stride in pages; one stride page also covers requests below it.
-HYBRID = [1, 2]
+# Hybrid cases: ``stride`` is the snapshot stride in pages (1 or 2); one
+# stride page also covers requests below it.
 
 
 def _free_at_start(**kw):
     return RustDriver(**kw).num_free_pages()
 
 
-@pytest.mark.parametrize("stride", HYBRID, ids=lambda s: f"stride{s}")
-@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("prefix", [False, True])
-@pytest.mark.parametrize("pages,seed,heavy", [
-    (400, 1, False), (400, 2, False), (60, 3, False), (40, 4, False),
-    (16, 21, True), (20, 22, True),
-])
+@pytest.mark.parametrize("stride,method,spec,prefix,pages,seed,heavy", (
+    [_case(1, m, s, True, 400, 1, False) for m, s in GRID]
+    + [_case(2, m, s, False, 40, 4, False) for m, s in ROT]
+    + [_case(1, m, s, True, 16, 21, True, core=True) for m, s in ROT]
+    + [_case(2, m, s, False, 20, 22, True) for m, s in ROT2]
+    + [_case(2, *GRID[4], True, 400, 2, False), _case(2, *GRID[8], True, 60, 3, False)]
+))
 def test_hybrid_identical_steps_and_outputs(stride, spec, method, prefix, pages, seed, heavy):
     specs = (workload(seed, num_requests=16, max_prompt=140, max_output=60)
              if heavy else workload(seed))
@@ -126,10 +151,11 @@ def test_hybrid_identical_steps_and_outputs(stride, spec, method, prefix, pages,
     _assert_identical(reference(kw, specs), rs, specs)
 
 
-@pytest.mark.parametrize("stride", HYBRID, ids=lambda s: f"stride{s}")
-@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("pages,seed", [(400, 50), (400, 53), (60, 59), (400, -60), (400, -61)])
+@pytest.mark.parametrize("stride,method,spec,pages,seed", (
+    [_case(1, m, s, 400, 50) for m, s in ROT]
+    + [_case(2, m, s, 400, -61) for m, s in ROT2]
+    + [_case(1, *GRID[2], 60, 59), _case(2, *GRID[3], 400, -60), _case(1, *GRID[7], 400, 53)]
+))
 def test_hybrid_later_turns_restore_snapshots(stride, spec, method, pages, seed):
     """Later turns resume from prefix snapshots, which must hold the state of
     exactly the tokens their page ends. A negative seed repeats whole-page
@@ -180,11 +206,11 @@ def test_pipeline_internal_snapshot_waits_for_collection():
     _check_oracle(trace, specs)
 
 
-@pytest.mark.parametrize("stride", HYBRID, ids=lambda s: f"stride{s}")
-@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("prefix", [False, True])
-@pytest.mark.parametrize("pages,seed", [(400, 11), (60, 12), (400, 35)])
+@pytest.mark.parametrize("stride,method,spec,prefix,pages,seed", (
+    [_case(1, m, s, True, 60, 12) for m, s in ROT]
+    + [_case(2, m, s, False, 400, 35) for m, s in ROT2]
+    + [_case(2, *GRID[0], True, 400, 11)]
+))
 def test_hybrid_aborts_return_every_page(stride, spec, method, prefix, pages, seed):
     specs = workload(seed, abort_rate=0.4)
     aborted = {s.seq_id for s in specs if s.abort is not None}
@@ -198,12 +224,14 @@ def test_hybrid_aborts_return_every_page(stride, spec, method, prefix, pages, se
     assert driver.num_free_pages() == free
 
 
-@pytest.mark.parametrize("state", [None, 1], ids=["attn", "ssm"])
-@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("prefix", [False, True])
-@pytest.mark.parametrize("pages,seed,disagg", [
-    (400, 70, 0.0), (400, 71, 0.5), (60, 72, 0.5), (400, 73, 1.0),
+# Each disaggregation setting three times, alternating attention and
+# recurrent state and the prefix cache.
+@pytest.mark.parametrize("state,method,spec,prefix,pages,seed,disagg", [
+    _case((None, 1)[i % 2], *(ROT if r % 2 == 0 else ROT2)[i], (r + i) % 2 == 0,
+          pages, seed, disagg, core=(r, i) == (1, 0))
+    for r, (pages, seed, disagg) in enumerate(
+        [(400, 70, 0.0), (400, 71, 0.5), (60, 72, 0.5), (400, 73, 1.0)])
+    for i in range(3)
 ])
 def test_multimodal_identical_steps(state, spec, method, prefix, pages, seed, disagg):
     """Prompts that differ only in their images never share pages, prompt
@@ -215,13 +243,15 @@ def test_multimodal_identical_steps(state, spec, method, prefix, pages, seed, di
     _assert_identical(reference(kw, specs), run(RustDriver(**kw), specs), specs)
 
 
-@pytest.mark.parametrize("spec", SPEC, ids=lambda s: f"k{s[0]}b{s[1]}")
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("prefix", [False, True])
-@pytest.mark.parametrize("pages,kind", [
-    (400, "plain"), (40, "plain"), (16, "heavy"), (400, "followup"), (400, "repeat"),
-    (400, "mm"),
-])
+@pytest.mark.parametrize("method,spec,prefix,pages,kind", (
+    [_case(*GRID[i], kind != "plain" or pages < 400, pages, kind, core=kind == "heavy")
+     for i, (pages, kind) in enumerate([
+         (400, "plain"), (40, "plain"), (16, "heavy"), (400, "followup"), (400, "repeat"),
+         (400, "mm"),
+     ])]
+    + [_case(*GRID[6], True, 16, "heavy"), _case(*GRID[7], False, 16, "heavy"),
+       _case(*GRID[8], True, 40, "plain")]
+))
 def test_compressor_identical_steps(spec, method, prefix, pages, kind):
     """Compressor state: one block per request and no snapshots, so a prefix
     hit keeps its pages but computes the prompt again."""
@@ -237,12 +267,15 @@ def test_compressor_identical_steps(spec, method, prefix, pages, kind):
     _assert_identical(reference(kw, specs), run(RustDriver(**kw), specs), specs)
 
 
-@pytest.mark.parametrize("pp", [2, 3])
-@pytest.mark.parametrize("state", [None, 1], ids=["attn", "hybrid"])
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("prefix", [False, True])
-@pytest.mark.parametrize("pages,seed,heavy", [
-    (400, 1, False), (40, 3, False), (24, 4, False), (16, 21, True), (20, 23, True),
+_PIPELINE_ROWS = [(400, 1, False), (40, 3, False), (24, 4, False), (16, 21, True), (20, 23, True)]
+
+
+# Each depth with attention and hybrid state under every method; the
+# workloads rotate so that both depths meet both tight heavy ones.
+@pytest.mark.parametrize("pp,state,method,prefix,pages,seed,heavy", [
+    _case(pp, state, method, k % 2 == 0, *_PIPELINE_ROWS[k % 5], core=k in (3, 9))
+    for k, (pp, state, method) in enumerate(
+        (pp, state, method) for pp in (2, 3) for state in (None, 1) for method in METHODS)
 ])
 def test_pipeline_identical_steps_and_outputs(pp, state, method, prefix, pages, seed, heavy):
     """With ``pp`` stages a step stays in flight ``pp + 2`` launches and
@@ -254,9 +287,9 @@ def test_pipeline_identical_steps_and_outputs(pp, state, method, prefix, pages, 
     _assert_identical(reference(kw, specs), rs, specs)
 
 
-@pytest.mark.parametrize("pp", [2, 3])
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("pages,seed", [(400, 11), (24, 13), (400, 35)])
+@pytest.mark.parametrize("pp,method,pages,seed", [
+    _case(2, METHODS[0], 24, 13), _case(3, METHODS[1], 400, 35), _case(2, METHODS[2], 400, 11),
+])
 def test_pipeline_aborts_return_every_page(pp, method, pages, seed):
     specs = workload(seed, abort_rate=0.4)
     aborted = {s.seq_id for s in specs if s.abort is not None}

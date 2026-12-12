@@ -2,6 +2,8 @@ import pytest
 
 from gllm.runtime.sequence import GenerationSequence
 
+pytestmark = pytest.mark.core
+
 
 def _seq(**kw):
     return GenerationSequence(0, [1, 2, 3], [], output_len=4, **kw)

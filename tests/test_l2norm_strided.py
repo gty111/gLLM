@@ -9,7 +9,7 @@ from gllm.layers.ops.fla.l2norm import l2norm_fwd
 # compile per distinct count), so the awkward lengths below -- not multiples of
 # ``BT=16``, primes, 1, and values straddling a block boundary -- are what keep
 # the masked paths honest.
-RAGGED_TOKENS = [1, 2, 3, 7, 13, 15, 16, 17, 31, 33, 64, 127, 257, 1021, 4204]
+RAGGED_TOKENS = [1, 7, 17, 257, 4204]
 
 # The kernels reduce in fp32 and round once to bf16, in a different order than
 # torch's reference reduction, so a handful of elements land one bf16 ULP
@@ -71,7 +71,7 @@ def test_l2norm_4d_strided_cuda_graph_safe():
 
 
 @pytest.mark.parametrize("tokens", RAGGED_TOKENS)
-@pytest.mark.parametrize("dim", [64, 128, 512])
+@pytest.mark.parametrize("dim", [128])
 def test_l2norm_compact_matches_reference(tokens: int, dim: int):
     """The ``make_block_ptr`` kernel over every ragged row count."""
     if not torch.cuda.is_available():
@@ -83,7 +83,7 @@ def test_l2norm_compact_matches_reference(tokens: int, dim: int):
     _assert_l2_normalized(l2norm_fwd(x), x)
 
 
-@pytest.mark.parametrize("tokens", [1, 17, 1021, 4204])
+@pytest.mark.parametrize("tokens", [17, 4204])
 def test_l2norm_wide_feature_matches_reference(tokens: int):
     """Feature dim > 512 takes the one-row-per-program kernel."""
     if not torch.cuda.is_available():

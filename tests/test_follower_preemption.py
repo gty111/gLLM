@@ -1,6 +1,10 @@
 """A later pipeline stage's record of a request."""
+import pytest
+
 from gllm.runtime.sequence import GenerationSequence
 from gllm.scheduling.distributed import FollowerSeqStore, build_register
+
+pytestmark = pytest.mark.core
 
 
 def test_follower_history_takes_only_new_tokens():

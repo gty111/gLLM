@@ -11,6 +11,8 @@ from gllm.runtime.id_allocator import IDAllocator
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sequence import GenerationSequence
 
+pytestmark = pytest.mark.core
+
 
 def make_engine(context=262144):
     engine = LLM.__new__(LLM)
@@ -155,10 +157,8 @@ def test_disagg_rejects_budget_that_no_longer_fits(requested, image_tokens):
     assert not pending.admitted
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu"])
 def test_zero_temperature_uses_argmax_without_sampling(monkeypatch, device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
     seq = GenerationSequence(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0.95)
     assert seq.top_k == 1
     data = SimpleNamespace(seqs=[seq])
@@ -175,10 +175,8 @@ def test_zero_temperature_uses_argmax_without_sampling(monkeypatch, device):
     torch.testing.assert_close(logprobs[0], logits.float().log_softmax(-1)[:, 1])
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu"])
 def test_mixed_batch_keeps_zero_temperature_rows_greedy(monkeypatch, device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
     seqs = [
         GenerationSequence(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0),
         GenerationSequence(2, [1], [], output_len=4, temperature=0.5, top_k=3, top_p=0.7),

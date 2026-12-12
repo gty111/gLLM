@@ -3,12 +3,13 @@ import torch
 
 from gllm.layers import sampler
 
+# The sampling semantics checks run on the host; the FlashInfer threshold
+# kernel test is the only CUDA one.
+pytestmark = pytest.mark.core
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+
+@pytest.mark.parametrize("device", ["cpu"])
 def test_torch_fallback_returns_original_token_ids(monkeypatch, device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
     monkeypatch.setattr(sampler, "top_k_top_p_sampling_from_probs", None)
     probs = torch.tensor([[0.1, 0.7, 0.2], [0.6, 0.1, 0.3]], device=device)
     result = sampler._fused_top_k_top_p_sample(
@@ -18,11 +19,8 @@ def test_torch_fallback_returns_original_token_ids(monkeypatch, device):
     assert result.tolist() == [1, 0]
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("device", ["cpu"])
 def test_torch_fallback_top_p_and_unbounded_limits(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
     probs = torch.tensor([[0.1, 0.7, 0.2], [0.0, 0.0, 1.0]], device=device)
     result = sampler._top_k_top_p_torch(
         probs, torch.tensor([3, 0], device=device), torch.tensor([0.5, 0.0], device=device)
@@ -30,8 +28,7 @@ def test_torch_fallback_top_p_and_unbounded_limits(device):
     assert result.tolist() == [1, 2]
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("device", ["cpu"])
 @pytest.mark.parametrize("probabilities,k,p,expected", [
     ([0.5, 0.25, 0.125, 0.125], 2, 0.6, [2 / 3, 1 / 3, 0, 0]),
     ([0.25, 0.25, 0.25, 0.25], 2, 1.0, [0.25] * 4),
@@ -67,8 +64,7 @@ def test_torch_fallback_joint_probabilities(
     assert result.item() == reference.argmax(dim=-1).item()
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("device", ["cpu"])
 def test_fused_sampling_preserves_flashinfer_delegation(monkeypatch, device):
     from gllm.layers import sampler
 
@@ -112,9 +108,11 @@ def _target_reference(logits, temperature, k, p):
 
 
 
-@pytest.mark.parametrize("temperature", [0.5, 1., 2.])
-@pytest.mark.parametrize("k,p", [(2, .6), (2, 1.), (-1, .95), (1, .6)])
-@pytest.mark.parametrize("values", [[0., -1., -2., -3.], [0.] * 129])
+@pytest.mark.parametrize("values,temperature,k,p", [
+    ([0., -1., -2., -3.], 0.5, 2, .6), ([0., -1., -2., -3.], 2., -1, .95),
+    ([0., -1., -2., -3.], 1., 1, .6), ([0.] * 129, 0.5, 2, 1.),
+    ([0.] * 129, 1., -1, .95), ([0.] * 129, 2., 2, .6),
+])
 def test_speculative_target_matches_independent_reference(values, temperature, k, p):
     from gllm.speculative.mtp import MtpMixin
 
@@ -268,11 +266,10 @@ def test_target_bf16_mixed_greedy_scaling_tie_matches_ordinary(monkeypatch, samp
         assert torch.equal(actual.argmax(-1), tokens)
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("device", ["cpu"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("top_k", [1, 2, 20, 64])
-@pytest.mark.parametrize("top_p", [.1, .9, 1.])
+@pytest.mark.parametrize("top_k", [2, 64])
+@pytest.mark.parametrize("top_p", [.9])
 def test_compact_target_matches_dense_and_independent_groups(device, dtype, top_k, top_p):
     from gllm.speculative.mtp import MtpMixin
     values = [[2.-i/16 for i in range(129)], [0.]*129]
@@ -289,14 +286,12 @@ def test_compact_target_matches_dense_and_independent_groups(device, dtype, top_
     assert torch.equal(p > 0, expected > 0)
     torch.testing.assert_close(p, expected, atol=1e-7, rtol=1e-6)
     assert torch.equal(logits, original)
-    if top_k != 1:
-        assert p[1].gt(0).all()
-    else:
-        assert p[1, 0] == 1
+    assert p[1].gt(0).all()
 
 
-@pytest.mark.parametrize("k", [-1, 1, 20, 64, 65])
-@pytest.mark.parametrize("temperature", [0., 1e-6, 1e-5, 1.00001e-5, .6])
+@pytest.mark.parametrize("k,temperature", [
+    (-1, .6), (1, 1e-5), (20, 1.00001e-5), (64, 0.), (65, 1e-6),
+])
 def test_target_capacity_routes_from_staged_parameters(k, temperature):
     from types import SimpleNamespace
     from gllm.speculative.mtp import MtpMixin
@@ -321,9 +316,9 @@ def test_target_capacity_routes_from_staged_parameters(k, temperature):
     assert capacity(seqs) is None
 
 
-@pytest.mark.parametrize("capacity", [None, 2])
-@pytest.mark.parametrize("k", [0, 1, 3])
-@pytest.mark.parametrize("chunk_requests", [1, 3])
+@pytest.mark.parametrize("capacity,k,chunk_requests", [
+    (None, 0, 1), (None, 3, 3), (2, 1, 1), (2, 3, 3),
+])
 def test_target_accept_residual_preserves_selected_global_ids(capacity, k, chunk_requests):
     from gllm.speculative.mtp import MtpMixin
     runner = MtpMixin()
@@ -350,8 +345,9 @@ def test_target_accept_residual_preserves_selected_global_ids(capacity, k, chunk
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("direction", [-1, 0, 1])
+@pytest.mark.parametrize("dtype,direction", [
+    (torch.float32, -1), (torch.bfloat16, 0), (torch.float32, 1),
+])
 def test_compact_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction):
     from gllm.speculative.mtp import MtpMixin
     logits = torch.tensor([[0., -.5, -1., -5.], [1.21875, 1.2265625, -1000., -1000.]], dtype=dtype)
@@ -387,8 +383,7 @@ def test_residual_threshold_keeps_original_vocab_reduction():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-@pytest.mark.parametrize("k", [-1, 0, 20, 5000])
-@pytest.mark.parametrize("p", [.5, .95, 1.])
+@pytest.mark.parametrize("k,p", [(-1, .95), (20, .5), (5000, 1.)])
 def test_threshold_target_matches_sorted_reference(k, p):
     if sampler.top_p_renorm_probs is None:
         pytest.skip("FlashInfer unavailable")

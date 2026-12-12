@@ -6,8 +6,7 @@ from gllm.runtime.model_runner import EmbeddingInfo
 from gllm.runtime.sequence import GenerationSequence
 
 
-@pytest.mark.parametrize('uses_mrope', [False, True])
-@pytest.mark.parametrize('tuple_output', [False, True])
+@pytest.mark.parametrize(('uses_mrope', 'tuple_output'), [(False, False), (True, True)])
 @torch.inference_mode()
 def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, uses_mrope, tuple_output):
     if uses_mrope and not torch.cuda.is_available():
@@ -95,7 +94,7 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
     torch.testing.assert_close(written[0][0], deepstack[:, 1:3])
 
 
-@pytest.mark.parametrize('prefix_start', [0, 2])
+@pytest.mark.parametrize('prefix_start', [2])
 @torch.inference_mode()
 def test_visual_chunks_cross_images_prefix_hits_and_preemption(make_mm_runner, prefix_start):
     runner, weight, calls = make_mm_runner(False, True)

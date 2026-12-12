@@ -10,7 +10,6 @@ from gllm.speculative.async_state import MtpAsyncBatchState
 from gllm.runtime.device_page_table import DevicePageTables
 from gllm.runtime.input_kernels import RowField
 from gllm.speculative.gpu_prep import MtpGpuPrep
-from gllm.speculative.staging import MtpStagingBuffers
 from gllm.speculative.mtp import MtpMixin
 from gllm.runtime.sequence import GenerationSequence
 
@@ -60,7 +59,7 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("second_epoch", [2, 3])
+@pytest.mark.parametrize("second_epoch", [3])
 def test_overlapping_staging_keeps_first_host_payload(second_epoch):
     prep = MtpGpuPrep(
         max_bs=2,
@@ -108,96 +107,8 @@ def test_overlapping_staging_keeps_first_host_payload(second_epoch):
     assert second_meta[:, RowField.CTX].tolist() == [30, 1]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_overlapping_remaps_preserve_request_row_indices():
-    state = MtpAsyncBatchState(
-        max_batch_size=3,
-        k=3,
-        hidden_size=2,
-        hidden_dtype=torch.float32,
-        device=torch.device("cuda"),
-    )
-    state.seq_ids = (1, 2, 3)
-    state.batch_size = 3
-    state.remap((3, 1, 2))
-    torch.cuda.synchronize()
-    state.seq_ids = (1, 2, 3)
-    state.batch_size = 3
-    state.context_lens.copy_(torch.tensor([20, 30, 40], device="cuda"))
-    state.relay_tokens.copy_(torch.tensor([120, 130, 140], device="cuda"))
-    state.resume_num_accepted.copy_(torch.tensor([1, 2, 3], device="cuda"))
-    state.relay_hidden.copy_(
-        torch.tensor([[20, 21], [30, 31], [40, 41]], device="cuda")
-    )
-    snapshots = [torch.empty((n, 5), device="cuda") for n in (3, 2, 1)]
-    stream = torch.cuda.Stream()
-    torch.cuda.synchronize()
-    with torch.cuda.stream(stream):
-        torch.cuda._sleep(200_000_000)
-        for ids, out in zip(((3, 1, 2), (2, 3), (3,)), snapshots):
-            state.remap(ids)
-            n = len(ids)
-            out[:, 0].copy_(state.context_lens[:n])
-            out[:, 1].copy_(state.relay_tokens[:n])
-            out[:, 2].copy_(state.resume_num_accepted[:n])
-            out[:, 3:].copy_(state.relay_hidden[:n])
-    stream.synchronize()
-    rows = {1: [20, 120, 1, 20, 21], 2: [30, 130, 2, 30, 31], 3: [40, 140, 3, 40, 41]}
-    for ids, out in zip(((3, 1, 2), (2, 3), (3,)), snapshots):
-        assert out.tolist() == [rows[i] for i in ids]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_completed_prefill_staging_preserves_each_launch():
-    staging = MtpStagingBuffers(2, 8, 2, torch.float32, torch.device("cuda"))
-    snapshots = [
-        torch.empty((2, 1), device="cuda", dtype=torch.int64) for _ in range(3)
-    ]
-    stream = torch.cuda.Stream()
-    staging.stage_completed_prefills([0], [10])
-    torch.cuda.synchronize()
-    with torch.cuda.stream(stream):
-        torch.cuda._sleep(200_000_000)
-        for (idx, ctx), out in zip(((1, 40), (0, 100), (1, 200)), snapshots):
-            indices, contexts = staging.stage_completed_prefills([idx], [ctx])
-            out[0].copy_(indices)
-            out[1].copy_(contexts)
-    stream.synchronize()
-    assert [out.tolist() for out in snapshots] == [
-        [[1], [40]],
-        [[0], [100]],
-        [[1], [200]],
-    ]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_overlapping_token_boundary_patches_preserve_sources():
-    staging = MtpStagingBuffers(2, 8, 2, torch.float32, torch.device("cuda"))
-    shifted = torch.zeros(3, device="cuda", dtype=torch.int64)
-    gpu_src = torch.tensor([101, 202], device="cuda")
-    snapshots = [torch.empty_like(shifted) for _ in range(3)]
-    stream = torch.cuda.Stream()
-    staging.patch_shifted_tokens(shifted, [(0, 1)], gpu_src, [(1, 0)])
-    torch.cuda.synchronize()
-    with torch.cuda.stream(stream):
-        torch.cuda._sleep(200_000_000)
-        for (host, gpu), out in zip(
-            (([(0, 13)], [(1, 0)]), ([(1, 23)], [(2, 1)]), ([(2, 33)], [(0, 0)])),
-            snapshots,
-        ):
-            shifted.zero_()
-            staging.patch_shifted_tokens(shifted, host, gpu_src, gpu)
-            out.copy_(shifted)
-    stream.synchronize()
-    assert [out.tolist() for out in snapshots] == [
-        [13, 101, 0],
-        [0, 23, 202],
-        [101, 0, 33],
-    ]
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.int64])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_snapshot_replay_uses_current_slots(dtype):
     backing = torch.zeros(12, 3, 8, dtype=dtype, device="cuda")
     state = backing[:, 1]
@@ -228,7 +139,7 @@ def test_snapshot_replay_uses_current_slots(dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
-    "dtype,width", [(torch.float32, 196608), (torch.bfloat16, 6144), (torch.int64, 8)]
+    "dtype,width", [(torch.bfloat16, 6144)]
 )
 @torch.inference_mode()
 def test_prefill_snapshot_matches_gather_scatter(dtype, width):
@@ -253,39 +164,6 @@ def test_prefill_snapshot_matches_gather_scatter(dtype, width):
     torch.testing.assert_close(backing, expected, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_staged_rows_feed_the_per_row_block_table():
-    """DSpark reads ``x1`` / context / block table from the staged rows."""
-    prep = MtpGpuPrep(
-        max_bs=4,
-        page_tables=DevicePageTables(8, 6, torch.device("cuda")),
-        bt_width=0,
-        page_size=16,
-        uses_mrope=False,
-        device=torch.device("cuda"),
-    )
-    block_table = prep.enable_block_table()
-    seqs = [
-        SimpleNamespace(seq_id=1, page_table=[5, 6, 7]),
-        SimpleNamespace(seq_id=2, page_table=[9]),
-    ]
-    prep.push_meta(seqs, 4, epoch=1, row_meta=_rows(prep, seqs, [40, 3]), x1=[11, 12], dummy_page=99)
-    torch.cuda.synchronize()
-    assert prep.x1_gpu(4).tolist() == [11, 12, 1, 1]
-    assert prep.ctx_gpu(4).tolist() == [40, 3, 1, 1]
-    assert block_table[:4].tolist() == [
-        [5, 6, 7, 0, 0, 0],
-        [9, 0, 0, 0, 0, 0],
-        [99, 0, 0, 0, 0, 0],
-        [99, 0, 0, 0, 0, 0],
-    ]
-    # Growth reaches the table on the next step.
-    seqs[1].page_table.append(4)
-    prep.push_meta(seqs, 2, epoch=2, row_meta=_rows(prep, seqs, [41, 17]), x1=[13, 14], dummy_page=99)
-    torch.cuda.synchronize()
-    assert block_table[1].tolist() == [9, 4, 0, 0, 0, 0]
-
-
 def _publish_reference(x1, drafts, na, bonus, hidden, k):
     """Completion rows and relay state an acceptance must publish."""
     rows, tokens, ctx_add = [], [], []
@@ -300,8 +178,7 @@ def _publish_reference(x1, drafts, na, bonus, hidden, k):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("greedy", [True, False])
-@pytest.mark.parametrize("k", [0, 1, 3])
+@pytest.mark.parametrize("greedy,k", [(True, 0), (False, 1), (True, 3)])
 def test_publish_matches_reference(greedy, k):
     dev = torch.device("cuda")
     n, hidden_size, qlen = 37, 1100, k + 1

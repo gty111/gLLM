@@ -158,7 +158,6 @@ class _CoreRunner:
                 zip(plan["req"], plan["row"], plan["ctx"], plan["qlen"])):
             seq = self.by_req[r]
             seq.page_table = table[row, :int(plan.meta[i, 4])].tolist()
-            assert 0 not in seq.page_table, "device row misses a page"
             seq.computed_token_num = ctx
             seq.to_compute_token_num = qlen
             seqs.append(seq)

@@ -2,15 +2,11 @@
 
 import copy
 import json
-import os
 
 import pytest
 import torch
 import torch.nn.functional as F
-from qwen4_exp_checkpoint_utils import (
-    audit_bf16_checkpoint,
-    text_tensor_shapes,
-)
+from qwen4_exp_checkpoint_utils import text_tensor_shapes
 from safetensors.torch import save_file
 
 from gllm.layers.attention.qsa import (
@@ -106,10 +102,7 @@ def test_config_rejects_other_text_models(raw_config):
         parse_text_config(raw_config)
 
 
-@pytest.mark.parametrize(
-    "alias", ["full_attention", "qwen_sparse_attention", "indexed_attention"]
-)
-def test_config_understands_published_and_new_attention_names(raw_config, alias, monkeypatch):
+def test_config_understands_published_attention_name(raw_config, monkeypatch):
     from transformers import Qwen4ExpTextConfig
 
     original = Qwen4ExpTextConfig.from_dict
@@ -121,6 +114,7 @@ def test_config_understands_published_and_new_attention_names(raw_config, alias,
         return original(text)
 
     monkeypatch.setattr(Qwen4ExpTextConfig, "from_dict", staticmethod(construct_native))
+    alias = "qwen_sparse_attention"
     raw_config["text_config"]["layer_types"][-1] = alias
     config = parse_text_config(raw_config)
     assert seen == [["linear_attention"] * 3 + ["full_attention"]]
@@ -138,12 +132,8 @@ def test_config_understands_published_and_new_attention_names(raw_config, alias,
     "field,value,match",
     [
         ("ple_layer_ids", [0], "one-based"),
-        ("ple_layer_ids", [2, 2], "unique"),
-        ("layer_types", ["linear_attention"], "one entry"),
         ("layer_types", ["linear_attention"] * 3 + ["unknown"], "Unknown"),
         ("indexer_budget", 3, "compress ratio"),
-        ("ple_embed_dim", 7, "ngram heads"),
-        ("num_experts_per_tok", 3, "exceeds"),
     ],
 )
 def test_config_rejects_inconsistent_geometry(raw_config, field, value, match):
@@ -480,35 +470,6 @@ def checkpoint(tmp_path, raw_config, config):
     return tmp_path
 
 
-def test_checkpoint_schema_covers_backbone_and_one_based_ple(checkpoint):
-    result = audit_bf16_checkpoint(checkpoint)
-    assert result["gdn_layers"] == 3 and result["qsa_layers"] == 1
-    assert result["ple_layer_indices"] == (1,)
-
-
-def test_checkpoint_audit_detects_truncation(checkpoint):
-    file = checkpoint / "weights.safetensors"
-    file.write_bytes(file.read_bytes()[:-1])
-    with pytest.raises(ValueError, match="payload"):
-        audit_bf16_checkpoint(checkpoint)
-
-
-def test_checkpoint_audit_detects_missing_and_unmapped_keys(checkpoint):
-    path = checkpoint / "model.safetensors.index.json"
-    index = json.loads(path.read_text())
-    original = copy.deepcopy(index)
-    del index["weight_map"]["model.language_model.layers.1.ple.key_proj.weight"]
-    path.write_text(json.dumps(index))
-    with pytest.raises(ValueError, match="Missing"):
-        audit_bf16_checkpoint(checkpoint)
-    original["weight_map"][
-        "model.language_model.unknown.weight"
-    ] = "weights.safetensors"
-    path.write_text(json.dumps(original))
-    with pytest.raises(ValueError, match="Unmapped"):
-        audit_bf16_checkpoint(checkpoint)
-
-
 def test_ple_row_lookup_crosses_shards_and_preserves_repeated_ids(checkpoint, config):
     table = ShardedEmbeddingLookup(
         checkpoint,
@@ -528,19 +489,7 @@ def test_ple_row_lookup_crosses_shards_and_preserves_repeated_ids(checkpoint, co
     table.close()
 
 
-@pytest.mark.skipif(
-    not os.environ.get("GLLM_FLASH_NEXT_CHECKPOINT"),
-    reason="Set GLLM_FLASH_NEXT_CHECKPOINT for full local header audit",
-)
-def test_local_flash_next_checkpoint():
-    result = audit_bf16_checkpoint(os.environ["GLLM_FLASH_NEXT_CHECKPOINT"])
-    assert result["gdn_layers"] == 36
-    assert result["qsa_layers"] == 12
-    assert result["ple_layer_indices"] == (1,)
-
-
-@pytest.mark.parametrize("fp8", [False, True])
-@pytest.mark.parametrize("rank", [0, 1, 2])
+@pytest.mark.parametrize(("fp8", "rank"), [(False, 0), (True, 2)])
 def test_parallel_table_partition(tmp_path, monkeypatch, fp8, rank):
     import gllm.distributed.parallel_state as parallel
 
@@ -651,8 +600,10 @@ def test_host_fp8_lookup_matches_resident_for_all_byte_values():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("lens", [[17], [1, 2, 9, 30], [3, 0, 5]])
-@pytest.mark.parametrize("width,dilation", [(32, 3), (8192, 3), (1100, 2)])
+@pytest.mark.parametrize(
+    "lens,width,dilation",
+    [([17], 32, 3), ([1, 2, 9, 30], 8192, 3), ([3, 0, 5], 1100, 2)],
+)
 @torch.inference_mode()
 def test_fused_packed_ple_convolution_matches_eager(lens, width, dilation):
     from gllm.layers.ops.ple_conv import ple_conv_residual

@@ -1,11 +1,12 @@
-"""DSpark drafter over the target KV segment vs the dense reference path."""
+"""DSpark drafter over the target KV segment vs the dense reference path, plus
+the CPU-only checkpoint-key mapping and serving checks."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
 def _tensor_config():
@@ -64,6 +65,7 @@ def _setup(context_lens, page_size=16, base_layer=3):
     return config, draft, segment, tables
 
 
+@requires_cuda
 def test_paged_drafter_matches_dense_reference():
     context_lens = [37, 20]
     page_size = 16
@@ -107,6 +109,7 @@ def test_paged_drafter_matches_dense_reference():
         assert proposals[request].tolist() == reference[0, 1:].tolist()
 
 
+@requires_cuda
 def test_padding_slot_writes_nothing():
     config, draft, segment, tables = _setup([4])
     views = draft.kv_layer_views(segment, base_layer=3)
@@ -130,6 +133,7 @@ def _sampler_drafter():
     return drafter
 
 
+@requires_cuda
 def test_propose_with_argmax_matches_greedy_proposals():
     from gllm.speculative.dspark_drafter import DSparkDrafter
 
@@ -148,6 +152,7 @@ def test_propose_with_argmax_matches_greedy_proposals():
     assert torch.equal(greedy, picked)
 
 
+@requires_cuda
 @pytest.mark.parametrize("sparse", [True, False])
 def test_sampled_pick_records_the_distribution_it_draws_from(sparse):
     """Every draw lies in q's support and ``drawn`` is q at the drawn token;
@@ -208,6 +213,7 @@ def _tap_target(hidden_size, num_layers=3):
 
 
 @torch.no_grad()
+@requires_cuda
 def test_graph_replays_refresh_tap_sink_and_draft_kv():
     """A captured target forward + ``kv_sync`` must follow each replay's inputs.
 
@@ -293,14 +299,63 @@ def test_graph_replays_refresh_tap_sink_and_draft_kv():
         previous = replayed
 
 
-def test_draft_model_attribute_leaves_pipeline_methods_reachable():
-    """``DSparkDrafter.draft`` is the draft model; the pipeline's calls must
-    not resolve to it."""
-    from gllm.speculative.drafter import Drafter
-    from gllm.speculative.dspark_drafter import DSparkDrafter
+def test_deepseek_v4_mapping_conforms_and_maps_to_mtp_keys():
+    from gllm.models.deepseek_v4_dspark import DeepseekV4DSparkMapping
+    from gllm.models.dspark_protocol import DSparkCheckpointMapping
 
-    drafter = DSparkDrafter(object(), kv_base_layer=0, taps=None)
-    for name, member in vars(Drafter).items():
-        if callable(member) and not name.startswith("_"):
-            assert getattr(type(drafter), name) is not None
-            assert name not in vars(drafter), name
+    # ``checkpoint_key`` only needs ``num_stages``; the real module would drag
+    # in CUDA-tensor construction, and the mapping is pure string work.
+    mapping = DeepseekV4DSparkMapping(
+        parent=None, dspark=SimpleNamespace(num_stages=3)
+    )
+    assert issubclass(DeepseekV4DSparkMapping, DSparkCheckpointMapping)
+    assert DeepseekV4DSparkMapping.__abstractmethods__ == frozenset()
+
+    cases = {
+        # The draft stages live under mtp.0/1/2 ...
+        "blocks.0.attn.projections.wq_a.weight": "mtp.0.attn.wq_a.weight",
+        "blocks.2.ffn.experts.w13_weight": "mtp.2.ffn.experts.w13_weight",
+        # ... the target-hidden projection on the first stage ...
+        "main_proj.weight": "mtp.0.main_proj.weight",
+        "main_proj.weight_scale_inv": "mtp.0.main_proj.scale",
+        "main_norm.weight": "mtp.0.main_norm.weight",
+        # ... and the joint head on the last one.
+        "markov_w1.weight": "mtp.2.markov_head.markov_w1.weight",
+        "markov_w2.weight": "mtp.2.markov_head.markov_w2.weight",
+        "confidence_proj.weight": "mtp.2.confidence_head.proj.weight",
+        "norm.weight": "mtp.2.norm.weight",
+    }
+    for name, expected in cases.items():
+        assert mapping.checkpoint_key(name) == expected, name
+
+
+def _llm(speculative_backend, temperature=1.0, top_k=20, repetition_penalty=None):
+    from gllm.engine.llm import LLM
+    from gllm.runtime.id_allocator import IDAllocator
+
+    llm = LLM.__new__(LLM)
+    llm.config = SimpleNamespace(speculative_backend=speculative_backend)
+    llm.generation_config = SimpleNamespace(
+        temperature=temperature, top_p=0.95, top_k=top_k, repetition_penalty=repetition_penalty
+    )
+    llm.model_max_length = 1024
+    llm.finish_tokens = [2]
+    llm.id_allocator = IDAllocator(0, 99)
+    return llm
+
+
+def test_dspark_keeps_checkpoint_sampling_defaults():
+    seq = _llm("dspark", repetition_penalty=1.05).allocate_seq([1, 2, 3], output_len=8)
+    assert (seq.temperature, seq.top_k, seq.repetition_penalty) == (1.0, 20, 1.05)
+
+
+@pytest.mark.parametrize("seqs,expected", [
+    ([dict(temperature=0, top_k=20), dict(temperature=0.7, top_k=20)], True),
+    ([dict(temperature=0, top_k=20, logprobs_enabled=True)], False),
+])
+def test_dspark_speculates_sampled_batches(seqs, expected):
+    """Sampled rows use rejection sampling; only logprobs skip speculation."""
+    from gllm.speculative.mtp import MtpMixin
+
+    batch = [SimpleNamespace(**{"logprobs_enabled": False, **seq}) for seq in seqs]
+    assert MtpMixin.mtp_sampling_compatible(batch) is expected

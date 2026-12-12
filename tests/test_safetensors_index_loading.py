@@ -6,6 +6,8 @@ from safetensors.torch import save_file
 
 from gllm.runtime.model_loader import ModelLoader
 
+pytestmark = pytest.mark.core
+
 
 def _loader() -> ModelLoader:
     return ModelLoader.__new__(ModelLoader)
