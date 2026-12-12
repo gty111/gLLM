@@ -254,6 +254,15 @@ class MtpMixin:
             and any(b >= n for b in self._verify_size_to_graph)
         )
 
+    def mtp_publish_last_tokens(self, req_of) -> None:
+        """After a speculative launch, scatter each live row's last committed
+        token (its relay token) into ``last_token`` on the forward stream;
+        ``req_of`` maps seq ids to request slots. A chained successor
+        overwrites them in stream order."""
+        state = self._mtp_async_state
+        reqs = [req_of[seq_id] for seq_id in state.seq_ids]
+        self.future_map.scatter(reqs, state.relay_tokens, self.forward_stream)
+
     def mtp_async_remap(self, seqs: List[GenerationSequence]) -> bool:
         """Align persistent MTP state with the successor's scheduler rows."""
         state = self._mtp_async_state

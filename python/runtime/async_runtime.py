@@ -237,21 +237,15 @@ class LastTokens:
             if self._feedback is not None:
                 self._feedback.wait_stream(stream)
 
-    def write(self, reqs, tokens, stream: torch.cuda.Stream) -> None:
-        """Set ``last_token[req]`` from the host, in ``stream`` order.
-
-        A speculative step commits on the device without the sampler's
-        scatter; its collected tokens are written back for a plain step that
-        follows.
-        """
+    def scatter(self, reqs, tokens: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        """Set ``last_token[req]`` from device ``tokens``, in ``stream``
+        order: a speculative step's last committed token of each row, for a
+        plain step that follows it."""
         with torch.cuda.stream(stream):
             self._fit(reqs)
             index = torch.tensor([r + 1 for r in reqs], dtype=torch.int64, pin_memory=True)
-            values = torch.tensor(tokens, dtype=torch.int64, pin_memory=True)
             self.token_ids_buf.index_copy_(
-                0, index.to(self.device, non_blocking=True),
-                values.to(self.device, non_blocking=True),
-            )
+                0, index.to(self.device, non_blocking=True), tokens[: len(reqs)].to(torch.int64))
 
     def alloc_future_indices(self, batch_size: int) -> FutureIndices:
         rows, self._rows = self._rows, None

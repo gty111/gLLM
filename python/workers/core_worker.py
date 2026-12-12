@@ -16,8 +16,8 @@ A decode row's first input is the request's previous sample, which only the
 device holds: it is staged as ``-(req + 1)`` and resolved from
 :class:`~gllm.runtime.async_runtime.LastTokens`, which the sampler writes by
 the step's ``req`` column. A speculative step keeps its acceptance on the
-device for its successor; when it is collected, each row's last committed
-token is written back to ``LastTokens`` for a plain step that may follow.
+device for its successor, and scatters each row's last committed token into
+``LastTokens`` on the device for a plain step that may follow.
 
 Runner records are the frontend's ``GenerationSequence`` objects. They keep
 what the model needs per request (sampling parameters, structured-output and
@@ -680,6 +680,8 @@ class CoreWorker(Worker):
             else:
                 mr.prepare_input_mtp(decode)
                 completion = mr.step_once_mtp_async()
+            # A plain step that follows reads each row's last committed token.
+            mr.mtp_publish_last_tokens({s.seq_id: s._core_req for s in seqs})
             mr._mtp_staged_step = None
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
@@ -816,16 +818,7 @@ class CoreWorker(Worker):
         output_ids = getattr(entry.completion, "output_seq_ids", ())
         if output_ids and tuple(s.seq_id for s in entry.seqs) != tuple(output_ids):
             raise RuntimeError(f"speculative step {entry.step} completed other requests")
-        rows = [[int(t) for t in committed[i]] if s else [] for i, s in enumerate(entry.samples)]
-        # A plain step reads its device input from ``LastTokens``.
-        reqs, last = [], []
-        for seq, row in zip(entry.seqs, rows):
-            if row and seq._core_req is not None and seq.seq_id not in newer:
-                reqs.append(seq._core_req)
-                last.append(row[-1])
-        if reqs:
-            mr.future_map.write(reqs, last, mr.forward_stream)
-        return rows
+        return [[int(t) for t in committed[i]] if s else [] for i, s in enumerate(entry.samples)]
 
     def speculate(self, seq_ids, ctx) -> bool:
         mr = self.model_runner

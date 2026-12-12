@@ -185,9 +185,6 @@ class _LastTokens:
         assert slots.tolist() == [r + 1 for r in reqs]
         self.rows = list(reqs)
 
-    def write(self, reqs, tokens, stream):
-        for req, tok in zip(reqs, tokens):
-            self.last[req] = tok
 
 
 class _Completion:
@@ -290,6 +287,10 @@ class _Runner:
         self.spec_steps += 1
         return (self.live is not None and self.spec_steps % 5 != 0
                 and {s.seq_id for s in seqs} <= self.live)
+
+    def mtp_publish_last_tokens(self, req_of):
+        for seq_id in self.live:
+            self.future_map.last[req_of[seq_id]] = self.dev_last[req_of[seq_id]]
 
     def mtp_async_remap(self, seqs):
         assert self.live is not None and {s.seq_id for s in seqs} <= self.live
