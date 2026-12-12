@@ -23,47 +23,6 @@ def _decode_seq(seq_id=1, output_len=32):
     return seq
 
 
-def test_mtp_verify_rows_form_a_contiguous_mixed_batch_prefix():
-    seqs = [
-        SimpleNamespace(
-            _mtp_verify=True, to_compute_token_num=4, computed_prompt=True
-        ),
-        SimpleNamespace(
-            _mtp_verify=True, to_compute_token_num=4, computed_prompt=True
-        ),
-        SimpleNamespace(
-            _mtp_verify=False, to_compute_token_num=11, computed_prompt=False
-        ),
-    ]
-    plan = ForwardMetadataPlan.from_sequences(seqs)
-    assert plan.num_mtp_verify_rows == 2
-    assert plan.num_decodes == 0
-
-    pure = ForwardMetadataPlan.from_sequences(seqs[:2])
-    assert pure.num_mtp_verify_rows == 2
-    assert pure.num_mtp_verify_rows == pure.batch_size
-
-
-def test_mtp_verify_rows_reject_noncontiguous_mixed_layout():
-    seqs = [
-        SimpleNamespace(
-            _mtp_verify=True, to_compute_token_num=4, computed_prompt=True
-        ),
-        SimpleNamespace(
-            _mtp_verify=False, to_compute_token_num=11, computed_prompt=False
-        ),
-        SimpleNamespace(
-            _mtp_verify=True, to_compute_token_num=4, computed_prompt=True
-        ),
-    ]
-    try:
-        ForwardMetadataPlan.from_sequences(seqs)
-    except ValueError as exc:
-        assert "contiguous batch prefix" in str(exc)
-    else:
-        raise AssertionError("noncontiguous MTP rows were accepted")
-
-
 def _boundary_runner(limit=32):
     runner = MtpMixin()
     runner.mtp_enabled = True

@@ -332,3 +332,32 @@ def test_mixed_step_samples_its_trailing_rows():
     assert idata.temperature.float().tolist() == pytest.approx([0.7, 1.3], rel=1e-2)
     assert idata.top_p.float().tolist() == pytest.approx([0.9, 0.5], rel=1e-2)
     assert idata.top_k.tolist() == [20, 1000]
+
+
+def test_leading_verify_rows_come_from_the_caller_not_the_sequence():
+    """Verify rows are staged from the given context and ids; the sequences
+    keep describing their own (decode) step."""
+    idata = _input_data()
+    pool = list(range(1, 1000))
+    decode = _Seq(0, list(range(40)))
+    decode.computed_prompt = True
+    decode.computed_token_num, decode.to_compute_token_num = 39, 1
+    decode.page_table = [pool.pop() for _ in range(3)]  # covers the 1+3 window
+    prefill = _Seq(1, list(range(100, 130)))
+    prefill.to_compute_token_num = 30
+    prefill.grow_pages(pool)
+    view = (decode.computed_token_num, decode.to_compute_token_num, decode.to_compute_tokens)
+
+    idata.stage_sequences(
+        [decode, prefill], num_mtp_verify_rows=1, lead=([39], [[39, 7, 8, 9]]))
+    idata.copy_to_input_buffer()
+    torch.cuda.synchronize()
+
+    assert (idata.num_mtp_verify_rows, idata.num_decodes) == (1, 0)
+    assert idata.tokens_cpu.tolist() == [39, 7, 8, 9] + list(range(100, 130))
+    assert idata.get_position().tolist() == [39, 40, 41, 42] + list(range(30))
+    assert idata.get_seq_lens().tolist() == [43, 30]
+    slots = [decode.page_table[p // PAGE] * PAGE + p % PAGE for p in range(39, 43)]
+    assert idata.get_slot_mapping().tolist()[:4] == slots
+    assert (decode.computed_token_num, decode.to_compute_token_num,
+            decode.to_compute_tokens) == view

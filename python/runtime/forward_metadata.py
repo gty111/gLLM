@@ -109,43 +109,6 @@ class ForwardMetadataPlan:
                 )
 
     @classmethod
-    def from_sequences(
-        cls,
-        seqs: Sequence[Any],
-        *,
-        num_decodes: Optional[int] = None,
-        num_mtp_verify_rows: Optional[int] = None,
-    ) -> "ForwardMetadataPlan":
-        flags = [bool(getattr(seq, "_mtp_verify", False)) for seq in seqs]
-        inferred_mtp_rows = 0
-        while inferred_mtp_rows < len(flags) and flags[inferred_mtp_rows]:
-            inferred_mtp_rows += 1
-        if any(flags[inferred_mtp_rows:]):
-            raise ValueError("MTP verify rows must form a contiguous batch prefix")
-        if num_mtp_verify_rows is None:
-            num_mtp_verify_rows = inferred_mtp_rows
-        elif int(num_mtp_verify_rows) != inferred_mtp_rows:
-            raise ValueError(
-                "MTP row classification disagrees with sequence flags: "
-                f"{num_mtp_verify_rows} != {inferred_mtp_rows}"
-            )
-
-        if num_decodes is None:
-            num_decodes = len(seqs)
-            for index, seq in enumerate(seqs):
-                if (not seq.computed_prompt) or bool(
-                    getattr(seq, "_mtp_verify", False)
-                ):
-                    num_decodes = index
-                    break
-        return cls(
-            materialization=MetadataMaterialization.CPU,
-            query_lens=tuple(int(seq.to_compute_token_num) for seq in seqs),
-            num_decodes=int(num_decodes),
-            num_mtp_verify_rows=int(num_mtp_verify_rows),
-        )
-
-    @classmethod
     def uniform_gpu(
         cls,
         *,

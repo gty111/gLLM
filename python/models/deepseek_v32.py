@@ -718,7 +718,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
             # is a no-op for prompts <= index_topk and only changes long context.
             if meta.num_prefills > 0:
                 # MTP verify batch (all prefill seqs are re-expanded decode seqs
-                # with a uniform 1+k query, flagged ``_mtp_verify``): use the
+                # with a uniform 1+k query, staged as verify rows): use the
                 # BATCHED paged selector (one kernel over all seqs+positions)
                 # instead of the per-seq Python-loop prefill selector -- the
                 # latter's nd x 61-layer launches/syncs are the verify hot spot.

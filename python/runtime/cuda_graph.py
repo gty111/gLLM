@@ -339,11 +339,7 @@ class CudaGraphMixin:
         if embedding_size:
             if embedding_size != num_tokens:
                 return None
-            num_decode_tokens = sum(
-                s.to_compute_token_num
-                for s in self.input_data.seqs
-                if s.computed_prompt
-            )
+            num_decode_tokens = self.input_data.num_leading_decode_tokens()
             self._fixup_vl_decode_embeddings(num_decode_tokens)
             return self.input_hidden_states[:num_tokens]
 

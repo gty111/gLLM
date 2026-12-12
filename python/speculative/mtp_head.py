@@ -284,19 +284,14 @@ class MtpHeadDrafter(Drafter):
                 q_steps.append(tok)
                 return tok
 
-        r._mtp_borrow_seqs(decode_seqs)
         for j in range(k):
-            for i, s in enumerate(decode_seqs):
-                s.computed_token_num = (
-                    ctx_lens[i] + j + MTP_DRAFT_POS_OFFSET
-                )
-                s.to_compute_token_num = 1
-                s.to_compute_tokens = [x1[i] if j == 0 else drafts_cols[i][-1]]
-            # Draft positions are shifted left, so a request on its first
-            # decode can temporarily lie inside its prompt. Preserve the
-            # caller's decode partition instead of re-inferring it from that
-            # temporary position in attention and multimodal metadata.
-            r.prepare_input(decode_seqs, num_decodes=nd)
+            # One query per request at its shifted draft position. That
+            # position can lie inside a request's prompt on its first decode,
+            # so the decode partition is the caller's, not re-inferred.
+            r.prepare_input(decode_seqs, num_decodes=nd, lead=(
+                [ctx_lens[i] + j + MTP_DRAFT_POS_OFFSET for i in range(nd)],
+                [[x1[i] if j == 0 else drafts_cols[i][-1]] for i in range(nd)],
+            ))
             # ``mtp.forward`` reaches the same attention backend as an ordinary
             # model forward.  The graph path prepares its static draft plan in
             # ``_step_forward*``; eager fallback must prepare the dynamic

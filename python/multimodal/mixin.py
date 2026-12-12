@@ -191,9 +191,14 @@ class MultiModalEmbeddingCache:
 class MmMixin:
     @torch.inference_mode()
     def _mm_prepare_cpu(
-        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None
+        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
+        rows=None,
     ) -> Dict:
         """CPU phase of :meth:`mm_prepare_inputs`.
+
+        ``rows = (ctx, qlen)``, the staged per-row cached context and query
+        length, positions the decode rows; speculative rows are staged
+        without describing them on their sequences.
 
         Computes mrope positions and collects per-seq prefill work to run in
         :meth:`_mm_prepare_gpu`. Decode seqs (``seq.computed_prompt``) only
@@ -226,7 +231,8 @@ class MmMixin:
         if num_decodes:
             # Decode tokens: positions only; embed is deferred to fixup.
             decode_positions, num_decode_tokens = self._mm_decode_positions(
-                seqs[:num_decodes]
+                seqs[:num_decodes],
+                None if rows is None else (rows[0][:num_decodes], rows[1][:num_decodes]),
             )
             batch_positions.append(decode_positions)
 
@@ -388,8 +394,9 @@ class MmMixin:
             "num_decode_tokens": num_decode_tokens,
         }
 
-    def _mm_decode_positions(self, seqs: List[GenerationSequence]):
-        """Positions for a block of decode seqs, built in one pass.
+    def _mm_decode_positions(self, seqs: List[GenerationSequence], rows=None):
+        """Positions for a block of decode seqs (or their staged ``rows``,
+        ``(ctx, qlen)``), built in one pass.
 
         mrope (Qwen-VL) extrapolates from the prefill-time
         ``mrope_position_delta`` in the embedding cache; every one of the three
@@ -400,11 +407,14 @@ class MmMixin:
         cache: a text-only prompt may never have created an entry.
         """
         n = len(seqs)
-        starts = np.empty(n, dtype=np.int64)
-        counts = np.empty(n, dtype=np.int64)
-        for i, seq in enumerate(seqs):
-            starts[i] = seq.computed_token_num
-            counts[i] = seq.seq_len - seq.computed_token_num
+        if rows is None:
+            starts = np.fromiter(
+                (seq.computed_token_num for seq in seqs), dtype=np.int64, count=n)
+            counts = np.fromiter(
+                (seq.to_compute_token_num for seq in seqs), dtype=np.int64, count=n)
+        else:
+            starts = np.asarray(rows[0], dtype=np.int64).copy()
+            counts = np.asarray(rows[1], dtype=np.int64)
         if self.uses_mrope:
             cache = self.embedding_cache
             for i, seq in enumerate(seqs):
@@ -412,14 +422,13 @@ class MmMixin:
                 if info is not None:
                     starts[i] += info.mrope_position_delta
         total = int(counts.sum())
-        num_decode_tokens = sum(seq.to_compute_token_num for seq in seqs)
         # positions[t] = start[row(t)] + (t - first token of row(t))
         offsets = np.cumsum(counts) - counts
         positions = np.arange(total, dtype=np.int64) + np.repeat(starts - offsets, counts)
         positions = torch.from_numpy(positions)
         if self.uses_mrope:
             positions = positions.unsqueeze(0).expand(3, -1)
-        return positions, num_decode_tokens
+        return positions, total
 
     def _mm_run_processor(
         self, seq: GenerationSequence
@@ -972,13 +981,11 @@ class MmMixin:
 
     @torch.inference_mode()
     def mm_prepare_inputs(
-        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None
+        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
+        rows=None,
     ):
         """Prepare embeddings and positions using the caller-owned partition."""
-        if num_decodes is None:
-            ctx = self._mm_prepare_cpu(seqs)
-        else:
-            ctx = self._mm_prepare_cpu(seqs, num_decodes=num_decodes)
+        ctx = self._mm_prepare_cpu(seqs, num_decodes=num_decodes, rows=rows)
         input_embeddings = self._mm_prepare_gpu(ctx)
         return input_embeddings, ctx["mrope_positions"]
 

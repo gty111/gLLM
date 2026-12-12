@@ -224,6 +224,7 @@ class InputData:
 
     def stage_sequences(
         self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
+        num_mtp_verify_rows: int = 0, lead=None,
         stream: Optional[torch.cuda.Stream] = None,
     ):
         """Materialize ``seqs`` as a staged step built on the host, for the
@@ -232,16 +233,35 @@ class InputData:
 
         Each row computes ``to_compute_token_num`` tokens after its
         ``computed_token_num`` cached ones: ``to_compute_tokens`` when set,
-        else the sequence's own. The step's input and page-table growth are
-        uploaded on ``stream`` (the current stream by default), which must
-        order them before the forward."""
-        partition = ForwardMetadataPlan.from_sequences(seqs, num_decodes=num_decodes)
+        else the sequence's own. ``lead = (ctx, ids)`` instead gives the
+        first ``len(ctx)`` rows' cached context and token ids, for the
+        speculative rows a sequence does not describe; the leading
+        ``num_mtp_verify_rows`` rows are verify rows. The step's input and
+        page-table growth are uploaded on ``stream`` (the current stream by
+        default), which must order them before the forward."""
         n = len(seqs)
+        if num_mtp_verify_rows:
+            if num_decodes not in (None, 0) or not 0 < num_mtp_verify_rows <= n:
+                raise ValueError("verify rows lead a batch without decode rows")
+            num_decodes = 0
+        elif num_decodes is None:
+            num_decodes = 0
+            while num_decodes < n and seqs[num_decodes].computed_prompt:
+                num_decodes += 1
+        lead_ctx, lead_ids = lead if lead is not None else ((), ())
+        num_lead = len(lead_ctx)
+        if len(lead_ids) != num_lead or num_lead > n:
+            raise ValueError("leading rows do not fit the batch")
         mm = self.memory_manager
         meta = np.zeros((n, ROW_W), dtype=np.int64)
         ids: List[int] = []
-        num_positions = 0
-        for i, seq in enumerate(seqs):
+        for i in range(num_lead):
+            meta[i, RowField.CTX] = lead_ctx[i]
+            meta[i, RowField.QLEN] = len(lead_ids[i])
+            ids.extend(lead_ids[i])
+        num_positions = len(ids)
+        for i in range(num_lead, n):
+            seq = seqs[i]
             computed = seq.computed_token_num
             meta[i, RowField.CTX] = computed
             meta[i, RowField.QLEN] = seq.to_compute_token_num
@@ -263,7 +283,7 @@ class InputData:
                     "mtp_pending": getattr(s, "_mtp_async_pending", False),
                     "tail": s.token_ids[-6:],
                 }
-                for s in seqs
+                for s in seqs[num_lead:]
             ]
             raise RuntimeError(
                 "input token/position shape mismatch: "
@@ -280,8 +300,8 @@ class InputData:
             meta, np.asarray(ids, dtype=np.int64), pack_sampling(seqs, mm.vocab_size)))
         step = staging.upload(plan, stream)
         self.cal_input_staged(
-            seqs, plan, step, num_decodes=partition.num_decodes,
-            num_mtp_verify_rows=partition.num_mtp_verify_rows,
+            seqs, plan, step, num_decodes=num_decodes,
+            num_mtp_verify_rows=num_mtp_verify_rows,
         )
         # Rows this side of the table assigned (before the engine core owns
         # it) stay valid only until one is recycled.
@@ -306,6 +326,19 @@ class InputData:
             num_mtp_verify_rows=num_mtp_verify_rows,
         )
         plan.materialize(self, StagedInputMaterializer(seqs, step, device))
+
+    def staged_rows(self):
+        """Each row's cached context and query length, as staged."""
+        return self.row_ctx_cpu, self.row_qlen_cpu
+
+    def num_leading_decode_tokens(self) -> int:
+        """Tokens of the leading rows whose prompt is computed: the rows a
+        VL forward embeds as text after the multimodal pass."""
+        seqs = self.seqs
+        k = 0
+        while k < len(seqs) and seqs[k].computed_prompt:
+            k += 1
+        return int(self.query_start_loc_cpu[k])
 
     def _materialize_staged(self, seqs, step, device, plan) -> None:
         n = len(seqs)
@@ -341,9 +374,9 @@ class InputData:
         if self.use_recurrent_state:
             self._cal_recurrent_state_metadata(seqs)
         if self.use_ssm_cache:
-            self._cal_ssm_metadata(seqs, num_decodes=plan.num_decodes)
+            self._cal_ssm_metadata(seqs, ctx, qlen, num_decodes=plan.num_decodes)
         if self.use_mla:
-            self._cal_mla_metadata(seqs)
+            self._cal_mla_metadata()
 
     def _cal_recurrent_state_metadata(self, seqs: List[GenerationSequence]):
         """Build the per-seq recurrent working-slot ids for this batch.
@@ -361,12 +394,14 @@ class InputData:
         ).pin_memory()
 
     def _cal_ssm_metadata(
-        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None
+        self, seqs: List[GenerationSequence], ctx, qlen, *,
+        num_decodes: Optional[int] = None,
     ):
-        """Build the GDN-only initial-state flag + snapshot target.
+        """Build the GDN-only initial-state flag + snapshot target from each
+        row's cached context ``ctx`` and query length ``qlen``.
 
-        * ``has_initial_state_per_seq[i]`` = True when ``computed_token_num >
-          0``. This covers both chunked-prefill continuation and prefix-cache
+        * ``has_initial_state_per_seq[i]`` = True when the row has cached
+          context. This covers both chunked-prefill continuation and prefix-cache
           hits whose snapshot the plan's state ops already copied into the
           working slot.
         * ``ssm_snapshot_write_slot_per_seq[i]`` = snapshot arena slot id to
@@ -377,7 +412,7 @@ class InputData:
           engine core's plan, with prefix caching on) returns a block.
         """
         bs = len(seqs)
-        has_init = np.empty(bs, dtype=np.bool_)
+        has_init = np.asarray(ctx) > 0
         snap_targets = np.full(bs, -1, dtype=np.int32)
         snapshot_candidates = []
         snapshot_pending = []
@@ -393,7 +428,6 @@ class InputData:
         page_size = self.memory_manager.page_size
 
         for i, seq in enumerate(seqs):
-            has_init[i] = seq.computed_token_num > 0
             # Snapshot timing: prefill chunk landing on a page boundary. The
             # state block is reserved HERE, lazily, and only for boundaries on
             # the coarse ``ssm_snapshot_stride`` grid. Entries are borrowed
@@ -407,7 +441,7 @@ class InputData:
             is_decode = seq.computed_prompt if num_decodes is None else i < num_decodes
             if reserve is None or is_decode:
                 continue
-            end_tokens = seq.computed_token_num + seq.to_compute_token_num
+            end_tokens = int(ctx[i] + qlen[i])
             snapshot_end = getattr(seq, "_ssm_snapshot_end", None) or end_tokens
             if snapshot_end == 0 or snapshot_end % page_size != 0:
                 continue
@@ -415,7 +449,7 @@ class InputData:
             if page_idx < 0 or page_idx >= len(seq.page_table):
                 continue
             page_num = seq.page_table[page_idx]
-            offset = snapshot_end - seq.computed_token_num if snapshot_end < end_tokens else 0
+            offset = snapshot_end - int(ctx[i]) if snapshot_end < end_tokens else 0
             if get_pp_size() == 1:
                 # Overlap scheduling prebuilds CPU metadata for a future batch.
                 # That batch may subsequently be compacted or discarded after
@@ -541,10 +575,14 @@ class InputData:
             self._set_mla_metadata()
 
     def stage_and_set_input(
-        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None
+        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
+        num_mtp_verify_rows: int = 0, lead=None,
     ):
         """:meth:`stage_sequences` into this input's buffers."""
-        self.stage_sequences(seqs, num_decodes=num_decodes)
+        self.stage_sequences(
+            seqs, num_decodes=num_decodes,
+            num_mtp_verify_rows=num_mtp_verify_rows, lead=lead,
+        )
         self.copy_to_input_buffer()
 
     def _derive_device_metadata(self) -> None:
@@ -887,29 +925,8 @@ class InputData:
                 self.mrope_positions_cpu, non_blocking=True
             )
 
-    def _cal_seq_lens(self, seqs: List[GenerationSequence]):
-        seq_lens = [seq.seq_len for seq in seqs]
-        return max(seq_lens), torch.tensor(
-            seq_lens, dtype=torch.int32, device="cpu", pin_memory=True
-        )
-
     def get_seq_lens(self):
         return self.seq_lens[: self.seq_lens_cpu.shape[0]]
-
-    def _cal_query_start_loc(self, seqs: List[GenerationSequence]):
-        query_lens = [0] + [seq.to_compute_token_num for seq in seqs]
-        # Materialize directly into a pinned tensor so downstream non_blocking
-        # H2D doesn't have to fall back to a synchronous staging copy. We
-        # write the cumulative sum straight into the pinned buffer's numpy
-        # view to avoid the prior intermediate ``np.cumsum`` allocation +
-        # ``torch.from_numpy`` + ``copy_`` round-trip. ``device="cpu"`` is
-        # required because ``ModelLoader`` sets the default torch device to
-        # CUDA, and ``pin_memory=True`` is only legal on dense CPU tensors.
-        out = torch.empty(
-            len(query_lens), dtype=torch.int32, device="cpu", pin_memory=True
-        )
-        np.cumsum(query_lens, dtype=np.int32, out=out.numpy())
-        return max(query_lens), out
 
     def get_query_start_loc(self):
         cached = getattr(self, "_query_start_loc_view", None)
@@ -998,15 +1015,14 @@ class InputData:
     def get_slot_mapping(self):
         return self.slot_mapping[: self.tokens_cpu.shape[0]]
 
-    def _cal_mla_metadata(self, seqs: List[GenerationSequence]):
+    def _cal_mla_metadata(self):
         self.num_actual_tokens = self.tokens_cpu.shape[0]
 
         query_seq_lens = self.query_start_loc_cpu[1:] - self.query_start_loc_cpu[:-1]
         num_computed_tokens = self.seq_lens_cpu - query_seq_lens
 
         if self.num_decodes > 0:
-            decode_seqs = seqs[: self.num_decode_tokens]
-            _, self.decode_seq_lens_cpu = self._cal_seq_lens(decode_seqs)
+            self.decode_seq_lens_cpu = self.seq_lens_cpu[: self.num_decodes].pin_memory()
             decode_query_lens = (
                 self.query_start_loc_cpu[1 : self.num_decodes + 1]
                 - self.query_start_loc_cpu[: self.num_decodes]
@@ -1014,9 +1030,10 @@ class InputData:
             self.decode_max_query_len = int(decode_query_lens.max().item())
 
         if self.num_prefills > 0:
-            prefill_seqs = seqs[self.num_decode_tokens :]
-            self.prefill_max_query_len, self.prefill_query_start_loc_cpu = (
-                self._cal_query_start_loc(prefill_seqs)
+            prefill_qsl = self.query_start_loc_cpu[self.num_decode_tokens :]
+            self.prefill_query_start_loc_cpu = (prefill_qsl - prefill_qsl[0]).pin_memory()
+            self.prefill_max_query_len = int(
+                self.row_qlen_cpu[self.num_decode_tokens :].max()
             )
 
             context_lens = num_computed_tokens[self.num_decode_tokens :]

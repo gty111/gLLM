@@ -80,9 +80,6 @@ class MtpMixin:
     # ``(plan, DeviceStep)`` of a speculative step the engine core staged,
     # set by the worker for the duration of its launch.
     _mtp_staged_step = None
-    # ``(seqs, views)`` saved by :meth:`_mtp_borrow_seqs` until the step
-    # hands the sequences back.
-    _mtp_borrowed = None
 
     def mtp_speculate_batch(self, num_decodes: int) -> bool:
         """Should this step speculate, given the decode batch size?
@@ -896,11 +893,9 @@ class MtpMixin:
         """Build ``nd`` dummy MTP-verify seqs (each: ``ctx`` cached + ``qlen`` new).
 
         Each seq references the memory manager's dummy page (all KV reads/writes
-        land there harmlessly), is flagged ``_mtp_verify`` so ``stage_sequences``
-        classifies the batch as verify (prefill-with-context, fp8 decode-sparse
-        selector + kernel), and has ``computed_token_num=ctx`` /
-        ``to_compute_token_num=qlen`` so ``prepare_input`` builds the exact
-        uniform 1+k shape the captured graph expects.
+        land there harmlessly) and has ``computed_token_num=ctx`` /
+        ``to_compute_token_num=qlen``, so staging them as verify rows builds
+        the exact uniform 1+k shape the captured graph expects.
         """
         dummy_page = self.memory_manager.dummy_page
         # Dummy SSM block table (all point at the dummy block 0) so the verify
@@ -923,14 +918,13 @@ class MtpMixin:
             # ``prompt_len = ctx`` => computed_prompt True => the seq is
             # decode-classified in the VL mm-prep path (reads a position-delta
             # stub from embedding_cache instead of trying to build image
-            # embeddings for a text-only dummy). ``_mtp_verify`` still forces the
-            # verify (prefill-with-context) ATTENTION shape independently.
+            # embeddings for a text-only dummy). Staging them as verify rows
+            # still forces the verify (prefill-with-context) attention shape.
             s.prompt_len = ctx
             npages = (ctx + qlen + self.page_size - 1) // self.page_size
             s.page_table = [dummy_page] * npages
             s.computed_token_num = ctx
             s.to_compute_token_num = qlen
-            s._mtp_verify = True
             if self.memory_manager.ssm_segment is not None and self.speculative_num_draft_tokens > 0:
                 s.ssm_block_table = [0] * k1
                 s.ssm_num_accepted = 1
@@ -1003,7 +997,7 @@ class MtpMixin:
             )
         for bucket in iterator:
             seqs = self._create_dummy_verify_seqs(bucket, qlen)
-            self.input_data.stage_and_set_input(seqs=seqs)
+            self.input_data.stage_and_set_input(seqs, num_mtp_verify_rows=bucket)
             # warm up JIT (DeepGEMM/FlashInfer per-M-bucket) outside capture,
             # the drafter's KV write included: a kernel compiled on its first
             # call cannot be compiled inside the capture.
@@ -1103,36 +1097,6 @@ class MtpMixin:
             delta = getattr(info, "mrope_position_delta", None) if info else None
             out.append(int(delta) if delta is not None else 0)
         return out
-
-    def _mtp_borrow_seqs(self, seqs) -> None:
-        """Save the scheduler-owned view of ``seqs`` before rewriting it.
-
-        Eager drafts and the prepared verify forward set each sequence's
-        position and tokens to the rows they compute; the graph paths leave
-        the sequences alone, so they never pay for the save and restore.
-        ``token_ids`` itself is never rewritten.
-        """
-        if self._mtp_borrowed is None:
-            self._mtp_borrowed = (seqs, [
-                (s.computed_token_num, s.to_compute_token_num, s.to_compute_tokens)
-                for s in seqs
-            ])
-
-    def _mtp_return_seqs(self) -> None:
-        """Restore the views :meth:`_mtp_borrow_seqs` saved, if any."""
-        borrowed = self._mtp_borrowed
-        if borrowed is None:
-            return
-        self._mtp_borrowed = None
-        # NOTE: deliberately do NOT restore page_table. The verify forward
-        # wrote each committed token's KV into the pages allocated during
-        # verify; the scheduler will commit ``m`` tokens and must keep those
-        # exact pages so the next decode step reads valid KV.
-        for s, (ctn, tctn, tokens) in zip(*borrowed):
-            s.computed_token_num = ctn
-            s.to_compute_token_num = tctn
-            s.to_compute_tokens = tokens
-            s._mtp_verify = False
 
     def _mtp_staged_rows(self, nd: int):
         """The engine core's row meta (``[nd, ROW_W]``, host) of this step's
@@ -1284,9 +1248,11 @@ class MtpMixin:
                 # Verify capture includes ``_capture_verify_head_kv``.
                 return MtpVerifyResult(logits, hidden, drafts, [])
 
-        # A chained mixed batch keeps graph-produced drafts on the GPU. CPU
-        # sequence mutations below establish shapes only; the materializer
-        # overwrites their token/position/KV metadata from device state.
+        # A chained mixed batch keeps graph-produced drafts on the GPU: it
+        # runs from the core's staged rows, whose verify rows the
+        # materializer patches from device state. Otherwise the verify rows
+        # are staged on the host from the host drafts. The sequences describe
+        # neither and are left alone.
         mixed_gpu_prep = None
         drafts_gpu_for_mixed = getattr(self, "_drafts_gpu", None)
         if (
@@ -1300,13 +1266,6 @@ class MtpMixin:
             drafts = [[0] * kk for _ in range(nd)]
         else:
             drafts = self._drafts_host(drafts, nd, kk)
-
-        self._mtp_borrow_seqs(decode_seqs)
-        for i, seq in enumerate(decode_seqs):
-            seq.computed_token_num = ctx_lens[i]
-            seq.to_compute_token_num = 1 + kk
-            seq.to_compute_tokens = [x1[i]] + drafts[i]
-            seq._mtp_verify = True
 
         verify_and_prefill = list(decode_seqs) + extra_prefill_seqs
         if mixed_gpu_prep is not None:
@@ -1329,7 +1288,10 @@ class MtpMixin:
             )
             self.prepare_input(input_data=prebuilt)
         else:
-            self.prepare_input(verify_and_prefill)
+            self.prepare_input(
+                verify_and_prefill, num_mtp_verify_rows=nd,
+                lead=(ctx_lens, [[x1[i]] + drafts[i] for i in range(nd)]),
+            )
         if mixed_gpu_prep is not None:
             plan = self.input_data.forward_metadata_plan
             if plan is None:
@@ -1351,12 +1313,9 @@ class MtpMixin:
             and self._piecewise_runner.can_run(total_tokens)
         ):
             self._prepare_attention_metadata(self.input_data)
-            num_decode_tokens = sum(
-                seq.to_compute_token_num
-                for seq in self.input_data.seqs
-                if seq.computed_prompt
+            self._fixup_vl_decode_embeddings(
+                self.input_data.num_leading_decode_tokens()
             )
-            self._fixup_vl_decode_embeddings(num_decode_tokens)
             mixed_embeddings = self.input_hidden_states[:total_tokens]
             with torch.profiler.record_function("gllm::mtp_target_mixed_piecewise"):
                 all_hidden = self._piecewise_runner.run(
@@ -1513,9 +1472,8 @@ class MtpMixin:
         x1_is_gpu = torch.is_tensor(x1_tokens)
         if x1_is_gpu:
             x1_gpu = x1_tokens[:nd].to(device=dev, dtype=torch.int64)
-            # GenerationSequence mutations below exist only to reserve pages and provide
-            # fallback shapes.  The graph fast path consumes x1 directly from
-            # ``x1_gpu`` through MtpGpuPrep, so no D2H is needed here.
+            # The graph fast path consumes x1 directly from ``x1_gpu``
+            # through MtpGpuPrep, so no D2H is needed here.
             x1 = [0] * nd
         else:
             x1 = [int(x1_tokens[i]) for i in range(nd)]
@@ -1589,7 +1547,6 @@ class MtpMixin:
         self._drafts_gpu = proposal.drafts_gpu
         drafts = proposal.drafts
         q_dists = proposal.q
-        self._mtp_return_seqs()
 
         # --- 2. Verify: one base forward over [x1, d1..dk] per seq. ---
         kk = (k if drafts is None else len(drafts[0])) if nd else 0
@@ -1837,12 +1794,10 @@ class MtpMixin:
                 if greedy_accept:
                     na_gpu = state.num_accepted[:nd]
                 self._mtp_penalties.commit(penalty_candidates, na_gpu)
-            # All speculative GenerationSequence mutations are host bookkeeping only;
-            # restore them now.  The completion event orders the later CPU
-            # finalize after verify/accept and the D2H record.
+            # The completion event orders the later CPU finalize after
+            # verify/accept and the D2H record.
             if structured_active:
                 self.sampler._structured.record_speculative(structured_active, completion)
-            self._mtp_return_seqs()
             return completion
 
         # Synchronous fallback: ONE D2H per step carries everything the
@@ -1909,7 +1864,6 @@ class MtpMixin:
                 # column 0, so next step's num_accepted is neutral (1).
                 decode_seqs[i].ssm_num_accepted = 1
 
-        self._mtp_return_seqs()
         return results + prefill_tokens
 
     def step_once_mtp_async(self) -> MtpAsyncCompletion:

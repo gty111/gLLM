@@ -45,7 +45,7 @@ def test_overlap_snapshot_is_reserved_and_published_at_launch(monkeypatch, pp_si
     # Production order: the shared recurrent-slot array first (the snapshot
     # source slot is read from it), then GDN's own snapshot metadata.
     data._cal_recurrent_state_metadata([seq])
-    data._cal_ssm_metadata([seq])
+    data._cal_ssm_metadata([seq], [0], [256])
 
     # Merely prebuilding an overlap batch must not mutate snapshot ownership or
     # make zero-initialized storage visible to a later prefix-cache lookup.
@@ -82,7 +82,7 @@ def test_eager_draft_decode_partition_skips_prefill_snapshot(monkeypatch, pp_siz
     seq.page_table = [0]
     assert not seq.computed_prompt
     data._cal_recurrent_state_metadata([seq])
-    data._cal_ssm_metadata([seq], num_decodes=1)
+    data._cal_ssm_metadata([seq], [15], [1], num_decodes=1)
     data._materialize_ssm_snapshot_targets()
     assert segment.calls == []
     assert data.ssm_snapshot_write_slot_per_seq_cpu.tolist() == [-1]

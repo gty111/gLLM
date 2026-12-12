@@ -1,10 +1,11 @@
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 import gllm.runtime.model_runner as runner_module
-from gllm.runtime.forward_metadata import ForwardMetadataPlan
+from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
 from gllm.runtime.input_data import InputData
 from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.sequence import GenerationSequence
@@ -29,13 +30,10 @@ class _MtpStub:
 
 def _runner_stub():
     mtp = _MtpStub()
-    runner = SimpleNamespace(
-        model=SimpleNamespace(mtp=mtp), input_data=None,
-        _mtp_borrow_seqs=lambda seqs: None,
-    )
+    runner = SimpleNamespace(model=SimpleNamespace(mtp=mtp), input_data=None)
 
-    def prepare_input(_seqs, *, num_decodes):
-        assert num_decodes == len(_seqs)
+    def prepare_input(_seqs, *, num_decodes, lead):
+        assert num_decodes == len(_seqs) == len(lead[0]) == len(lead[1])
         runner.input_data = SimpleNamespace(attention_prepared=False)
 
     def prepare_attention(input_data):
@@ -138,10 +136,18 @@ def test_eager_draft_keeps_new_request_in_decode_partition(
         data.num_decodes = plan.num_decodes
         data.num_prefills = 0
         data.attention_prepared = False
-        seen.append(tuple(s.computed_token_num for s in seqs))
 
-    def stage(seqs, *, num_decodes=None):
-        plan = ForwardMetadataPlan.from_sequences(seqs, num_decodes=num_decodes)
+    def stage(seqs, *, num_decodes=None, num_mtp_verify_rows=0, lead=None):
+        ctx, ids = lead
+        seen.append(tuple(ctx))
+        data.row_ctx_cpu = np.asarray(ctx, dtype=np.int32)
+        data.row_qlen_cpu = np.asarray([len(t) for t in ids], dtype=np.int32)
+        plan = ForwardMetadataPlan(
+            materialization=MetadataMaterialization.CPU,
+            query_lens=tuple(len(t) for t in ids),
+            num_decodes=num_decodes,
+            num_mtp_verify_rows=num_mtp_verify_rows,
+        )
         plan.materialize(data, SimpleNamespace(
             materialization=plan.materialization,
             materialize_buffers=lambda current, p: materialize(seqs, p),
@@ -165,6 +171,8 @@ def test_eager_draft_keeps_new_request_in_decode_partition(
     ctx = [len(s) - 1 for s in seqs]
     prompts = [s.prompt_len for s in seqs]
     histories = [s.token_ids[:] for s in seqs]
+    views = [(s.computed_token_num, s.to_compute_token_num, s.to_compute_tokens)
+             for s in seqs]
     drafts = MtpHeadDrafter(runner)._chain_eager(
         seqs, ctx, [s[-1] for s in seqs], torch.zeros((2, 4)), k=k, nd=2
     )
@@ -172,6 +180,9 @@ def test_eager_draft_keeps_new_request_in_decode_partition(
     assert seen == [tuple(c + j - 1 for c in ctx) for j in range(k)]
     assert [s.prompt_len for s in seqs] == prompts
     assert [s.token_ids for s in seqs] == histories
+    # The sequences never describe the draft rows.
+    assert [(s.computed_token_num, s.to_compute_token_num, s.to_compute_tokens)
+            for s in seqs] == views
     if uses_mrope:
         assert len(positions) == k
         for j, pos in enumerate(positions):

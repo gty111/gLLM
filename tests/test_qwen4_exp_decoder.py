@@ -567,10 +567,9 @@ def test_verify_ple_state_matches_accepted_prefix(mtp_model, accepted):
     seq.ssm_block_table = manager.ssm_segment.allocate_block_table(3)
     seq.recurrent_state_slot = seq.ssm_block_table[0]
     run_chunk(model, data, seq, 8)
-    seq._mtp_verify = True
     seq.to_compute_token_num = 3
     seq.to_compute_tokens = tokens[8:11]
-    data.stage_and_set_input([seq])
+    data.stage_and_set_input([seq], num_mtp_verify_rows=1)
     assert data.num_mtp_verify_rows == 1
     actual_logits = model.logits_from_hidden(model(data)).float()
     torch.testing.assert_close(
@@ -592,7 +591,6 @@ def test_verify_ple_state_matches_accepted_prefix(mtp_model, accepted):
     )
     seq.recurrent_state_slot = seq.ssm_block_table[0]
     seq.computed_token_num = 9 + accepted
-    seq._mtp_verify = False
     seq.to_compute_tokens = None
     seq.ssm_num_accepted = 1
     actual = run_chunk(model, data, seq, 10 + accepted)
@@ -609,10 +607,9 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model):
     seq.ssm_block_table = manager.ssm_segment.allocate_block_table(3)
     seq.recurrent_state_slot = seq.ssm_block_table[0]
     run_chunk(model, data, seq, 8)
-    seq._mtp_verify = True
     seq.to_compute_token_num = 3
     seq.to_compute_tokens = [9, 10, 11]
-    data.stage_and_set_input([seq])
+    data.stage_and_set_input([seq], num_mtp_verify_rows=1)
     state = manager.ssm_segment
     tensors = [state.conv_state, state.temporal_state, *state.auxiliary_states.values()]
     baseline = [tensor.clone() for tensor in tensors]
@@ -634,7 +631,7 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model):
     for accepted in (1, 2, 3):
         seq.ssm_num_accepted = accepted
         seq.to_compute_tokens = [12 + accepted, 17, 19]
-        data.stage_and_set_input([seq])
+        data.stage_and_set_input([seq], num_mtp_verify_rows=1)
         baseline = [tensor.clone() for tensor in tensors]
         expected = model(data).clone()
         expected_states = [tensor.clone() for tensor in tensors]
@@ -693,13 +690,12 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
     state = manager.ssm_segment
     tensors = [state.conv_state, state.temporal_state, *state.auxiliary_states.values()]
     for accepted, length in ((1, 69), (2, 7)):
-        seq._mtp_verify = True
         seq.ssm_num_accepted = accepted
         seq.to_compute_token_num = 3
         seq.to_compute_tokens = [9 + accepted, 12, 13]
         prefill.to_compute_token_num = length
         prefill._ssm_snapshot_end = 64 if length > 64 else None
-        data.stage_and_set_input([seq, prefill])
+        data.stage_and_set_input([seq, prefill], num_mtp_verify_rows=1)
         if length > 64:
             assert data.ssm_chunk_checkpoints.tolist() == [[-1, -1], [64, snapshot]]
         else:

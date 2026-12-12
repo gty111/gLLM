@@ -1024,29 +1024,33 @@ class ModelRunner(
 
     def prepare_input(
         self, seqs: List[GenerationSequence] = None, input_data: InputData = None,
-        *, num_decodes: Optional[int] = None,
+        *, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
+        lead=None,
     ):
+        """Stage ``seqs`` (see :meth:`InputData.stage_sequences` for the
+        partition and ``lead`` rows) or install a prebuilt input."""
         # An explicit partition is only for caller-owned sequence metadata.
         # Prebuilt inputs already carry their own immutable partition.
-        if input_data is not None and num_decodes is not None:
+        if input_data is not None and (
+            num_decodes is not None or num_mtp_verify_rows or lead is not None
+        ):
             raise ValueError("prebuilt input already owns its decode partition")
         if input_data is not None:
             self.input_data.set_input_from_prebuilt(input_data)
         else:
             assert seqs is not None
-            if num_decodes is None:
-                self.input_data.stage_and_set_input(seqs)
-            else:
-                self.input_data.stage_and_set_input(seqs, num_decodes=num_decodes)
+            self.input_data.stage_and_set_input(
+                seqs, num_decodes=num_decodes,
+                num_mtp_verify_rows=num_mtp_verify_rows, lead=lead,
+            )
         if self.use_mm and is_first_pp_rank():
-            if num_decodes is None:
-                input_embeddings, mrope_positions = self.mm_prepare_inputs(
-                    self.input_data.seqs
-                )
-            else:
-                input_embeddings, mrope_positions = self.mm_prepare_inputs(
-                    self.input_data.seqs, num_decodes=num_decodes
-                )
+            # Verify rows embed and position like decode rows.
+            if num_mtp_verify_rows:
+                num_decodes = num_mtp_verify_rows
+            input_embeddings, mrope_positions = self.mm_prepare_inputs(
+                self.input_data.seqs, num_decodes=num_decodes,
+                rows=self.input_data.staged_rows(),
+            )
             # Kimi keeps the plain 1-D positions set by ``stage_and_set_input``
             # above; only the Qwen-VL family overrides with 3-D mrope.
             if self.uses_mrope:
@@ -1186,11 +1190,7 @@ class ModelRunner(
         if is_first_pp_rank() and self.use_mm:
             # See ``_fixup_vl_decode_embeddings`` for why this is required
             # without overlap scheduling.
-            num_decode_tokens = sum(
-                s.to_compute_token_num
-                for s in self.input_data.seqs
-                if s.computed_prompt
-            )
+            num_decode_tokens = self.input_data.num_leading_decode_tokens()
             self._fixup_vl_decode_embeddings(num_decode_tokens)
             output = self.model(
                 self.input_data,
@@ -1673,7 +1673,9 @@ class OverlapModelRunner(ModelRunner):
                 "prepare_input_cpu called twice without an intervening "
                 "prepare_input_gpu"
             )
-            self._pending_mm_ctx = self._mm_prepare_cpu(self.input_data.seqs)
+            self._pending_mm_ctx = self._mm_prepare_cpu(
+                self.input_data.seqs, rows=self.input_data.staged_rows()
+            )
         else:
             self._pending_mm_ctx = None
 
@@ -1808,10 +1810,8 @@ class OverlapModelRunner(ModelRunner):
             # last GPU work and this batch's forward, so on a text model it
             # was pure bubble.
             if self.use_mm:
-                num_decode_tokens = sum(
-                    s.to_compute_token_num
-                    for s in self.input_data.seqs
-                    if s.computed_prompt
+                num_decode_tokens = (
+                    self.input_data.num_leading_decode_tokens()
                 )
                 self._fixup_vl_decode_embeddings(num_decode_tokens)
 
