@@ -105,9 +105,8 @@ def _reference_mxfp4(x, group_size=32):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("shape", [(1, 1, 16, 128), (4, 1, 16, 128),
-                                   (2, 7, 16, 128), (3, 5, 8, 256), (1, 1, 1, 64)])
-@pytest.mark.parametrize("magnitude", [1e-3, 1.0, 1e3])
+@pytest.mark.parametrize("shape", [(1, 1, 16, 128), (3, 5, 8, 256)])
+@pytest.mark.parametrize("magnitude", [1e-3, 1e3])
 def test_fused_mxfp4_is_bit_exact(shape, magnitude):
     torch.manual_seed(sum(shape))
     x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * magnitude

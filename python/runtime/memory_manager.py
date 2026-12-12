@@ -19,7 +19,7 @@ from gllm.runtime.cache_arena import (
 )
 from gllm.runtime.sequence import GenerationSequence
 from gllm.runtime.sleep_mode import KV_CACHE_TAG, SleepAllocator
-from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
+from gllm.runtime.state_reset import slot_bytes, zero_slots
 from gllm.utils import async_tensor_h2d, get_dtype_bytes
 
 # DeepSeek Sparse Attention FP8 MLA cache: the nope latent is quantized in
@@ -307,9 +307,8 @@ class RecurrentStateSegment:
 
     Two model families need this and only differ in what a block *contains*:
     GDN/Mamba keep a conv window plus a temporal state, DeepSeek-V4 keeps the
-    learned KV-compressor windows.  Both want the same lifecycle -- borrow a
-    block on admission, reset it so the borrower starts from a defined state,
-    return it on finish/preempt/abort -- and both want slot 0 reserved as the
+    learned KV-compressor windows.  The engine core allocates, resets and
+    frees the blocks (as plan state ops); both want slot 0 reserved as the
     CUDA-graph padding sentinel that padded rows can point at without aliasing
     a live request.
 
@@ -337,25 +336,6 @@ class RecurrentStateSegment:
             )
         self._reset_block(0)
         self.dummy_working_slot = 0
-
-    def allocate_block(self) -> Optional[int]:
-        blocks = self.cache_arena.allocator.allocate(self.arena_type, 1)
-        if blocks is None:
-            return None
-        block = blocks[0]
-        self._reset_block(block)
-        return block
-
-    def free_block(self, block: Optional[int]) -> None:
-        if block is None or block == self.dummy_working_slot:
-            return
-        # Reset before returning so the next borrower starts from a defined
-        # state without an explicit per-layer "reset" pass.
-        self._reset_block(block)
-        self.cache_arena.allocator.free(self.arena_type, [block])
-
-    def num_free_blocks(self) -> int:
-        return self.cache_arena.allocator.num_available_slots(self.arena_type)
 
 
 class DeepseekV4StateSegment(RecurrentStateSegment):
@@ -565,10 +545,9 @@ class SSMSegment(RecurrentStateSegment):
         # Layout: ``[num_layers, num_blocks, *per_block]`` as a single stacked
         # tensor view. ``conv_state[layer_id]`` still returns that layer's
         # ``[num_blocks, *per_block]`` slice, now with an arena entry stride.
-        # Kernels consume the explicit stride. The stacked view lets
-        # ``commit_blocks`` copy
-        # the checkpoint across ALL layers in one ``index_copy_`` (2 kernel
-        # launches total) instead of ``2 * num_layers`` per-layer launches.
+        # Kernels consume the explicit stride. The stacked view lets one
+        # indexed copy move a block across ALL layers instead of one launch
+        # per layer.
         # Registered tensors are slot-major; recurrent kernels use layer-major
         # views. ``movedim`` changes only metadata and retains the stable arena
         # entry stride required by CUDA Graph replay.
@@ -592,6 +571,7 @@ class SSMSegment(RecurrentStateSegment):
             state_cache.tensor("temporal_state"),
             *self.auxiliary_states.values(),
         ]
+        self._slot_bytes = [slot_bytes(state) for state in self._slot_states]
 
         self._reserve_dummy_slot()
 
@@ -621,58 +601,13 @@ class SSMSegment(RecurrentStateSegment):
     def reset_blocks(self, blocks: list) -> None:
         """Zero several blocks on the current stream.
 
-        A block is one contiguous entry per state tensor, so a fill per block
-        runs near write bandwidth; a single indexed fill over all blocks is
-        several times slower for multi-megabyte entries.
+        A block is one contiguous entry per state tensor. One kernel per state
+        writes every listed entry at bandwidth; an indexed fill was several
+        times slower for multi-megabyte entries, and a fill per block costs a
+        launch per block and state.
         """
-        for block in blocks:
-            for state in self._slot_states:
-                state[block].zero_()
-
-    def allocate_block_table(self, n: int) -> Optional[list]:
-        """Borrow ``n`` blocks for a sequence's SSM state block table.
-
-        Speculative decode gives each sequence a fixed ``1+k`` block table:
-        column 0 holds the rolling/committed state and columns 1..k hold verify
-        checkpoints. Returns a list of ``n`` block ids, or ``None`` if
-        the arena cannot satisfy the whole request. Allocation is atomic.
-        """
-        blocks = self.cache_arena.allocator.allocate(self.arena_type, n)
-        if blocks is None:
-            return None
-        for block in blocks:
-            self._reset_block(block)
-        return blocks
-
-    def free_block_table(self, blocks) -> None:
-        """Return a sequence's whole SSM block table to the arena."""
-        if not blocks:
-            return
-        real_blocks = [
-            int(blk) for blk in blocks
-            if blk is not None and int(blk) != self.dummy_working_slot
-        ]
-        for blk in real_blocks:
-            self._reset_block(blk)
-        self.cache_arena.allocator.free(self.arena_type, real_blocks)
-
-    def allocate_snapshot(self) -> Optional[int]:
-        # Only free extents; the engine core decides which snapshots to keep.
-        blocks = self.cache_arena.allocator.allocate(self.snapshot_arena_type, 1)
-        if blocks is None:
-            return None
-        block = blocks[0]
-        self._reset_block(block)
-        return block
-
-    def free_snapshot(self, slot: int) -> None:
-        if slot is None or slot == self.dummy_working_slot:
-            return
-        self._reset_block(slot)
-        self.cache_arena.allocator.free(self.snapshot_arena_type, [slot])
-
-    def num_free_snapshot(self) -> int:
-        return self.num_free_blocks()
+        if blocks:
+            zero_slots(self._slot_bytes, list(blocks))
 
     def copy_state(
         self,
@@ -736,27 +671,6 @@ class SSMSegment(RecurrentStateSegment):
     # returned to the arena. One rolling block remains the source of
     # truth so ordinary one-token decode is unchanged; the selected checkpoint
     # is committed there before the transient blocks are released.
-
-    def commit_blocks(self, commit) -> None:
-        """Copy chosen checkpoint blocks into rolling blocks (batched).
-
-        ``commit`` is a list of ``(dst_block, src_block)`` pairs. For each, the
-        full per-layer state at ``src_block`` is copied into ``dst_block``.
-        With the stacked ``[num_layers, num_blocks, *]`` layout the copy is one
-        ``index_copy_`` over the block dim (dim=1) across ALL layers at once --
-        2 kernel launches total (conv + temporal) instead of ``2 * num_layers``.
-        """
-        if not commit:
-            return
-        dev = self.conv_state.device
-        dst = torch.as_tensor([c[0] for c in commit], dtype=torch.long, device=dev)
-        src = torch.as_tensor([c[1] for c in commit], dtype=torch.long, device=dev)
-        self.conv_state.index_copy_(1, dst, self.conv_state.index_select(1, src))
-        self.temporal_state.index_copy_(
-            1, dst, self.temporal_state.index_select(1, src)
-        )
-        for state in getattr(self, "auxiliary_states", {}).values():
-            state.index_copy_(0, dst, state.index_select(0, src))
 
 
 class Segment:
@@ -862,16 +776,6 @@ class Segment:
             self.index_k_fp8_cache = None
         self.id_allocator = cache.slot_allocator()
 
-    def allocate(self):
-        pagenum = self.id_allocator.allocate()
-        return pagenum
-
-    def free(self, page_num: int):
-        self.id_allocator.free(page_num)
-
-    def free_many(self, page_nums) -> None:
-        self.id_allocator.free_many(int(page) for page in page_nums)
-
     def get_num_free_pages(self):
         return self.id_allocator.get_num_free_ids()
 
@@ -950,6 +854,12 @@ class MemoryManager:
     # Set per instance in ``__init__``; the class default keeps managers built
     # without it (tests use ``__new__``) on the unpadded layout.
     kv_layer_rows_aligned = False
+    # The page every padding row reads and writes; reserved by :meth:`init`.
+    # Forwards before it (the startup memory profile) have no KV cache.
+    dummy_page: Optional[int] = None
+    # Bytes of device memory the engine leaves to others: the share of the
+    # free memory before the weights loaded beyond ``gpu_memory_util``.
+    keep_free: int = 0
 
     def __init__(
         self,
@@ -1067,54 +977,46 @@ class MemoryManager:
         )
 
     def init(
-        self, reserve_dummy_page: bool = False,
-        *, auto_cache: bool = False, warmup_kv_pages: int = 1,
+        self, reserve_dummy_page: bool = False, *, warmup_kv_pages: int = 1,
     ):
-        """Allocate one arena and register every persistent model cache."""
+        """Reserve one arena and register every persistent model cache.
+
+        The arena's address range covers the memory budget, but only the
+        pages warmup touches are mapped; :meth:`finalize_auto_capacity` maps
+        the rest once the runtime headroom is measured.
+        """
         layouts = self._cache_layouts()
         physical_page_bytes, padded = self._agree_page_grid(layouts)
         kv_layout = layouts["kv_cache"]
-        free_mem, _ = torch.cuda.mem_get_info()
+        free_mem = self.usable_free()
         kv_page_bytes = padded.get("kv_cache", kv_layout.entry_bytes)
         kv_slot_bytes = (
             (kv_page_bytes + physical_page_bytes - 1) // physical_page_bytes
             * physical_page_bytes
         )
         self._kv_slot_bytes = kv_slot_bytes
-        if auto_cache:
-            allocator = SleepAllocator.get()
-            budget = free_mem
-            if self.gpu_memory_util is not None:
-                budget = int(free_mem * self.gpu_memory_util)
-            budget = budget // allocator.granularity * allocator.granularity
-            num_kv_slots = self._common_slots(budget // kv_slot_bytes)
-            # Slot zero is reserved for graph padding. Piecewise capture also
-            # borrows one request's states before releasing them again.
-            recurrent_bytes = 0
-            for name in ("ssm_state", "dsv4_state"):
-                if name not in layouts:
-                    continue
-                entry = layouts[name].entry_bytes
-                stride = (entry + physical_page_bytes - 1) // physical_page_bytes * physical_page_bytes
-                slots = 2 + self.speculative_num_draft_tokens if name == "ssm_state" else 2
-                recurrent_bytes += slots * stride
-            warmup_slots = warmup_kv_pages
-            if recurrent_bytes:
-                # Slot alignment can leave a partial KV slot between groups.
-                warmup_slots += 1 + (recurrent_bytes + kv_slot_bytes - 1) // kv_slot_bytes
-            warmup_slots = self._common_slots(warmup_slots, reduce=max)
-            if warmup_slots > num_kv_slots:
-                raise RuntimeError("Not enough GPU memory to warm up the cache arena")
-            committed_bytes = warmup_slots * kv_slot_bytes
-            backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
-        else:
-            utilization = self.gpu_memory_util if self.gpu_memory_util is not None else 0.9
-            num_kv_slots = self._common_slots(int(free_mem * utilization) // kv_slot_bytes)
-            committed_bytes = num_kv_slots * kv_slot_bytes
-            if committed_bytes <= 0:
-                raise RuntimeError("not enough GPU memory for one cache arena page")
-            with sleep_memory_pool(KV_CACHE_TAG):
-                backing = torch.empty(committed_bytes, dtype=torch.uint8, device="cuda")
+        allocator = SleepAllocator.get()
+        budget = free_mem // allocator.granularity * allocator.granularity
+        num_kv_slots = self._common_slots(budget // kv_slot_bytes)
+        # Slot zero is reserved for graph padding. Piecewise capture also
+        # borrows one request's states before releasing them again.
+        recurrent_bytes = 0
+        for name in ("ssm_state", "dsv4_state"):
+            if name not in layouts:
+                continue
+            entry = layouts[name].entry_bytes
+            stride = (entry + physical_page_bytes - 1) // physical_page_bytes * physical_page_bytes
+            slots = 2 + self.speculative_num_draft_tokens if name == "ssm_state" else 2
+            recurrent_bytes += slots * stride
+        warmup_slots = warmup_kv_pages
+        if recurrent_bytes:
+            # Slot alignment can leave a partial KV slot between groups.
+            warmup_slots += 1 + (recurrent_bytes + kv_slot_bytes - 1) // kv_slot_bytes
+        warmup_slots = self._common_slots(warmup_slots, reduce=max)
+        if warmup_slots > num_kv_slots:
+            raise RuntimeError("Not enough GPU memory to warm up the cache arena")
+        committed_bytes = warmup_slots * kv_slot_bytes
+        backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
         arena = CacheArena(
             backing, physical_page_bytes=physical_page_bytes, committed_bytes=committed_bytes,
         )
@@ -1182,13 +1084,15 @@ class MemoryManager:
         else:
             usable_dsv4_slots = None
 
-        self.dummy_page = self.segment.allocate() if reserve_dummy_page else None
+        # The engine core allocates every other page; this one backs rows no
+        # request owns (warmup, graph capture, padding).
+        self.dummy_page = self.segment.id_allocator.allocate() if reserve_dummy_page else None
 
         cache_names = ", ".join(arena.allocator.cache_type_names)
         logger.info(
             "%s cache arena: %.2f GiB, physical page %.2f KB; registered caches: "
             "%s; KV=%d pages (%d tokens/page, %.2f KB/token)",
-            "Warmup" if auto_cache else "Fixed",
+            "Warmup",
             committed_bytes / (1 << 30),
             physical_page_bytes / 1024,
             cache_names,
@@ -1268,7 +1172,7 @@ class MemoryManager:
         allocator = SleepAllocator.get()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        free_mem, _ = torch.cuda.mem_get_info()
+        free_mem = self.usable_free()
         initial_bytes = arena.allocator.num_physical_pages * arena.physical_page_bytes
         margin = max(1 << 30, 3 * transient_peak // 4)
         headroom = max(transient_peak, reserve_growth) + margin
@@ -1342,6 +1246,10 @@ class MemoryManager:
                 f"to <= {max_length}, or raise --gpu-memory-util or --tp."
             )
         return max_length
+
+    def usable_free(self) -> int:
+        """Free device memory the engine may still take."""
+        return max(0, torch.cuda.mem_get_info()[0] - self.keep_free)
 
     def max_recurrent_requests(self, budget_bytes: int) -> Optional[int]:
         """Most running requests whose recurrent state fits in ``budget_bytes``.
@@ -1604,40 +1512,6 @@ class MemoryManager:
             self.v_scale,
         )
 
-    def pre_allocate_page(self, seqs: List[GenerationSequence]):
-        """Grow page tables to ``seq_len``; only before the engine core
-        seals the arena (warmup and graph capture)."""
-        for seq in seqs:
-            num_page = (seq.seq_len + self.page_size - 1) // self.page_size - len(
-                seq.page_table
-            )
-            for _ in range(num_page):
-                seq.page_table.append(self.segment.allocate())
-
-    def pre_allocate_page_for_lengths(
-        self, seqs: List[GenerationSequence], seq_lens: List[int]
-    ) -> None:
-        """Grow page tables to explicit lengths without mutating token lists.
-
-        MTP reserves its whole speculative window before draft/verify. Those
-        tokens are not committed and must not enter prefix-cache hashing, so
-        allocation only needs the target lengths and can avoid constructing an
-        O(context) temporary ``token_ids`` list for every sequence.
-        """
-        if len(seqs) != len(seq_lens):
-            raise ValueError((len(seqs), len(seq_lens)))
-        for seq, seq_len in zip(seqs, seq_lens):
-            num_page = (int(seq_len) + self.page_size - 1) // self.page_size - len(
-                seq.page_table
-            )
-            for _ in range(num_page):
-                seq.page_table.append(self.segment.allocate())
-
-    def free(self, seq: GenerationSequence):
-        self.segment.free_many(seq.page_table)
-        self.free_recurrent_slot(seq)
-        self.free_rep_slot(seq)
-
     def _ensure_rep_pool(self) -> None:
         if self._rep_pool is not None:
             return
@@ -1790,54 +1664,6 @@ class MemoryManager:
         token_t = input_data.tokens[:num_decodes].index_select(0, row_t)
         self._rep_pool[slot_t, token_t] = penalty_t
         mask[row_t, token_t] = penalty_t
-
-    # No-ops for models without per-request recurrent state
-    # (``recurrent_segment is None``). Otherwise the scheduler calls
-    # ``allocate_recurrent_slot`` on a sequence's first schedule (mirroring how
-    # KV pages are pre-allocated) and ``free_recurrent_slot`` when it finishes
-    # or is aborted/preempted.
-
-    def allocate_recurrent_slot(self, seq: GenerationSequence) -> bool:
-        segment = self.recurrent_segment
-        if segment is None:
-            return True
-        if self.ssm_segment is not None and self.speculative_num_draft_tokens > 0:
-            # MTP on: give the sequence a fixed 1+k block table (column 0 is
-            # rolling state; the remaining columns are verify checkpoints).
-            if seq.ssm_block_table is not None:
-                return True
-            bt = self.ssm_segment.allocate_block_table(1 + self.speculative_num_draft_tokens)
-            if bt is None:
-                return False  # arena exhausted; scheduler gates admission
-            seq.ssm_block_table = bt
-            # Column 0 is also the sequence's committed-state slot, shared by
-            # ordinary decode and prefix-cache snapshot restore.
-            seq.recurrent_state_slot = bt[0]
-            seq.ssm_num_accepted = 1
-            return True
-        else:
-            if seq.recurrent_state_slot is not None:
-                return True
-            slot = segment.allocate_block()
-            if slot is None:
-                return False
-            seq.recurrent_state_slot = slot
-            return True
-
-    def free_recurrent_slot(self, seq: GenerationSequence) -> None:
-        segment = self.recurrent_segment
-        if segment is None:
-            return
-        if seq.ssm_block_table is not None:
-            self.ssm_segment.free_block_table(seq.ssm_block_table)
-            seq.ssm_block_table = None
-            seq.recurrent_state_slot = None
-            seq.ssm_num_accepted = 1
-            return
-        if seq.recurrent_state_slot is None:
-            return
-        segment.free_block(seq.recurrent_state_slot)
-        seq.recurrent_state_slot = None
 
     def get_num_free_pages(self):
         return self.segment.get_num_free_pages()

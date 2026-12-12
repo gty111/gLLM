@@ -20,7 +20,7 @@ pub struct EngineCore {
 
 /// A `Runner` backed by a Python object with `launch(plan)` (the plan's
 /// [`BatchPlan::encode`] bytes),
-/// `collect(step)`, `speculate(seq_ids)` and `can_chain(seq_ids)`. The
+/// `collect(step)`, `speculate(seq_ids, ctx)` and `can_chain(seq_ids)`. The
 /// first Python error is kept and re-raised once the core returns.
 struct PyRunner<'a, 'py> {
     obj: &'a Bound<'py, PyAny>,
@@ -73,8 +73,10 @@ impl Runner for PyRunner<'_, '_> {
         self.call(r, "collect")
     }
 
-    fn speculate(&mut self, seq_ids: &[u64]) -> crate::Result<bool> {
-        let r = self.obj.call_method1("speculate", (seq_ids.to_vec(),)).and_then(|v| v.extract());
+    fn speculate(&mut self, seq_ids: &[u64], ctx: &[usize]) -> crate::Result<bool> {
+        let r = self.obj
+            .call_method1("speculate", (seq_ids.to_vec(), ctx.to_vec()))
+            .and_then(|v| v.extract());
         self.call(r, "speculate")
     }
 
@@ -180,7 +182,7 @@ impl EngineCore {
         prompt_logprobs: bool,
         sampling: (f32, f32, i32),
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, prompt_logprobs, sampling };
+        let extras = Extras { hash_prompt, prompt_logprobs, sampling, mrope_delta: 0 };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -249,6 +251,12 @@ impl EngineCore {
         self.core.drop_cached_contents().map_err(err)
     }
 
+    /// Set a live request's multimodal rotary offset, which every later row
+    /// of it stages; false when the core no longer holds it.
+    fn set_mrope_delta(&mut self, seq_id: u64, delta: i64) -> bool {
+        self.core.set_mrope_delta(seq_id, delta)
+    }
+
     /// Request slots released since the last plan; see `BatchPlan.released`.
     fn take_released(&mut self) -> Vec<u32> {
         self.core.take_released()
@@ -275,6 +283,13 @@ impl EngineCore {
 
     fn num_preempted(&self) -> usize {
         self.core.num_preempted
+    }
+
+    /// `(speculative launches, drains leaving speculation, microseconds in
+    /// those drains)`.
+    #[getter]
+    fn spec_stats(&self) -> (u64, u64, u64) {
+        self.core.spec_stats
     }
 
     #[getter]

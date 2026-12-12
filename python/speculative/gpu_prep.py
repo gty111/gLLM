@@ -2,7 +2,7 @@
 
 Motivation (measured on Qwen3.5-0.8B, 1×H200, 64 concurrent greedy decodes with
 host-side phase profiling): one fused MTP step cost ~12.4 ms, of which ~4.3 ms was
-**host** time spent rebuilding input arrays in Python -- ``cal_input`` for the
+**host** time spent rebuilding input arrays in Python -- per-batch input metadata for the
 draft batch (0.5 ms) and for the verify batch (1.5 ms), the per-seq GPU
 context-length bookkeeping (2.1 ms) and the dummy pad-``GenerationSequence`` objects the
 padded buckets needed. All of that is pure overhead: the arrays are simple
@@ -146,17 +146,13 @@ class MtpGpuPrep:
 
         # --- persistent host staging (pinned; filled through numpy views) ---
         self._h_rows = torch.zeros((max_bs, ROW_W), dtype=torch.int64, device="cpu", pin_memory=True)
-        self._h_bt = torch.zeros((max_bs, max(bt_width, 1)), dtype=torch.int32, device="cpu", pin_memory=True)
 
         # The overlap worker launches N+1 before collecting N. Pinned H2D
         # sources must remain immutable until their copies finish, even when
         # the Python launch has returned. Alternate slots and guard reuse by
         # an event recorded immediately after staging, rather than waiting for
         # the entire model forward.
-        self._host_slots = [
-            (self._h_rows, self._h_bt),
-            tuple(torch.zeros_like(t, pin_memory=True) for t in (self._h_rows, self._h_bt)),
-        ]
+        self._host_slots = [self._h_rows, torch.zeros_like(self._h_rows, pin_memory=True)]
         self._host_copy_done = [torch.cuda.Event(), torch.cuda.Event()]
         self._host_copy_pending = [False, False]
 
@@ -206,19 +202,22 @@ class MtpGpuPrep:
         bucket: int,
         *,
         epoch: int,
-        ctx_lens: List[int],
+        row_meta: np.ndarray,
         x1: List[int],
         dummy_page: int,
-        mrope_deltas: Optional[List[int]] = None,
+        row_state: Optional[torch.Tensor] = None,
         ctx_lens_gpu: Optional[torch.Tensor] = None,
         x1_gpu: Optional[torch.Tensor] = None,
         num_accepted_gpu: Optional[torch.Tensor] = None,
     ) -> None:
         """Stage + H2D this step's per-sequence facts for rows ``[0, bucket)``.
 
-        ``ctx_lens[i]`` is the number of already-cached tokens of ``seqs[i]``
-        (the position its first new token lands on) and ``x1[i]`` its first new
-        token id. Rows ``[len(seqs), bucket)`` are the CUDA-graph padding: they
+        ``row_meta`` is the engine core's staged row meta of ``seqs``
+        (``[nd, ROW_W]``): each row's cached tokens (where its first new token
+        lands), device page-table row and page count; ``row_state`` the
+        staged rows' recurrent-state blocks on the device (``[nd, width]``,
+        the committed state first), for a hybrid model. ``x1[i]`` is the first
+        new token id of ``seqs[i]``. Rows ``[len(seqs), bucket)`` are the CUDA-graph padding: they
         get context length 1 and the page table's dummy-page row, so every
         derived index lands in the reserved dummy page.
 
@@ -236,44 +235,36 @@ class MtpGpuPrep:
         slot = epoch % len(self._host_slots)
         if self._host_copy_pending[slot]:
             self._host_copy_done[slot].synchronize()
-        h_rows, h_bt = self._host_slots[slot]
+        h_rows = self._host_slots[slot]
 
-        # Page-table rows (only their growth is uploaded) and the SSM resume
-        # column / block table per row.
-        tables = self.page_tables
-        tables.set_dummy_page(dummy_page)
-        rows_np, counts_np = tables.sync(seqs)
+        # Page-table rows (the plan's writes are already applied) and the SSM
+        # resume column / block table per row.
+        self.page_tables.set_dummy_page(dummy_page)
+        rows_np, counts_np = row_meta[:, RowField.TABLE], row_meta[:, RowField.PAGES]
         self.pt_cols = max(int(counts_np.max()) if nd else 1, 1)
         w = self.bt_width
-        bt = h_bt.numpy() if w else None
-        accepted: List[int] = []
-        for i, seq in enumerate(seqs):
-            accepted.append(getattr(seq, "ssm_num_accepted", 1) or 1)
-            if w:
-                ssm_row = seq.ssm_block_table
-                if ssm_row is not None:
-                    bt[i, :w] = ssm_row
-                else:
-                    bt[i, :w] = 0
-                    bt[i, 0] = seq.recurrent_state_slot or 0
 
         meta = h_rows.numpy()
         meta[:bucket] = 0
-        meta[:nd, RowField.CTX] = ctx_lens
-        meta[:nd, RowField.X1] = x1
+        meta[:nd, RowField.CTX] = row_meta[:, RowField.CTX]
         meta[:nd, RowField.TABLE] = rows_np
         meta[:nd, RowField.PAGES] = counts_np
-        meta[:nd, RowField.NUM_ACCEPTED] = accepted
-        if mrope_deltas is not None:
-            meta[:nd, RowField.DELTA] = mrope_deltas
+        meta[:nd, RowField.X1] = x1
+        # The host commits each accepted column to column 0 (see
+        # ``_mtp_decode``), so a host-staged row always resumes from it; a
+        # chained step overwrites this from the device state below.
+        meta[:nd, RowField.NUM_ACCEPTED] = 1
+        # Each request's multimodal rotary offset, as the engine core stages it.
+        meta[:nd, RowField.DELTA] = row_meta[:, RowField.DELTA]
         if bucket > nd:
             meta[nd:bucket] = self.pad_row()
-            if w:
-                bt[nd:bucket, :w] = 0
 
         self._d_rows[:bucket].copy_(h_rows[:bucket], non_blocking=True)
         if w:
-            self._d_bt[:bucket].copy_(h_bt[:bucket], non_blocking=True)
+            if row_state is None or row_state.shape[1] != w:
+                raise RuntimeError("an MTP step of a hybrid model needs its rows' state blocks")
+            self._d_bt[:nd, :w].copy_(row_state[:nd])
+            self._d_bt[nd:bucket].zero_()
 
         self._host_copy_done[slot].record(torch.cuda.current_stream(self.device))
         self._host_copy_pending[slot] = True
@@ -292,7 +283,7 @@ class MtpGpuPrep:
             self._d_rows[:nd, RowField.NUM_ACCEPTED].copy_(num_accepted_gpu[:nd])
         if self._d_pt is not None:
             rows = self._d_rows[:bucket]
-            tables.gather_block_table(
+            self.page_tables.gather_block_table(
                 rows[:, RowField.TABLE], rows[:, RowField.PAGES], self._d_pt[:bucket]
             )
 
@@ -440,8 +431,8 @@ class MtpGpuPrep:
     ) -> None:
         """Patch the MTP verify rows of a ragged mixed target batch on the GPU.
 
-        ``InputData.cal_input`` deliberately builds the successor from the
-        scheduler's optimistic fixed-width placeholders.  Query widths and
+        The staged step deliberately carries the successor's optimistic
+        fixed-width placeholders.  Query widths and
         page reservations are already valid, but the predecessor's *accepted*
         context length, relay x1, GDN resume column and derived per-token
         metadata only become authoritative on the GPU.  Rewrite just the

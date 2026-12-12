@@ -194,16 +194,15 @@ class Gpu:
     state, then sample.
 
     ``rows`` are ``(key, ctx, qlen, inputs, page_table, samples, verify,
-    blocks, snapshot)``. ``inputs`` is None when the first input is the
-    device's last token. ``blocks`` are the request's working state blocks
-    (empty without recurrent state); ``snapshot`` receives the row's final
-    state unless it is -1. ``ops`` are ``(src, dst)`` restores, or resets
+    blocks, snapshot, snapshot_end)``. ``inputs`` is None when the first
+    input is the device's last token. ``blocks`` are the request's working
+    state blocks (empty without recurrent state); ``snapshot`` receives the
+    state at length ``snapshot_end`` unless it is -1. ``ops`` are ``(src, dst)`` restores, or resets
     when ``src`` is -1. Returns the committed tokens of each row.
     """
 
     def __init__(self):
         self.kv: Dict[int, List[Optional[int]]] = {}
-        self.snapshot_stride_tokens = 0
         self.state: Dict[int, int] = {}
         self.pos: Dict[object, int] = {}
         self.last: Dict[object, int] = {}
@@ -248,7 +247,7 @@ class Gpu:
                 assert src in self.state, f"restore from unwritten snapshot {src}"
                 self._set_state(dst, self.state[src])
         staged = []
-        for key, ctx, qlen, inputs, table, samples, verify, blocks, snapshot in rows:
+        for key, ctx, qlen, inputs, table, samples, verify, blocks, snapshot, snapshot_end in rows:
             if verify:
                 # The plan's context is an upper bound; the device knows
                 # how much the previous step accepted.
@@ -282,10 +281,7 @@ class Gpu:
                 if not verify:
                     self._set_state(blocks[0], s)
                 if snapshot >= 0:
-                    end = ctx + qlen
-                    stride = self.snapshot_stride_tokens
-                    offset = end // stride * stride - ctx if stride else qlen
-                    self._set_state(snapshot, posts[offset - 1])
+                    self._set_state(snapshot, posts[snapshot_end - ctx - 1])
             staged.append((key, ctx, inputs, table, samples, verify, blocks, posts))
         out = []
         for key, ctx, inputs, table, samples, verify, blocks, posts in staged:
@@ -351,7 +347,7 @@ class Policy:
     def __init__(self):
         self.asked = 0
 
-    def speculate(self, seq_ids) -> bool:
+    def speculate(self, seq_ids, ctx=None) -> bool:
         self.asked += 1
         return hash((1, tuple(seq_ids), self.asked)) % 4 != 0
 
@@ -479,15 +475,13 @@ class RustDriver:
                                snapshot_alignment=snapshot_alignment,
                                **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp))
         self.gpu = Gpu()
-        if snapshot_alignment:
-            self.gpu.snapshot_stride_tokens = state * PAGE_SIZE
         self.policy = Policy()
         self.trace = Trace()
         self.results: Dict[int, List[List[int]]] = {}
-        # Runner-side views rebuilt only from plan deltas.
+        # Runner-side views rebuilt only from plans.
         self.seq_of: Dict[int, int] = {}
+        # Each launched row's page table, read from the device table.
         self.tables: Dict[int, List[int]] = {}
-        self.blocks: Dict[int, tuple] = {}
         # The runner's device page table, written only by the plans' writes.
         self.device_table: Dict[int, Dict[int, int]] = {}
 
@@ -495,28 +489,13 @@ class RustDriver:
         for r in plan["released"]:
             self.seq_of.pop(r)
             self.tables.pop(r, None)
-            self.blocks.pop(r, None)
         for r, sid in plan["admitted"]:
             assert r not in self.seq_of, "slot reused before release"
             self.seq_of[r] = sid
-            self.tables[r] = []
-        for r in plan["page_reset"]:
-            self.tables[r] = []
-        at = 0
-        for r, off, n in zip(plan["page_req"], plan["page_offset"], plan["page_count"]):
-            table = self.tables[r]
-            assert len(table) == off, "page delta out of order"
-            table.extend(plan["pages"][at:at + n])
-            at += n
-        reqs, blocks = plan["state_req"], plan["state_blocks"]
-        if reqs:
-            w = len(blocks) // len(reqs)
-            for i, r in enumerate(reqs):
-                self.blocks[r] = tuple(blocks[i * w:(i + 1) * w])
 
     def _check_staging(self, plan):
-        """Device page-table rows and the packed step input agree with the
-        page tables rebuilt from plan deltas."""
+        """Each row's device page-table row holds every page the row names,
+        and the packed step input agrees with the plan."""
         import numpy as np
 
         writes = plan.get("table_writes")
@@ -527,16 +506,17 @@ class RustDriver:
                 self.device_table.setdefault(row, {})[col] = page
         rows = plan["row"]
         assert len(rows) == len(plan["req"]) and len(set(rows)) == len(rows), "rows shared in a step"
-        for row, r in zip(rows, plan["req"]):
-            table = self.tables[r]
-            held = self.device_table.get(row, {})
-            assert [held.get(c) for c in range(len(table))] == table, "stale device page-table row"
         staged = plan.get("staged")
-        assert (staged is not None) == (plan["decode_width"] == 1)
-        if staged is None:
-            return
+        width = plan["decode_width"]
+        verify = plan["num_decode"] if width > 1 else 0
+        assert staged is not None, "a step with device rows is staged"
         n = len(rows)
         meta = np.frombuffer(staged[0], dtype=np.int64).reshape(n, 8).tolist()
+        for i, (row, r) in enumerate(zip(rows, plan["req"])):
+            held = self.device_table.get(row, {})
+            table = [held.get(c) for c in range(meta[i][4])]
+            assert None not in table, "device page-table row misses a page"
+            self.tables[r] = table
         ids = np.frombuffer(staged[1], dtype=np.int64).tolist()
         start = at = 0
         expect = []
@@ -544,7 +524,9 @@ class RustDriver:
             qlen = plan["qlen"][i]
             assert meta[i] == [plan["ctx"][i], qlen, start, rows[i], len(self.tables[r]), 0, 0, 0]
             start += qlen
-            if plan["device_input"][i]:
+            if i < verify:
+                expect.extend([-(r + 1)] + [0] * (width - 1))
+            elif plan["device_input"][i]:
                 expect.append(-(r + 1))
             else:
                 expect.extend(plan["tokens"][at:at + qlen])
@@ -560,6 +542,8 @@ class RustDriver:
         self._apply(plan)
         self._check_staging(plan)
         verify_width = plan["decode_width"] > 1
+        # Each row's working state blocks, as the plan names them.
+        state = None if plan.state is None else plan.state.tolist()
         rows, at = [], 0
         for i, r in enumerate(plan["req"]):
             ctx, qlen = plan["ctx"][i], plan["qlen"][i]
@@ -570,9 +554,10 @@ class RustDriver:
                 inputs = self.embed(self.seq_of[r], ctx, plan["tokens"][at:at + qlen])
                 at += qlen
             snapshot = plan["snapshot"][i] if plan["snapshot"] else -1
+            snapshot_end = plan["snapshot_end"][i] if plan["snapshot"] else 0
             rows.append((self.seq_of[r], ctx, qlen, inputs, list(self.tables[r]),
                          plan["samples"][i], device and verify_width,
-                         self.blocks.get(r, ()), snapshot))
+                         () if state is None else tuple(state[i]), snapshot, snapshot_end))
         ops = tuple(tuple(op) for op in plan["state_ops"])
         self.trace.plans.append(_plan_record(rows, ops))
         assert plan["step"] not in self.results
@@ -582,7 +567,7 @@ class RustDriver:
         assert step == min(self.results), "collected out of order"
         return self.results.pop(step)
 
-    def speculate(self, seq_ids):
+    def speculate(self, seq_ids, ctx):
         return self.policy.speculate(seq_ids)
 
     def can_chain(self, seq_ids):

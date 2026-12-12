@@ -182,7 +182,7 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 | Flag | Default | Purpose |
 |------|---------|---------|
 | `--encoder-dp` (LM) | `1` | Number of encoder replicas to wait for before dispatching. |
-| `--gpu-memory-util` | `0.9` | Memory fraction. |
+| `--gpu-memory-util` | `0.9` | Share of the GPU memory free before the weights load that the engine may use in all. |
 | `--maxd` (LM) | `512` | Max concurrent decode slots. **Drives SSM cache size for hybrid models — see section 8.** |
 | `--enable-prefix-caching` / `--no-...` (LM) | on | Prefix caching. |
 | `--schedule-method` (LM) | `chunked_prefill` | Scheduling mode. |
@@ -311,7 +311,7 @@ from one cache arena. There is no fixed SSM sub-pool or snapshot-count limit:
 the active workload determines the mix, and prefix snapshots are reclaimed in
 LRU order when KV or live recurrent state needs space.
 
-- `--gpu-memory-util` controls the total arena budget.
+- `--gpu-memory-util` bounds everything the engine allocates (weights, activations, graphs, cache arena) as a share of the memory free before the weights load.
 - `--maxd` remains the scheduling concurrency bound, but does not preallocate
   or reserve `maxd` SSM entries.
 - `--ssm-snapshot-stride-tokens` controls snapshot granularity, not capacity.

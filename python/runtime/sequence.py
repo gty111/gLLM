@@ -63,8 +63,6 @@ class GenerationSequence:
         # ``raw_prompt_len`` for output-length / usage accounting.
         self.raw_prompt_len = len(token_ids)
         self.prompt_len = len(token_ids)
-        self.page_table = []
-        self._cache_epoch = 0
         self.prompt = ""
         self.output = ""
         self.ignore_eos = ignore_eos
@@ -111,25 +109,6 @@ class GenerationSequence:
         self.mm_contents = mm_contents
         # used to remove redundant token_ids
         self.to_compute_tokens = None
-        # Arena slot holding this request's recurrent state: a hybrid
-        # (Mamba/GDN) conv+temporal state, or DeepSeek-V4's learned KV-
-        # compressor windows.  Both are mutated in place and must follow the
-        # request across continuous-batching row changes, which is what
-        # separates them from paged attention KV.  ``None`` means either the
-        # model has no such state or the scheduler has not allocated a slot
-        # yet.  The slot lives for the whole request and is reset on
-        # preempt/free.
-        self.recurrent_state_slot: Optional[int] = None
-        # Spec-decode block table for hybrid MTP: a fixed ``1+k``
-        # list of SSM state block ids (column 0 == rolling/committed state,
-        # columns 1..k == verify-step per-token checkpoints). ``None`` for
-        # non-MTP / non-hybrid seqs (those use the scalar ``recurrent_state_slot``).
-        # ``ssm_num_accepted`` persists the last accepted-token count so the
-        # next verify's recurrent kernel resumes from column ``num_accepted-1``
-        # (1 = neutral: resume from column 0). The commit protocol is
-        # documented in ``SSMSegment.commit_blocks``.
-        self.ssm_block_table: Optional[list] = None
-        self.ssm_num_accepted: int = 1
         # True only between overlap-MTP's optimistic fixed-width reservation
         # and its variable-width accept finalize.  Prefix-cache allocation must
         # not hash the temporary ``-1`` token placeholders in that interval.
@@ -179,9 +158,6 @@ class GenerationSequence:
         )
 
     def preempt(self):
-        # Followers must replace their page table even if recomputation grows
-        # it back to the old length before the next scheduling payload.
-        self._cache_epoch += 1
         self.computed_token_num = 0
         self.to_compute_token_num = 0
         self.to_compute_tokens = None
@@ -191,14 +167,6 @@ class GenerationSequence:
         # ``computed_prompt`` correctly reports prefill (not decode) until the
         # recompute catches up. ``raw_prompt_len`` stays untouched.
         self.prompt_len = len(self.token_ids)
-        self.page_table = []
-        # Recurrent state is, well, recurrent: preempting (= recomputing from
-        # scratch) invalidates whatever was in the working slot. The actual slot is
-        # released by the scheduler via ``MemoryManager.free_recurrent_slot`` so
-        # that ``SSMSegment.free_block`` can also zero the tensors.
-        self.recurrent_state_slot = None
-        self.ssm_block_table = None
-        self.ssm_num_accepted = 1
         self._mtp_async_pending = False
 
     @property

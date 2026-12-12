@@ -24,9 +24,8 @@ Architectural cheat-sheet (Qwen3.5-0.8B config):
       out     = out_proj(norm)
 
   ``conv_state`` (Cin, kernel) and ``ssm_state`` (Nv, Hk, Hv) live in the
-  :class:`gllm.runtime.memory_manager.SSMSegment` arena view; the slot id is
-  ``sequence.recurrent_state_slot`` (filled by the scheduler and pushed to GPU
-  by :meth:`InputData._cal_ssm_metadata`).
+  :class:`gllm.runtime.memory_manager.SSMSegment` arena view; each row's
+  block comes from the engine core's plan (``recurrent_state_slot_per_seq``).
 * Some checkpoints ship an ``mtp.*`` multi-token-prediction head for
   speculative decoding; gllm does not load or run it yet (only ``model.*``
   and ``lm_head`` are used).
@@ -414,12 +413,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             targets = input_data.get_ssm_snapshot_write_slot_per_seq()[row_start:]
             copy_slot_snapshots(conv_state_working, sources, targets)
             copy_slot_snapshots(ssm_state_working, sources, targets)
-            input_data.mark_ssm_snapshot_writes_enqueued()
             return
         copy_indices = input_data.get_ssm_snapshot_copy_indices(row_start)
         if copy_indices is None:
-            if getattr(input_data, "ssm_chunk_checkpoints", None) is not None:
-                input_data.mark_ssm_snapshot_writes_enqueued()
             return
         seg = input_data.memory_manager.ssm_segment
         src_idx, dst_idx = copy_indices
@@ -433,12 +429,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         copy_slot_snapshots(conv_state_working, src_idx, dst_idx)
         copy_slot_snapshots(ssm_state_working, src_idx, dst_idx)
-        # CPU metadata for overlap batches is speculative. Make the snapshot
-        # visible to prefix lookup only after the actual device copies have
-        # been enqueued. The worker cannot schedule the next batch until this
-        # Python forward returns, and all recurrent-state work shares the same
-        # forward stream, so publication here closes the zero-snapshot window.
-        input_data.mark_ssm_snapshot_writes_enqueued()
 
     def _is_decode_batch(self, input_data: InputData) -> bool:
         """All-decode batches have exactly one query token per sequence and

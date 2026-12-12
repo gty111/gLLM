@@ -12,14 +12,13 @@ from typing import Optional
 import numpy as np
 import torch
 
-HEADER = 20
-VERSION = 1
+HEADER = 16
+VERSION = 5
 ROW_W = 8
 
 # Header word of each count.
 (_VERSION, _STEP, _NUM_DECODE, _WIDTH, _CHAIN, _ROWS, _TOKENS, _STAGED, _IDS,
- _WRITES, _ADMITTED, _RESETS, _DELTAS, _PAGES, _STATE_REQ, _STATE_BLOCKS,
- _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS) = range(HEADER)
+ _WRITES, _ADMITTED, _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS, _STATE_WIDTH) = range(HEADER)
 
 
 class Plan:
@@ -28,9 +27,11 @@ class Plan:
     ``words`` is the whole plan; ``device`` its device section, whose views
     ``table_writes`` (``[3, m]``: rows, cols, pages), ``slots``
     (``last_token`` slot of each row) and, for a staged step, ``meta``
-    (``[rows, ROW_W]``), ``ids``, ``query_start`` and ``sampling``
+    (``[rows, ROW_W]``), ``ids``, ``query_start``, ``sampling``
     (``int32``: temperature and top-p bits, then top-k, each ``rows`` long)
-    have fixed offsets within it (``*_at`` attributes).
+    and ``state`` (``[rows, state_width]`` recurrent-state blocks, the
+    first holding the committed state) have fixed offsets within it
+    (``*_at`` attributes).
     """
 
     def __init__(self, data, words: Optional[np.ndarray] = None):
@@ -45,6 +46,7 @@ class Plan:
         self.chain = bool(h[_CHAIN])
         n = self.num_rows = h[_ROWS]
         self.staged = bool(h[_STAGED])
+        self.state_width = h[_STATE_WIDTH]
         m = h[_WRITES]
         at = HEADER
         self.device_start = at
@@ -61,16 +63,16 @@ class Plan:
             at += n + 1
             self.sampling_at = (at, at + (3 * n + 1) // 2)
             at += (3 * n + 1) // 2
+            self.state_at = (at, at + n * self.state_width)
+            at += n * self.state_width
         self.device_end = at
         self._host = {}
         for name, size in (
             ("req", n), ("row", h[_TABLE_ROWS]), ("ctx", n), ("qlen", n),
-            ("device_input", n), ("samples", n), ("tokens", h[_TOKENS]),
-            ("admitted", 2 * h[_ADMITTED]), ("page_reset", h[_RESETS]),
-            ("page_req", h[_DELTAS]), ("page_offset", h[_DELTAS]),
-            ("page_count", h[_DELTAS]), ("pages", h[_PAGES]),
-            ("state_req", h[_STATE_REQ]), ("state_blocks", h[_STATE_BLOCKS]),
+            ("device_input", n), ("samples", n), ("next", n), ("tokens", h[_TOKENS]),
+            ("admitted", 2 * h[_ADMITTED]),
             ("state_ops", 2 * h[_STATE_OPS]), ("snapshot", h[_SNAPSHOT]),
+            ("snapshot_end", h[_SNAPSHOT]),
             ("released", h[_RELEASED]),
         ):
             self._host[name] = (at, at + size)
@@ -109,6 +111,12 @@ class Plan:
     def sampling(self) -> np.ndarray:
         return self._dev(self.sampling_at).view(np.int32)[: 3 * self.num_rows]
 
+    @property
+    def state(self) -> Optional[np.ndarray]:
+        if not self.state_width:
+            return None
+        return self._dev(self.state_at).reshape(self.num_rows, self.state_width)
+
     # ---- the field names, as lists ----------------------------------------
 
     def __getitem__(self, name: str):
@@ -142,7 +150,7 @@ class Plan:
 class DeviceStep:
     """A staged step's device-section views (see :class:`Plan`)."""
 
-    __slots__ = ("writes", "slots", "meta", "ids", "query_start", "sampling")
+    __slots__ = ("writes", "slots", "meta", "ids", "query_start", "sampling", "state")
 
     def __init__(self, plan: Plan, dev):
         def span(at):
@@ -155,6 +163,8 @@ class DeviceStep:
         self.ids = span(plan.ids_at)
         self.query_start = span(plan.query_start_at)
         self.sampling = span(plan.sampling_at).view(torch.int32)[: 3 * plan.num_rows]
+        self.state = (span(plan.state_at).view(plan.num_rows, plan.state_width)
+                      if plan.state_width else None)
 
 
 class PlanStaging:
@@ -185,7 +195,10 @@ class PlanStaging:
         host = self._host[i]
         if host is None or host.numel() < n:
             size = max(n, 4096, 0 if host is None else 2 * host.numel())
-            host = self._host[i] = torch.empty(size, dtype=torch.int64, pin_memory=True)
+            # Normal tensors even when first used under inference mode
+            # (warmup), since later steps write them outside it.
+            with torch.inference_mode(False):
+                host = self._host[i] = torch.empty(size, dtype=torch.int64, pin_memory=True)
         words = host.numpy()[:n]
         words[:] = np.frombuffer(data, dtype=np.int64)
         plan = Plan(None, words=words)
@@ -199,7 +212,8 @@ class PlanStaging:
         dev = self._dev[i]
         if dev is None or dev.numel() < hi:
             size = max(hi, 4096, 0 if dev is None else 2 * dev.numel())
-            dev = self._dev[i] = torch.empty(size, dtype=torch.int64, device=self.device)
+            with torch.inference_mode(False):
+                dev = self._dev[i] = torch.empty(size, dtype=torch.int64, device=self.device)
         with torch.cuda.stream(stream):
             dev[lo:hi].copy_(self._host[i][lo:hi], non_blocking=True)
             done = torch.cuda.Event()
@@ -208,30 +222,52 @@ class PlanStaging:
         return DeviceStep(plan, dev)
 
 
-def encode_plan(*, step=0, num_decode=0, decode_width=1, chain=False, req=(), row=(),
-                ctx=None, qlen=None, device_input=None, samples=None, tokens=(),
-                admitted=(), page_reset=(), page_req=(), page_offset=(), page_count=(),
-                pages=(), state_req=(), state_blocks=(), state_ops=(), snapshot=(),
-                released=(), **_) -> bytes:
-    """An unstaged plan with the given fields (tests and tools)."""
-    n = len(req)
-    ctx = [0] * n if ctx is None else ctx
-    qlen = [1] * n if qlen is None else qlen
-    device_input = [False] * n if device_input is None else device_input
-    samples = [False] * n if samples is None else samples
-    header = [VERSION, step, num_decode, decode_width, int(chain), n, len(tokens), 0, 0, 0,
-              len(admitted), len(page_reset), len(page_req), len(pages), len(state_req),
-              len(state_blocks), len(state_ops), len(snapshot), len(released), len(row)]
-    words = header + [r + 1 for r in req]
-    for field in (req, row, ctx, qlen, [int(x) for x in device_input],
-                  [int(x) for x in samples], tokens):
-        words += list(field)
-    for pair in admitted:
-        words += list(pair)
-    for field in (page_reset, page_req, page_offset, page_count, pages, state_req,
-                  state_blocks):
-        words += list(field)
-    for pair in state_ops:
-        words += list(pair)
-    words += list(snapshot) + list(released)
-    return np.asarray(words, dtype=np.int64).tobytes()
+def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
+                num_decode: int = 0, decode_width: int = 1,
+                state: Optional[np.ndarray] = None) -> bytes:
+    """A staged plan of rows built on the host, for forwards the engine
+    core does not plan (warmup and graph capture, eager speculative
+    forwards, DP fillers).
+
+    ``meta`` is ``[n, ROW_W]`` (``ctx, qlen, table row, pages`` filled; the
+    query starts are derived here), ``ids`` every row's input ids in row
+    order and ``sampling`` ``int32 [3, n]``: temperature and top-p as
+    ``f32`` bits, then top-k; ``state``, when the model keeps recurrent
+    state, each row's ``[n, width]`` state blocks. The host section names
+    no requests. A verify step's ``num_decode`` leading rows are
+    ``decode_width`` wide."""
+    n = meta.shape[0]
+    header = np.zeros(HEADER, dtype=np.int64)
+    header[_VERSION] = VERSION
+    header[_ROWS] = n
+    header[_NUM_DECODE] = num_decode
+    header[_WIDTH] = decode_width
+    header[_STAGED] = 1
+    header[_IDS] = ids.shape[0]
+    state = np.zeros((n, 0), dtype=np.int64) if state is None else np.asarray(state, dtype=np.int64)
+    header[_STATE_WIDTH] = state.shape[1]
+    rows = np.array(meta, dtype=np.int64)
+    query_start = np.zeros(n + 1, dtype=np.int64)
+    np.cumsum(rows[:, 1], out=query_start[1:])
+    rows[:, 2] = query_start[:-1]
+    halves = np.zeros(2 * ((3 * n + 1) // 2), dtype=np.int32)
+    halves[:3 * n] = np.asarray(sampling, dtype=np.int32).reshape(-1)
+    return np.concatenate((
+        header, np.zeros(n, dtype=np.int64), rows.reshape(-1),
+        np.asarray(ids, dtype=np.int64), query_start, halves.view(np.int64),
+        state.reshape(-1),
+        # req, ctx, qlen, device_input, samples (the row list is empty),
+        # next (-1: no row runs short of a prompt end).
+        np.zeros(5 * n, dtype=np.int64), np.full(n, -1, dtype=np.int64),
+    )).tobytes()
+
+
+
+def shared_host_plan_staging(memory_manager, device) -> PlanStaging:
+    """One :class:`PlanStaging` per memory manager for :func:`encode_rows`
+    steps, apart from the engine core's ring."""
+    staging = getattr(memory_manager, "_host_plan_staging", None)
+    if staging is None:
+        staging = PlanStaging(device)
+        memory_manager._host_plan_staging = staging
+    return staging

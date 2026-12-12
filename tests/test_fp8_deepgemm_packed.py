@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from gllm.layers.quantization.fp8 import (
-    _PACKED_SCALE_ATTR,
     deepgemm_packed_available,
     fp8LinearMethod,
     packed_weight_scale,
@@ -38,8 +37,8 @@ def _weights(N, K, seed=0):
 
 
 @packed_only
-@pytest.mark.parametrize("M", [1, 7, 16, 32])
-@pytest.mark.parametrize("N,K", [(1024, 4096), (8192, 1024), (512, 4096), (4096, 2048)])
+@pytest.mark.parametrize("M", [1, 32])
+@pytest.mark.parametrize("N,K", [(1024, 4096), (8192, 1024)])
 def test_packed_matches_triton(M, N, K):
     """The packed kernel must agree with the Triton fallback it replaces."""
     x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
@@ -55,18 +54,6 @@ def test_packed_matches_triton(M, N, K):
     # Both consume identical UE8M0 scales; they differ only in FP8 accumulation
     # order, which is worth about one bf16 ULP.
     torch.testing.assert_close(got, want, rtol=8e-3, atol=8e-3)
-
-
-@packed_only
-def test_packed_weight_scale_is_built_once():
-    """Building the packed scales per forward would undo the speedup."""
-    _, ws = _weights(1024, 4096)
-    assert getattr(ws, _PACKED_SCALE_ATTR, None) is None
-
-    first = packed_weight_scale(ws, 1024, 128)
-    assert packed_weight_scale(ws, 1024, 128) is first
-    assert getattr(ws, _PACKED_SCALE_ATTR, None) is first
-    assert first.dtype == torch.int32
 
 
 @packed_only

@@ -1,9 +1,13 @@
 import torch
 
 try:
-    from flashinfer.sampling import top_k_top_p_sampling_from_probs
+    from flashinfer.sampling import (
+        top_k_renorm_probs,
+        top_k_top_p_sampling_from_probs,
+        top_p_renorm_probs,
+    )
 except (ImportError, OSError):  # FlashInfer is unavailable on ROCm.
-    top_k_top_p_sampling_from_probs = None
+    top_k_top_p_sampling_from_probs = top_k_renorm_probs = top_p_renorm_probs = None
 
 from gllm.runtime.input_data import InputData
 from gllm.layers.repetition_penalty import apply_scaling_penalties
@@ -38,6 +42,33 @@ def _joint_top_k_top_p_probs(
     weights = torch.where(keep, values, 0.)
     weights = weights / weights.sum(dim=1, keepdim=True)
     return torch.zeros_like(probs, dtype=torch.float32).scatter_(1, token_ids, weights)
+
+
+def _joint_top_k_top_p_renorm(
+    probs: torch.Tensor, top_ks: torch.Tensor, top_ps: torch.Tensor,
+) -> torch.Tensor:
+    """``_joint_top_k_top_p_probs`` without sorting the vocabulary.
+
+    FlashInfer finds each row's top-k and top-p thresholds on the original
+    probabilities (radix select); a token is kept when it passes both, which
+    is the joint rule. Equal to the sorted version up to float rounding of
+    the masses. CPU tensors, or no FlashInfer, take the sorted version.
+    """
+    if top_p_renorm_probs is None or not probs.is_cuda:
+        return _joint_top_k_top_p_probs(probs, top_ks, top_ps)
+    probs = probs.float().contiguous()
+    vocab = probs.shape[-1]
+    # Unbounded limits keep every positive token; the kernels would still
+    # threshold them (a top-p of 1 drops tokens whose mass rounds away).
+    no_k = ((top_ks <= 0) | (top_ks >= vocab)).unsqueeze(1)
+    no_p = ((top_ps <= 0) | (top_ps >= 1)).unsqueeze(1)
+    ks = torch.where(no_k.squeeze(1), vocab, top_ks).to(torch.int32)
+    ps = torch.where(no_p.squeeze(1), 1., top_ps).float()
+    keep = (top_k_renorm_probs(probs, ks) > 0) | no_k
+    keep &= (top_p_renorm_probs(probs, ps) > 0) | no_p
+    keep &= probs > 0
+    weights = torch.where(keep, probs, 0.)
+    return weights.div_(weights.sum(dim=1, keepdim=True))
 
 
 def _top_k_top_p_torch(

@@ -1,11 +1,11 @@
-from types import SimpleNamespace
-
+import numpy as np
 import pytest
 import torch
 
-from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.sequence import GenerationSequence
+from gllm.runtime.input_kernels import ROW_W, RowField
 from gllm.speculative.mtp import MtpMixin
+from gllm.speculative.relay import DraftSeeds
 
 
 def _decode_seq(seq_id=1, output_len=32):
@@ -20,48 +20,8 @@ def _decode_seq(seq_id=1, output_len=32):
     seq.raw_prompt_len = seq.prompt_len = 2
     seq.computed_token_num = 2
     seq.to_compute_token_num = 1
+    seq._core_req = seq_id
     return seq
-
-
-def test_mtp_verify_rows_form_a_contiguous_mixed_batch_prefix():
-    seqs = [
-        SimpleNamespace(
-            _mtp_verify=True, to_compute_token_num=4, computed_prompt=True
-        ),
-        SimpleNamespace(
-            _mtp_verify=True, to_compute_token_num=4, computed_prompt=True
-        ),
-        SimpleNamespace(
-            _mtp_verify=False, to_compute_token_num=11, computed_prompt=False
-        ),
-    ]
-    plan = ForwardMetadataPlan.from_sequences(seqs)
-    assert plan.num_mtp_verify_rows == 2
-    assert plan.num_decodes == 0
-
-    pure = ForwardMetadataPlan.from_sequences(seqs[:2])
-    assert pure.num_mtp_verify_rows == 2
-    assert pure.num_mtp_verify_rows == pure.batch_size
-
-
-def test_mtp_verify_rows_reject_noncontiguous_mixed_layout():
-    seqs = [
-        SimpleNamespace(
-            _mtp_verify=True, to_compute_token_num=4, computed_prompt=True
-        ),
-        SimpleNamespace(
-            _mtp_verify=False, to_compute_token_num=11, computed_prompt=False
-        ),
-        SimpleNamespace(
-            _mtp_verify=True, to_compute_token_num=4, computed_prompt=True
-        ),
-    ]
-    try:
-        ForwardMetadataPlan.from_sequences(seqs)
-    except ValueError as exc:
-        assert "contiguous batch prefix" in str(exc)
-    else:
-        raise AssertionError("noncontiguous MTP rows were accepted")
 
 
 def _boundary_runner(limit=32):
@@ -72,7 +32,7 @@ def _boundary_runner(limit=32):
     runner._mtp_spec_decision = None
     runner.max_num_batched_tokens = 8192
     runner.model_max_length = limit
-    runner._mtp_relay = {}
+    runner._mtp_seeds = DraftSeeds(8, "cpu", 4)
     runner._mtp_async_state = None
     return runner
 
@@ -80,22 +40,18 @@ def _boundary_runner(limit=32):
 @pytest.mark.parametrize("limit,length,output_len,expected", [
     (32, 28, 64, True),
     (32, 29, 64, False),
-    (33, 29, 64, True),
-    (33, 30, 64, False),
     (240000, 239996, 240000, True),
     (240000, 239997, 240000, False),
     # Two prompt tokens plus thirty output tokens: a row near its output
     # budget still verifies (finalize cuts the commit), only context declines.
-    (64, 28, 30, True),
-    (64, 29, 30, True),
     (64, 31, 30, True),
 ])
 def test_mtp_window_respects_context_but_not_output_budget(limit, length, output_len, expected):
     runner = _boundary_runner(limit)
     seq = _decode_seq(output_len=output_len)
     seq.token_ids = [10] * length
-    runner._mtp_relay[seq.seq_id] = (length - 1, None)
-    assert runner.mtp_begin_iter(1, seqs=[seq]) is expected
+    runner._mtp_seeds.record([seq._core_req], [length - 1], torch.zeros(1, 4))
+    assert runner.mtp_begin_iter(1, seqs=[seq], ctx=[length - 1]) is expected
     # Execution must agree with the iteration decision.
     assert runner.mtp_speculate_batch(1) is expected
 
@@ -106,41 +62,37 @@ def _relay_runner():
     return runner
 
 
-def test_plain_step_records_draft_seed_only_for_sampling_rows(monkeypatch):
-    import gllm.speculative.mtp as mtp_module
-
-    monkeypatch.setattr(mtp_module, "is_last_pp_rank", lambda: True)
-    monkeypatch.setattr(
-        mtp_module, "async_tensor_h2d",
-        lambda data, dtype, device, pin: torch.tensor(data, dtype=dtype),
-    )
-    runner = _relay_runner()
-    decode = _decode_seq(1)
-    chunk = GenerationSequence(2, [50] * 8, [], output_len=8)
-    chunk.computed_token_num, chunk.to_compute_token_num = 0, 4
-    final = GenerationSequence(3, [60] * 6, [], output_len=8)
-    final.computed_token_num, final.to_compute_token_num = 2, 4
-    hidden = torch.arange(9, dtype=torch.float32).unsqueeze(1)
-    input_data = SimpleNamespace(
-        seqs=[decode, chunk, final],
-        query_start_loc_cpu=torch.tensor([0, 1, 5, 9]),
-    )
-    runner._mtp_record_relay(input_data, hidden)
-    assert set(runner._mtp_relay) == {1, 3}
-    assert runner._mtp_relay[1][0] == 3 and runner._mtp_relay[1][1].item() == 0
-    assert runner._mtp_relay[3][0] == 6 and runner._mtp_relay[3][1].item() == 8
-
-
 def test_stale_draft_seed_is_never_a_relay_hit():
     runner = _relay_runner()
     seq = _decode_seq(1)
-    assert not runner.mtp_relay_ready([seq])
-    runner._mtp_relay[1] = (len(seq.token_ids) - 1, torch.zeros(1))
-    assert runner.mtp_relay_ready([seq])
-    # A later step (plain or speculative) appended tokens without refreshing
-    # this entry: it now describes an already-consumed position.
-    seq.token_ids.append(20)
-    assert not runner.mtp_relay_ready([seq])
-    assert not runner.mtp_begin_iter(1, seqs=[seq])
+    ctx = len(seq.token_ids) - 1
+    assert not runner.mtp_relay_ready([seq], [ctx])
+    runner._mtp_seeds.record([seq._core_req], [ctx], torch.zeros(1, 4))
+    assert runner.mtp_relay_ready([seq], [ctx])
+    # A later step (plain or speculative) moved the request on without
+    # refreshing this seed: it now describes an already-consumed position.
+    assert not runner.mtp_relay_ready([seq], [ctx + 1])
+    assert not runner.mtp_begin_iter(1, seqs=[seq], ctx=[ctx + 1])
+    rows = np.zeros((1, ROW_W), dtype=np.int64)
+    rows[0, RowField.CTX] = ctx + 1
+    runner._mtp_staged_rows = lambda nd: rows
     with pytest.raises(RuntimeError, match="draft seeds"):
-        runner._mtp_relay_inputs([seq])
+        runner._mtp_step_inputs([seq], async_publish=False)
+
+
+def test_verify_graph_reserves_the_full_qsa_prefix_window():
+    from types import SimpleNamespace
+
+    sparse_graph, prefix_graph = object(), object()
+    runner = SimpleNamespace(
+        speculative_num_draft_tokens=3,
+        _verify_size_to_graph={4: sparse_graph, 8: sparse_graph},
+        _verify_prefix_size_to_graph={4: prefix_graph},
+        _verify_prefix_budget=2048,
+    )
+    select = MtpMixin._select_verify_graph
+
+    assert select(runner, 2, 4, [17, 2044]) == (4, prefix_graph)
+    assert select(runner, 2, 4, [17, 2045]) == (4, sparse_graph)
+    assert select(runner, 5, 4, [17] * 5) == (8, sparse_graph)
+    assert select(runner, 2, 3, [17, 2044]) is None

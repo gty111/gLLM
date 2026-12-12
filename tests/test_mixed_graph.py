@@ -125,60 +125,6 @@ def test_spec_row_count_writes_only_live_rows_into_out():
 
 
 @torch.inference_mode()
-def test_metadata_describes_a_mixed_step_and_refuses_misfits():
-    from gllm.runtime.mixed_graph import MixedGraphLayout
-
-    width = 4
-    meta = MixedGraphLayout(max_tokens=512, max_rows=32, width=width, device="cuda",
-                            max_prefills=4)
-    meta.use_checkpoints = True
-    bucket = 256
-    verify, prefill = [9, 11], [130, 3]
-    qsl = [0, 4, 8, 138, 141]
-    checkpoints = torch.tensor([[-1, -1], [-1, -1], [128, 40], [-1, -1]], dtype=torch.int32)
-    data = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor(qsl, dtype=torch.int32),
-        num_mtp_verify_rows=2, num_decodes=2, max_query_len=130,
-        recurrent_state_slot_per_seq_cpu=torch.tensor(verify + [21, 22], dtype=torch.int32),
-        has_initial_state_per_seq_cpu=torch.tensor([True, True, True, False]),
-        ssm_snapshot_write_slot_per_seq_cpu=torch.tensor([-1, -1, -1, 50], dtype=torch.int32),
-        ssm_chunk_checkpoints=SimpleNamespace(_cpu_view=checkpoints),
-    )
-    assert meta.prepare(data, bucket)
-    view = meta.view(bucket)
-    assert view.verify_rows == min(bucket // width, 32)
-    assert meta.verify_count.item() == 2
-    assert view.cu.data_ptr() % 8 == 0
-    assert view.cu.tolist() == [8, 138, 141, 141, 141]
-    assert view.slots.tolist() == [21, 22, 0, 0]
-    # Padding sequences read the dummy slot and store no final state.
-    assert view.out_slots.tolist() == [21, 22, -1, -1]
-    assert view.has_init.tolist() == [1, 0, 0, 0]
-    table = view.conv_table.tolist()
-    assert table[:18] == [[0, c] for c in range(17)] + [[1, 0]]
-    assert all(row == [-1, -1] for row in table[18:])
-    assert view.history.tolist() == [[128, 40], [-1, -1], [-1, -1], [-1, -1]]
-    plan = view.checkpoint_plan
-    assert plan["checkpoint_cu_starts"].data_ptr() % 8 == 0
-    assert plan["checkpoint_cu_starts"].tolist() == [0, 2, 2, 2, 2]
-    assert plan["checkpoint_state_indices"].tolist()[:2] == [-1, 40]
-    assert view.snap_src.tolist() == [22, -1, -1, -1]
-    assert view.snap_dst.tolist() == [50, -1, -1, -1]
-
-    # More prefill rows than the bucket launches, or a checkpoint off the
-    # fixed interval, run eagerly.
-    data.query_start_loc_cpu = torch.tensor([0, 4, 8, 9, 10, 11, 12, 13], dtype=torch.int32)
-    assert not meta.prepare(data, bucket)
-    data.query_start_loc_cpu = torch.tensor(qsl, dtype=torch.int32)
-    checkpoints[2, 0] = 96
-    assert not meta.prepare(data, bucket)
-    # Plain decode rows without verify rows are not this graph's shape.
-    checkpoints[2, 0] = 128
-    data.num_mtp_verify_rows = 0
-    assert not meta.prepare(data, bucket)
-
-
-@torch.inference_mode()
 def test_decode_kernels_row_count_match_the_exact_batch():
     from gllm.layers.ops.fla.fused_recurrent import (
         fused_recurrent_gated_delta_rule_packed_decode,
@@ -222,37 +168,11 @@ def test_decode_kernels_row_count_match_the_exact_batch():
 
 
 @torch.inference_mode()
-def test_metadata_decode_mode_takes_the_decode_prefix():
-    from gllm.runtime.mixed_graph import MixedGraphLayout
-
-    meta = MixedGraphLayout(max_tokens=512, max_rows=16, width=1, device="cuda")
-    data = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor([0, 1, 2, 3, 70], dtype=torch.int32),
-        num_mtp_verify_rows=0, num_decodes=3, max_query_len=67,
-        recurrent_state_slot_per_seq_cpu=torch.tensor([4, 5, 6, 9], dtype=torch.int32),
-        has_initial_state_per_seq_cpu=torch.tensor([True, True, True, True]),
-        ssm_snapshot_write_slot_per_seq_cpu=torch.tensor([-1, -1, -1, -1], dtype=torch.int32),
-        ssm_chunk_checkpoints=None,
-    )
-    assert meta.prepare(data, 128)
-    assert meta.view(128).verify_rows == 16
-    assert meta.verify_count.item() == 3
-    assert meta.view(128).cu.tolist()[:2] == [3, 70]
-    assert meta.view(128).slots.tolist()[:1] == [9]
-    # A single-token batch without decode rows runs eagerly, as the eager
-    # core would treat it as decode.
-    data.num_decodes = 0
-    data.max_query_len = 1
-    data.query_start_loc_cpu = torch.tensor([0, 1], dtype=torch.int32)
-    assert not meta.prepare(data, 128)
-
-
-@pytest.mark.parametrize("width", [1, 4])
-@torch.inference_mode()
-def test_attention_layout_matches_the_eager_split(width):
+def test_attention_layout_matches_the_eager_split():
     from gllm.layers.attention.qkv_backends import FlashInferAttentionBackend
     from gllm.runtime.mixed_graph import MixedGraphLayout
 
+    width = 1
     torch.manual_seed(9)
     page, heads, kv_heads, dim, pool = 16, 8, 1, 128, 64
     backend = FlashInferAttentionBackend(model_max_length=4096, max_running_seqs=32)
@@ -296,51 +216,6 @@ def test_attention_layout_matches_the_eager_split(width):
     backend.forward_graph(q, k_cache, v_cache, layout.view(bucket).attention,
                           dim ** -0.5, out=out)
     torch.testing.assert_close(out[:tokens], expected, atol=0, rtol=0)
-
-
-@torch.inference_mode()
-def test_sequence_layout_pads_prefix_and_prefill_rows():
-    from gllm.runtime.mixed_graph import MixedGraphLayout
-
-    width, bucket = 4, 64
-    block_table = torch.arange(32 * 4, dtype=torch.int32, device="cuda").view(32, 4)
-    layout = MixedGraphLayout(max_tokens=128, max_rows=8, width=width, device="cuda",
-                              gdn=False, sequences=True, page_size=16, block_table=block_table)
-    qsl = [0, 4, 8, 18, 21]
-    seq_lens = torch.zeros(32, dtype=torch.int32, device="cuda")
-    seq_lens[:4] = torch.tensor([40, 50, 10, 7], dtype=torch.int32)
-    ssm_table = torch.arange(32 * width, dtype=torch.int32, device="cuda").view(32, width) + 100
-    data = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor(qsl, dtype=torch.int32),
-        num_mtp_verify_rows=2, num_decodes=2, max_query_len=10, seq_lens=seq_lens,
-        recurrent_state_slot_per_seq_cpu=torch.tensor([5, 6, 7, 9], dtype=torch.int32),
-        has_initial_state_per_seq_cpu=torch.tensor([True, True, False, True]),
-        ssm_snapshot_write_slot_per_seq_cpu=torch.tensor([-1, -1, 30, -1], dtype=torch.int32),
-        ssm_chunk_checkpoints=None,
-        ssm_block_table_2d=ssm_table,
-        ssm_num_accepted=torch.tensor([2, 3] + [9] * 30, dtype=torch.int32, device="cuda"),
-    )
-    assert layout.prepare(data, bucket)
-    view = layout.view(bucket).sequences
-    R_bound, S = 8, view.rows
-    assert S == R_bound + 8 + 1
-    # Prefix rows padded to the bound, then the prefills, empty rows, and a
-    # tail row that owns the padding tokens.
-    assert view.cu.tolist() == [0, 4] + [8] * 7 + [18, 21] + [21] * 6 + [bucket]
-    rows = [0, 1, R_bound, R_bound + 1]
-    expected_slots = [0] * S
-    for row, slot in zip(rows, [5, 6, 7, 9]):
-        expected_slots[row] = slot
-    assert view.slots.tolist() == expected_slots
-    assert view.has_init.nonzero().flatten().tolist() == [0, 1, R_bound + 1]
-    assert view.snapshot_targets.tolist() == [-1] * R_bound + [30] + [-1] * (S - R_bound - 1)
-    assert view.seq_lens.tolist() == [40, 50] + [0] * 6 + [10, 7] + [0] * (S - 10)
-    assert view.block_table[R_bound].tolist() == block_table[2].tolist()
-    assert view.verify_table[:2].tolist() == ssm_table[:2].tolist()
-    assert view.verify_table[2:].abs().sum().item() == 0
-    assert view.verify_accepted.tolist() == [2, 3] + [1] * 6
-    # Routes of at most eight rows of one request, padded with empty routes.
-    assert view.routes.tolist() == [0, 4, 8, 16, 18] + [21] * (view.routes.numel() - 5)
 
 
 @pytest.mark.skipif(

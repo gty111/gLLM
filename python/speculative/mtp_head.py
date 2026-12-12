@@ -16,7 +16,7 @@ from tqdm import tqdm
 
 from gllm.distributed.parallel_state import get_local_rank, is_first_pp_rank
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
-from gllm.runtime.input_data import InputData
+from gllm.runtime.input_data import InputData, RowLayout
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
 from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import apply_speculative_penalties
@@ -158,15 +158,16 @@ class MtpHeadDrafter(Drafter):
                 )
             patches = []
             gpu_pairs = []
-            for j, seq in enumerate(tail_seqs):
+            # The plan names the token after each row that stops short of
+            # its prompt end: a chunk boundary.
+            nexts = input_data.row_next_cpu
+            for j in range(len(tail_seqs)):
                 row = num_verify_rows + j
                 last = int(qsl_cpu[row + 1]) - 1
                 if not 0 <= last < ntok:
                     return
-                end = seq.computed_token_num + seq.to_compute_token_num
-                if end < seq.prompt_len:
-                    # Chunk boundary: the next token is a known prompt token.
-                    patches.append((last, int(seq.token_ids[end])))
+                if nexts[row] >= 0:
+                    patches.append((last, int(nexts[row])))
                 elif gpu_next is not None:
                     gpu_pairs.append((last, j))
                 else:
@@ -284,18 +285,17 @@ class MtpHeadDrafter(Drafter):
                 q_steps.append(tok)
                 return tok
 
+        # The draft rows read and write KV through the requests' own rows,
+        # which the step's plan names, and cover its verify window.
+        layout = RowLayout.of_plan(r._mtp_staged(nd)[0], nd)
         for j in range(k):
-            for i, s in enumerate(decode_seqs):
-                s.computed_token_num = (
-                    ctx_lens[i] + j + MTP_DRAFT_POS_OFFSET
-                )
-                s.to_compute_token_num = 1
-                s.to_compute_tokens = [x1[i] if j == 0 else drafts_cols[i][-1]]
-            # Draft positions are shifted left, so a request on its first
-            # decode can temporarily lie inside its prompt. Preserve the
-            # caller's decode partition instead of re-inferring it from that
-            # temporary position in attention and multimodal metadata.
-            r.prepare_input(decode_seqs, num_decodes=nd)
+            # One query per request at its shifted draft position. That
+            # position can lie inside a request's prompt on its first decode,
+            # so the decode partition is the caller's, not re-inferred.
+            r.prepare_input(decode_seqs, num_decodes=nd, lead=(
+                [ctx_lens[i] + j + MTP_DRAFT_POS_OFFSET for i in range(nd)],
+                [[x1[i] if j == 0 else drafts_cols[i][-1]] for i in range(nd)],
+            ), layout=layout)
             # ``mtp.forward`` reaches the same attention backend as an ordinary
             # model forward.  The graph path prepares its static draft plan in
             # ``_step_forward*``; eager fallback must prepare the dynamic
@@ -388,39 +388,20 @@ class MtpHeadDrafter(Drafter):
 
         # Fill the static draft-input buffers IN PLACE for this step (the captured
         # graph reads these exact buffers). Padded rows [nd:bucket] are written
-        # as dummy rows by the GPU prep (no throwaway ``GenerationSequence`` objects); the
-        # CPU fallback still builds dummy decode seqs.
-        gp = r._mtp_gpu_prep_batch(decode_seqs, ctx_lens, x1, bucket)
-        if gp is not None:
-            ForwardMetadataPlan.uniform_gpu(
-                num_rows=bucket,
-                qlen=1,
-                is_mtp_verify=False,
-            ).materialize(
-                self.input,
-                gp.draft_materializer(seqs=decode_seqs),
-            )
-        else:
-            # CPU fallback: the builders read the seq state, so put it in the
-            # draft shape first (one new token at ``ctx``). ``_mtp_decode`` left
-            # the seqs in the *verify* shape (1+k speculative tokens) for the
-            # one-shot page allocation.
-            for i, s in enumerate(decode_seqs):
-                s.computed_token_num = ctx_lens[i] + MTP_DRAFT_POS_OFFSET
-                s.to_compute_token_num = 1
-                s.to_compute_tokens = [x1[i]]
-            pad_seqs = (
-                r.create_dummy_seqs(bucket - nd) if bucket > nd else []
-            )
-            graph_seqs = list(decode_seqs) + pad_seqs
-            self.input.cal_and_set_input(graph_seqs)
+        # as dummy rows by the GPU prep (no throwaway ``GenerationSequence`` objects).
+        gp = r._mtp_gpu_prep_batch(decode_seqs, x1, bucket)
+        ForwardMetadataPlan.uniform_gpu(
+            num_rows=bucket,
+            qlen=1,
+            is_mtp_verify=False,
+        ).materialize(
+            self.input,
+            gp.draft_materializer(seqs=decode_seqs),
+        )
         self._d_nd = bucket
-        if gp is not None:
-            # x1 already sits in the staged metadata on the device -> D2D copy
-            # instead of another pageable H2D of the host ``x1`` list.
-            self._d_tok[:nd].copy_(gp.x1_gpu(nd))
-        else:
-            self._d_tok[:nd].copy_(torch.tensor(x1, device=dev, dtype=torch.int64))
+        # x1 already sits in the staged metadata on the device -> D2D copy
+        # instead of another pageable H2D of the host ``x1`` list.
+        self._d_tok[:nd].copy_(gp.x1_gpu(nd))
         if bucket > nd:
             self._d_tok[nd:bucket].zero_()
         self._d_hidden[:nd].copy_(hidden)
@@ -596,7 +577,7 @@ class MtpHeadDrafter(Drafter):
             def reset_inputs():
                 # A chain run advances positions / slots / lengths in place;
                 # restart every warm-up and capture from the dummy batch.
-                self.input.cal_and_set_input(seqs)
+                self.input.stage_and_set_input(seqs)
                 self._d_tok[:bucket].zero_()
                 self._d_hidden[:bucket].zero_()
 

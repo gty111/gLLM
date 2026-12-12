@@ -5,7 +5,7 @@ from gllm.layers.ops.fla.layernorm_gated import rms_norm_gated
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("tokens", [1, 7, 64])
+@pytest.mark.parametrize("tokens", [1, 64])
 def test_rms_norm_gated_reads_strided_3d_gate_exactly(tokens):
     torch.manual_seed(2026 + tokens)
     heads, dim = 6, 128

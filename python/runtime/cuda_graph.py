@@ -137,7 +137,7 @@ class CudaGraphMixin:
             if self._full_cuda_graph_on and warmup_per_bucket:
                 for size in self.capture_sizes:
                     seqs = self.create_dummy_seqs(size)
-                    self.input_data.cal_and_set_input(seqs=seqs)
+                    self.input_data.stage_and_set_input(seqs=seqs)
                     if self.uses_mrope:
                         self.input_data.set_mrope_position(
                             torch.zeros((3, size), device="cpu")
@@ -151,7 +151,7 @@ class CudaGraphMixin:
                 if self._full_cuda_graph_on:
                     for size in iterator:
                         seqs = self.create_dummy_seqs(size)
-                        self.input_data.cal_and_set_input(seqs=seqs)
+                        self.input_data.stage_and_set_input(seqs=seqs)
                         if self.uses_mrope:
                             self.input_data.set_mrope_position(
                                 torch.zeros((3, size), device="cpu")
@@ -222,14 +222,12 @@ class CudaGraphMixin:
                 seq.prompt_len = bucket
                 seq.computed_token_num = 0
                 seq.to_compute_token_num = bucket
-                self.memory_manager.pre_allocate_page([seq])
-                self.memory_manager.allocate_recurrent_slot(seq)
                 try:
                     # Dynamic Attention/SSM boundaries are not executed while
                     # capturing, so graph-resident regions only need a correctly
                     # shaped activation. Skip token embedding, multimodal prep,
                     # and backend metadata construction for the synthetic row.
-                    self.input_data.cal_and_set_input([seq])
+                    self.input_data.stage_and_set_input([seq])
                     capture_hidden = self.input_hidden_states[:bucket]
                     capture_hidden.zero_()
                     runner.capture_bucket(
@@ -237,7 +235,6 @@ class CudaGraphMixin:
                         capture_hidden,
                     )
                 finally:
-                    self.memory_manager.free(seq)
                     self.embedding_cache.pop(seq_id, None)
                     self._disagg_free(seq_id)
 
@@ -339,11 +336,7 @@ class CudaGraphMixin:
         if embedding_size:
             if embedding_size != num_tokens:
                 return None
-            num_decode_tokens = sum(
-                s.to_compute_token_num
-                for s in self.input_data.seqs
-                if s.computed_prompt
-            )
+            num_decode_tokens = self.input_data.num_leading_decode_tokens()
             self._fixup_vl_decode_embeddings(num_decode_tokens)
             return self.input_hidden_states[:num_tokens]
 

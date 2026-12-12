@@ -604,7 +604,4 @@ class PiecewiseGraphRunner:
                 if mrope is not None:
                     mrope[:, n:bucket].zero_()
         graph.capture.replay()
-        if self.mixed_graph is not None and (self.mixed_graph.gdn or self.mixed_graph.sequences):
-            # Snapshot copies are inside the graph; publish them once enqueued.
-            input_data.mark_ssm_snapshot_writes_enqueued()
         return graph.output[:n]

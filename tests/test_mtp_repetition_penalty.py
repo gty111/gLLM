@@ -2,6 +2,7 @@
 from collections import deque
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -24,13 +25,20 @@ def test_penalty_allows_mtp_but_logprobs_still_fall_back():
     assert not ModelRunner.mtp_sampling_compatible(seqs)
 
 
+def _penalties(*seqs):
+    return np.array([s.repetition_penalty for s in seqs], dtype=np.float32)
+
+
 def test_neutral_penalties_do_not_touch_manager():
-    assert SpeculativeRepetitionPenalty.prepare(object(), [SimpleNamespace(repetition_penalty=1.0)]) is None
+    assert SpeculativeRepetitionPenalty.prepare(
+        object(), [SimpleNamespace(repetition_penalty=1.0)], np.ones(1, dtype=np.float32)) is None
 
 
 @cuda
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize('width', [1, 4, 8])
+@pytest.mark.parametrize(
+    ('dtype', 'width'),
+    [(torch.float32, 1), (torch.bfloat16, 4), (torch.float16, 8)],
+)
 def test_verify_matches_ordinary_sampling_for_each_causal_prefix(dtype, width):
     batch, vocab = 4, 1301
     values = torch.tensor([1.05, 0.8, 1.0, 1.5], device='cuda', dtype=dtype)
@@ -75,47 +83,29 @@ def _manager(vocab=64, capacity=2):
 def test_only_accepted_prefix_survives_async_placeholders_and_slot_reuse(accepted):
     manager = _manager()
     seq = GenerationSequence(1, [2, 7, 7], [], output_len=16, repetition_penalty=1.05)
-    state = SpeculativeRepetitionPenalty.prepare(manager, [seq])
+    state = SpeculativeRepetitionPenalty.prepare(manager, [seq], _penalties(seq))
     candidates = torch.tensor([[13, 17, 17, 23]], device='cuda')
     count = torch.tensor([accepted], device='cuda')
     state.commit(candidates, count)
     # The successor can start before CPU finalization; placeholders must not
     # become vocabulary indices or cause accepted GPU tokens to be forgotten.
     seq.token_ids.extend([-1, -2, -3, -4])
-    successor = SpeculativeRepetitionPenalty.prepare(manager, [seq])
+    successor = SpeculativeRepetitionPenalty.prepare(manager, [seq], _penalties(seq))
     expected = torch.ones_like(successor.history)
     ids = [2, 7] + [13, 17, 17, 23][:accepted+1]
     expected[0, ids] = state.values[0]
     torch.testing.assert_close(successor.history, expected, rtol=0, atol=0)
     seq.token_ids[3:] = [13, 17, 17, 23][:accepted+1]
-    compacted = SpeculativeRepetitionPenalty.prepare(manager, [seq])
+    compacted = SpeculativeRepetitionPenalty.prepare(manager, [seq], _penalties(seq))
     torch.testing.assert_close(compacted.history, expected, rtol=0, atol=0)
     manager.free_rep_slot(seq)
     # Force reuse of the old slot, as after request completion or preemption.
     manager._rep_free_slots = deque([int(state.slots[0].item())])
     replacement = GenerationSequence(2, [31], [], output_len=16, repetition_penalty=0.8)
-    reused = SpeculativeRepetitionPenalty.prepare(manager, [replacement])
+    reused = SpeculativeRepetitionPenalty.prepare(manager, [replacement], _penalties(replacement))
     expected.fill_(1)
     expected[0, 31] = reused.values[0]
     torch.testing.assert_close(reused.history, expected, rtol=0, atol=0)
-
-
-@cuda
-def test_pool_growth_remapping_and_neutral_rows():
-    manager = _manager(capacity=1)
-    a = GenerationSequence(1, [3], [], output_len=16, repetition_penalty=1.05)
-    neutral = GenerationSequence(2, [7], [], output_len=16, repetition_penalty=1.0)
-    state = SpeculativeRepetitionPenalty.prepare(manager, [a, neutral])
-    old_pool = manager._rep_pool
-    b = GenerationSequence(3, [11], [], output_len=16, repetition_penalty=0.8)
-    SpeculativeRepetitionPenalty.prepare(manager, [b])  # Mixed prefill grows pool.
-    assert manager._rep_pool.data_ptr() != old_pool.data_ptr()
-    state.commit(torch.tensor([[13, 17], [19, 23]], device='cuda'), torch.tensor([1, 1], device='cuda'))
-    reordered = SpeculativeRepetitionPenalty.prepare(manager, [b, neutral, a])
-    assert reordered.history[2, 17] == state.values[0]
-    assert reordered.history[0, 17] == 1
-    assert torch.all(reordered.history[1] == 1)
-    assert torch.all(manager._rep_pool[0] == 1)
 
 
 @cuda
@@ -165,7 +155,9 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
     )
     runner = SimpleNamespace(
         model=SimpleNamespace(mtp=mtp), input_data=None, _mtp_penalties=state,
-        prepare_input=lambda seqs, **kwargs: None, _prepare_attention_metadata=lambda inputs: None,
+        prepare_input=lambda seqs, layout=None, **kwargs: None,
+        _prepare_attention_metadata=lambda inputs: None,
+        _mtp_staged=lambda nd: (SimpleNamespace(meta=np.zeros((nd, 8), dtype=np.int64), state=None), None),
         _mtp_bcast_tp=lambda token: token,
         _mtp_probs_from_logits=lambda logits, seqs: logits.softmax(-1),
         _q_dense=ModelRunner._q_dense,

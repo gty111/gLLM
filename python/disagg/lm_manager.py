@@ -243,7 +243,9 @@ class DisaggReceiver:
         self.page_stride = cache.cache_type.pages_per_slot * arena.physical_page_bytes
         self.num_pages = cache.num_slots
         self.mr.disagg_attach_pool(cache.tensor("rows"), self.rows_per_page)
-        self.arena_reg = self.nixl.register(arena.backing)
+        # Only the mapped prefix: the arena reserves more address range than
+        # it backs with memory.
+        self.arena_reg = self.nixl.register(arena.mapped)
         self.arena_region = self.nixl.region(
             self.arena_reg, feat_dim=self.feat_dim, dtype=str(self.dtype)
         )
@@ -271,8 +273,7 @@ class DisaggReceiver:
         metadata) is new and must be republished.
         """
         if self.arena_reg is None:
-            backing = self.mr.memory_manager.cache_arena.backing
-            self.arena_reg = self.nixl.register(backing)
+            self.arena_reg = self.nixl.register(self.mr.memory_manager.cache_arena.mapped)
             self.arena_region = self.nixl.region(
                 self.arena_reg, feat_dim=self.feat_dim, dtype=str(self.dtype)
             )

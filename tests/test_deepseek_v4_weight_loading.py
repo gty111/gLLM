@@ -1,12 +1,15 @@
-"""Round-trip DeepSeek-V4 weight loading against a synthetic checkpoint.
+"""DeepSeek-V4 weight loading against a synthetic checkpoint.
 
-The rule-matching test next door proves each parameter reaches the *intended*
-handler. This one proves the handlers are wired correctly: that every
-checkpoint key a handler asks for is one the mapping produces, and that the
-value that lands is the value the checkpoint held. Running the real loader is
-the only way to catch a handler whose lookup key does not match the context it
-was given.
+Every parameter must be claimed by a weight rule (only norm and router
+weights by the catch-all), and the module-to-checkpoint key mapping must
+close its naming gaps. The round trip then proves the handlers are wired
+correctly: that every checkpoint key a handler asks for is one the mapping
+produces, and that the value that lands is the value the checkpoint held.
+Running the real loader is the only way to catch a handler whose lookup key
+does not match the context it was given.
 """
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -14,7 +17,93 @@ import torch
 from gllm.layers.quantization.fp8 import block_fp8_scale_to_float32
 from gllm.models.deepseek_v4 import DeepseekV4ForCausalLM, _v4_src_key
 
-from test_deepseek_v4_weight_rules import _config
+
+FP8_CONFIG = {
+    "quant_method": "fp8",
+    "activation_scheme": "dynamic",
+    "weight_block_size": [128, 128],
+    "scale_fmt": "ue8m0",
+}
+
+
+def _config():
+    return SimpleNamespace(
+        hidden_size=512,
+        num_attention_heads=8,
+        head_dim=512,
+        qk_rope_head_dim=64,
+        q_lora_rank=128,
+        o_lora_rank=128,
+        o_groups=2,
+        rms_norm_eps=1e-6,
+        quantization_config=FP8_CONFIG,
+        sliding_window=8,
+        # one plain, one C4 (indexed), one C128 layer
+        compress_ratios=[0, 4, 128],
+        compress_rope_theta=40000.0,
+        rope_theta=10000.0,
+        original_seq_len=16,
+        max_position_embeddings=64,
+        model_max_length=64,
+        rope_scaling={"factor": 4.0, "beta_fast": 32, "beta_slow": 1},
+        index_n_heads=8,
+        index_head_dim=128,
+        index_topk=8,
+        num_hidden_layers=3,
+        vocab_size=128,
+        hc_mult=2,
+        hc_sinkhorn_iters=2,
+        hc_eps=1e-6,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        norm_topk_prob=True,
+        routed_scaling_factor=1.0,
+        swiglu_limit=10.0,
+        n_shared_experts=1,
+        moe_intermediate_size=256,
+        num_hash_layers=1,
+        mlp_layer_types=None,
+        mtp_enabled=False,
+        dspark_block_size=0,
+    )
+
+
+def _match(rules, key):
+    for rule in rules:
+        if rule.match(key):
+            return rule.name
+    return None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_no_parameter_falls_through_to_an_unintended_rule():
+    """Every parameter must be claimed, and none by the bare catch-all unless
+    it is a norm/router weight -- those are the only genuinely 'plain' ones."""
+    model = DeepseekV4ForCausalLM(_config())
+    rules = model.weight_rules()
+
+    default_ok = ("norm.weight", "gate.weight")
+    for path, _ in model.named_parameters():
+        name = _match(rules, _v4_src_key(path))
+        assert name is not None, path
+        if name == "default":
+            assert path.endswith(default_ok), (
+                f"{path} fell through to the catch-all; give it an explicit rule"
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_src_key_closes_the_module_vs_checkpoint_naming_gaps():
+    assert _v4_src_key("model.layers.3.attn.projections.wq_b.weight") == (
+        "layers.3.attn.wq_b.weight"
+    )
+    assert _v4_src_key("model.layers.3.attn.projections.wq_b.weight_scale_inv") == (
+        "layers.3.attn.wq_b.scale"
+    )
+    assert _v4_src_key("model.layers.3.attn.compressor.norm_weight") == (
+        "layers.3.attn.compressor.norm.weight"
+    )
+    assert _v4_src_key("model.embed.weight") == "embed.weight"
 
 
 def _source_for(key: str, shape, dtype: torch.dtype) -> torch.Tensor:

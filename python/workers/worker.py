@@ -446,18 +446,13 @@ class Worker(TorchProfilerMixin):
         """
         mm = self.model_runner.memory_manager
         seqs = self.model_runner.create_dummy_seqs(size)
-        tables = getattr(mm, "_device_page_tables", None)
-        if tables is not None and tables.core_owned:
-            # The core owns every other row; the reserved row maps the dummy page.
-            tables.set_dummy_page(mm.dummy_page)
-            for seq in seqs:
-                seq._table_row = tables.dummy_row
+        # Host staging puts the rows on the page table's dummy row.
         dummy = InputData(
             use_buffer=False,
             memory_manager=mm,
             max_seq_length=self.model_runner.model_max_length,
         )
-        dummy.cal_input(seqs)
+        dummy.stage_sequences(seqs, stream=self.model_runner.forward_stream)
         return dummy
 
     def _polls_frontend(self) -> bool:

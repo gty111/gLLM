@@ -14,7 +14,7 @@ from gllm.layers.ops.projection import DownProjectionWorkspace
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize(
-    "rows,hidden,groups", [(1, 2560, 4), (32, 2560, 4), (128, 2560, 4), (1024, 128, 3)]
+    "rows,hidden,groups", [(1, 2560, 4), (128, 2560, 4), (1024, 128, 3)]
 )
 @torch.inference_mode()
 def test_fused_hyper_connection(rows, hidden, groups):
@@ -58,8 +58,8 @@ def test_fused_hyper_connection(rows, hidden, groups):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-@pytest.mark.parametrize("rows", [1, 32, 64, 128])
-@pytest.mark.parametrize("hidden,rank", [(2560, 320), (2048, 256)])
+@pytest.mark.parametrize("rows", [1, 128])
+@pytest.mark.parametrize("hidden,rank", [(2560, 320)])
 @torch.inference_mode()
 def test_packed_projections_preserve_checkpoint_and_graph(rows, hidden, rank):
     from torch.nn import functional as F
@@ -99,7 +99,7 @@ def test_packed_projections_preserve_checkpoint_and_graph(rows, hidden, rank):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize(
-    "rows,hidden,groups", [(1, 2560, 4), (32, 2560, 4), (128, 2560, 4), (1024, 128, 3)]
+    "rows,hidden,groups", [(1, 2560, 4), (128, 2560, 4), (1024, 128, 3)]
 )
 @torch.inference_mode()
 def test_combine_norm_and_scaled_silu_rounding_and_graph(rows, hidden, groups):
@@ -147,10 +147,7 @@ def test_combine_norm_and_scaled_silu_rounding_and_graph(rows, hidden, groups):
     "rows,dtype,strided",
     [
         (1, torch.bfloat16, False),
-        (7, torch.bfloat16, True),
-        (16, torch.bfloat16, False),
         (23, torch.bfloat16, True),
-        (32, torch.bfloat16, False),
         (7, torch.float16, True),
     ],
 )

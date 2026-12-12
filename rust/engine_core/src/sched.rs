@@ -68,9 +68,10 @@ pub trait Runner {
     /// row the committed tokens (empty for a row that samples nothing) and
     /// any logprobs the row's request asked for.
     fn collect(&mut self, step: u64) -> Result<Collected>;
-    /// Whether the decode rows `seq_ids` speculate this step. Asked only
-    /// when the core reserved the verify window for them.
-    fn speculate(&mut self, seq_ids: &[u64]) -> Result<bool>;
+    /// Whether the decode rows `seq_ids`, with `ctx` cached tokens each,
+    /// speculate this step. Asked only when the core reserved the verify
+    /// window for them.
+    fn speculate(&mut self, seq_ids: &[u64], ctx: &[usize]) -> Result<bool>;
     /// Whether the speculative step for `seq_ids` can continue the one in
     /// flight on the device; otherwise the core collects it first.
     fn can_chain(&mut self, seq_ids: &[u64]) -> Result<bool>;
@@ -113,6 +114,9 @@ pub struct Core {
     blocked: Vec<u32>,
     recovery_ids: BTreeSet<u64>,
     pub num_preempted: usize,
+    /// Speculative steps launched, times a plain step had to wait for the
+    /// speculative step in flight, and the microseconds spent collecting it.
+    pub spec_stats: (u64, u64, u64),
     barrier_epoch: u64,
     follower_frees: Vec<u64>,
 
@@ -130,6 +134,15 @@ pub struct Core {
 
 const NEW_TOKEN_RATIO_STEP: f64 = 0.05;
 const NEW_TOKEN_RATIO_DECAY: f64 = 0.002;
+
+/// Make state block `col`, which holds the request's committed state after
+/// a verify, its first block; the runner learns the new order with the
+/// request's next step.
+fn commit_state_column(req: &mut Request, col: usize) {
+    if col > 0 && col < req.state.len() {
+        req.state.swap(0, col);
+    }
+}
 
 /// Leading tokens a request keeps: up to and including the first finish
 /// token, within its remaining output budget.
@@ -171,6 +184,7 @@ impl Core {
             blocked: Vec::new(),
             recovery_ids: BTreeSet::new(),
             num_preempted: 0,
+            spec_stats: (0, 0, 0),
             barrier_epoch: 0,
             follower_frees: Vec::new(),
             in_flight: VecDeque::new(),
@@ -200,6 +214,14 @@ impl Core {
 
     pub fn request(&self, seq_id: u64) -> Option<&Request> {
         self.by_seq.get(&seq_id).map(|&r| self.rq(r))
+    }
+
+    pub fn set_mrope_delta(&mut self, seq_id: u64, delta: i64) -> bool {
+        let Some(&r) = self.by_seq.get(&seq_id) else {
+            return false;
+        };
+        self.rq_mut(r).extras.mrope_delta = delta;
+        true
     }
 
     pub fn add_request(
@@ -503,6 +525,14 @@ impl Core {
             req.pending = 0;
             req.computed -= d.width - 1;
             req.spec_pending = false;
+            let successor = req.launches > d.launches;
+            if !successor {
+                // The verify left the committed state in the block of the
+                // last token it consumed. While a successor runs, the device
+                // resumes from that block; once none does, the block becomes
+                // the request's first.
+                commit_state_column(&mut req, row.len() - 1);
+            }
             let remaining = req.output_len.saturating_sub(req.generated()).max(1);
             let kept = output_prefix_length(row, remaining, &req.finish_tokens, req.ignore_eos);
             let start = req.tokens.len();
@@ -511,7 +541,6 @@ impl Core {
             // Accepted drafts were verify inputs, so they are in the KV
             // cache; the bonus token is written by the next launched step.
             let last = start + kept - 1;
-            let successor = req.launches > d.launches;
             let mut res = Ok(());
             let mut n = (start / page_size + 1) * page_size;
             while res.is_ok() && n <= start + kept {
@@ -1155,6 +1184,7 @@ impl Core {
         let mut plan = BatchPlan {
             step,
             decode_width: if verify > 0 { width } else { 1 },
+            state_width: if self.cfg.table_rows > 0 { self.kv.state_blocks() } else { 0 },
             chain,
             released: std::mem::take(&mut self.released),
             ..Default::default()
@@ -1173,20 +1203,10 @@ impl Core {
                 plan.admitted.push((r, req.seq_id));
             }
             if req.sent_epoch != Some(req.epoch) {
-                if req.sent_epoch.is_some() {
-                    plan.page_reset.push(r);
-                }
+                // A new page table (preemption): its device row is rewritten
+                // from the first column.
                 req.sent_epoch = Some(req.epoch);
-                req.sent_pages = 0;
                 req.table_sent = 0;
-            }
-            if req.page_table.len() > req.sent_pages {
-                let new = &req.page_table[req.sent_pages..];
-                plan.page_req.push(r);
-                plan.page_offset.push(req.sent_pages as u32);
-                plan.page_count.push(new.len() as u32);
-                plan.pages.extend_from_slice(new);
-                req.sent_pages = req.page_table.len();
             }
             if self.cfg.table_rows > 0 {
                 let row = match req.table_row {
@@ -1212,13 +1232,15 @@ impl Core {
                 plan.row_pages.push(req.page_table.len() as u32);
                 let (t, top_p, k) = req.extras.sampling;
                 plan.sampling.push((t.to_bits(), top_p.to_bits(), k));
+                plan.mrope_delta.push(req.extras.mrope_delta);
+                if plan.state_width > 0 {
+                    if req.state.len() != plan.state_width {
+                        bail!("step {step} launches request {} without its state", req.seq_id);
+                    }
+                    plan.row_state.extend_from_slice(&req.state);
+                }
             }
             let req = self.reqs[r as usize].as_mut().unwrap();
-            if !req.state.is_empty() && !req.state_sent {
-                plan.state_req.push(r);
-                plan.state_blocks.extend_from_slice(&req.state);
-                req.state_sent = true;
-            }
             // A chunk's progress moved on when it was scheduled; every other
             // row starts from the request's progress at launch, which a
             // speculative step collected since scheduling may have changed.
@@ -1244,13 +1266,17 @@ impl Core {
             plan.ctx.push(ctx as u32);
             plan.qlen.push(qlen as u32);
             plan.device_input.push(device);
-            plan.samples.push(verifying || ctx + qlen >= req.prompt_len);
+            let samples = verifying || ctx + qlen >= req.prompt_len;
+            plan.samples.push(samples);
+            plan.next.push(if samples { -1 } else { req.tokens[ctx + qlen] });
         }
         if self.kv.has_state() {
             plan.snapshot = vec![-1; rows.len()];
+            plan.snapshot_end = vec![0; rows.len()];
             for (i, page, end) in capture {
                 if let Some(block) = self.kv.reserve_snapshot(page, end)? {
                     plan.snapshot[i] = block as i32;
+                    plan.snapshot_end[i] = end as u32;
                     self.captures.push((page, block));
                 }
             }
@@ -1386,11 +1412,22 @@ impl Core {
         };
         let ids: Vec<u64> = batch.rows.iter().take_while(|r| r.decode).map(|r| r.seq_id).collect();
         let n = ids.len();
+        // Each row's progress now, which its launch stages unless a
+        // speculative step in flight for it lands first.
+        let ctx: Vec<usize> = batch.rows[..n]
+            .iter()
+            .map(|r| {
+                self.reqs[r.req as usize]
+                    .as_ref()
+                    .filter(|q| q.seq_id == r.seq_id)
+                    .map_or(r.ctx, |q| q.computed)
+            })
+            .collect();
         let fits = n > 0
             && batch.width > 1
             && n * batch.width <= self.cfg.max_num_batched_tokens
             && (self.cfg.spec_max_batch == 0 || n <= self.cfg.spec_max_batch);
-        Ok((fits && rn.speculate(&ids)?).then_some(ids))
+        Ok((fits && rn.speculate(&ids, &ctx)?).then_some(ids))
     }
 
     /// Leading rows of the prefetched step that belong to `ids`.
@@ -1441,6 +1478,7 @@ impl Core {
         let rows = self.running.front().unwrap().rows.clone();
         let step = self.next_step();
         let plan = self.make_plan(step, &rows, verify, width, chain)?;
+        self.spec_stats.0 += 1;
         let snapshots = self.enqueue(&plan, rn)?;
         self.note_launched(&rows)?;
         let mut release_after = std::mem::take(&mut self.pending_frees);
@@ -1468,7 +1506,10 @@ impl Core {
         if !self.spec_flight.is_empty() && spec.is_none() {
             // Leaving speculation: one-token inputs are host-derived, so the
             // in-flight window must land first.
+            let start = std::time::Instant::now();
             self.drain_spec(rn)?;
+            self.spec_stats.1 += 1;
+            self.spec_stats.2 += start.elapsed().as_micros() as u64;
             self.refresh_prefetched();
             if self.running.is_empty() {
                 return self.build(rn);

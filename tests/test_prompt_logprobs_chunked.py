@@ -1,9 +1,12 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 import gllm.runtime.model_runner as model_runner_module
 from gllm.runtime.model_runner import ModelRunner
+
+pytestmark = pytest.mark.core
 
 
 class _Head:
