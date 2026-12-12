@@ -308,9 +308,8 @@ class RecurrentStateSegment:
 
     Two model families need this and only differ in what a block *contains*:
     GDN/Mamba keep a conv window plus a temporal state, DeepSeek-V4 keeps the
-    learned KV-compressor windows.  Both want the same lifecycle -- borrow a
-    block on admission, reset it so the borrower starts from a defined state,
-    return it on finish/preempt/abort -- and both want slot 0 reserved as the
+    learned KV-compressor windows.  The engine core allocates, resets and
+    frees the blocks (as plan state ops); both want slot 0 reserved as the
     CUDA-graph padding sentinel that padded rows can point at without aliasing
     a live request.
 
@@ -338,25 +337,6 @@ class RecurrentStateSegment:
             )
         self._reset_block(0)
         self.dummy_working_slot = 0
-
-    def allocate_block(self) -> Optional[int]:
-        blocks = self.cache_arena.allocator.allocate(self.arena_type, 1)
-        if blocks is None:
-            return None
-        block = blocks[0]
-        self._reset_block(block)
-        return block
-
-    def free_block(self, block: Optional[int]) -> None:
-        if block is None or block == self.dummy_working_slot:
-            return
-        # Reset before returning so the next borrower starts from a defined
-        # state without an explicit per-layer "reset" pass.
-        self._reset_block(block)
-        self.cache_arena.allocator.free(self.arena_type, [block])
-
-    def num_free_blocks(self) -> int:
-        return self.cache_arena.allocator.num_available_slots(self.arena_type)
 
 
 class DeepseekV4StateSegment(RecurrentStateSegment):
@@ -566,10 +546,9 @@ class SSMSegment(RecurrentStateSegment):
         # Layout: ``[num_layers, num_blocks, *per_block]`` as a single stacked
         # tensor view. ``conv_state[layer_id]`` still returns that layer's
         # ``[num_blocks, *per_block]`` slice, now with an arena entry stride.
-        # Kernels consume the explicit stride. The stacked view lets
-        # ``commit_blocks`` copy
-        # the checkpoint across ALL layers in one ``index_copy_`` (2 kernel
-        # launches total) instead of ``2 * num_layers`` per-layer launches.
+        # Kernels consume the explicit stride. The stacked view lets one
+        # indexed copy move a block across ALL layers instead of one launch
+        # per layer.
         # Registered tensors are slot-major; recurrent kernels use layer-major
         # views. ``movedim`` changes only metadata and retains the stable arena
         # entry stride required by CUDA Graph replay.
@@ -630,51 +609,6 @@ class SSMSegment(RecurrentStateSegment):
         """
         if blocks:
             zero_slots(self._slot_bytes, list(blocks))
-
-    def allocate_block_table(self, n: int) -> Optional[list]:
-        """Borrow ``n`` blocks for a sequence's SSM state block table.
-
-        Speculative decode gives each sequence a fixed ``1+k`` block table:
-        column 0 holds the rolling/committed state and columns 1..k hold verify
-        checkpoints. Returns a list of ``n`` block ids, or ``None`` if
-        the arena cannot satisfy the whole request. Allocation is atomic.
-        """
-        blocks = self.cache_arena.allocator.allocate(self.arena_type, n)
-        if blocks is None:
-            return None
-        for block in blocks:
-            self._reset_block(block)
-        return blocks
-
-    def free_block_table(self, blocks) -> None:
-        """Return a sequence's whole SSM block table to the arena."""
-        if not blocks:
-            return
-        real_blocks = [
-            int(blk) for blk in blocks
-            if blk is not None and int(blk) != self.dummy_working_slot
-        ]
-        for blk in real_blocks:
-            self._reset_block(blk)
-        self.cache_arena.allocator.free(self.arena_type, real_blocks)
-
-    def allocate_snapshot(self) -> Optional[int]:
-        # Only free extents; the engine core decides which snapshots to keep.
-        blocks = self.cache_arena.allocator.allocate(self.snapshot_arena_type, 1)
-        if blocks is None:
-            return None
-        block = blocks[0]
-        self._reset_block(block)
-        return block
-
-    def free_snapshot(self, slot: int) -> None:
-        if slot is None or slot == self.dummy_working_slot:
-            return
-        self._reset_block(slot)
-        self.cache_arena.allocator.free(self.snapshot_arena_type, [slot])
-
-    def num_free_snapshot(self) -> int:
-        return self.num_free_blocks()
 
     def copy_state(
         self,
@@ -738,27 +672,6 @@ class SSMSegment(RecurrentStateSegment):
     # returned to the arena. One rolling block remains the source of
     # truth so ordinary one-token decode is unchanged; the selected checkpoint
     # is committed there before the transient blocks are released.
-
-    def commit_blocks(self, commit) -> None:
-        """Copy chosen checkpoint blocks into rolling blocks (batched).
-
-        ``commit`` is a list of ``(dst_block, src_block)`` pairs. For each, the
-        full per-layer state at ``src_block`` is copied into ``dst_block``.
-        With the stacked ``[num_layers, num_blocks, *]`` layout the copy is one
-        ``index_copy_`` over the block dim (dim=1) across ALL layers at once --
-        2 kernel launches total (conv + temporal) instead of ``2 * num_layers``.
-        """
-        if not commit:
-            return
-        dev = self.conv_state.device
-        dst = torch.as_tensor([c[0] for c in commit], dtype=torch.long, device=dev)
-        src = torch.as_tensor([c[1] for c in commit], dtype=torch.long, device=dev)
-        self.conv_state.index_copy_(1, dst, self.conv_state.index_select(1, src))
-        self.temporal_state.index_copy_(
-            1, dst, self.temporal_state.index_select(1, src)
-        )
-        for state in getattr(self, "auxiliary_states", {}).values():
-            state.index_copy_(0, dst, state.index_select(0, src))
 
 
 class Segment:
@@ -863,16 +776,6 @@ class Segment:
             self.index_k_cache = None
             self.index_k_fp8_cache = None
         self.id_allocator = cache.slot_allocator()
-
-    def allocate(self):
-        pagenum = self.id_allocator.allocate()
-        return pagenum
-
-    def free(self, page_num: int):
-        self.id_allocator.free(page_num)
-
-    def free_many(self, page_nums) -> None:
-        self.id_allocator.free_many(int(page) for page in page_nums)
 
     def get_num_free_pages(self):
         return self.id_allocator.get_num_free_ids()
@@ -1184,7 +1087,9 @@ class MemoryManager:
         else:
             usable_dsv4_slots = None
 
-        self.dummy_page = self.segment.allocate() if reserve_dummy_page else None
+        # The engine core allocates every other page; this one backs rows no
+        # request owns (warmup, graph capture, padding).
+        self.dummy_page = self.segment.id_allocator.allocate() if reserve_dummy_page else None
 
         cache_names = ", ".join(arena.allocator.cache_type_names)
         logger.info(

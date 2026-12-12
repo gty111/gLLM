@@ -68,3 +68,34 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
         num_decode=n, decode_width=width, state=state,
     ))
     return plan, DeviceStep(plan, torch.from_numpy(plan.words.copy()).to(device))
+
+
+# ---- cache ownership the engine core holds in serving -------------------
+
+def take_pages(manager, n: int) -> list:
+    """Claim ``n`` KV pages of ``manager`` or a segment (the engine core's
+    job in serving)."""
+    segment = getattr(manager, "segment", manager)
+    return [segment.id_allocator.allocate() for _ in range(n)]
+
+
+def return_pages(manager, pages) -> None:
+    segment = getattr(manager, "segment", manager)
+    segment.id_allocator.free_many(int(p) for p in pages)
+
+
+def take_blocks(segment, n: int, *, snapshot: bool = False) -> list:
+    """Claim and reset ``n`` recurrent-state blocks (or snapshot blocks)."""
+    kind = segment.snapshot_arena_type if snapshot else segment.arena_type
+    blocks = segment.cache_arena.allocator.allocate(kind, n)
+    assert blocks is not None, f"no {n} free {kind} blocks"
+    segment.reset_blocks(blocks)
+    return blocks
+
+
+def return_blocks(segment, blocks, *, snapshot: bool = False) -> None:
+    kind = segment.snapshot_arena_type if snapshot else segment.arena_type
+    blocks = [b for b in blocks if b is not None and b != segment.dummy_working_slot]
+    if blocks:
+        segment.reset_blocks(blocks)
+        segment.cache_arena.allocator.free(kind, blocks)

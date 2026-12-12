@@ -226,7 +226,6 @@ class CoreWorker(Worker):
             and not self._dp and not hybrid and not mr.use_mm
             and self.disagg_config is None
         )
-        self._seal_arena(mm)
         # Later stages follow the plans.
         self._pipelined = pp > 1
         # Released between plans: the later stages learn of them by seq_id.
@@ -248,25 +247,6 @@ class CoreWorker(Worker):
         # Pinned and device copies of the plans in flight.
         self._staging = PlanStaging(mr.forward_stream.device)
         self._log_time = 0.0
-
-    @staticmethod
-    def _seal_arena(mm) -> None:
-        """From here on the core owns every arena page and state block.
-
-        A runner-side allocation would hand out memory the core also owns, so
-        it fails loudly instead (for example a verify window the core did not
-        reserve).
-        """
-        def owned_by_core(*args, **kwargs):
-            raise RuntimeError("the engine core owns the cache arena; the runner may not allocate")
-
-        mm.segment.allocate = owned_by_core
-        for seg in (mm.ssm_segment, mm.dsv4_state_segment):
-            if seg is None:
-                continue
-            for name in ("allocate_block", "allocate_block_table", "allocate_snapshot"):
-                if hasattr(seg, name):
-                    setattr(seg, name, owned_by_core)
 
     # ---- encoder disaggregation -----------------------------------------
 
