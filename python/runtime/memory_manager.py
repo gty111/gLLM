@@ -855,6 +855,9 @@ class MemoryManager:
     # Set per instance in ``__init__``; the class default keeps managers built
     # without it (tests use ``__new__``) on the unpadded layout.
     kv_layer_rows_aligned = False
+    # The page every padding row reads and writes; reserved by :meth:`init`.
+    # Forwards before it (the startup memory profile) have no KV cache.
+    dummy_page: Optional[int] = None
 
     def __init__(
         self,
