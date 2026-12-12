@@ -857,6 +857,9 @@ class MemoryManager:
     # The page every padding row reads and writes; reserved by :meth:`init`.
     # Forwards before it (the startup memory profile) have no KV cache.
     dummy_page: Optional[int] = None
+    # Bytes of device memory the engine leaves to others: the share of the
+    # free memory before the weights loaded beyond ``gpu_memory_util``.
+    keep_free: int = 0
 
     def __init__(
         self,
@@ -985,7 +988,7 @@ class MemoryManager:
         layouts = self._cache_layouts()
         physical_page_bytes, padded = self._agree_page_grid(layouts)
         kv_layout = layouts["kv_cache"]
-        free_mem, _ = torch.cuda.mem_get_info()
+        free_mem = self.usable_free()
         kv_page_bytes = padded.get("kv_cache", kv_layout.entry_bytes)
         kv_slot_bytes = (
             (kv_page_bytes + physical_page_bytes - 1) // physical_page_bytes
@@ -993,10 +996,7 @@ class MemoryManager:
         )
         self._kv_slot_bytes = kv_slot_bytes
         allocator = SleepAllocator.get()
-        budget = free_mem
-        if self.gpu_memory_util is not None:
-            budget = int(free_mem * self.gpu_memory_util)
-        budget = budget // allocator.granularity * allocator.granularity
+        budget = free_mem // allocator.granularity * allocator.granularity
         num_kv_slots = self._common_slots(budget // kv_slot_bytes)
         # Slot zero is reserved for graph padding. Piecewise capture also
         # borrows one request's states before releasing them again.
@@ -1172,7 +1172,7 @@ class MemoryManager:
         allocator = SleepAllocator.get()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        free_mem, _ = torch.cuda.mem_get_info()
+        free_mem = self.usable_free()
         initial_bytes = arena.allocator.num_physical_pages * arena.physical_page_bytes
         margin = max(1 << 30, 3 * transient_peak // 4)
         headroom = max(transient_peak, reserve_growth) + margin
@@ -1246,6 +1246,10 @@ class MemoryManager:
                 f"to <= {max_length}, or raise --gpu-memory-util or --tp."
             )
         return max_length
+
+    def usable_free(self) -> int:
+        """Free device memory the engine may still take."""
+        return max(0, torch.cuda.mem_get_info()[0] - self.keep_free)
 
     def max_recurrent_requests(self, budget_bytes: int) -> Optional[int]:
         """Most running requests whose recurrent state fits in ``budget_bytes``.

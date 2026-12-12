@@ -566,9 +566,7 @@ class MtpMixin:
             nd = min(nd, self._mtp_max_batch)
         # Hybrid models run out of recurrent state slots long before the token
         # budget; the arena will be at most this large.
-        utilization = self.memory_manager.gpu_memory_util
-        budget = int(torch.cuda.mem_get_info()[0] * (1.0 if utilization is None else utilization))
-        by_state = self.memory_manager.max_recurrent_requests(budget)
+        by_state = self.memory_manager.max_recurrent_requests(self.memory_manager.usable_free())
         if by_state is not None:
             nd = min(nd, by_state)
         if k < 1 or nd < 1:

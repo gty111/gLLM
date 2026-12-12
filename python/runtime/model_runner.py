@@ -596,6 +596,8 @@ class ModelRunner(
         sleep_mode = getattr(self.config, "sleep_mode", False)
         if sleep_mode:
             SleepAllocator.get()  # turns the releasable pools on
+        # ``gpu_memory_util`` is a share of the memory free before the weights.
+        free_before_load = torch.cuda.mem_get_info()[0]
         # Everything allocated while loading (parameters, buffers, derived
         # weight layouts) lands in the releasable ``weights`` pool when sleep
         # mode is on; a no-op context otherwise.
@@ -736,6 +738,10 @@ class ModelRunner(
             ),
         )
         self.memory_manager.requires_mrope_buffer = getattr(self.model, "requires_mrope_buffer", False)
+        if self.gpu_memory_util is not None:
+            # Default (None): no share is set aside; the measured runtime
+            # headroom alone bounds the cache.
+            self.memory_manager.keep_free = int(free_before_load * (1 - self.gpu_memory_util))
         self.input_data = InputData(
             max_running_seqs=self.max_running_seqs,
             max_seq_length=self.model_max_length,
