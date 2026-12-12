@@ -26,6 +26,7 @@ from gllm.distributed.parallel_state import (
     is_last_pp_rank,
 )
 from gllm.layers.sampler import _joint_top_k_top_p_renorm
+from gllm.runtime.core_plan import shared_host_plan_staging
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData, RowLayout
 from gllm.runtime.input_kernels import RowField
@@ -114,7 +115,7 @@ class MtpMixin:
         self._mtp_spec_decision = (num_decodes, dec)
         return dec
 
-    def mtp_context_compatible(self, seqs) -> bool:
+    def mtp_context_compatible(self, ctx) -> bool:
         """Fit the whole verify window, including optimistic overlap tokens.
 
         Only the context limit bounds the window: page tables and GPU metadata
@@ -126,27 +127,29 @@ class MtpMixin:
         drain that completion before preparing ordinary one-token decode.
         """
         width = 1 + self.speculative_num_draft_tokens
-        return all(len(seq) + width <= self.model_max_length for seq in seqs)
+        # ``c`` cached tokens and the uncached one before the window.
+        return all(c + 1 + width <= self.model_max_length for c in ctx)
 
-    def mtp_begin_iter(self, num_decodes: Optional[int], *, seqs=None) -> bool:
+    def mtp_begin_iter(self, num_decodes: Optional[int], *, seqs=None, ctx=None) -> bool:
         """Open an iteration: decide once whether it speculates, and cache it.
 
         ``num_decodes=None`` marks an iteration without an eligible decode
-        partition. When supplied, ``seqs`` also bounds the fixed verify window
-        by context and output limits. Both worker loops call this before prep,
+        partition. When supplied, ``seqs`` with their cached tokens ``ctx``
+        (the engine core's) also bound the fixed verify window by the context
+        limit and need draft seeds. Both worker loops call this before prep,
         so every later gate site reads the same decision.
         """
         if not num_decodes or not self.mtp_enabled:
             self._mtp_spec_decision = None
             return False
         if seqs is not None and not (
-            self.mtp_context_compatible(seqs) and self.mtp_relay_ready(seqs)
+            self.mtp_context_compatible(ctx) and self.mtp_relay_ready(seqs, ctx)
         ):
             self._mtp_spec_decision = (num_decodes, False)
             return False
         return self._mtp_decide(num_decodes)
 
-    def mtp_relay_ready(self, seqs) -> bool:
+    def mtp_relay_ready(self, seqs, ctx) -> bool:
         """Whether every seq has a draft seed for its uncached last token.
 
         A seed holds the target hidden state that predicted the token at
@@ -156,23 +159,27 @@ class MtpMixin:
         """
         state = self._mtp_async_state
         live = set(state.seq_ids) if state is not None else ()
-        host = [s for s in seqs if s.seq_id not in live]
-        return not host or self._mtp_host_relay_ready(host).all()
+        host = [(s._core_req, c) for s, c in zip(seqs, ctx) if s.seq_id not in live]
+        if any(req is None for req, _ in host):
+            return False
+        return not host or bool(self._mtp_seeds.ready(*zip(*host)).all())
 
-    def _mtp_host_relay_ready(self, seqs):
+    def _mtp_step_inputs(self, seqs, async_publish: bool):
+        """x1 tokens and draft seeds of a speculative step's rows: on the
+        device when it continues the step in flight, else the committed
+        tokens and recorded seeds."""
+        state = self._mtp_async_state
+        if async_publish and state is not None and state.matches([s.seq_id for s in seqs]):
+            # Predecessor acceptance, relay token, hidden state and real
+            # context length stay on the GPU.
+            return state.relay_tokens[: len(seqs)], state.relay_hidden[: len(seqs)]
         reqs = [s._core_req for s in seqs]
-        if any(r is None for r in reqs):
-            return np.zeros(len(seqs), dtype=bool)
-        return self._mtp_seeds.ready(reqs, [len(s.token_ids) - 1 for s in seqs])
-
-    def _mtp_relay_inputs(self, seqs):
-        """Host x1 tokens and gathered draft seeds for a relay-ready batch."""
-        ready = self._mtp_host_relay_ready(seqs)
+        ctx = self._mtp_staged_rows(len(seqs))[:, RowField.CTX]
+        ready = self._mtp_seeds.ready(reqs, ctx)
         if not ready.all():
             missing = [s.seq_id for s, ok in zip(seqs, ready) if not ok]
             raise RuntimeError(f"MTP step scheduled without draft seeds for {missing}")
-        x1 = [seq.token_ids[-1] for seq in seqs]
-        return x1, self._mtp_seeds.gather([s._core_req for s in seqs])
+        return self._mtp_seeds.last[reqs].tolist(), self._mtp_seeds.gather(reqs)
 
     def _mtp_record_relay(self, input_data, hidden) -> None:
         """Remember each sampled row's final hidden state as its draft seed.
@@ -412,6 +419,22 @@ class MtpMixin:
         if staged[0].num_decode != nd:
             raise RuntimeError(f"staged step verifies {staged[0].num_decode} rows, MTP step {nd}")
         return staged
+
+    def _mtp_host_verify_plan(self, plan, ctx_lens, x1, drafts):
+        """A copy of the staged ``plan`` whose verify rows hold their real
+        context and ``[x1, drafts]`` ids, uploaded on the current stream (the
+        page-table writes are already applied)."""
+        nd = len(ctx_lens)
+        width = plan.decode_width
+        if any(1 + len(row) != width for row in drafts[:nd]):
+            raise RuntimeError(f"verify rows of width {width}, drafts {[len(r) for r in drafts]}")
+        staging = shared_host_plan_staging(self.memory_manager, self.output_hidden_states.device)
+        copy = staging.load(plan.words.tobytes())
+        ids = copy.ids[: nd * width].reshape(nd, width)
+        ids[:, 0] = x1[:nd]
+        ids[:, 1:] = drafts[:nd]
+        copy.meta[:nd, RowField.CTX] = ctx_lens
+        return copy, staging.upload(copy, torch.cuda.current_stream())
 
     def _mtp_staged_sampling(self, nd: int):
         """The staged sampling inputs of the ``nd`` verify rows, on the host
@@ -1252,15 +1275,18 @@ class MtpMixin:
             drafts = self._drafts_host(drafts, nd, kk)
 
         verify_and_prefill = list(decode_seqs) + extra_prefill_seqs
-        if mixed_gpu_prep is not None:
-            # The engine core packed this step's rows; the verify rows are
-            # patched on the device below.
+        if extra_prefill_seqs:
+            # The engine core packed this step's rows. The graph path patches
+            # the verify rows on the device below; the eager path writes
+            # them into a host copy of the plan.
             plan, device_step = self._mtp_staged(nd)
             if plan.num_rows != len(verify_and_prefill):
                 raise RuntimeError(
                     f"staged step of {plan.num_rows} rows, mixed batch of "
                     f"{len(verify_and_prefill)}"
                 )
+            if mixed_gpu_prep is None:
+                plan, device_step = self._mtp_host_verify_plan(plan, ctx_lens, x1, drafts)
             prebuilt = InputData(
                 use_buffer=False,
                 memory_manager=self.memory_manager,
@@ -1843,23 +1869,10 @@ class MtpMixin:
         prefill_seqs = list(prefill_seqs)
         if not decode_seqs or not prefill_seqs:
             raise ValueError("mixed MTP requires both decode and prefill rows")
-        if not all(s.computed_prompt for s in decode_seqs):
-            raise ValueError("mixed MTP decode prefix contains a prefill row")
-        async_state = self._mtp_async_state
-        if (
-            async_publish
-            and async_state is not None
-            and async_state.matches([s.seq_id for s in decode_seqs])
-        ):
-            # The predecessor has published its acceptance/relay entirely on
-            # the forward stream.  Consume those tensors directly; collecting
-            # its host completion before this launch would break the pipeline.
-            x1 = async_state.relay_tokens[: len(decode_seqs)]
-            hidden = async_state.relay_hidden[: len(decode_seqs)]
-            self.prepare_input_mtp(decode_seqs)
-        else:
-            x1, hidden = self._mtp_relay_inputs(decode_seqs)
-            self.prepare_input_mtp(decode_seqs)
+        # A chained step consumes the predecessor's device state directly;
+        # collecting its host completion first would break the pipeline.
+        x1, hidden = self._mtp_step_inputs(decode_seqs, async_publish)
+        self.prepare_input_mtp(decode_seqs)
         self._last_logprobs = None
         old_publish = self._mtp_async_publish
         self._mtp_async_publish = async_publish

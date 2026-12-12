@@ -21,11 +21,14 @@ token is written back to ``LastTokens`` for a plain step that may follow.
 
 Runner records are the frontend's ``GenerationSequence`` objects. They keep
 what the model needs per request (sampling parameters, structured-output and
-repetition-penalty state, prompt logprobs); their progress fields are
-overwritten from each plan and never decide anything. The speculative
-runner reads their ``token_ids``, which follow one discipline: launching a sampling row appends placeholders (the verify window for a
-speculative row, else one), and collecting it replaces the oldest ones with
-the committed tokens.
+repetition-penalty state, prompt logprobs). Only a request that uses one of
+those (or a configuration that reads records, such as multimodal input or
+pipelines) has its record kept in step: its progress fields are overwritten
+from each plan, and its ``token_ids`` follow one discipline: launching a
+sampling row appends placeholders (the verify window for a speculative row,
+else one), and collecting it replaces the oldest ones with the committed
+tokens. A speculative step reads its rows' progress from the plan and their
+last committed tokens from the runner's draft inputs.
 
 Every PP-0 TP rank runs its own core on the same inputs, so the ranks of a
 stage stay in lockstep; only the frontend poller sends output.
@@ -222,9 +225,7 @@ class CoreWorker(Worker):
         # through the paths below. Without them a plain step's input is staged
         # by the core, so most records are left alone between steps.
         self._records_on_demand = (
-            spec_k == 0 and not mr.mtp_enabled and pp == 1
-            and not self._dp and not hybrid and not mr.use_mm
-            and self.disagg_config is None
+            pp == 1 and not self._dp and not mr.use_mm and self.disagg_config is None
         )
         # Later stages follow the plans.
         self._pipelined = pp > 1
@@ -536,7 +537,7 @@ class CoreWorker(Worker):
         speculative = width > 1
         by_req = self._by_req
         seqs = [by_req[req] for req in reqs]
-        if self._records_on_demand and not any(seq._tracked for seq in seqs):
+        if self._records_on_demand and not speculative and not any(seq._tracked for seq in seqs):
             # The staged input carries every row; the records stay as admitted.
             entry = self._launch_plain(plan, seqs, num_decode, reqs)
             self._launched.append(entry)
@@ -692,6 +693,7 @@ class CoreWorker(Worker):
         if entry.completion is None:
             return self._collect_plain(entry)
         rows = self._collect_speculative(entry)
+        self._note_committed(entry, [row[-1] if row else None for row in rows])
         prompt = self._prompt_logprobs(entry)
         # The runner's token history (repetition penalty, grammar rebuild
         # after preemption, the verify context) follows every sample; the
@@ -701,6 +703,8 @@ class CoreWorker(Worker):
                 continue
             if not row:
                 raise RuntimeError(f"step {step} committed nothing for request {seq.seq_id}")
+            if not seq._tracked:
+                continue
             n = seq._placeholders.popleft()
             at = seq._committed
             if seq.token_ids[at:at + n] != [-1] * n:
@@ -714,6 +718,7 @@ class CoreWorker(Worker):
         entry.copy_done.synchronize()
         mr = self.model_runner
         tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].tolist()
+        self._note_committed(entry, tokens)
         # One token per sampling row; see ``collect``.
         for seq, token, samples in zip(entry.seqs, tokens, entry.samples):
             if not (samples and seq._tracked):
@@ -734,6 +739,19 @@ class CoreWorker(Worker):
         if logprobs is None and not prompt:
             return tokens
         return tokens, logprobs or [], prompt
+
+    def _note_committed(self, entry: _Launched, last) -> None:
+        """Keep each sampling row's last committed token for a speculative
+        step that starts from the host."""
+        mr = self.model_runner
+        if not mr.mtp_enabled:
+            return
+        reqs, tokens = [], []
+        for seq, token, samples in zip(entry.seqs, last, entry.samples):
+            if samples and token is not None and seq._core_req is not None:
+                reqs.append(seq._core_req)
+                tokens.append(token)
+        mr._mtp_seeds.commit(reqs, tokens)
 
     def _logprob_rows(self, entry: _Launched):
         """Per row, the sampled token's logprobs for a request that asked."""
@@ -809,11 +827,12 @@ class CoreWorker(Worker):
             mr.future_map.write(reqs, last, mr.forward_stream)
         return rows
 
-    def speculate(self, seq_ids) -> bool:
+    def speculate(self, seq_ids, ctx) -> bool:
         mr = self.model_runner
         seqs = [self._waiting[i] for i in seq_ids]
         return bool(
-            mr.mtp_sampling_compatible(seqs) and mr.mtp_begin_iter(len(seqs), seqs=seqs)
+            mr.mtp_sampling_compatible(seqs)
+            and mr.mtp_begin_iter(len(seqs), seqs=seqs, ctx=ctx)
         )
 
     def can_chain(self, seq_ids) -> bool:

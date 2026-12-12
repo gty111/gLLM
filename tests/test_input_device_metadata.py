@@ -177,7 +177,7 @@ class _CoreRunner:
     def collect(self, step):
         return self.pending.pop(step)
 
-    def speculate(self, seq_ids):
+    def speculate(self, seq_ids, ctx):
         return False
 
     def can_chain(self, seq_ids):

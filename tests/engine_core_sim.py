@@ -347,7 +347,7 @@ class Policy:
     def __init__(self):
         self.asked = 0
 
-    def speculate(self, seq_ids) -> bool:
+    def speculate(self, seq_ids, ctx=None) -> bool:
         self.asked += 1
         return hash((1, tuple(seq_ids), self.asked)) % 4 != 0
 
@@ -567,7 +567,7 @@ class RustDriver:
         assert step == min(self.results), "collected out of order"
         return self.results.pop(step)
 
-    def speculate(self, seq_ids):
+    def speculate(self, seq_ids, ctx):
         return self.policy.speculate(seq_ids)
 
     def can_chain(self, seq_ids):

@@ -1,4 +1,4 @@
-"""Draft seeds of the speculative decoder, by engine-core request slot."""
+"""Draft inputs of the speculative decoder, by engine-core request slot."""
 
 import numpy as np
 import torch
@@ -14,12 +14,20 @@ class DraftSeeds:
     single uncached input. Seeds live in one device table indexed by the
     engine core's request slot, so a step gathers its rows' seeds in one
     ``index_select``; the contexts stay on the host for the readiness gate.
+    ``last`` holds each request's last committed token, the first input of
+    a speculative step that does not continue one on the device.
     """
 
     def __init__(self, num_slots: int, device):
         self.device = torch.device(device)
         self.ctx = np.full(num_slots, -1, dtype=np.int64)
+        self.last = np.zeros(num_slots, dtype=np.int64)
         self.hidden = None
+
+    def commit(self, reqs, tokens) -> None:
+        """The last committed token of each of ``reqs``."""
+        if len(reqs):
+            self.last[np.asarray(reqs, dtype=np.int64)] = np.asarray(tokens, dtype=np.int64)
 
     def record(self, reqs, ctxs, hidden: torch.Tensor) -> None:
         """Set the seeds of ``reqs`` (host ints) to ``hidden`` rows."""

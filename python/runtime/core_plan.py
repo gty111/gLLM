@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 HEADER = 16
-VERSION = 4
+VERSION = 5
 ROW_W = 8
 
 # Header word of each count.
@@ -69,7 +69,7 @@ class Plan:
         self._host = {}
         for name, size in (
             ("req", n), ("row", h[_TABLE_ROWS]), ("ctx", n), ("qlen", n),
-            ("device_input", n), ("samples", n), ("tokens", h[_TOKENS]),
+            ("device_input", n), ("samples", n), ("next", n), ("tokens", h[_TOKENS]),
             ("admitted", 2 * h[_ADMITTED]),
             ("state_ops", 2 * h[_STATE_OPS]), ("snapshot", h[_SNAPSHOT]),
             ("snapshot_end", h[_SNAPSHOT]),
@@ -256,8 +256,9 @@ def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
         header, np.zeros(n, dtype=np.int64), rows.reshape(-1),
         np.asarray(ids, dtype=np.int64), query_start, halves.view(np.int64),
         state.reshape(-1),
-        # req, ctx, qlen, device_input, samples (the row list is empty).
-        np.zeros(5 * n, dtype=np.int64),
+        # req, ctx, qlen, device_input, samples (the row list is empty),
+        # next (-1: no row runs short of a prompt end).
+        np.zeros(5 * n, dtype=np.int64), np.full(n, -1, dtype=np.int64),
     )).tobytes()
 
 

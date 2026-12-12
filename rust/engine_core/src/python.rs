@@ -20,7 +20,7 @@ pub struct EngineCore {
 
 /// A `Runner` backed by a Python object with `launch(plan)` (the plan's
 /// [`BatchPlan::encode`] bytes),
-/// `collect(step)`, `speculate(seq_ids)` and `can_chain(seq_ids)`. The
+/// `collect(step)`, `speculate(seq_ids, ctx)` and `can_chain(seq_ids)`. The
 /// first Python error is kept and re-raised once the core returns.
 struct PyRunner<'a, 'py> {
     obj: &'a Bound<'py, PyAny>,
@@ -73,8 +73,10 @@ impl Runner for PyRunner<'_, '_> {
         self.call(r, "collect")
     }
 
-    fn speculate(&mut self, seq_ids: &[u64]) -> crate::Result<bool> {
-        let r = self.obj.call_method1("speculate", (seq_ids.to_vec(),)).and_then(|v| v.extract());
+    fn speculate(&mut self, seq_ids: &[u64], ctx: &[usize]) -> crate::Result<bool> {
+        let r = self.obj
+            .call_method1("speculate", (seq_ids.to_vec(), ctx.to_vec()))
+            .and_then(|v| v.extract());
         self.call(r, "speculate")
     }
 

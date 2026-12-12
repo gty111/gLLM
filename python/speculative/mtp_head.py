@@ -158,15 +158,16 @@ class MtpHeadDrafter(Drafter):
                 )
             patches = []
             gpu_pairs = []
-            for j, seq in enumerate(tail_seqs):
+            # The plan names the token after each row that stops short of
+            # its prompt end: a chunk boundary.
+            nexts = input_data.row_next_cpu
+            for j in range(len(tail_seqs)):
                 row = num_verify_rows + j
                 last = int(qsl_cpu[row + 1]) - 1
                 if not 0 <= last < ntok:
                     return
-                end = seq.computed_token_num + seq.to_compute_token_num
-                if end < seq.prompt_len:
-                    # Chunk boundary: the next token is a known prompt token.
-                    patches.append((last, int(seq.token_ids[end])))
+                if nexts[row] >= 0:
+                    patches.append((last, int(nexts[row])))
                 elif gpu_next is not None:
                     gpu_pairs.append((last, j))
                 else:

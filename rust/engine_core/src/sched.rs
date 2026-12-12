@@ -68,9 +68,10 @@ pub trait Runner {
     /// row the committed tokens (empty for a row that samples nothing) and
     /// any logprobs the row's request asked for.
     fn collect(&mut self, step: u64) -> Result<Collected>;
-    /// Whether the decode rows `seq_ids` speculate this step. Asked only
-    /// when the core reserved the verify window for them.
-    fn speculate(&mut self, seq_ids: &[u64]) -> Result<bool>;
+    /// Whether the decode rows `seq_ids`, with `ctx` cached tokens each,
+    /// speculate this step. Asked only when the core reserved the verify
+    /// window for them.
+    fn speculate(&mut self, seq_ids: &[u64], ctx: &[usize]) -> Result<bool>;
     /// Whether the speculative step for `seq_ids` can continue the one in
     /// flight on the device; otherwise the core collects it first.
     fn can_chain(&mut self, seq_ids: &[u64]) -> Result<bool>;
@@ -1252,7 +1253,9 @@ impl Core {
             plan.ctx.push(ctx as u32);
             plan.qlen.push(qlen as u32);
             plan.device_input.push(device);
-            plan.samples.push(verifying || ctx + qlen >= req.prompt_len);
+            let samples = verifying || ctx + qlen >= req.prompt_len;
+            plan.samples.push(samples);
+            plan.next.push(if samples { -1 } else { req.tokens[ctx + qlen] });
         }
         if self.kv.has_state() {
             plan.snapshot = vec![-1; rows.len()];
@@ -1396,11 +1399,22 @@ impl Core {
         };
         let ids: Vec<u64> = batch.rows.iter().take_while(|r| r.decode).map(|r| r.seq_id).collect();
         let n = ids.len();
+        // Each row's progress now, which its launch stages unless a
+        // speculative step in flight for it lands first.
+        let ctx: Vec<usize> = batch.rows[..n]
+            .iter()
+            .map(|r| {
+                self.reqs[r.req as usize]
+                    .as_ref()
+                    .filter(|q| q.seq_id == r.seq_id)
+                    .map_or(r.ctx, |q| q.computed)
+            })
+            .collect();
         let fits = n > 0
             && batch.width > 1
             && n * batch.width <= self.cfg.max_num_batched_tokens
             && (self.cfg.spec_max_batch == 0 || n <= self.cfg.spec_max_batch);
-        Ok((fits && rn.speculate(&ids)?).then_some(ids))
+        Ok((fits && rn.speculate(&ids, &ctx)?).then_some(ids))
     }
 
     /// Leading rows of the prefetched step that belong to `ids`.

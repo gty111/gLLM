@@ -418,6 +418,8 @@ class InputData:
         # names no requests and samples no row).
         self.row_req_cpu = step.view("req")
         self.row_samples_cpu = step.view("samples")
+        # The token after a row that runs short of its prompt end, else -1.
+        self.row_next_cpu = step.view("next")
         pages = meta[:, RowField.PAGES].astype(np.int32)
         self.row_pages_cpu = pages
         self.block_table_cols = max(1, int(pages.max()))
@@ -763,6 +765,7 @@ class InputData:
         "row_qlen_cpu",
         "row_req_cpu",
         "row_samples_cpu",
+        "row_next_cpu",
         "row_pages_cpu",
         "block_table_cols",
         "max_seq_len",

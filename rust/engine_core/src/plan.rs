@@ -43,6 +43,9 @@ pub struct BatchPlan {
     pub device_input: Vec<bool>,
     /// The row produces an output token.
     pub samples: Vec<bool>,
+    /// Per row: the token after its query when the row samples nothing (a
+    /// prefill chunk short of the prompt end), else -1.
+    pub next: Vec<i32>,
     /// Host-known input tokens, packed by row.
     pub tokens: Vec<i32>,
     /// Requests seen for the first time: `(req, seq_id)`.
@@ -142,7 +145,7 @@ impl Output {
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
 pub const PLAN_HEADER: usize = 16;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 4;
+pub const PLAN_VERSION: i64 = 5;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -166,7 +169,7 @@ impl BatchPlan {
     /// runner replaces them with the anchor token and the drafts, and its
     /// `ctx` with the accepted length, on the device.
     ///
-    /// Then the host section: req, row, ctx, qlen, device_input, samples,
+    /// Then the host section: req, row, ctx, qlen, device_input, samples, next,
     /// tokens, admitted `(req, seq_id)` pairs, state ops
     /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released.
     pub fn encode(&self) -> Vec<u8> {
@@ -255,6 +258,7 @@ impl BatchPlan {
         w.extend(self.qlen.iter().map(|&x| x as i64));
         w.extend(self.device_input.iter().map(|&x| x as i64));
         w.extend(self.samples.iter().map(|&x| x as i64));
+        w.extend(self.next.iter().map(|&x| x as i64));
         w.extend(self.tokens.iter().map(|&x| x as i64));
         for &(req, seq_id) in &self.admitted {
             w.extend_from_slice(&[req as i64, seq_id as i64]);

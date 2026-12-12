@@ -1,7 +1,9 @@
+import numpy as np
 import pytest
 import torch
 
 from gllm.runtime.sequence import GenerationSequence
+from gllm.runtime.input_kernels import ROW_W, RowField
 from gllm.speculative.mtp import MtpMixin
 from gllm.speculative.relay import DraftSeeds
 
@@ -49,7 +51,7 @@ def test_mtp_window_respects_context_but_not_output_budget(limit, length, output
     seq = _decode_seq(output_len=output_len)
     seq.token_ids = [10] * length
     runner._mtp_seeds.record([seq._core_req], [length - 1], torch.zeros(1, 4))
-    assert runner.mtp_begin_iter(1, seqs=[seq]) is expected
+    assert runner.mtp_begin_iter(1, seqs=[seq], ctx=[length - 1]) is expected
     # Execution must agree with the iteration decision.
     assert runner.mtp_speculate_batch(1) is expected
 
@@ -63,13 +65,16 @@ def _relay_runner():
 def test_stale_draft_seed_is_never_a_relay_hit():
     runner = _relay_runner()
     seq = _decode_seq(1)
-    assert not runner.mtp_relay_ready([seq])
-    runner._mtp_seeds.record([seq._core_req], [len(seq.token_ids) - 1], torch.zeros(1, 4))
-    assert runner.mtp_relay_ready([seq])
-    # A later step (plain or speculative) appended tokens without refreshing
-    # this entry: it now describes an already-consumed position.
-    seq.token_ids.append(20)
-    assert not runner.mtp_relay_ready([seq])
-    assert not runner.mtp_begin_iter(1, seqs=[seq])
+    ctx = len(seq.token_ids) - 1
+    assert not runner.mtp_relay_ready([seq], [ctx])
+    runner._mtp_seeds.record([seq._core_req], [ctx], torch.zeros(1, 4))
+    assert runner.mtp_relay_ready([seq], [ctx])
+    # A later step (plain or speculative) moved the request on without
+    # refreshing this seed: it now describes an already-consumed position.
+    assert not runner.mtp_relay_ready([seq], [ctx + 1])
+    assert not runner.mtp_begin_iter(1, seqs=[seq], ctx=[ctx + 1])
+    rows = np.zeros((1, ROW_W), dtype=np.int64)
+    rows[0, RowField.CTX] = ctx + 1
+    runner._mtp_staged_rows = lambda nd: rows
     with pytest.raises(RuntimeError, match="draft seeds"):
-        runner._mtp_relay_inputs([seq])
+        runner._mtp_step_inputs([seq], async_publish=False)

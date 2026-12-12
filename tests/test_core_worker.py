@@ -31,7 +31,25 @@ from gllm.runtime.sequence import GenerationSequence  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
 from gllm.workers.core_worker import CoreWorker  # noqa: E402
+from gllm.speculative.relay import DraftSeeds  # noqa: E402
 
+
+
+# Whether each request's latest staged row samples, by seq_id (follower
+# records take no new attributes).
+_SAMPLES = {}
+
+
+def _stage_rows(seqs, plan, first=0):
+    """Give the fake model each row's input as the plan stages it (the
+    records themselves are left alone between steps)."""
+    meta, ids = plan.meta, plan.ids.tolist()
+    samples = plan.view("samples").tolist()
+    for i, seq in enumerate(seqs, first):
+        ctx, qlen, start = meta[i, :3].tolist()
+        seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
+        seq.to_compute_tokens = ids[start:start + qlen]
+        _SAMPLES[seq.seq_id] = bool(samples[i])
 
 
 class _InputData:
@@ -47,10 +65,7 @@ class _InputData:
         # (left alone between steps when the runner reads them on demand).
         assert plan.staged and plan.num_rows == len(seqs)
         self.memory_manager._device_page_tables.bind(seqs, plan)
-        meta, ids = plan.meta, plan.ids.tolist()
-        for seq, (ctx, qlen, start) in zip(seqs, meta[:, :3].tolist()):
-            seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
-            seq.to_compute_tokens = ids[start:start + qlen]
+        _stage_rows(seqs, plan)
         state = None if plan.state is None else plan.state[:, 0].tolist()
         self._stage(seqs, num_decodes, plan.view("snapshot").tolist(), state)
 
@@ -215,6 +230,7 @@ class _Runner:
         self.dev_last = {}
         # Host draft seeds: the position of the token each one predicts.
         self.relay = {}
+        self._mtp_seeds = DraftSeeds(64, "cpu")
         # Requests whose acceptance stays on the device for a successor.
         self.live = None
         self.mtp_decode = None
@@ -249,7 +265,7 @@ class _Runner:
 
     # ---- speculation --------------------------------------------------
 
-    def mtp_begin_iter(self, n, *, seqs=None):
+    def mtp_begin_iter(self, n, *, seqs=None, ctx=None):
         if not n:
             return False
         # Now and then a plain step, as past the batch-size crossover.
@@ -257,8 +273,13 @@ class _Runner:
         if self.begin_calls % 7 == 0:
             return False
         live = self.live or ()
-        return all(s.seq_id in live or self.relay.get(s.seq_id) == len(s.token_ids) - 1
-                   for s in seqs)
+        for s, c in zip(seqs, ctx):
+            if s.seq_id not in live and s._tracked:
+                # The core's progress is the record's: everything before the
+                # one uncached token.
+                assert c == len(s.token_ids) - 1, (s.seq_id, c, len(s.token_ids))
+        return all(s.seq_id in live or self.relay.get(s.seq_id) == c
+                   for s, c in zip(seqs, ctx))
 
     @staticmethod
     def mtp_sampling_compatible(seqs):
@@ -288,18 +309,22 @@ class _Runner:
         k = self.speculative_num_draft_tokens
         self.memory_manager._device_page_tables.bind(decode + prefill, self._mtp_staged_step[0])
         rows = []
-        for seq in decode:
+        plan = self._mtp_staged_step[0]
+        staged_ctx = plan.view("ctx").tolist()
+        for i, seq in enumerate(decode):
             req = seq._core_req
             if self.live is not None and seq.seq_id in self.live:
                 x1 = self.dev_last[req]
             else:
-                # Host relay: the record's last token is the uncached one.
-                assert self.relay.get(seq.seq_id) == len(seq.token_ids) - 1, seq.seq_id
-                x1 = seq.token_ids[-1]
+                # Host relay: the last committed token is the uncached one.
+                assert self.relay.get(seq.seq_id) == staged_ctx[i], seq.seq_id
+                x1 = int(self._mtp_seeds.last[req])
                 assert x1 == self.dev_last[req], (seq.seq_id, x1)
             ctx = self.dev_ctx[req]
-            # The record's context bounds the device's from above.
-            assert ctx <= seq.computed_token_num == len(seq.token_ids) - 1
+            # The staged context bounds the device's from above.
+            assert ctx <= staged_ctx[i]
+            if seq._tracked:
+                assert staged_ctx[i] == len(seq.token_ids) - 1
             context = self._read(seq, ctx) + [x1]
             drafts = []
             for _ in range(k):
@@ -317,12 +342,10 @@ class _Runner:
             self.dev_last[req] = bonus
             rows.append(accepted + [bonus])
         self.input_data = SimpleNamespace(seqs=prefill, ssm_snapshot_write_slot_per_seq_cpu=None)
+        _stage_rows(prefill, plan, first=len(decode))
         for seq in prefill:
             rows.append([self._run_row(seq, seq._core_req, scatter=False)])
-        self.live = {s.seq_id for s in decode} | {
-            s.seq_id for s in prefill
-            if s.computed_token_num + s.to_compute_token_num >= s.prompt_len
-        }
+        self.live = {s.seq_id for s in decode} | {s.seq_id for s in prefill if _SAMPLES[s.seq_id]}
         ids = tuple(s.seq_id for s in decode)
         return _Completion(ids, ids + tuple(s.seq_id for s in prefill), rows)
 
@@ -388,7 +411,7 @@ class _Runner:
             return None
         tok = model(context)
         self.dev_ctx[req] = end
-        if end >= seq.prompt_len:
+        if _SAMPLES[seq.seq_id]:
             self.relay[seq.seq_id] = end
             self.dev_last[req] = tok
             if scatter:

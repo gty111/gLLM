@@ -42,7 +42,7 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
         max_bs=1, page_tables=DevicePageTables(4, 15000, torch.device("cuda")),
         bt_width=0, page_size=16, uses_mrope=False, device=torch.device("cuda"),
     )
-    assert runner.mtp_context_compatible([seq])
+    assert runner.mtp_context_compatible([len(seq) - 1])
     reserved_length = len(seq) + 1 + runner.speculative_num_draft_tokens
     seq.page_table = list(range((reserved_length + 15) // 16))
     prep.push_meta([seq], 1, epoch=1, row_meta=_rows(prep, [seq], [len(seq)]), x1=[10], dummy_page=0,
@@ -55,7 +55,7 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
     # This would reserve 15001 pages and crash the fixed-width copy. The
     # planner must now leave MTP before touching page or GPU metadata buffers.
     assert (len(seq) + 4 + 15) // 16 == 15001
-    assert not runner.mtp_context_compatible([seq])
+    assert not runner.mtp_context_compatible([len(seq) - 1])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

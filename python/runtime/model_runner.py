@@ -1383,23 +1383,10 @@ class ModelRunner(
             and self.mtp_speculate_batch(self.input_data.num_decodes)
             and self.check_decode_batch()
             and self.mtp_sampling_compatible(self.input_data.seqs)
-            and self.mtp_context_compatible(self.input_data.seqs)
-            and self.mtp_relay_ready(self.input_data.seqs)
         ):
             seqs = self.input_data.seqs[: self.input_data.num_decodes]
             if seqs:
-                async_state = self._mtp_async_state
-                if (
-                    self._mtp_async_publish
-                    and async_state is not None
-                    and async_state.matches([s.seq_id for s in seqs])
-                ):
-                    # True chained MTP: predecessor acceptance, relay token,
-                    # hidden state and real context length stay on the GPU.
-                    x1 = async_state.relay_tokens[: len(seqs)]
-                    hidden = async_state.relay_hidden[: len(seqs)]
-                else:
-                    x1, hidden = self._mtp_relay_inputs(seqs)
+                x1, hidden = self._mtp_step_inputs(seqs, self._mtp_async_publish)
                 # Fused bypasses the sampler/logprobs block below. x1 is the
                 # already-emitted uncached token; ``_mtp_decode`` emits the
                 # accepted drafts plus the new bonus.
