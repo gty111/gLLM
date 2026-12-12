@@ -32,7 +32,7 @@ def _boundary_runner(limit=32):
     runner._mtp_spec_decision = None
     runner.max_num_batched_tokens = 8192
     runner.model_max_length = limit
-    runner._mtp_seeds = DraftSeeds(8, "cpu")
+    runner._mtp_seeds = DraftSeeds(8, "cpu", 4)
     runner._mtp_async_state = None
     return runner
 

@@ -19,12 +19,12 @@ class DraftSeeds:
     ``penalty`` its repetition penalty (1 for none).
     """
 
-    def __init__(self, num_slots: int, device):
+    def __init__(self, num_slots: int, device, hidden_size: int = 0, dtype=torch.float32):
         self.device = torch.device(device)
         self.ctx = np.full(num_slots, -1, dtype=np.int64)
         self.last = np.zeros(num_slots, dtype=np.int64)
         self.penalty = np.ones(num_slots, dtype=np.float32)
-        self.hidden = None
+        self.hidden = torch.zeros((num_slots, hidden_size), dtype=dtype, device=self.device)
 
     def commit(self, reqs, tokens) -> None:
         """The last committed token of each of ``reqs``."""
@@ -35,13 +35,6 @@ class DraftSeeds:
         """Set the seeds of ``reqs`` (host ints) to ``hidden`` rows."""
         if not len(reqs):
             return
-        if self.hidden is None:
-            # A normal tensor even when first written under inference mode:
-            # a drain writes it outside.
-            with torch.inference_mode(False):
-                self.hidden = torch.zeros(
-                    (self.ctx.shape[0], hidden.shape[-1]), dtype=hidden.dtype,
-                    device=self.device)
         index = self._index(reqs)
         self.hidden.index_copy_(0, index, hidden[: len(reqs)].to(self.hidden.dtype))
         self.ctx[np.asarray(reqs, dtype=np.int64)] = np.asarray(ctxs, dtype=np.int64)

@@ -884,7 +884,10 @@ class ModelRunner(
                 piecewise_capture_sizes,
             )
         self._mtp_seeds = DraftSeeds(
-            self.max_running_seqs, torch.device("cuda", torch.cuda.current_device()))
+            self.max_running_seqs, self.output_hidden_states.device,
+            self.output_hidden_states.shape[-1] if self.mtp_enabled else 0,
+            self.output_hidden_states.dtype,
+        )
         # Set only while the worker launches a greedy MTP step.  The accept
         # path publishes its fixed-width result into this GPU/pinned-host ring
         # instead of synchronizing on ``Tensor.cpu()`` in the launch call.
