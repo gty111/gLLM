@@ -36,8 +36,12 @@ class DraftSeeds:
         if not len(reqs):
             return
         if self.hidden is None:
-            self.hidden = torch.zeros(
-                (self.ctx.shape[0], hidden.shape[-1]), dtype=hidden.dtype, device=self.device)
+            # A normal tensor even when first written under inference mode:
+            # a drain writes it outside.
+            with torch.inference_mode(False):
+                self.hidden = torch.zeros(
+                    (self.ctx.shape[0], hidden.shape[-1]), dtype=hidden.dtype,
+                    device=self.device)
         index = self._index(reqs)
         self.hidden.index_copy_(0, index, hidden[: len(reqs)].to(self.hidden.dtype))
         self.ctx[np.asarray(reqs, dtype=np.int64)] = np.asarray(ctxs, dtype=np.int64)
