@@ -100,6 +100,11 @@ impl KvCache {
         self.state.is_some()
     }
 
+    /// Working state blocks per request: 0 without recurrent state.
+    pub fn state_blocks(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| s.blocks)
+    }
+
     /// Snapshot grid in tokens when prefill chunks should end on it.
     pub fn snapshot_stride(&self) -> Option<usize> {
         self.state
@@ -265,7 +270,7 @@ impl KvCache {
         }
         if let Some(state) = &self.state {
             let blocks: Vec<usize> = req
-                .state
+                .state_alloc
                 .drain(..)
                 .filter(|&b| b != DUMMY_BLOCK)
                 .map(|b| b as usize)
@@ -277,6 +282,7 @@ impl KvCache {
             }
         }
         req.state.clear();
+        req.state_alloc.clear();
         req.state_sent = false;
         Ok(())
     }
@@ -297,6 +303,7 @@ impl KvCache {
             self.ops.push(StateOp::Reset(b as u32));
         }
         req.state = slots.into_iter().map(|b| b as u32).collect();
+        req.state_alloc = req.state.clone();
         req.state_sent = false;
         Ok(true)
     }

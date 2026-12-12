@@ -124,12 +124,9 @@ class GenerationSequence:
         # list of SSM state block ids (column 0 == rolling/committed state,
         # columns 1..k == verify-step per-token checkpoints). ``None`` for
         # non-MTP / non-hybrid seqs (those use the scalar ``recurrent_state_slot``).
-        # ``ssm_num_accepted`` persists the last accepted-token count so the
-        # next verify's recurrent kernel resumes from column ``num_accepted-1``
-        # (1 = neutral: resume from column 0). The commit protocol is
-        # documented in ``SSMSegment.commit_blocks``.
+        # With the engine core these mirror its order, which it updates when
+        # a verify commits a later column.
         self.ssm_block_table: Optional[list] = None
-        self.ssm_num_accepted: int = 1
         # True only between overlap-MTP's optimistic fixed-width reservation
         # and its variable-width accept finalize.  Prefix-cache allocation must
         # not hash the temporary ``-1`` token placeholders in that interval.
@@ -198,7 +195,6 @@ class GenerationSequence:
         # that ``SSMSegment.free_block`` can also zero the tensors.
         self.recurrent_state_slot = None
         self.ssm_block_table = None
-        self.ssm_num_accepted = 1
         self._mtp_async_pending = False
 
     @property

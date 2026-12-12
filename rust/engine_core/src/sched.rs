@@ -131,6 +131,16 @@ pub struct Core {
 const NEW_TOKEN_RATIO_STEP: f64 = 0.05;
 const NEW_TOKEN_RATIO_DECAY: f64 = 0.002;
 
+/// Make state block `col`, which holds the request's committed state after
+/// a verify, its first block; the runner learns the new order with the
+/// request's next step.
+fn commit_state_column(req: &mut Request, col: usize) {
+    if col > 0 && col < req.state.len() {
+        req.state.swap(0, col);
+        req.state_sent = false;
+    }
+}
+
 /// Leading tokens a request keeps: up to and including the first finish
 /// token, within its remaining output budget.
 fn output_prefix_length(tokens: &[i32], remaining: usize, finish: &[i32], ignore_eos: bool) -> usize {
@@ -503,6 +513,14 @@ impl Core {
             req.pending = 0;
             req.computed -= d.width - 1;
             req.spec_pending = false;
+            let successor = req.launches > d.launches;
+            if !successor {
+                // The verify left the committed state in the block of the
+                // last token it consumed. While a successor runs, the device
+                // resumes from that block; once none does, the block becomes
+                // the request's first.
+                commit_state_column(&mut req, row.len() - 1);
+            }
             let remaining = req.output_len.saturating_sub(req.generated()).max(1);
             let kept = output_prefix_length(row, remaining, &req.finish_tokens, req.ignore_eos);
             let start = req.tokens.len();
@@ -511,7 +529,6 @@ impl Core {
             // Accepted drafts were verify inputs, so they are in the KV
             // cache; the bonus token is written by the next launched step.
             let last = start + kept - 1;
-            let successor = req.launches > d.launches;
             let mut res = Ok(());
             let mut n = (start / page_size + 1) * page_size;
             while res.is_ok() && n <= start + kept {
@@ -1155,6 +1172,7 @@ impl Core {
         let mut plan = BatchPlan {
             step,
             decode_width: if verify > 0 { width } else { 1 },
+            state_width: if self.cfg.table_rows > 0 { self.kv.state_blocks() } else { 0 },
             chain,
             released: std::mem::take(&mut self.released),
             ..Default::default()
@@ -1212,6 +1230,12 @@ impl Core {
                 plan.row_pages.push(req.page_table.len() as u32);
                 let (t, top_p, k) = req.extras.sampling;
                 plan.sampling.push((t.to_bits(), top_p.to_bits(), k));
+                if plan.state_width > 0 {
+                    if req.state.len() != plan.state_width {
+                        bail!("step {step} launches request {} without its state", req.seq_id);
+                    }
+                    plan.row_state.extend_from_slice(&req.state);
+                }
             }
             let req = self.reqs[r as usize].as_mut().unwrap();
             if !req.state.is_empty() && !req.state_sent {
@@ -1248,9 +1272,11 @@ impl Core {
         }
         if self.kv.has_state() {
             plan.snapshot = vec![-1; rows.len()];
+            plan.snapshot_end = vec![0; rows.len()];
             for (i, page, end) in capture {
                 if let Some(block) = self.kv.reserve_snapshot(page, end)? {
                     plan.snapshot[i] = block as i32;
+                    plan.snapshot_end[i] = end as u32;
                     self.captures.push((page, block));
                 }
             }

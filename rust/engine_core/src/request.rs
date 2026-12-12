@@ -83,6 +83,9 @@ pub struct Request {
     /// Working recurrent-state blocks: the running state, then the verify
     /// checkpoints of a speculative step. Empty without recurrent state.
     pub state: Vec<u32>,
+    /// The same blocks in allocation order, which freeing follows: a
+    /// verify reorders `state`.
+    pub state_alloc: Vec<u32>,
     /// `state` was sent to the runner.
     pub state_sent: bool,
     pub extras: Extras,
@@ -124,6 +127,7 @@ impl Request {
             launches: 0,
             pending_boundary: None,
             state: Vec::new(),
+            state_alloc: Vec::new(),
             state_sent: false,
             extras,
             prefill_limit: None,

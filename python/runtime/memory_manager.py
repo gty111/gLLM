@@ -1796,7 +1796,6 @@ class MemoryManager:
             # Column 0 is also the sequence's committed-state slot, shared by
             # ordinary decode and prefix-cache snapshot restore.
             seq.recurrent_state_slot = bt[0]
-            seq.ssm_num_accepted = 1
             return True
         else:
             if seq.recurrent_state_slot is not None:
@@ -1815,7 +1814,6 @@ class MemoryManager:
             self.ssm_segment.free_block_table(seq.ssm_block_table)
             seq.ssm_block_table = None
             seq.recurrent_state_slot = None
-            seq.ssm_num_accepted = 1
             return
         if seq.recurrent_state_slot is None:
             return

@@ -181,9 +181,8 @@ class FollowerSeq:
                          if n not in ("prompt_token_ids", "needs_token_id_accumulation")),
         # What the plans set.
         "computed_token_num", "to_compute_token_num", "to_compute_tokens",
-        "recurrent_state_slot", "ssm_block_table", "ssm_num_accepted",
+        "recurrent_state_slot", "ssm_block_table",
         "structured_output_history", "page_table", "_req", "_table_row",
-        "_ssm_snapshot_end",
         # Stage-local.
         "token_ids", "_keeps_token_ids", "prompt_logprobs_data", "rep_slot",
         "rep_filled", "_device_page_row",
@@ -198,7 +197,6 @@ class FollowerSeq:
         self.to_compute_tokens = None
         self.recurrent_state_slot = None
         self.ssm_block_table = None
-        self.ssm_num_accepted = 1
         self.structured_output_history = None
         self.page_table: List[int] = []
         self._req = None

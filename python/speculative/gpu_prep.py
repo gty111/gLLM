@@ -146,17 +146,13 @@ class MtpGpuPrep:
 
         # --- persistent host staging (pinned; filled through numpy views) ---
         self._h_rows = torch.zeros((max_bs, ROW_W), dtype=torch.int64, device="cpu", pin_memory=True)
-        self._h_bt = torch.zeros((max_bs, max(bt_width, 1)), dtype=torch.int32, device="cpu", pin_memory=True)
 
         # The overlap worker launches N+1 before collecting N. Pinned H2D
         # sources must remain immutable until their copies finish, even when
         # the Python launch has returned. Alternate slots and guard reuse by
         # an event recorded immediately after staging, rather than waiting for
         # the entire model forward.
-        self._host_slots = [
-            (self._h_rows, self._h_bt),
-            tuple(torch.zeros_like(t, pin_memory=True) for t in (self._h_rows, self._h_bt)),
-        ]
+        self._host_slots = [self._h_rows, torch.zeros_like(self._h_rows, pin_memory=True)]
         self._host_copy_done = [torch.cuda.Event(), torch.cuda.Event()]
         self._host_copy_pending = [False, False]
 
@@ -209,6 +205,7 @@ class MtpGpuPrep:
         row_meta: np.ndarray,
         x1: List[int],
         dummy_page: int,
+        row_state: Optional[torch.Tensor] = None,
         mrope_deltas: Optional[List[int]] = None,
         ctx_lens_gpu: Optional[torch.Tensor] = None,
         x1_gpu: Optional[torch.Tensor] = None,
@@ -218,7 +215,9 @@ class MtpGpuPrep:
 
         ``row_meta`` is the engine core's staged row meta of ``seqs``
         (``[nd, ROW_W]``): each row's cached tokens (where its first new token
-        lands), device page-table row and page count. ``x1[i]`` is the first
+        lands), device page-table row and page count; ``row_state`` the
+        staged rows' recurrent-state blocks on the device (``[nd, width]``,
+        the committed state first), for a hybrid model. ``x1[i]`` is the first
         new token id of ``seqs[i]``. Rows ``[len(seqs), bucket)`` are the CUDA-graph padding: they
         get context length 1 and the page table's dummy-page row, so every
         derived index lands in the reserved dummy page.
@@ -237,7 +236,7 @@ class MtpGpuPrep:
         slot = epoch % len(self._host_slots)
         if self._host_copy_pending[slot]:
             self._host_copy_done[slot].synchronize()
-        h_rows, h_bt = self._host_slots[slot]
+        h_rows = self._host_slots[slot]
 
         # Page-table rows (only their growth is uploaded) and the SSM resume
         # column / block table per row.
@@ -247,16 +246,6 @@ class MtpGpuPrep:
         rows_np, counts_np = row_meta[:, RowField.TABLE], row_meta[:, RowField.PAGES]
         self.pt_cols = max(int(counts_np.max()) if nd else 1, 1)
         w = self.bt_width
-        bt = h_bt.numpy() if w else None
-        if w and nd:
-            ssm_rows = [seq.ssm_block_table for seq in seqs]
-            if None in ssm_rows:
-                ssm_rows = [
-                    row if row is not None
-                    else [seq.recurrent_state_slot or 0] + [0] * (w - 1)
-                    for seq, row in zip(seqs, ssm_rows)
-                ]
-            bt[:nd, :w] = ssm_rows
 
         meta = h_rows.numpy()
         meta[:bucket] = 0
@@ -272,12 +261,13 @@ class MtpGpuPrep:
             meta[:nd, RowField.DELTA] = mrope_deltas
         if bucket > nd:
             meta[nd:bucket] = self.pad_row()
-            if w:
-                bt[nd:bucket, :w] = 0
 
         self._d_rows[:bucket].copy_(h_rows[:bucket], non_blocking=True)
         if w:
-            self._d_bt[:bucket].copy_(h_bt[:bucket], non_blocking=True)
+            if row_state is None or row_state.shape[1] != w:
+                raise RuntimeError("an MTP step of a hybrid model needs its rows' state blocks")
+            self._d_bt[:nd, :w].copy_(row_state[:nd])
+            self._d_bt[nd:bucket].zero_()
 
         self._host_copy_done[slot].record(torch.cuda.current_stream(self.device))
         self._host_copy_pending[slot] = True

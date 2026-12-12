@@ -194,16 +194,15 @@ class Gpu:
     state, then sample.
 
     ``rows`` are ``(key, ctx, qlen, inputs, page_table, samples, verify,
-    blocks, snapshot)``. ``inputs`` is None when the first input is the
-    device's last token. ``blocks`` are the request's working state blocks
-    (empty without recurrent state); ``snapshot`` receives the row's final
-    state unless it is -1. ``ops`` are ``(src, dst)`` restores, or resets
+    blocks, snapshot, snapshot_end)``. ``inputs`` is None when the first
+    input is the device's last token. ``blocks`` are the request's working
+    state blocks (empty without recurrent state); ``snapshot`` receives the
+    state at length ``snapshot_end`` unless it is -1. ``ops`` are ``(src, dst)`` restores, or resets
     when ``src`` is -1. Returns the committed tokens of each row.
     """
 
     def __init__(self):
         self.kv: Dict[int, List[Optional[int]]] = {}
-        self.snapshot_stride_tokens = 0
         self.state: Dict[int, int] = {}
         self.pos: Dict[object, int] = {}
         self.last: Dict[object, int] = {}
@@ -248,7 +247,7 @@ class Gpu:
                 assert src in self.state, f"restore from unwritten snapshot {src}"
                 self._set_state(dst, self.state[src])
         staged = []
-        for key, ctx, qlen, inputs, table, samples, verify, blocks, snapshot in rows:
+        for key, ctx, qlen, inputs, table, samples, verify, blocks, snapshot, snapshot_end in rows:
             if verify:
                 # The plan's context is an upper bound; the device knows
                 # how much the previous step accepted.
@@ -282,10 +281,7 @@ class Gpu:
                 if not verify:
                     self._set_state(blocks[0], s)
                 if snapshot >= 0:
-                    end = ctx + qlen
-                    stride = self.snapshot_stride_tokens
-                    offset = end // stride * stride - ctx if stride else qlen
-                    self._set_state(snapshot, posts[offset - 1])
+                    self._set_state(snapshot, posts[snapshot_end - ctx - 1])
             staged.append((key, ctx, inputs, table, samples, verify, blocks, posts))
         out = []
         for key, ctx, inputs, table, samples, verify, blocks, posts in staged:
@@ -479,8 +475,6 @@ class RustDriver:
                                snapshot_alignment=snapshot_alignment,
                                **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp))
         self.gpu = Gpu()
-        if snapshot_alignment:
-            self.gpu.snapshot_stride_tokens = state * PAGE_SIZE
         self.policy = Policy()
         self.trace = Trace()
         self.results: Dict[int, List[List[int]]] = {}
@@ -552,6 +546,9 @@ class RustDriver:
                 expect.extend(plan["tokens"][at:at + qlen])
                 at += qlen
         assert ids == expect, "staged input ids"
+        if self.blocks:
+            assert plan.state.tolist() == [list(self.blocks[r]) for r in plan["req"]], \
+                "staged state blocks"
 
     # ---- runner ----
 
@@ -572,9 +569,10 @@ class RustDriver:
                 inputs = self.embed(self.seq_of[r], ctx, plan["tokens"][at:at + qlen])
                 at += qlen
             snapshot = plan["snapshot"][i] if plan["snapshot"] else -1
+            snapshot_end = plan["snapshot_end"][i] if plan["snapshot"] else 0
             rows.append((self.seq_of[r], ctx, qlen, inputs, list(self.tables[r]),
                          plan["samples"][i], device and verify_width,
-                         self.blocks.get(r, ()), snapshot))
+                         self.blocks.get(r, ()), snapshot, snapshot_end))
         ops = tuple(tuple(op) for op in plan["state_ops"])
         self.trace.plans.append(_plan_record(rows, ops))
         assert plan["step"] not in self.results

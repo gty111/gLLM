@@ -5,7 +5,6 @@ from typing import List, Optional
 import numpy as np
 import torch
 
-from gllm.distributed.parallel_state import get_pp_size
 from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
 from gllm.runtime.input_kernels import ROW_W, RowField, derive_token_metadata
 from gllm.runtime.core_plan import encode_rows, shared_host_plan_staging
@@ -297,7 +296,8 @@ class InputData:
         meta[:, RowField.PAGES] = pages_np
         staging = shared_host_plan_staging(mm, tables.table.device)
         plan = staging.load(encode_rows(
-            meta, np.asarray(ids, dtype=np.int64), pack_sampling(seqs, mm.vocab_size)))
+            meta, np.asarray(ids, dtype=np.int64), pack_sampling(seqs, mm.vocab_size),
+            state=self._host_state_blocks(seqs)))
         step = staging.upload(plan, stream)
         self.cal_input_staged(
             seqs, plan, step, num_decodes=num_decodes,
@@ -306,6 +306,24 @@ class InputData:
         # Rows this side of the table assigned (before the engine core owns
         # it) stay valid only until one is recycled.
         self.staged_table_epoch = None if tables.core_owned else tables.epoch
+
+    def _host_state_blocks(self, seqs) -> Optional[np.ndarray]:
+        """Each row's recurrent-state blocks as the sequences record them,
+        for a step built on the host; ``None`` without recurrent state."""
+        if self.use_ssm_cache:
+            width = 1 + (getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
+        elif self.use_recurrent_state:
+            width = 1
+        else:
+            return None
+        state = np.zeros((len(seqs), width), dtype=np.int64)
+        for i, seq in enumerate(seqs):
+            blocks = seq.ssm_block_table
+            if blocks is not None and len(blocks) == width:
+                state[i] = blocks
+            else:
+                state[i, 0] = seq.recurrent_state_slot or 0
+        return state
 
     def cal_input_staged(
         self, seqs: List[GenerationSequence], step, device, *, num_decodes: int,
@@ -371,105 +389,56 @@ class InputData:
         pages = meta[:, RowField.PAGES].astype(np.int32)
         self.row_pages_cpu = pages
         self.block_table_cols = max(1, int(pages.max()))
+        state = step.state
         if self.use_recurrent_state:
-            self._cal_recurrent_state_metadata(seqs)
+            if state is None:
+                raise RuntimeError("a staged step of a recurrent model carries no state blocks")
+            # Each row's committed state block, which the engine core names.
+            self.recurrent_state_slot_per_seq_cpu = torch.from_numpy(
+                state[:, 0].astype(np.int32))
         if self.use_ssm_cache:
-            self._cal_ssm_metadata(seqs, ctx, qlen, num_decodes=plan.num_decodes)
+            self._cal_ssm_metadata(
+                seqs, ctx, qlen, state, step.view("snapshot"),
+                step.view("snapshot_end"))
         if self.use_mla:
             self._cal_mla_metadata()
 
-    def _cal_recurrent_state_metadata(self, seqs: List[GenerationSequence]):
-        """Build the per-seq recurrent working-slot ids for this batch.
-
-        ``recurrent_state_slot_per_seq[i]`` = ``seqs[i].recurrent_state_slot``,
-        or 0 (the dummy slot) if the seq somehow has none, which should never
-        happen because the scheduler allocates one before this method is
-        called. Shared by GDN/Mamba and DeepSeek-V4.
-        """
-        slots = np.asarray(
-            [seq.recurrent_state_slot or 0 for seq in seqs], dtype=np.int32
-        )
-        self.recurrent_state_slot_per_seq_cpu = torch.as_tensor(
-            slots, device="cpu"
-        ).pin_memory()
-
     def _cal_ssm_metadata(
-        self, seqs: List[GenerationSequence], ctx, qlen, *,
-        num_decodes: Optional[int] = None,
+        self, seqs: List[GenerationSequence], ctx, qlen, state=None,
+        snapshots=None, snapshot_ends=None,
     ):
         """Build the GDN-only initial-state flag + snapshot target from each
-        row's cached context ``ctx`` and query length ``qlen``.
+        row's cached context ``ctx`` and query length ``qlen``, and with
+        speculative decoding the rows' ``state`` blocks as the verify block
+        table.
 
         * ``has_initial_state_per_seq[i]`` = True when the row has cached
           context. This covers both chunked-prefill continuation and prefix-cache
           hits whose snapshot the plan's state ops already copied into the
           working slot.
-        * ``ssm_snapshot_write_slot_per_seq[i]`` = snapshot arena slot id to
-          which the GDN layer should copy this seq's working state at the
-          end of this forward, or -1 if no snapshot is wanted. Populated
-          only for prefill rows whose chunk ends exactly on a page boundary
-          and for which the segment's ``reserve_ssm_snapshot`` hook (the
-          engine core's plan, with prefix caching on) returns a block.
+        * ``ssm_snapshot_write_slot_per_seq[i]`` = snapshot block that
+          receives the row's working state at the end of this forward, or
+          -1. ``snapshots`` holds the engine core's choice per row (prefill
+          rows only, with prefix caching on) and ``snapshot_ends`` the
+          sequence length whose state it captures: the row end, or a point
+          inside the row (a chunk checkpoint).
         """
         bs = len(seqs)
         has_init = np.asarray(ctx) > 0
         snap_targets = np.full(bs, -1, dtype=np.int32)
-        snapshot_candidates = []
-        snapshot_pending = []
         checkpoint_rows = []
         self.ssm_chunk_checkpoints = None
-
-        # The engine core installs ``reserve_ssm_snapshot`` on the segment
-        # when prefix caching is on. The segment itself is created lazily by
-        # :meth:`MemoryManager.init`, so during the pre-init profile run
-        # there may be none yet — fall back to ``None`` (no snapshots).
-        segment = getattr(self.memory_manager, "segment", None)
-        reserve = getattr(segment, "reserve_ssm_snapshot", None)
-        page_size = self.memory_manager.page_size
-
-        for i, seq in enumerate(seqs):
-            # Snapshot timing: prefill chunk landing on a page boundary. The
-            # state block is reserved HERE, lazily, and only for boundaries on
-            # the coarse ``ssm_snapshot_stride`` grid. Entries are borrowed
-            # dynamically from the shared arena and can later be reclaimed
-            # under KV/working-state pressure. Decode rows
-            # skip this branch since ``computed_prompt`` flips True before any
-            # decode token is emitted (see GenerationSequence), and ``reserve`` is None for
-            # non-prefix-cache runs.
-            # Honor the same partition as attention/MM when eager MTP
-            # temporarily shifts a completed request inside its prompt.
-            is_decode = seq.computed_prompt if num_decodes is None else i < num_decodes
-            if reserve is None or is_decode:
-                continue
-            end_tokens = int(ctx[i] + qlen[i])
-            snapshot_end = getattr(seq, "_ssm_snapshot_end", None) or end_tokens
-            if snapshot_end == 0 or snapshot_end % page_size != 0:
-                continue
-            page_idx = (snapshot_end // page_size) - 1
-            if page_idx < 0 or page_idx >= len(seq.page_table):
-                continue
-            page_num = seq.page_table[page_idx]
-            offset = snapshot_end - int(ctx[i]) if snapshot_end < end_tokens else 0
-            if get_pp_size() == 1:
-                # Overlap scheduling prebuilds CPU metadata for a future batch.
-                # That batch may subsequently be compacted or discarded after
-                # the preceding async completion retires some rows. Reserving a
-                # snapshot here would therefore publish storage for a forward
-                # that might never launch. Keep only the allocation-free intent;
-                # ``copy_to_input_buffer`` materializes it immediately before
-                # H2D, after the prefetched batch is known to be executable.
-                snapshot_candidates.append((i, page_num, snapshot_end, offset))
-            else:
-                # PP followers need the driver's slot assignment in the
-                # scheduling payload, so retain the synchronous preparation
-                # protocol until PP supports overlap scheduling.
-                snap_slot = reserve(page_num, snapshot_end)
-                if snap_slot is not None:
-                    if offset:
-                        checkpoint_rows.append((i, offset, snap_slot))
-                    else:
-                        snap_targets[i] = snap_slot
-                    snapshot_pending.append((page_num, snap_slot))
+        if snapshots is not None and len(snapshots):
+            for i in np.flatnonzero(np.asarray(snapshots) >= 0).tolist():
+                end = int(ctx[i] + qlen[i])
+                point = int(snapshot_ends[i])
+                if not ctx[i] < point <= end:
+                    raise RuntimeError(
+                        f"row {i} snapshots at {point}, outside ({ctx[i]}, {end}]")
+                if point < end:
+                    checkpoint_rows.append((i, point - int(ctx[i]), int(snapshots[i])))
+                else:
+                    snap_targets[i] = snapshots[i]
 
         self.has_initial_state_per_seq_cpu = torch.as_tensor(
             has_init, device="cpu"
@@ -484,35 +453,17 @@ class InputData:
             0, dtype=torch.long, device="cpu", pin_memory=True
         )
         self._ssm_snapshot_valid_rows = ()
-        self._ssm_snapshot_candidates = tuple(snapshot_candidates)
-        self._ssm_snapshot_writes_pending = tuple(snapshot_pending)
         self._ssm_checkpoint_rows = tuple(checkpoint_rows)
 
-        # Spec-decode 2D block table plus accepted count for hybrid MTP.
-        # Built only when at least one seq carries a ``ssm_block_table`` (MTP on).
-        # ``ssm_block_table_2d[i]`` = the seq's ``1+k`` state block ids; the GDN
-        # verify kernel writes each verify token's post-state to its column and
-        # reads the resume state from column ``num_accepted-1``. Non-MTP runs
-        # leave these ``None`` and keep the scalar ``recurrent_state_slot_per_seq``.
-        bt0 = next((s.ssm_block_table for s in seqs if s.ssm_block_table), None)
-        if bt0 is not None:
-            width = len(bt0)
-            bt2d = np.zeros((len(seqs), width), dtype=np.int32)
-            nacc = np.ones(len(seqs), dtype=np.int32)
-            for i, seq in enumerate(seqs):
-                if seq.ssm_block_table is not None:
-                    bt2d[i, :] = seq.ssm_block_table
-                    nacc[i] = seq.ssm_num_accepted
-                else:
-                    # Shouldn't happen in a homogeneous MTP batch; fall back to
-                    # the scalar slot in column 0 so the kernel still resolves.
-                    bt2d[i, 0] = seq.recurrent_state_slot or 0
-            self.ssm_block_table_2d_cpu = torch.as_tensor(
-                bt2d, device="cpu"
-            ).pin_memory()
-            self.ssm_num_accepted_cpu = torch.as_tensor(
-                nacc, device="cpu"
-            ).pin_memory()
+        # Spec-decode 2D block table for hybrid MTP: each row's ``1+k`` state
+        # blocks, which the engine core keeps with the committed state first.
+        # The GDN verify kernel writes each verify token's post-state to its
+        # column and reads the resume state from column ``num_accepted-1``
+        # (1 for a staged row). Without speculation the scalar
+        # ``recurrent_state_slot_per_seq`` is all there is.
+        if state is not None and state.shape[1] > 1:
+            self.ssm_block_table_2d_cpu = torch.from_numpy(state.astype(np.int32))
+            self.ssm_num_accepted_cpu = torch.ones(len(seqs), dtype=torch.int32)
         else:
             self.ssm_block_table_2d_cpu = None
             self.ssm_num_accepted_cpu = None
@@ -539,10 +490,8 @@ class InputData:
         self.query_start_loc[: staged.query_start.shape[0]].copy_(staged.query_start)
 
         if self.use_recurrent_state:
-            n_seqs = self.recurrent_state_slot_per_seq_cpu.shape[0]
-            self.recurrent_state_slot_per_seq[:n_seqs].copy_(
-                self.recurrent_state_slot_per_seq_cpu, non_blocking=True
-            )
+            n_seqs = staged.state.shape[0]
+            self.recurrent_state_slot_per_seq[:n_seqs].copy_(staged.state[:, 0])
 
         if self.use_ssm_cache:
             n_seqs = self.has_initial_state_per_seq_cpu.shape[0]
@@ -566,10 +515,8 @@ class InputData:
             bt2d_cpu = getattr(self, "ssm_block_table_2d_cpu", None)
             if bt2d_cpu is not None and hasattr(self, "ssm_block_table_2d"):
                 r, w = bt2d_cpu.shape
-                self.ssm_block_table_2d[:r, :w].copy_(bt2d_cpu, non_blocking=True)
-                self.ssm_num_accepted[: bt2d_cpu.shape[0]].copy_(
-                    self.ssm_num_accepted_cpu, non_blocking=True
-                )
+                self.ssm_block_table_2d[:r, :w].copy_(staged.state)
+                self.ssm_num_accepted[:r].fill_(1)
 
         if self.use_mla:
             self._set_mla_metadata()
@@ -608,36 +555,12 @@ class InputData:
         )
 
     def _materialize_ssm_snapshot_targets(self) -> None:
-        """Reserve snapshot slots only for a batch that will really launch.
-
-        CPU metadata may live speculatively in the overlap worker. Allocation
-        and cache-validity are stateful, so they cannot happen during that
-        speculative phase. This method runs at the H2D boundary: no scheduler
-        allocation can interleave before the model forward is enqueued.
-        """
-        candidates = getattr(self, "_ssm_snapshot_candidates", ())
+        """Upload the step's chunk checkpoints and snapshot copy indices."""
         self.ssm_chunk_checkpoints = None
         if not self.use_ssm_cache:
             return
-        inside = list(getattr(self, "_ssm_checkpoint_rows", ()))
+        inside = getattr(self, "_ssm_checkpoint_rows", ())
         targets = self.ssm_snapshot_write_slot_per_seq_cpu
-        if candidates:
-            segment = getattr(self.memory_manager, "segment", None)
-            reserve = getattr(segment, "reserve_ssm_snapshot", None)
-            if reserve is not None:
-                pending = []
-                for row, page_num, end_tokens, offset in candidates:
-                    slot = reserve(page_num, end_tokens)
-                    if slot is None:
-                        continue
-                    if offset:
-                        inside.append((row, offset, slot))
-                    else:
-                        targets[row] = slot
-                    pending.append((page_num, slot))
-                self._ssm_snapshot_writes_pending = tuple(pending)
-            self._ssm_snapshot_candidates = ()
-
         if inside:
             metadata = torch.full(
                 (targets.numel(), 2), -1, dtype=torch.int32,
@@ -670,22 +593,6 @@ class InputData:
             dst_idx.copy_(targets.index_select(0, valid_rows))
         self.ssm_snapshot_src_idx_cpu = src_idx
         self.ssm_snapshot_dst_idx_cpu = dst_idx
-
-    def mark_ssm_snapshot_writes_enqueued(self) -> None:
-        """Publish snapshot validity after the GDN copy has been enqueued."""
-        pending = getattr(self, "_ssm_snapshot_writes_pending", ())
-        if not pending:
-            return
-        segment = getattr(self.memory_manager, "segment", None)
-        if segment is None:
-            self._ssm_snapshot_writes_pending = ()
-            return
-        for page_num, slot in pending:
-            # A mapping mismatch means arena pressure reclaimed the intent
-            # before launch. Never publish a different tenant as this page's
-            # recurrent state.
-            segment.publish_ssm_snapshot(page_num, slot)
-        self._ssm_snapshot_writes_pending = ()
 
     def mark_gpu_buffer_shapes(
         self,
@@ -764,9 +671,7 @@ class InputData:
         for name, tensor in shapes.items():
             setattr(self, name, tensor)
         self.block_table_cols = self.max_num_block
-        self._ssm_snapshot_candidates = ()
         self._ssm_checkpoint_rows = ()
-        self._ssm_snapshot_writes_pending = ()
         self._ssm_snapshot_valid_rows = ()
         self.ssm_chunk_checkpoints = None
         self.seqs = seqs
@@ -855,9 +760,7 @@ class InputData:
         "ssm_snapshot_src_idx_cpu",
         "ssm_snapshot_dst_idx_cpu",
         "_ssm_snapshot_valid_rows",
-        "_ssm_snapshot_candidates",
         "_ssm_checkpoint_rows",
-        "_ssm_snapshot_writes_pending",
         "ssm_block_table_2d_cpu",
         "ssm_num_accepted_cpu",
     )

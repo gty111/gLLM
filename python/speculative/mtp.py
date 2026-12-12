@@ -927,7 +927,6 @@ class MtpMixin:
             s.to_compute_token_num = qlen
             if self.memory_manager.ssm_segment is not None and self.speculative_num_draft_tokens > 0:
                 s.ssm_block_table = [0] * k1
-                s.ssm_num_accepted = 1
             if self.memory_manager.recurrent_segment is not None:
                 # The dummy row borrows the padding slot, which no live request
                 # owns.
@@ -1122,6 +1121,7 @@ class MtpMixin:
             bucket,
             epoch=self._mtp_prep_epoch,
             row_meta=self._mtp_staged_rows(len(decode_seqs)),
+            row_state=self._mtp_staged(len(decode_seqs))[1].state,
             # Host values are only staging fallbacks for a chained step; the
             # authoritative context/x1/resume column is overwritten D2D below.
             x1=([0] * len(decode_seqs) if torch.is_tensor(x1) else x1),
@@ -1503,26 +1503,12 @@ class MtpMixin:
         self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(self.memory_manager, decode_seqs)
         self._mtp_prep_epoch += 1
 
-        # --- Hybrid GDN recurrent-state: block-table column commit ---
-        # The verify forward (GDN ``_forward_mtp_verify``) wrote each of the
-        # ``1+k`` verify tokens' post-state into that column of every seq's SSM
-        # block table (column 0 held the committed pre-x1 state on entry). After
-        # the accept step decides how many drafts each seq kept (``na``), the
-        # exact post-acceptance state (after ``1+na`` committed tokens) sits at
-        # column ``na``. We promote it to column 0 so the plain decode /
-        # snapshot paths keep reading column 0. Pure-attention models (DeepSeek
-        # MTP) have no SSM segment and skip this.
-        _ssm_seg = getattr(self.memory_manager, "ssm_segment", None)
-        _has_gdn = _ssm_seg is not None and all(
-            s.ssm_block_table is not None for s in decode_seqs
-        )
-        # A target bonus is not a verify INPUT, so it has no KV/GDN state yet:
+        # A target bonus is not a verify input, so it has no KV/GDN state yet:
         # it is emitted as the seq's new uncached last token. Its draft seed is
         # the target hidden at the accepted verify row, and the recurrent state
-        # *before* the bonus is the checkpoint in column ``na``, which the
-        # accept path below promotes to column zero. Whatever step runs next
-        # (verify or plain decode) consumes the bonus exactly once.
-
+        # before the bonus is the verify checkpoint of its last consumed token,
+        # which the engine core makes the request's first state block. Whatever
+        # step runs next (verify or plain decode) consumes the bonus once.
 
         # --- 1. Draft k tokens per seq. ---
         # The drafter proposes on the device when its graphs cover the batch;
@@ -1839,31 +1825,9 @@ class MtpMixin:
         # context it belongs to, so a stale one can never be mistaken for a hit.
         self._mtp_relay.update(new_relay)
 
-        # --- Hybrid GDN recurrent-state: commit the accepted column to col 0 ---
-        # The verify forward wrote token t's post-state into block-table column
-        # t. Each seq consumed ``1+na`` tokens, so the post-acceptance state is
-        # already sitting in the block at column ``na``. Rather than COPY that
-        # block's 18.6MB (all 18 layers) into column 0 -- pure memory-bandwidth
-        # cost, ~2.2ms at nd=64 -- we just SWAP the two block-table entries: the
-        # physical block holding the committed state becomes column 0, and the
-        # old column-0 block moves to column ``na`` where it's overwritten as
-        # scratch by the next verify. O(1) per seq, zero data movement. The next
-        # step rebuilds ``ssm_block_table_2d`` / ``recurrent_state_slot`` from the
-        # (now-permuted) list, so decode/snapshot read the committed state from
-        # column 0 as before. na==0 -> committed state already at column 0.
-        if _has_gdn:
-            for i in range(nd):
-                na = n_accepted[i]
-                if na > 0:
-                    bt = decode_seqs[i].ssm_block_table
-                    bt[0], bt[na] = bt[na], bt[0]
-                    # Keep the scalar slot mirror consistent with column 0 (read
-                    # by the plain decode path + prefix-cache snapshot capture).
-                    decode_seqs[i].recurrent_state_slot = bt[0]
-                # Reset the persisted resume column: committed state is now at
-                # column 0, so next step's num_accepted is neutral (1).
-                decode_seqs[i].ssm_num_accepted = 1
-
+        # The verify forward wrote token t's post-state into state block t;
+        # the engine core makes the block of the last consumed token each
+        # request's first once the step is collected.
         return results + prefill_tokens
 
     def step_once_mtp_async(self) -> MtpAsyncCompletion:
@@ -1954,7 +1918,6 @@ class MtpMixin:
             state_n = state.batch_size
             relay_hidden = state.relay_hidden[:state_n].clone()
             contexts = state.context_lens[:state_n].cpu().tolist()
-            resume = state.resume_num_accepted[:state_n].cpu().tolist()
             candidates = list(materialize_seqs or seqs)
             by_id = {s.seq_id: s for s in candidates}
             missing = [seq_id for seq_id in state.seq_ids if seq_id not in by_id]
@@ -1967,16 +1930,10 @@ class MtpMixin:
                 if getattr(seq, "_overlap_freed", False):
                     continue
                 self._mtp_relay[seq.seq_id] = (int(contexts[i]), relay_hidden[i])
-                na = int(resume[i]) - 1
-                if seq.ssm_block_table is not None:
-                    if na > 0:
-                        bt = seq.ssm_block_table
-                        bt[0], bt[na] = bt[na], bt[0]
-                        seq.recurrent_state_slot = bt[0]
-                    seq.ssm_num_accepted = 1
-            # The GPU state used the pre-materialization block-table ordering.
-            # Invalidate it so a later async run starts from the CPU column-0
-            # view installed above instead of mixing the two conventions.
+            # The GPU state resumes from the block of each request's last
+            # consumed token; the engine core makes that block the first one
+            # at this drain. Invalidate the state so a later async run starts
+            # from the core's order (resume column 0).
             state.reset()
         self._record_mtp_metrics(len(seqs), self.speculative_num_draft_tokens, [v - 1 for v in valid])
         return committed

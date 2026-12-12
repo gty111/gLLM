@@ -40,7 +40,7 @@ def encode_plan(*, step=0, num_decode=0, decode_width=1, chain=False, req=(), ro
                 ctx=None, qlen=None, device_input=None, samples=None, tokens=(),
                 admitted=(), page_reset=(), page_req=(), page_offset=(), page_count=(),
                 pages=(), state_req=(), state_blocks=(), state_ops=(), snapshot=(),
-                released=(), **_) -> bytes:
+                snapshot_end=None, released=(), **_) -> bytes:
     """An unstaged plan with the given fields (host section only)."""
     n = len(req)
     ctx = [0] * n if ctx is None else ctx
@@ -49,7 +49,7 @@ def encode_plan(*, step=0, num_decode=0, decode_width=1, chain=False, req=(), ro
     samples = [False] * n if samples is None else samples
     header = [core_plan.VERSION, step, num_decode, decode_width, int(chain), n, len(tokens), 0, 0, 0,
               len(admitted), len(page_reset), len(page_req), len(pages), len(state_req),
-              len(state_blocks), len(state_ops), len(snapshot), len(released), len(row)]
+              len(state_blocks), len(state_ops), len(snapshot), len(released), len(row), 0]
     words = header + [r + 1 for r in req]
     for field in (req, row, ctx, qlen, [int(x) for x in device_input],
                   [int(x) for x in samples], tokens):
@@ -61,7 +61,8 @@ def encode_plan(*, step=0, num_decode=0, decode_width=1, chain=False, req=(), ro
         words += list(field)
     for pair in state_ops:
         words += list(pair)
-    words += list(snapshot) + list(released)
+    snapshot_end = [0] * len(snapshot) if snapshot_end is None else snapshot_end
+    words += list(snapshot) + list(snapshot_end) + list(released)
     return np.asarray(words, dtype=np.int64).tobytes()
 
 class _InputData:
@@ -79,39 +80,28 @@ class _InputData:
         for seq, (ctx, qlen, start) in zip(seqs, meta[:, :3].tolist()):
             seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
             seq.to_compute_tokens = ids[start:start + qlen]
-        self._stage(seqs, num_decodes)
+        self._stage(seqs, num_decodes, plan.view("snapshot").tolist())
 
-    def stage_sequences(self, seqs, *, num_decodes=None, stream=None):
-        self._stage(seqs, num_decodes)
+    def stage_sequences(self, seqs, *, num_decodes=None, num_mtp_verify_rows=0, lead=None,
+                        stream=None):
+        self._stage(seqs, num_decodes, ())
 
-    def _stage(self, seqs, num_decodes):
+    def _stage(self, seqs, num_decodes, snapshots):
         if num_decodes is None:
             # A later pipeline stage: the records' progress says which rows decode.
             num_decodes = sum(1 for s in seqs if s.computed_prompt)
         assert all(s.computed_prompt for s in seqs[:num_decodes])
         assert not any(s.computed_prompt for s in seqs[num_decodes:])
         self.seqs = list(seqs)
+        # The plan names each prefill row's snapshot block, if any.
         self.ssm_snapshot_write_slot_per_seq_cpu = torch.full((len(seqs),), -1, dtype=torch.int32)
-        # Prefill rows ending on a page boundary may snapshot their state.
-        self.candidates = []
-        for i, seq in enumerate(seqs[num_decodes:], num_decodes):
-            end = seq.computed_token_num + seq.to_compute_token_num
-            if end % PAGE_SIZE == 0:
-                self.candidates.append((i, seq.page_table[end // PAGE_SIZE - 1], end))
-        if core_worker.get_pp_size() > 1:
-            # With pipeline stages the real builder reserves right here.
-            self._reserve(self.segment)
+        for i, block in enumerate(snapshots):
+            if block >= 0:
+                assert i >= num_decodes, "a decode row takes a snapshot"
+                self.ssm_snapshot_write_slot_per_seq_cpu[i] = block
 
     def copy_to_input_buffer(self, segment):
-        self._reserve(segment)
-
-    def _reserve(self, segment):
-        reserve = getattr(segment, "reserve_ssm_snapshot", None)
-        for i, page, end in self.candidates if reserve is not None else ():
-            slot = reserve(page, end)
-            if slot is not None:
-                self.ssm_snapshot_write_slot_per_seq_cpu[i] = slot
-        self.candidates = []
+        pass
 
 
 class _Tables:

@@ -12,14 +12,14 @@ from typing import Optional
 import numpy as np
 import torch
 
-HEADER = 20
-VERSION = 1
+HEADER = 21
+VERSION = 2
 ROW_W = 8
 
 # Header word of each count.
 (_VERSION, _STEP, _NUM_DECODE, _WIDTH, _CHAIN, _ROWS, _TOKENS, _STAGED, _IDS,
  _WRITES, _ADMITTED, _RESETS, _DELTAS, _PAGES, _STATE_REQ, _STATE_BLOCKS,
- _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS) = range(HEADER)
+ _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS, _STATE_WIDTH) = range(HEADER)
 
 
 class Plan:
@@ -28,9 +28,11 @@ class Plan:
     ``words`` is the whole plan; ``device`` its device section, whose views
     ``table_writes`` (``[3, m]``: rows, cols, pages), ``slots``
     (``last_token`` slot of each row) and, for a staged step, ``meta``
-    (``[rows, ROW_W]``), ``ids``, ``query_start`` and ``sampling``
+    (``[rows, ROW_W]``), ``ids``, ``query_start``, ``sampling``
     (``int32``: temperature and top-p bits, then top-k, each ``rows`` long)
-    have fixed offsets within it (``*_at`` attributes).
+    and ``state`` (``[rows, state_width]`` recurrent-state blocks, the
+    first holding the committed state) have fixed offsets within it
+    (``*_at`` attributes).
     """
 
     def __init__(self, data, words: Optional[np.ndarray] = None):
@@ -45,6 +47,7 @@ class Plan:
         self.chain = bool(h[_CHAIN])
         n = self.num_rows = h[_ROWS]
         self.staged = bool(h[_STAGED])
+        self.state_width = h[_STATE_WIDTH]
         m = h[_WRITES]
         at = HEADER
         self.device_start = at
@@ -61,6 +64,8 @@ class Plan:
             at += n + 1
             self.sampling_at = (at, at + (3 * n + 1) // 2)
             at += (3 * n + 1) // 2
+            self.state_at = (at, at + n * self.state_width)
+            at += n * self.state_width
         self.device_end = at
         self._host = {}
         for name, size in (
@@ -71,6 +76,7 @@ class Plan:
             ("page_count", h[_DELTAS]), ("pages", h[_PAGES]),
             ("state_req", h[_STATE_REQ]), ("state_blocks", h[_STATE_BLOCKS]),
             ("state_ops", 2 * h[_STATE_OPS]), ("snapshot", h[_SNAPSHOT]),
+            ("snapshot_end", h[_SNAPSHOT]),
             ("released", h[_RELEASED]),
         ):
             self._host[name] = (at, at + size)
@@ -109,6 +115,12 @@ class Plan:
     def sampling(self) -> np.ndarray:
         return self._dev(self.sampling_at).view(np.int32)[: 3 * self.num_rows]
 
+    @property
+    def state(self) -> Optional[np.ndarray]:
+        if not self.state_width:
+            return None
+        return self._dev(self.state_at).reshape(self.num_rows, self.state_width)
+
     # ---- the field names, as lists ----------------------------------------
 
     def __getitem__(self, name: str):
@@ -142,7 +154,7 @@ class Plan:
 class DeviceStep:
     """A staged step's device-section views (see :class:`Plan`)."""
 
-    __slots__ = ("writes", "slots", "meta", "ids", "query_start", "sampling")
+    __slots__ = ("writes", "slots", "meta", "ids", "query_start", "sampling", "state")
 
     def __init__(self, plan: Plan, dev):
         def span(at):
@@ -155,6 +167,8 @@ class DeviceStep:
         self.ids = span(plan.ids_at)
         self.query_start = span(plan.query_start_at)
         self.sampling = span(plan.sampling_at).view(torch.int32)[: 3 * plan.num_rows]
+        self.state = (span(plan.state_at).view(plan.num_rows, plan.state_width)
+                      if plan.state_width else None)
 
 
 class PlanStaging:
@@ -213,7 +227,8 @@ class PlanStaging:
 
 
 def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
-                num_decode: int = 0, decode_width: int = 1) -> bytes:
+                num_decode: int = 0, decode_width: int = 1,
+                state: Optional[np.ndarray] = None) -> bytes:
     """A staged plan of rows built on the host, for forwards the engine
     core does not plan (warmup and graph capture, eager speculative
     forwards, DP fillers).
@@ -221,8 +236,10 @@ def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
     ``meta`` is ``[n, ROW_W]`` (``ctx, qlen, table row, pages`` filled; the
     query starts are derived here), ``ids`` every row's input ids in row
     order and ``sampling`` ``int32 [3, n]``: temperature and top-p as
-    ``f32`` bits, then top-k. The host section names no requests. A
-    verify step's ``num_decode`` leading rows are ``decode_width`` wide."""
+    ``f32`` bits, then top-k; ``state``, when the model keeps recurrent
+    state, each row's ``[n, width]`` state blocks. The host section names
+    no requests. A verify step's ``num_decode`` leading rows are
+    ``decode_width`` wide."""
     n = meta.shape[0]
     header = np.zeros(HEADER, dtype=np.int64)
     header[_VERSION] = VERSION
@@ -231,6 +248,8 @@ def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
     header[_WIDTH] = decode_width
     header[_STAGED] = 1
     header[_IDS] = ids.shape[0]
+    state = np.zeros((n, 0), dtype=np.int64) if state is None else np.asarray(state, dtype=np.int64)
+    header[_STATE_WIDTH] = state.shape[1]
     rows = np.array(meta, dtype=np.int64)
     query_start = np.zeros(n + 1, dtype=np.int64)
     np.cumsum(rows[:, 1], out=query_start[1:])
@@ -240,6 +259,7 @@ def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
     return np.concatenate((
         header, np.zeros(n, dtype=np.int64), rows.reshape(-1),
         np.asarray(ids, dtype=np.int64), query_start, halves.view(np.int64),
+        state.reshape(-1),
         # req, ctx, qlen, device_input, samples (the row list is empty).
         np.zeros(5 * n, dtype=np.int64),
     )).tobytes()

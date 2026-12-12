@@ -24,6 +24,12 @@ pub struct BatchPlan {
     /// Each row's request sampling inputs (with rows): temperature and
     /// top-p as `f32` bits, top-k.
     pub sampling: Vec<(u32, u32, i32)>,
+    /// Recurrent-state blocks a row's request holds (with rows; 0 without
+    /// recurrent state), and each row's blocks, packed by row. The first
+    /// holds the request's committed state; a verify step writes its
+    /// token `t`'s state into block `t`.
+    pub state_width: usize,
+    pub row_state: Vec<u32>,
     /// Device page-table writes before the step: `table[row][col] = page`.
     pub table_row: Vec<u32>,
     pub table_col: Vec<u32>,
@@ -53,9 +59,12 @@ pub struct BatchPlan {
     pub state_blocks: Vec<u32>,
     /// Applied in order before the forward.
     pub state_ops: Vec<StateOp>,
-    /// Per row: snapshot block that receives the row's final state, or -1.
-    /// Empty without recurrent state.
+    /// Per row: snapshot block that receives the row's state at token
+    /// `snapshot_end[i]`, or -1. Empty without recurrent state.
     pub snapshot: Vec<i32>,
+    /// Per row: the sequence length whose state the snapshot captures (the
+    /// row end, or a grid point inside the row); 0 without a snapshot.
+    pub snapshot_end: Vec<u32>,
     /// Request slots whose pages were released; the slot may be reused by a
     /// later `admitted` entry.
     pub released: Vec<u32>,
@@ -141,9 +150,9 @@ impl Output {
 }
 
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
-pub const PLAN_HEADER: usize = 20;
+pub const PLAN_HEADER: usize = 21;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 1;
+pub const PLAN_VERSION: i64 = 2;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -151,7 +160,8 @@ impl BatchPlan {
     /// Header (`PLAN_HEADER` words): version, step, num_decode,
     /// decode_width, chain, rows, host tokens, staged (0/1), staged ids,
     /// table writes, admitted, page resets, page deltas, pages, state
-    /// requests, state blocks, state ops, snapshots, released, table rows.
+    /// requests, state blocks, state ops, snapshots, released, table rows,
+    /// state width.
     ///
     /// Then the device section, one contiguous run the runner uploads as
     /// is: the table writes (`rows, cols, pages`), each row's
@@ -159,7 +169,8 @@ impl BatchPlan {
     /// (`ctx, qlen, start, table row, pages, 0, 0, 0` per row), the input
     /// ids (`-(req + 1)` names `last_token[req]`), the query start
     /// offsets, and the sampling inputs (temperature and top-p as `f32`,
-    /// top-k as `i32`, each a run of rows, packed two to a word).
+    /// top-k as `i32`, each a run of rows, packed two to a word), then
+    /// each row's `state width` recurrent-state blocks.
     ///
     /// A step is staged when the core names device page-table rows.
     /// A verify row's ids are `-(req + 1)` and `width - 1` zeros: the
@@ -169,7 +180,7 @@ impl BatchPlan {
     /// Then the host section: req, row, ctx, qlen, device_input, samples,
     /// tokens, admitted `(req, seq_id)` pairs, page_reset, page_req,
     /// page_offset, page_count, pages, state_req, state_blocks, state ops
-    /// `(src, dst)` (`src` -1 for a reset), snapshot, released.
+    /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released.
     pub fn encode(&self) -> Vec<u8> {
         let n = self.req.len();
         let verify = if self.decode_width > 1 { self.num_decode } else { 0 };
@@ -206,6 +217,7 @@ impl BatchPlan {
             self.snapshot.len() as i64,
             self.released.len() as i64,
             self.row.len() as i64,
+            if staged { self.state_width as i64 } else { 0 },
         ]);
         debug_assert_eq!(w.len(), PLAN_HEADER);
         // Device section.
@@ -250,6 +262,8 @@ impl BatchPlan {
                 halves.push(0);
             }
             w.extend(halves.chunks(2).map(|p| ((p[1] as u64) << 32 | p[0] as u64) as i64));
+            debug_assert_eq!(self.row_state.len(), n * self.state_width);
+            w.extend(self.row_state.iter().map(|&b| b as i64));
         }
         // Host section.
         w.extend(self.req.iter().map(|&x| x as i64));
@@ -276,6 +290,8 @@ impl BatchPlan {
             }
         }
         w.extend(self.snapshot.iter().map(|&x| x as i64));
+        debug_assert_eq!(self.snapshot_end.len(), self.snapshot.len());
+        w.extend(self.snapshot_end.iter().map(|&x| x as i64));
         w.extend(self.released.iter().map(|&x| x as i64));
         let mut out = Vec::with_capacity(8 * w.len());
         for x in w {

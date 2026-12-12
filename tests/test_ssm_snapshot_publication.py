@@ -1,89 +1,72 @@
+"""Snapshot targets and the length each captures come from the engine
+core's plan; the runner only places them in the forward."""
 from types import SimpleNamespace
 
-import torch
+import numpy as np
 import pytest
+import torch
 
-import gllm.runtime.input_data as input_data_module
 from gllm.runtime.input_data import InputData
-from gllm.runtime.sequence import GenerationSequence
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned metadata requires CUDA")
 
 
-class _SnapshotSegment:
-    def __init__(self):
-        self.calls = []
-        self.page2ssm_snapshot = [None] * 32
-        self.page2ssm_snapshot_valid = [False] * 32
-
-    def reserve_ssm_snapshot(self, page_num, end_tokens):
-        self.calls.append((page_num, end_tokens))
-        self.page2ssm_snapshot[page_num] = 7
-        return 7
-
-    def publish_ssm_snapshot(self, page_num, slot):
-        if self.page2ssm_snapshot[page_num] == slot:
-            self.page2ssm_snapshot_valid[page_num] = True
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned metadata requires CUDA")
-@pytest.mark.parametrize("pp_size", [1, 2])
-def test_overlap_snapshot_is_reserved_and_published_at_launch(monkeypatch, pp_size):
-    monkeypatch.setattr(input_data_module, "get_pp_size", lambda: pp_size)
-    segment = _SnapshotSegment()
+def _input_data():
     manager = SimpleNamespace(
         page_size=16,
         use_mla=False,
         use_recurrent_state=True,
         use_ssm_cache=True,
-        segment=segment,
     )
     data = InputData(False, manager, max_seq_length=512)
-    seq = GenerationSequence(1, [1] * 256, [], output_len=8)
-    seq.recurrent_state_slot = 3
-    seq.to_compute_token_num = 256
-    seq.page_table = list(range(16))
+    data._ssm_checkpoint_buffer = torch.empty((4, 2), dtype=torch.int32, device="cuda")
+    return data
 
-    # Production order: the shared recurrent-slot array first (the snapshot
-    # source slot is read from it), then GDN's own snapshot metadata.
-    data._cal_recurrent_state_metadata([seq])
-    data._cal_ssm_metadata([seq], [0], [256])
 
-    # Merely prebuilding an overlap batch must not mutate snapshot ownership or
-    # make zero-initialized storage visible to a later prefix-cache lookup.
-    assert segment.calls == ([] if pp_size == 1 else [(15, 256)])
-    assert data.ssm_snapshot_write_slot_per_seq_cpu.tolist() == ([-1] if pp_size == 1 else [7])
-    assert not any(segment.page2ssm_snapshot_valid)
-
+def _rows(data, slots, ctx, qlen, snapshots, ends=()):
+    data.recurrent_state_slot_per_seq_cpu = torch.tensor(slots, dtype=torch.int32)
+    data._cal_ssm_metadata([None] * len(slots), np.asarray(ctx), np.asarray(qlen), None,
+                           np.asarray(snapshots), np.asarray(ends))
     data._materialize_ssm_snapshot_targets()
-    assert segment.calls == [(15, 256)]
-    assert data.ssm_snapshot_write_slot_per_seq_cpu.tolist() == [7]
-    assert data._ssm_snapshot_valid_rows == (0,)
-    assert data.ssm_snapshot_src_idx_cpu.tolist() == [3]
+
+
+def test_row_ending_on_the_grid_snapshots_its_final_state():
+    data = _input_data()
+    _rows(data, [3, 4], ctx=[40, 0], qlen=[1, 256], snapshots=[-1, 7], ends=[0, 256])
+    assert data.has_initial_state_per_seq_cpu.tolist() == [True, False]
+    assert data.ssm_snapshot_write_slot_per_seq_cpu.tolist() == [-1, 7]
+    assert data.ssm_chunk_checkpoints is None
+    assert data._ssm_snapshot_valid_rows == (1,)
+    assert data.ssm_snapshot_src_idx_cpu.tolist() == [4]
     assert data.ssm_snapshot_dst_idx_cpu.tolist() == [7]
-    assert not any(segment.page2ssm_snapshot_valid)
 
-    # Publication is a separate post-enqueue transition.
-    data.mark_ssm_snapshot_writes_enqueued()
-    assert segment.page2ssm_snapshot_valid[15]
-    assert data._ssm_snapshot_writes_pending == ()
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned metadata requires CUDA")
-@pytest.mark.parametrize("pp_size", [1, 2])
-def test_eager_draft_decode_partition_skips_prefill_snapshot(monkeypatch, pp_size):
-    """A shifted last-prompt position is draft decode, not a snapshot boundary."""
-    monkeypatch.setattr(input_data_module, "get_pp_size", lambda: pp_size)
-    segment = _SnapshotSegment()
-    manager = SimpleNamespace(page_size=16, use_mla=False, use_recurrent_state=True,
-                              use_ssm_cache=True, segment=segment)
-    data = InputData(False, manager, max_seq_length=512)
-    seq = GenerationSequence(1, [1] * 16, [], output_len=8)
-    seq.append(2)
-    seq.computed_token_num, seq.to_compute_token_num = 15, 1
-    seq.recurrent_state_slot = 3
-    seq.page_table = [0]
-    assert not seq.computed_prompt
-    data._cal_recurrent_state_metadata([seq])
-    data._cal_ssm_metadata([seq], [15], [1], num_decodes=1)
-    data._materialize_ssm_snapshot_targets()
-    assert segment.calls == []
+def test_snapshot_inside_the_row_checkpoints_the_chunk():
+    # A chunk 16..100 whose plan captures the state at 64.
+    data = _input_data()
+    _rows(data, [3], ctx=[16], qlen=[84], snapshots=[9], ends=[64])
     assert data.ssm_snapshot_write_slot_per_seq_cpu.tolist() == [-1]
-    assert data._ssm_snapshot_candidates == ()
+    assert data.ssm_chunk_checkpoints._cpu_view.tolist() == [[48, 9]]
+    assert data._ssm_snapshot_valid_rows == ()
+
+
+def test_no_snapshots_without_plan_blocks():
+    data = _input_data()
+    _rows(data, [3, 5], ctx=[0, 15], qlen=[256, 1], snapshots=[])
+    assert data.ssm_snapshot_write_slot_per_seq_cpu.tolist() == [-1, -1]
+    assert data.ssm_chunk_checkpoints is None
+
+
+def test_row_end_off_the_grid_snapshots_its_final_state():
+    # The plan, not the snapshot stride, says where the state is captured:
+    # a row resuming off the grid snapshots at its own (page-aligned) end.
+    data = _input_data()
+    _rows(data, [3], ctx=[24], qlen=[40], snapshots=[5], ends=[64])
+    assert data.ssm_snapshot_write_slot_per_seq_cpu.tolist() == [5]
+    assert data.ssm_chunk_checkpoints is None
+
+
+def test_snapshot_outside_its_row_is_refused():
+    data = _input_data()
+    with pytest.raises(RuntimeError, match="outside"):
+        _rows(data, [3], ctx=[64], qlen=[16], snapshots=[5], ends=[64])

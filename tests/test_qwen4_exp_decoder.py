@@ -3,6 +3,7 @@
 import json
 from copy import deepcopy
 
+import numpy as np
 import pytest
 import torch
 from qwen4_exp_checkpoint_utils import text_tensor_shapes
@@ -21,6 +22,24 @@ from gllm.runtime.input_data import InputData
 from gllm.runtime.memory_manager import MemoryManager, Segment, SSMSegment
 from gllm.runtime.model_loader import LazySafetensors
 from gllm.runtime.sequence import GenerationSequence
+
+
+def stage(data, seqs, *, num_mtp_verify_rows=0, snapshots=None, snapshot_ends=None,
+          num_accepted=None):
+    """Stage ``seqs`` on the host as the engine core would plan them: with
+    the given snapshot blocks per row (capturing ``snapshot_ends``, by
+    default each row's end), and verify rows resuming from the given columns
+    (a chained step's device state)."""
+    data.stage_sequences(seqs, num_mtp_verify_rows=num_mtp_verify_rows)
+    if snapshots is not None:
+        ends = (data.row_ctx_cpu + data.row_qlen_cpu if snapshot_ends is None
+                else np.asarray(snapshot_ends))
+        data._cal_ssm_metadata(seqs, data.row_ctx_cpu, data.row_qlen_cpu,
+                               data._host_state_blocks(seqs), np.asarray(snapshots), ends)
+    data.copy_to_input_buffer()
+    if num_accepted is not None:
+        data.ssm_num_accepted[:len(num_accepted)].copy_(
+            torch.tensor(num_accepted, dtype=torch.int32))
 
 
 def tiny_config():
@@ -592,7 +611,6 @@ def test_verify_ple_state_matches_accepted_prefix(mtp_model, accepted):
     seq.recurrent_state_slot = seq.ssm_block_table[0]
     seq.computed_token_num = 9 + accepted
     seq.to_compute_tokens = None
-    seq.ssm_num_accepted = 1
     actual = run_chunk(model, data, seq, 10 + accepted)
     expected = run_chunk(model, baseline_data, baseline_seq, 10 + accepted)
     torch.testing.assert_close(actual, expected, rtol=0.04, atol=0.04)
@@ -629,9 +647,8 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model):
         actual = model(data)
     restore()
     for accepted in (1, 2, 3):
-        seq.ssm_num_accepted = accepted
         seq.to_compute_tokens = [12 + accepted, 17, 19]
-        data.stage_and_set_input([seq], num_mtp_verify_rows=1)
+        stage(data, [seq], num_mtp_verify_rows=1, num_accepted=[accepted])
         baseline = [tensor.clone() for tensor in tensors]
         expected = model(data).clone()
         expected_states = [tensor.clone() for tensor in tensors]
@@ -670,14 +687,6 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
     prefill.page_table.extend(manager.segment.allocate() for _ in range(2))
     snapshot, = manager.ssm_segment.allocate_block_table(1)
     manager.ssm_segment.reset_blocks([snapshot])
-    snapshot_page = prefill.page_table[3]
-    manager.segment.reserve_ssm_snapshot = (
-        lambda page, end: snapshot
-        if getattr(prefill, "_ssm_snapshot_end", None) == 64
-        and (page, end) == (snapshot_page, 64)
-        else None
-    )
-    manager.segment.publish_ssm_snapshot = lambda page, slot: None
     capture_peer = make_request(manager, 2, list(range(1, 33)) * 2)
     prefill.to_compute_token_num = capture_peer.to_compute_token_num = 64
     data.stage_and_set_input([prefill, capture_peer])
@@ -690,12 +699,11 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
     state = manager.ssm_segment
     tensors = [state.conv_state, state.temporal_state, *state.auxiliary_states.values()]
     for accepted, length in ((1, 69), (2, 7)):
-        seq.ssm_num_accepted = accepted
         seq.to_compute_token_num = 3
         seq.to_compute_tokens = [9 + accepted, 12, 13]
         prefill.to_compute_token_num = length
-        prefill._ssm_snapshot_end = 64 if length > 64 else None
-        data.stage_and_set_input([seq, prefill], num_mtp_verify_rows=1)
+        stage(data, [seq, prefill], num_mtp_verify_rows=1, num_accepted=[accepted],
+              snapshots=[-1, snapshot if length > 64 else -1], snapshot_ends=[0, 64])
         if length > 64:
             assert data.ssm_chunk_checkpoints.tolist() == [[-1, -1], [64, snapshot]]
         else:

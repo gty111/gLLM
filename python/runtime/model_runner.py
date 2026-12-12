@@ -1415,8 +1415,6 @@ class ModelRunner(
             # so the captured global ``dp_size * bucket`` MoE batch matches.
             num_real_tokens = self.input_data.pad_for_cuda_graph(dp_padded_size)
             self.size_to_graph[dp_padded_size].replay()
-            if self.input_data.use_ssm_cache:
-                self.input_data.mark_ssm_snapshot_writes_enqueued()
             num_cal_tokens = num_real_tokens
         elif is_dp_attn():
             # DP+EP eager path (prefill / mixed, or bucket miss): plain forward.
@@ -1435,8 +1433,6 @@ class ModelRunner(
                 # replay the pre-captured graph.
                 num_real_tokens = self.input_data.pad_for_cuda_graph(padded_size)
                 self.size_to_graph[padded_size].replay()
-                if self.input_data.use_ssm_cache:
-                    self.input_data.mark_ssm_snapshot_writes_enqueued()
                 # After replay, use only the real-token slice for logits.
                 num_cal_tokens = num_real_tokens
             else:
@@ -1708,8 +1704,6 @@ class OverlapModelRunner(ModelRunner):
             # the captured global ``dp_size * bucket`` MoE batch matches.
             num_cal_tokens = self.input_data.pad_for_cuda_graph(dp_padded_size)
             self.size_to_graph[dp_padded_size].replay()
-            if self.input_data.use_ssm_cache:
-                self.input_data.mark_ssm_snapshot_writes_enqueued()
         elif is_dp_attn():
             # DP+EP eager path (prefill / mixed / bucket miss): the driver
             # already made the per-group decision, so never fall into the
@@ -1723,8 +1717,6 @@ class OverlapModelRunner(ModelRunner):
             if padded_size is not None and padded_size in self.size_to_graph:
                 num_cal_tokens = self.input_data.pad_for_cuda_graph(padded_size)
                 self.size_to_graph[padded_size].replay()
-                if self.input_data.use_ssm_cache:
-                    self.input_data.mark_ssm_snapshot_writes_enqueued()
             else:
                 if not self._run_generic_piecewise_forward(num_cal_tokens):
                     self.forward()

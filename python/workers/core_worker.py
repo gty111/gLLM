@@ -161,7 +161,6 @@ class CoreWorker(Worker):
             alignments = [None] * torch.distributed.get_world_size()
             torch.distributed.all_gather_object(alignments, alignment)
             alignment = lcm(*alignments) if all(alignments) else 0
-        self._in_chunk_snapshots = bool(alignment)
         if ssm or mm.dsv4_state_segment is not None:
             state_cache = arena.cache("ssm_state" if ssm else "dsv4_state")
             self._state_segment = mm.ssm_segment if ssm else mm.dsv4_state_segment
@@ -172,11 +171,6 @@ class CoreWorker(Worker):
                 snapshot_alignment=alignment,
             )
         # Snapshot blocks come from the plan; the runner only writes them.
-        self._snapshot_by_page: Optional[dict] = None
-        if hybrid and self.model_runner.enable_prefix_caching:
-            self._snapshot_by_page = {}
-            mm.segment.reserve_ssm_snapshot = self._reserve_snapshot
-            mm.segment.publish_ssm_snapshot = lambda page, slot: None
         return hybrid
 
     def _init_role_state(self):
@@ -554,7 +548,6 @@ class CoreWorker(Worker):
                 seq.recurrent_state_slot = run[0]
                 if width > 1:
                     seq.ssm_block_table = list(run)
-                    seq.ssm_num_accepted = 1
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 
@@ -578,34 +571,6 @@ class CoreWorker(Worker):
                 seg.copy_state("snapshot", src, "working", dst)
             if resets:
                 seg.reset_blocks(resets)
-
-    def _reserve_snapshot(self, page: int, n_tokens: int):
-        return self._snapshot_by_page.pop(page, None)
-
-    def _expect_snapshots(self, seqs, snapshots) -> None:
-        """The blocks the step's input staging will reserve, by page."""
-        if self._snapshot_by_page is None:
-            return
-        mm = self.model_runner.memory_manager
-        page_size = mm.page_size
-        self._snapshot_by_page = {}
-        for seq, block in zip(seqs, snapshots or ()):
-            if self._in_chunk_snapshots:
-                seq._ssm_snapshot_end = None
-            if block >= 0:
-                end = seq.seq_len
-                if self._in_chunk_snapshots:
-                    # The plan chose either the row end or its last grid point.
-                    stride = mm.ssm_snapshot_stride * page_size
-                    end = end // stride * stride
-                    seq._ssm_snapshot_end = end
-                self._snapshot_by_page[seq.page_table[end // page_size - 1]] = block
-
-    def _check_snapshots_taken(self, step) -> None:
-        if self._snapshot_by_page:
-            raise RuntimeError(
-                f"step {step} took no snapshot at pages {sorted(self._snapshot_by_page)}"
-            )
 
     def launch(self, data) -> None:
         plan = self._staging.load(data)
@@ -664,13 +629,10 @@ class CoreWorker(Worker):
             if i >= num_decode:
                 end = ctx + qlen
                 seq.prompt_len = end if samples else max(seq.prompt_len, end + 1)
-        # Only prefill rows take snapshots: their ``seq_len`` is ctx + qlen.
-        self._expect_snapshots(seqs, plan["snapshot"])
         if speculative:
             entry = self._launch_speculative(plan, seqs, num_decode)
         else:
             entry = self._launch_plain(plan, seqs, num_decode, reqs)
-        self._check_snapshots_taken(plan.step)
         for i, seq in enumerate(seqs):
             if entry.samples[i] and seq._tracked:
                 n = width if speculative and i < num_decode else 1
@@ -986,7 +948,6 @@ class CoreWorker(Worker):
                 seq.recurrent_state_slot = run[0]
                 if width > 1:
                     seq.ssm_block_table = list(run)
-                    seq.ssm_num_accepted = 1
         reqs = plan.view("req").tolist()
         seqs = [by_req[req] for req in reqs]
         histories = payload.histories or {}
@@ -1020,12 +981,10 @@ class CoreWorker(Worker):
             memory_manager=mr.memory_manager,
             max_seq_length=mr.model_max_length,
         )
-        self._expect_snapshots(seqs, plan["snapshot"])
         reqs = plan.view("req").tolist()
         step = self._upload(plan)
         input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
         mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
-        self._check_snapshots_taken(plan.step)
         if payload.mrope_positions is not None:
             input_data.set_mrope_position(payload.mrope_positions)
         return input_data

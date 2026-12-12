@@ -68,12 +68,8 @@ def test_overlapping_staging_keeps_first_host_payload(second_epoch):
         uses_mrope=False,
         device=torch.device("cuda"),
     )
-    seq = SimpleNamespace(
-        seq_id=7,
-        page_table=[2, 3],
-        ssm_block_table=[1, 2, 3, 4],
-        ssm_num_accepted=1,
-    )
+    seq = SimpleNamespace(seq_id=7, page_table=[2, 3])
+    states = [torch.tensor([blocks], device="cuda") for blocks in ([1, 2, 3, 4], [5, 6, 7, 8])]
     first_meta = torch.empty_like(prep._d_rows)
     first_pages = torch.empty_like(prep.page_tables.table[0])
     first_states = torch.empty_like(prep._d_bt)
@@ -81,16 +77,17 @@ def test_overlapping_staging_keeps_first_host_payload(second_epoch):
     stream = torch.cuda.Stream()
     # Warm copy machinery before delaying the stream; lazy initialization
     # would otherwise synchronize and hide premature host-buffer reuse.
-    prep.push_meta([seq], 2, epoch=0, row_meta=_rows(prep, [seq], [10]), x1=[1], dummy_page=0)
+    prep.push_meta([seq], 2, epoch=0, row_meta=_rows(prep, [seq], [10]), x1=[1], dummy_page=0,
+                   row_state=states[0])
     torch.cuda.synchronize()
     with torch.cuda.stream(stream):
         torch.cuda._sleep(200_000_000)
-        prep.push_meta([seq], 2, epoch=1, row_meta=_rows(prep, [seq], [20]), x1=[123], dummy_page=0)
+        prep.push_meta([seq], 2, epoch=1, row_meta=_rows(prep, [seq], [20]), x1=[123], dummy_page=0,
+                       row_state=states[0])
         first_meta.copy_(prep._d_rows)
         first_pages.copy_(prep.page_tables.table[prep._d_rows[0, RowField.TABLE]])
         first_states.copy_(prep._d_bt)
         seq.page_table = [5, 6]
-        seq.ssm_block_table = [5, 6, 7, 8]
         # Consecutive epochs alternate slots; epoch 3 exercises guarded reuse.
         prep.push_meta([seq],
             2,
@@ -98,6 +95,7 @@ def test_overlapping_staging_keeps_first_host_payload(second_epoch):
             row_meta=_rows(prep, [seq], [30]),
             x1=[456],
             dummy_page=0,
+            row_state=states[1],
         )
         second_meta.copy_(prep._d_rows)
     stream.synchronize()
@@ -244,16 +242,13 @@ def test_prefill_snapshot_matches_gather_scatter(dtype, width):
     expected = backing.clone()
     for view in [expected[:, 0], expected[:, 1]]:
         view.index_copy_(0, targets, view.index_select(0, sources))
-    publications = []
     data = SimpleNamespace(
         max_query_len=129,
         memory_manager=SimpleNamespace(ssm_segment=object()),
         get_ssm_snapshot_copy_indices=lambda row_start: (sources, targets),
-        mark_ssm_snapshot_writes_enqueued=lambda: publications.append(True),
     )
     Qwen3_5GatedDeltaNet._maybe_snapshot_state(None, data, conv, temporal, row_start=2)
     torch.testing.assert_close(backing, expected, atol=0, rtol=0)
-    assert publications == [True]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -269,9 +264,9 @@ def test_staged_rows_feed_the_per_row_block_table():
     )
     block_table = prep.enable_block_table()
     seqs = [
-        SimpleNamespace(seq_id=1, page_table=[5, 6, 7], ssm_num_accepted=1,
+        SimpleNamespace(seq_id=1, page_table=[5, 6, 7],
                         ssm_block_table=None, recurrent_state_slot=None),
-        SimpleNamespace(seq_id=2, page_table=[9], ssm_num_accepted=1,
+        SimpleNamespace(seq_id=2, page_table=[9],
                         ssm_block_table=None, recurrent_state_slot=None),
     ]
     prep.push_meta(seqs, 4, epoch=1, row_meta=_rows(prep, seqs, [40, 3]), x1=[11, 12], dummy_page=99)
