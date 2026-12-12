@@ -283,7 +283,7 @@ class MtpGpuPrep:
             self._d_rows[:nd, RowField.NUM_ACCEPTED].copy_(num_accepted_gpu[:nd])
         if self._d_pt is not None:
             rows = self._d_rows[:bucket]
-            tables.gather_block_table(
+            self.page_tables.gather_block_table(
                 rows[:, RowField.TABLE], rows[:, RowField.PAGES], self._d_pt[:bucket]
             )
 
