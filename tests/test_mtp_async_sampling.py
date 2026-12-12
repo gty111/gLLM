@@ -10,6 +10,7 @@ from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
 from gllm.speculative.mtp_head import MtpHeadDrafter
+from staged_steps import staged_verify_step
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
@@ -55,14 +56,13 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
     seqs = [SimpleNamespace(
         seq_id=i, token_ids=[4, 5], computed_token_num=1,
         to_compute_token_num=1, to_compute_tokens=[5], temperature=1.0,
-        top_k=2 if sparse else -1, repetition_penalty=1.05,
+        top_k=2 if sparse else -1, top_p=1.0, repetition_penalty=1.05,
         ssm_block_table=[10*i+j for j in range(4)], recurrent_state_slot=10*i,
     ) for i in range(n)]
     runner.input_data = SimpleNamespace(num_decodes=n, seqs=seqs)
     runner.model = SimpleNamespace(mtp=object())
     runner.memory_manager = SimpleNamespace(
         vocab_size=vocab, dtype=torch.float32, ssm_segment=object(),
-        pre_allocate_page_for_lengths=lambda *args: None,
     )
     host = torch.empty(n, dtype=torch.int64, pin_memory=True)
     runner._mtp_staging = SimpleNamespace(
@@ -115,6 +115,16 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
     )
     monkeypatch.setattr(mtp_module.SpeculativeRepetitionPenalty, "prepare", lambda *args: penalty)
     monkeypatch.setattr(mtp_module, "get_tp_size", lambda: 2 if tp_override else 1)
+    decode = runner._mtp_decode
+
+    def staged_decode(*args, **kwargs):
+        # The worker stages every speculative step from the live requests.
+        live = runner.input_data.seqs[:runner.input_data.num_decodes]
+        runner._mtp_staged_step = staged_verify_step(
+            live, runner.memory_manager.vocab_size, k + 1)
+        return decode(*args, **kwargs)
+
+    runner._mtp_decode = staged_decode
     if tp_override:
         # Emulate rank zero overriding this rank's independently drawn result.
         decisions = torch.tensor([[2, 0, 1], [3, 3, 3]], device="cuda")
@@ -259,9 +269,6 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
         seq.temperature, seq.top_k, seq.top_p = temperature, top_k, 1.
         seq.repetition_penalty = 1.
     data = _staged_sample_input(seqs, runner.memory_manager)
-    runner._sp_host_f = runner._sp_host_k = None
-    runner._sp_dev_f = runner._sp_dev_k = None
-    runner._mtp_sample_params = MtpMixin._mtp_sample_params.__get__(runner)
     logits = torch.linspace(0., -2., vocab, device="cuda",
                             dtype=torch.bfloat16).repeat(3, 1)
     ordinary_probs = []
@@ -327,6 +334,8 @@ def test_dense_acceptance_is_unchanged_when_p_is_chunked(monkeypatch, chunk_seqs
     whole, _, _ = _runner(monkeypatch, asynchronous=False, sparse=False)
     expected = whole._mtp_decode(hidden, x1)
     runner, _, _ = _runner(monkeypatch, asynchronous=False, sparse=False)
+    # The tiny vocabulary would fit the compact transform at full width.
+    runner._TARGET_TOP_K_LIMIT = 4
     runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT * 8 * 4 * chunk_seqs
     transform, rows = runner._mtp_target_probs_static, []
     runner._mtp_target_probs_static = lambda logits, *args, **kwargs: rows.append(len(logits)) or transform(logits, *args, **kwargs)
@@ -588,11 +597,8 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
             seq.temperature, seq.top_k = 0., 20
         seq.top_p = .9
         seq.repetition_penalty = 1.
-    # Use the real ordinary uploader and real speculative pinned-buffer uploader.
+    # Ordinary sampling and verify read the same staged parameters.
     data = _staged_sample_input(seqs, runner.memory_manager)
-    runner._sp_host_f = runner._sp_host_k = None
-    runner._sp_dev_f = runner._sp_dev_k = None
-    runner._mtp_sample_params = MtpMixin._mtp_sample_params.__get__(runner)
     values = [0., -2.1875] if boundary == "top_p" else [1.21875, 1.2265625]
     base = torch.full((3, 8), -float("inf"), dtype=torch.bfloat16, device="cuda")
     base[:, :2] = torch.tensor(values, dtype=torch.bfloat16, device="cuda")
@@ -652,13 +658,6 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
     for q, saved in proposals:
         for name, value in saved.items():
             assert torch.equal(getattr(q, name), value)
-    # Target casts must not rewrite the shared FP32 staging used by Draft.
-    assert runner._sp_dev_f.dtype == torch.float32
-    torch.testing.assert_close(runner._sp_dev_f[0, :3],
-                               torch.tensor([s.temperature if s.temperature > 1e-5 else 1.
-                                             for s in seqs], device="cuda"))
-    torch.testing.assert_close(runner._sp_dev_f[1, :3],
-                               torch.tensor([s.top_p for s in seqs], device="cuda"))
 
 
 @cuda

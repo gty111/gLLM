@@ -210,7 +210,7 @@ class DSparkDrafter(Drafter):
         if bucket is not None:
             # Stages anchor/context/page tables once; the verify graph of the
             # same bucket reuses this staging (memoized per step and bucket).
-            r._mtp_gpu_prep_batch(decode_seqs, req.ctx_lens, req.x1_tokens, bucket)
+            r._mtp_gpu_prep_batch(decode_seqs, req.x1_tokens, bucket)
             if not sampled:
                 graphs[bucket].replay()
                 return DraftResult(drafts_gpu=self._drafts[:nd])

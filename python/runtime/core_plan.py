@@ -212,7 +212,8 @@ class PlanStaging:
         return DeviceStep(plan, dev)
 
 
-def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray) -> bytes:
+def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
+                num_decode: int = 0, decode_width: int = 1) -> bytes:
     """A staged plan of rows built on the host, for forwards the engine
     core does not plan (warmup and graph capture, eager speculative
     forwards, DP fillers).
@@ -220,11 +221,14 @@ def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray) -> byte
     ``meta`` is ``[n, ROW_W]`` (``ctx, qlen, table row, pages`` filled; the
     query starts are derived here), ``ids`` every row's input ids in row
     order and ``sampling`` ``int32 [3, n]``: temperature and top-p as
-    ``f32`` bits, then top-k. The host section names no requests."""
+    ``f32`` bits, then top-k. The host section names no requests. A
+    verify step's ``num_decode`` leading rows are ``decode_width`` wide."""
     n = meta.shape[0]
     header = np.zeros(HEADER, dtype=np.int64)
     header[_VERSION] = VERSION
     header[_ROWS] = n
+    header[_NUM_DECODE] = num_decode
+    header[_WIDTH] = decode_width
     header[_STAGED] = 1
     header[_IDS] = ids.shape[0]
     rows = np.array(meta, dtype=np.int64)

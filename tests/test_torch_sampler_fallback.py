@@ -295,23 +295,30 @@ def test_compact_target_matches_dense_and_independent_groups(device, dtype, top_
         assert p[1, 0] == 1
 
 
-@pytest.mark.parametrize("k", [None, -1, 0, 1, 20, 64, 65])
+@pytest.mark.parametrize("k", [-1, 1, 20, 64, 65])
 @pytest.mark.parametrize("temperature", [0., 1e-6, 1e-5, 1.00001e-5, .6])
-def test_target_capacity_routes_from_host_effective_parameters(k, temperature):
+def test_target_capacity_routes_from_staged_parameters(k, temperature):
     from types import SimpleNamespace
     from gllm.speculative.mtp import MtpMixin
+    from staged_steps import staged_verify_step
+
     runner = MtpMixin()
-    runner.memory_manager = SimpleNamespace(vocab_size=129)
-    seqs = [SimpleNamespace(temperature=temperature, top_k=k)]
-    effective_k = 1 if temperature == 0 else k
-    expected = (min(effective_k+64, 129)
-                if effective_k is not None and 1 <= effective_k <= 64 else None)
-    assert runner._mtp_target_capacity(seqs) == expected
-    # Temperature zero stages effective k=1 without changing Draft's routing.
+    runner.memory_manager = SimpleNamespace(vocab_size=129, dtype=torch.float32)
+
+    def capacity(seqs):
+        runner._mtp_staged_step = staged_verify_step(seqs, 129, 2, ctx=[1] * len(seqs),
+                                                     device="cpu")
+        return runner._mtp_target_sampling(len(seqs))[4]
+
+    seqs = [SimpleNamespace(temperature=temperature, top_k=k, top_p=1.0)]
+    effective_k = 1 if temperature == 0 else (129 if k == -1 else k)
+    expected = min(effective_k + 64, 129) if effective_k <= 64 else None
+    assert capacity(seqs) == expected
+    # Temperature zero stages top-k 1 whatever the request's own top-k.
     seqs[0].temperature = 0.
-    assert runner._mtp_target_capacity(seqs) == 65
-    seqs.append(SimpleNamespace(temperature=1., top_k=-1))
-    assert runner._mtp_target_capacity(seqs) is None
+    assert capacity(seqs) == 65
+    seqs.append(SimpleNamespace(temperature=1., top_k=-1, top_p=1.0))
+    assert capacity(seqs) is None
 
 
 @pytest.mark.parametrize("capacity", [None, 2])

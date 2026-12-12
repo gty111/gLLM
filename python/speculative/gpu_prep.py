@@ -206,10 +206,9 @@ class MtpGpuPrep:
         bucket: int,
         *,
         epoch: int,
-        ctx_lens: List[int],
+        row_meta: np.ndarray,
         x1: List[int],
         dummy_page: int,
-        row_meta: Optional[np.ndarray] = None,
         mrope_deltas: Optional[List[int]] = None,
         ctx_lens_gpu: Optional[torch.Tensor] = None,
         x1_gpu: Optional[torch.Tensor] = None,
@@ -217,18 +216,15 @@ class MtpGpuPrep:
     ) -> None:
         """Stage + H2D this step's per-sequence facts for rows ``[0, bucket)``.
 
-        ``ctx_lens[i]`` is the number of already-cached tokens of ``seqs[i]``
-        (the position its first new token lands on) and ``x1[i]`` its first new
-        token id. Rows ``[len(seqs), bucket)`` are the CUDA-graph padding: they
+        ``row_meta`` is the engine core's staged row meta of ``seqs``
+        (``[nd, ROW_W]``): each row's cached tokens (where its first new token
+        lands), device page-table row and page count. ``x1[i]`` is the first
+        new token id of ``seqs[i]``. Rows ``[len(seqs), bucket)`` are the CUDA-graph padding: they
         get context length 1 and the page table's dummy-page row, so every
         derived index lands in the reserved dummy page.
 
         ``epoch`` identifies the MTP step; re-staging the same (epoch, bucket) is
         a no-op so the draft and verify phases only pay for it once.
-
-        ``row_meta`` is the engine core's staged row meta of ``seqs``
-        (``[nd, ROW_W]``): its context lengths, device page-table rows and
-        page counts stand in for the ones read off ``seqs``.
         """
         nd = len(seqs)
         assert bucket <= self.max_bs, (bucket, self.max_bs)
@@ -247,11 +243,8 @@ class MtpGpuPrep:
         # column / block table per row.
         tables = self.page_tables
         tables.set_dummy_page(dummy_page)
-        if row_meta is None:
-            rows_np, counts_np = tables.sync(seqs)
-        else:
-            tables.flush()
-            rows_np, counts_np = row_meta[:, RowField.TABLE], row_meta[:, RowField.PAGES]
+        tables.flush()
+        rows_np, counts_np = row_meta[:, RowField.TABLE], row_meta[:, RowField.PAGES]
         self.pt_cols = max(int(counts_np.max()) if nd else 1, 1)
         w = self.bt_width
         bt = h_bt.numpy() if w else None
@@ -267,7 +260,7 @@ class MtpGpuPrep:
 
         meta = h_rows.numpy()
         meta[:bucket] = 0
-        meta[:nd, RowField.CTX] = ctx_lens if row_meta is None else row_meta[:, RowField.CTX]
+        meta[:nd, RowField.CTX] = row_meta[:, RowField.CTX]
         meta[:nd, RowField.TABLE] = rows_np
         meta[:nd, RowField.PAGES] = counts_np
         meta[:nd, RowField.X1] = x1

@@ -1616,25 +1616,6 @@ class MemoryManager:
             for _ in range(num_page):
                 seq.page_table.append(self.segment.allocate())
 
-    def pre_allocate_page_for_lengths(
-        self, seqs: List[GenerationSequence], seq_lens: List[int]
-    ) -> None:
-        """Grow page tables to explicit lengths without mutating token lists.
-
-        MTP reserves its whole speculative window before draft/verify. Those
-        tokens are not committed and must not enter prefix-cache hashing, so
-        allocation only needs the target lengths and can avoid constructing an
-        O(context) temporary ``token_ids`` list for every sequence.
-        """
-        if len(seqs) != len(seq_lens):
-            raise ValueError((len(seqs), len(seq_lens)))
-        for seq, seq_len in zip(seqs, seq_lens):
-            num_page = (int(seq_len) + self.page_size - 1) // self.page_size - len(
-                seq.page_table
-            )
-            for _ in range(num_page):
-                seq.page_table.append(self.segment.allocate())
-
     def free(self, seq: GenerationSequence):
         self.segment.free_many(seq.page_table)
         self.free_recurrent_slot(seq)

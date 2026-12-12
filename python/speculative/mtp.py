@@ -412,18 +412,25 @@ class MtpMixin:
             probs = top_p_renorm_prob(probs, top_ps)
         return probs
 
+    def _mtp_staged(self, nd: int):
+        """This step's staged ``(plan, DeviceStep)``, which the worker sets
+        for every speculative launch; its first ``nd`` rows verify."""
+        staged = self._mtp_staged_step
+        if staged is None:
+            raise RuntimeError("an MTP step runs from a staged plan")
+        if staged[0].num_decode != nd:
+            raise RuntimeError(f"staged step verifies {staged[0].num_decode} rows, MTP step {nd}")
+        return staged
+
     def _mtp_staged_sampling(self, nd: int):
-        """A staged step's sampling inputs of its ``nd`` verify rows, on the
-        host (``temps, top_ks`` arrays) and the device (``temps[nd, 1],
-        top_ks, top_ps`` in the target's dtypes), or ``None``.
+        """The staged sampling inputs of the ``nd`` verify rows, on the host
+        (``temps, top_ks`` arrays) and the device (``temps[nd, 1], top_ks,
+        top_ps`` in the target's dtypes).
 
         The core packs what ordinary sampling reads: temperature (1 when at
         most 1e-5), top-p, and top-k (1 for temperature 0, the vocabulary
         size for -1)."""
-        staged = self._mtp_staged_step
-        if staged is None:
-            return None
-        plan, device = staged
+        plan, device = self._mtp_staged(nd)
         n = plan.num_rows
         host = plan.sampling
         dtype = self.memory_manager.dtype
@@ -435,31 +442,19 @@ class MtpMixin:
             dev[n:n + nd].view(torch.float32).to(dtype),
         )
 
-    def _mtp_any_sampled(self, seqs) -> bool:
-        """Whether a row of this step samples (neither greedy nor top-k 1)."""
-        staged = self._mtp_staged_step
-        if staged is None:
-            return any(s.temperature != 0 and s.top_k != 1 for s in seqs)
-        plan = staged[0]
+    def _mtp_any_sampled(self, nd: int) -> bool:
+        """Whether a verify row samples (its top-k is not 1)."""
+        plan = self._mtp_staged(nd)[0]
         n = plan.num_rows
-        return bool((plan.sampling[2 * n:2 * n + len(seqs)] != 1).any())
+        return bool((plan.sampling[2 * n:2 * n + nd] != 1).any())
 
-    def _mtp_target_sampling(self, seqs, dev):
+    def _mtp_target_sampling(self, nd: int):
         """Target p's inputs: ``(temps, top_ks, top_ps)`` on the device, and
         the host routing of the batch -- whether a row is greedy, the compact
         support capacity (``None`` for dense) and whether any row scales by
         temperature (as ``Sampler._get_sampling_flags``, resolved once so
         chunking cannot change a row's transform)."""
-        staged = self._mtp_staged_sampling(len(seqs))
-        if staged is None:
-            temps, top_ks, top_ps = self._mtp_sample_params(seqs, dev, target=True)
-            has_greedy = any(s.temperature == 0 or s.top_k == 1 for s in seqs)
-            need_temperature = any(
-                s.temperature > 1e-5 and abs(s.temperature - 1.0) > 1e-5 for s in seqs
-            )
-            return (temps, top_ks, top_ps, has_greedy,
-                    self._mtp_target_capacity(seqs), need_temperature)
-        host_temps, host_ks, temps, top_ks, top_ps = staged
+        host_temps, host_ks, temps, top_ks, top_ps = self._mtp_staged_sampling(nd)
         capacity = None
         if ((host_ks > 0) & (host_ks <= self._TARGET_TOP_K_LIMIT)).all():
             capacity = min(int(host_ks.max()) + self._SPARSE_TIE_MARGIN,
@@ -467,8 +462,10 @@ class MtpMixin:
         return (temps, top_ks, top_ps, bool((host_ks == 1).any()), capacity,
                 bool((np.abs(host_temps - 1.0) > 1e-5).any()))
 
-    def _mtp_sample_params(self, seqs, dev, *, target=False):
-        """Per-seq ``(temps[n,1], top_ks[n], top_ps[n])`` on the device.
+    def _mtp_sample_params(self, seqs, dev):
+        """The draft's per-seq ``(temps[n,1], top_ks[n], top_ps[n])`` on the
+        device: the requests' own proposal parameters (temperature 1 when at
+        most 1e-5, the vocabulary size for top-k -1).
 
         Staged through **persistent pinned** buffers with ``non_blocking`` copies.
         The obvious ``torch.tensor(list, device="cuda")`` form copies from
@@ -499,24 +496,16 @@ class MtpMixin:
         hf, hk = host_f.numpy(), host_k.numpy()
         hf[0, :n] = [s.temperature if s.temperature > 1e-5 else 1.0 for s in seqs]
         hf[1, :n] = [s.top_p for s in seqs]
-        # Ordinary decoding normalizes temperature=0 to greedy top-k=1.
-        # Draft retains its original proposal parameters and recorded q.
-        hk[:n] = [
-            1 if target and s.temperature == 0 else (s.top_k if s.top_k != -1 else V)
-            for s in seqs
-        ]
+        # Unlike ordinary sampling, a temperature-0 row keeps its top-k: the
+        # draft records the q it actually drew from.
+        hk[:n] = [s.top_k if s.top_k != -1 else V for s in seqs]
         self._sp_dev_f[:, :n].copy_(host_f[:, :n], non_blocking=True)
         self._sp_dev_k[:n].copy_(host_k[:n], non_blocking=True)
-        temps, top_ks, top_ps = (
+        return (
             self._sp_dev_f[0, :n].unsqueeze(1),
             self._sp_dev_k[:n],
             self._sp_dev_f[1, :n],
         )
-        if target:
-            # Match InputData.prepare_sample without changing Draft's FP32 q.
-            return (temps.to(dtype=self.memory_manager.dtype), top_ks,
-                    top_ps.to(dtype=self.memory_manager.dtype))
-        return temps, top_ks, top_ps
 
     def _mtp_probs_static(self, logits, temps, top_ks, top_ps):
         """Graph-safe variant of ``_mtp_probs_from_logits``: all inputs are
@@ -722,18 +711,6 @@ class MtpMixin:
         return na, p_row
 
     _TARGET_TOP_K_LIMIT = 64
-
-    def _mtp_target_capacity(self, seqs):
-        """Host-only routing; a GPU spill flag never chooses a Python path."""
-        largest = 1
-        for seq in seqs:
-            # Match Target staging: only exact zero forces greedy top-k.
-            # Small positive temperatures skip scaling, not support filtering.
-            k = 1 if seq.temperature == 0 else seq.top_k
-            if k is None or k <= 0 or k > self._TARGET_TOP_K_LIMIT:
-                return None
-            largest = max(largest, k)
-        return min(largest + self._SPARSE_TIE_MARGIN, self.memory_manager.vocab_size)
 
     @staticmethod
     def _mtp_compact_target_stats(
@@ -1049,7 +1026,7 @@ class MtpMixin:
         )
 
     @torch.inference_mode()
-    def _verify_forward_graph(self, decode_seqs, ctx_lens, x1, drafts, nd, kk):
+    def _verify_forward_graph(self, decode_seqs, x1, drafts, nd, kk):
         """Run the verify forward via a captured graph if the batch fits a bucket.
 
         Sets up ``decode_seqs`` as the uniform ``1+kk`` verify batch, selects the
@@ -1074,7 +1051,7 @@ class MtpMixin:
         # no Python array rebuild, no dummy pad seqs, no H2D of the token ids.
         # ``drafts_gpu`` is threaded from the draft chain; the eager draft path
         # leaves it unset, so fall back to a one-shot H2D.
-        gp = self._mtp_gpu_prep_batch(decode_seqs, ctx_lens, x1, bucket)
+        gp = self._mtp_gpu_prep_batch(decode_seqs, x1, bucket)
         dg = getattr(self, "_drafts_gpu", None)
         if dg is None or tuple(dg.shape) != (nd, kk):
             dg = (
@@ -1159,16 +1136,10 @@ class MtpMixin:
 
     def _mtp_staged_rows(self, nd: int):
         """The engine core's row meta (``[nd, ROW_W]``, host) of this step's
-        verify rows, when the step is staged."""
-        staged = self._mtp_staged_step
-        if staged is None:
-            return None
-        plan = staged[0]
-        if plan.num_decode != nd:
-            raise RuntimeError(f"staged step verifies {plan.num_decode} rows, MTP step {nd}")
-        return plan.meta[:nd]
+        verify rows."""
+        return self._mtp_staged(nd)[0].meta[:nd]
 
-    def _mtp_gpu_prep_batch(self, decode_seqs, ctx_lens, x1, bucket):
+    def _mtp_gpu_prep_batch(self, decode_seqs, x1, bucket):
         """Stage this MTP step's per-seq facts, returning the prep helper.
 
         Staging is memoized per (step, bucket), so calling this from both the
@@ -1186,12 +1157,11 @@ class MtpMixin:
             decode_seqs,
             bucket,
             epoch=self._mtp_prep_epoch,
-            ctx_lens=list(ctx_lens),
+            row_meta=self._mtp_staged_rows(len(decode_seqs)),
             # Host values are only staging fallbacks for a chained step; the
             # authoritative context/x1/resume column is overwritten D2D below.
             x1=([0] * len(decode_seqs) if torch.is_tensor(x1) else x1),
             dummy_page=self.memory_manager.dummy_page,
-            row_meta=self._mtp_staged_rows(len(decode_seqs)),
             mrope_deltas=self._mtp_mrope_deltas(decode_seqs),
             ctx_lens_gpu=(async_state.context_lens if async_state else None),
             x1_gpu=(
@@ -1307,7 +1277,7 @@ class MtpMixin:
         ):
             with torch.profiler.record_function("gllm::mtp_target_verify_graph"):
                 graph_result = self._verify_forward_graph(
-                    decode_seqs, ctx_lens, x1_tokens, drafts, nd, kk
+                    decode_seqs, x1_tokens, drafts, nd, kk
                 )
             if graph_result is not None:
                 logits, _, hidden = graph_result
@@ -1338,13 +1308,11 @@ class MtpMixin:
             seq.to_compute_tokens = [x1[i]] + drafts[i]
             seq._mtp_verify = True
 
-        self.memory_manager.pre_allocate_page(decode_seqs)
         verify_and_prefill = list(decode_seqs) + extra_prefill_seqs
-        staged = self._mtp_staged_step
-        if staged is not None and mixed_gpu_prep is not None:
+        if mixed_gpu_prep is not None:
             # The engine core packed this step's rows; the verify rows are
             # patched on the device below.
-            plan, device_step = staged
+            plan, device_step = self._mtp_staged(nd)
             if plan.num_rows != len(verify_and_prefill):
                 raise RuntimeError(
                     f"staged step of {plan.num_rows} rows, mixed batch of "
@@ -1560,7 +1528,7 @@ class MtpMixin:
         # batch samples take the lossless rejection path. Match ordinary
         # sampling's all-greedy predicate before temperature scaling: BF16
         # scaling can round distinct logits to a tie. No env flag.
-        _rej_active = self._mtp_can_sample and self._mtp_any_sampled(decode_seqs)
+        _rej_active = self._mtp_can_sample and self._mtp_any_sampled(nd)
         self._mtp_sampling_seen |= _rej_active
         # Greedy and sampled batches share the same GPU completion contract.  The
         # completion carries variable-width decode commits followed by the
@@ -1569,26 +1537,13 @@ class MtpMixin:
         _async_accept = self._mtp_async_publish
         # Cached context per seq: everything before the uncached x1. Under
         # overlap these lengths include optimistic placeholders and therefore
-        # bound the device-side context from above. A staged step carries
-        # them, with each row's device page-table row and page count.
-        row_meta = self._mtp_staged_rows(nd)
-        if row_meta is not None:
-            ctx_lens = row_meta[:, RowField.CTX].tolist()
-        else:
-            ctx_lens = [len(s.token_ids) - 1 for s in decode_seqs]
+        # bound the device-side context from above. The staged step carries
+        # them, with each row's device page-table row and page count; the
+        # core reserved the pages of the whole window (the draft chain writes
+        # ctx .. ctx+k-1, the verify ctx .. ctx+k) before planning it.
+        ctx_lens = self._mtp_staged_rows(nd)[:, RowField.CTX].tolist()
         self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(self.memory_manager, decode_seqs)
         self._mtp_prep_epoch += 1
-        # Pre-allocate the KV pages for the WHOLE speculative window once: the
-        # draft chain writes tokens at ctx .. ctx+k-1 and the verify forward at
-        # ctx .. ctx+k, so the verify shape's allocation covers both phases.
-        # Doing it here (instead of once per phase) also freezes every seq's page
-        # table for the rest of the step, which is what lets the GPU-native prep
-        # stage the page tables a single time (see ``_mtp_gpu_prep_batch``).
-        # A staged step's pages are the core's, already reserved for the window.
-        if row_meta is None:
-            self.memory_manager.pre_allocate_page_for_lengths(
-                decode_seqs, [ctx + 1 + k for ctx in ctx_lens]
-            )
 
         # --- Hybrid GDN recurrent-state: block-table column commit ---
         # The verify forward (GDN ``_forward_mtp_verify``) wrote each of the
@@ -1701,7 +1656,7 @@ class MtpMixin:
         if _use_rej:
             num_v = nd * (1 + kk)
             (temps, top_ks, top_ps, target_has_greedy, target_capacity,
-             target_need_temperature) = self._mtp_target_sampling(decode_seqs, dev)
+             target_need_temperature) = self._mtp_target_sampling(nd)
             rep = 1 + kk
             p_dense = (
                 v_logits[:num_v], temps.repeat_interleave(rep, dim=0),

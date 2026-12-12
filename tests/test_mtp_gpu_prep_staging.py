@@ -15,6 +15,21 @@ from gllm.speculative.mtp import MtpMixin
 from gllm.runtime.sequence import GenerationSequence
 
 
+def _rows(prep, seqs, ctx_lens):
+    """The row meta an engine core would stage for ``seqs``: their contexts,
+    and page-table rows written through ``prep``'s table."""
+    import numpy as np
+
+    from gllm.runtime.input_kernels import ROW_W
+
+    rows, pages = prep.page_tables.sync(seqs)
+    meta = np.zeros((len(seqs), ROW_W), dtype=np.int64)
+    meta[:, RowField.CTX] = ctx_lens
+    meta[:, RowField.TABLE] = rows
+    meta[:, RowField.PAGES] = pages
+    return meta
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_production_context_boundary_stages_only_fitting_mtp_window():
     runner = MtpMixin()
@@ -29,8 +44,7 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
     assert runner.mtp_context_compatible([seq])
     reserved_length = len(seq) + 1 + runner.speculative_num_draft_tokens
     seq.page_table = list(range((reserved_length + 15) // 16))
-    prep.push_meta(
-        [seq], 1, epoch=1, ctx_lens=[len(seq)], x1=[10], dummy_page=0,
+    prep.push_meta([seq], 1, epoch=1, row_meta=_rows(prep, [seq], [len(seq)]), x1=[10], dummy_page=0,
     )
     torch.cuda.synchronize()
     assert prep.pt_cols == 15000
@@ -67,22 +81,21 @@ def test_overlapping_staging_keeps_first_host_payload(second_epoch):
     stream = torch.cuda.Stream()
     # Warm copy machinery before delaying the stream; lazy initialization
     # would otherwise synchronize and hide premature host-buffer reuse.
-    prep.push_meta([seq], 2, epoch=0, ctx_lens=[10], x1=[1], dummy_page=0)
+    prep.push_meta([seq], 2, epoch=0, row_meta=_rows(prep, [seq], [10]), x1=[1], dummy_page=0)
     torch.cuda.synchronize()
     with torch.cuda.stream(stream):
         torch.cuda._sleep(200_000_000)
-        prep.push_meta([seq], 2, epoch=1, ctx_lens=[20], x1=[123], dummy_page=0)
+        prep.push_meta([seq], 2, epoch=1, row_meta=_rows(prep, [seq], [20]), x1=[123], dummy_page=0)
         first_meta.copy_(prep._d_rows)
         first_pages.copy_(prep.page_tables.table[prep._d_rows[0, RowField.TABLE]])
         first_states.copy_(prep._d_bt)
         seq.page_table = [5, 6]
         seq.ssm_block_table = [5, 6, 7, 8]
         # Consecutive epochs alternate slots; epoch 3 exercises guarded reuse.
-        prep.push_meta(
-            [seq],
+        prep.push_meta([seq],
             2,
             epoch=second_epoch,
-            ctx_lens=[30],
+            row_meta=_rows(prep, [seq], [30]),
             x1=[456],
             dummy_page=0,
         )
@@ -261,7 +274,7 @@ def test_staged_rows_feed_the_per_row_block_table():
         SimpleNamespace(seq_id=2, page_table=[9], ssm_num_accepted=1,
                         ssm_block_table=None, recurrent_state_slot=None),
     ]
-    prep.push_meta(seqs, 4, epoch=1, ctx_lens=[40, 3], x1=[11, 12], dummy_page=99)
+    prep.push_meta(seqs, 4, epoch=1, row_meta=_rows(prep, seqs, [40, 3]), x1=[11, 12], dummy_page=99)
     torch.cuda.synchronize()
     assert prep.x1_gpu(4).tolist() == [11, 12, 1, 1]
     assert prep.ctx_gpu(4).tolist() == [40, 3, 1, 1]
@@ -273,7 +286,7 @@ def test_staged_rows_feed_the_per_row_block_table():
     ]
     # Growth reaches the table on the next step.
     seqs[1].page_table.append(4)
-    prep.push_meta(seqs, 2, epoch=2, ctx_lens=[41, 17], x1=[13, 14], dummy_page=99)
+    prep.push_meta(seqs, 2, epoch=2, row_meta=_rows(prep, seqs, [41, 17]), x1=[13, 14], dummy_page=99)
     torch.cuda.synchronize()
     assert block_table[1].tolist() == [9, 4, 0, 0, 0, 0]
 
