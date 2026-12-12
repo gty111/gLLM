@@ -457,7 +457,7 @@ class Worker(TorchProfilerMixin):
             memory_manager=mm,
             max_seq_length=self.model_runner.model_max_length,
         )
-        dummy.cal_input(seqs)
+        dummy.stage_sequences(seqs, stream=self.model_runner.forward_stream)
         return dummy
 
     def _polls_frontend(self) -> bool:

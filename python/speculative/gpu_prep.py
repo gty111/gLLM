@@ -2,7 +2,7 @@
 
 Motivation (measured on Qwen3.5-0.8B, 1×H200, 64 concurrent greedy decodes with
 host-side phase profiling): one fused MTP step cost ~12.4 ms, of which ~4.3 ms was
-**host** time spent rebuilding input arrays in Python -- ``cal_input`` for the
+**host** time spent rebuilding input arrays in Python -- per-batch input metadata for the
 draft batch (0.5 ms) and for the verify batch (1.5 ms), the per-seq GPU
 context-length bookkeeping (2.1 ms) and the dummy pad-``GenerationSequence`` objects the
 padded buckets needed. All of that is pure overhead: the arrays are simple
@@ -451,8 +451,8 @@ class MtpGpuPrep:
     ) -> None:
         """Patch the MTP verify rows of a ragged mixed target batch on the GPU.
 
-        ``InputData.cal_input`` deliberately builds the successor from the
-        scheduler's optimistic fixed-width placeholders.  Query widths and
+        The staged step deliberately carries the successor's optimistic
+        fixed-width placeholders.  Query widths and
         page reservations are already valid, but the predecessor's *accepted*
         context length, relay x1, GDN resume column and derived per-token
         metadata only become authoritative on the GPU.  Rewrite just the

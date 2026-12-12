@@ -1035,9 +1035,9 @@ class ModelRunner(
         else:
             assert seqs is not None
             if num_decodes is None:
-                self.input_data.cal_and_set_input(seqs)
+                self.input_data.stage_and_set_input(seqs)
             else:
-                self.input_data.cal_and_set_input(seqs, num_decodes=num_decodes)
+                self.input_data.stage_and_set_input(seqs, num_decodes=num_decodes)
         if self.use_mm and is_first_pp_rank():
             if num_decodes is None:
                 input_embeddings, mrope_positions = self.mm_prepare_inputs(
@@ -1047,7 +1047,7 @@ class ModelRunner(
                 input_embeddings, mrope_positions = self.mm_prepare_inputs(
                     self.input_data.seqs, num_decodes=num_decodes
                 )
-            # Kimi keeps the plain 1-D positions set by ``cal_and_set_input``
+            # Kimi keeps the plain 1-D positions set by ``stage_and_set_input``
             # above; only the Qwen-VL family overrides with 3-D mrope.
             if self.uses_mrope:
                 self.input_data.set_mrope_position(mrope_positions)
@@ -1152,7 +1152,7 @@ class ModelRunner(
         on return so all that lazy init has completed).
         """
         seqs = self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
-        self.input_data.cal_and_set_input(seqs)
+        self.input_data.stage_and_set_input(seqs)
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         if self.uses_mrope:
             self.input_data.set_mrope_position(

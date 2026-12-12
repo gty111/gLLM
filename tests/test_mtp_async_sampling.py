@@ -14,6 +14,19 @@ from gllm.speculative.mtp_head import MtpHeadDrafter
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
 
+
+def _staged_sample_input(seqs, memory_manager):
+    """An input whose sampling rows ``seqs`` give, as ordinary sampling
+    reads them from a staged step."""
+    from gllm.runtime.input_data import InputData, pack_sampling
+
+    data = InputData.__new__(InputData)
+    data.seqs, data.memory_manager = seqs, memory_manager
+    sampling = pack_sampling(seqs, memory_manager.vocab_size).reshape(-1)
+    data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling).cuda())
+    data.prepare_sample()
+    return data
+
 def _assert_target_p(actual, expected):
     """Target p matches ordinary sampling's: the same support, and values
     within two FP32 ulps (the compact kernels sum the kept mass in their
@@ -196,9 +209,7 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     for seq in seqs:
         seq.temperature, seq.top_k, seq.top_p = temperature, top_k, .9
         seq.repetition_penalty = 1.
-    data = InputData.__new__(InputData)
-    data.seqs, data.memory_manager = seqs, runner.memory_manager
-    data.prepare_sample()
+    data = _staged_sample_input(seqs, runner.memory_manager)
     logits = torch.full((3, 8), -float("inf"), dtype=torch.bfloat16, device="cuda")
     logits[:, :2] = torch.tensor([1.21875, 1.2265625], device="cuda")
     expected = Sampler().forward_gpu(logits.clone(), data)
@@ -247,9 +258,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     for seq in seqs:
         seq.temperature, seq.top_k, seq.top_p = temperature, top_k, 1.
         seq.repetition_penalty = 1.
-    data = InputData.__new__(InputData)
-    data.seqs, data.memory_manager = seqs, runner.memory_manager
-    data.prepare_sample()
+    data = _staged_sample_input(seqs, runner.memory_manager)
     runner._sp_host_f = runner._sp_host_k = None
     runner._sp_dev_f = runner._sp_dev_k = None
     runner._mtp_sample_params = MtpMixin._mtp_sample_params.__get__(runner)
@@ -580,9 +589,7 @@ def test_target_decode_matches_real_parameter_uploads(monkeypatch, sparse_q, bou
         seq.top_p = .9
         seq.repetition_penalty = 1.
     # Use the real ordinary uploader and real speculative pinned-buffer uploader.
-    data = InputData.__new__(InputData)
-    data.seqs, data.memory_manager = seqs, runner.memory_manager
-    data.prepare_sample()
+    data = _staged_sample_input(seqs, runner.memory_manager)
     runner._sp_host_f = runner._sp_host_k = None
     runner._sp_dev_f = runner._sp_dev_k = None
     runner._mtp_sample_params = MtpMixin._mtp_sample_params.__get__(runner)

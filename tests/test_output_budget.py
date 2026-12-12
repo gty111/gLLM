@@ -208,6 +208,8 @@ def test_mixed_batch_keeps_zero_temperature_rows_greedy(monkeypatch, device):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
+    from gllm.runtime.input_data import pack_sampling
+
     data = InputData.__new__(InputData)
     data.seqs = [
         SimpleNamespace(temperature=0, top_k=20, top_p=0.95),
@@ -216,6 +218,8 @@ def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
     data.memory_manager = SimpleNamespace(
         dtype=torch.float32, vocab_size=32, build_repetition_penalty_mask=lambda seqs: None
     )
+    sampling = pack_sampling(data.seqs, 32).reshape(-1)
+    data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling).cuda())
     data.prepare_sample()
     assert data.top_k.tolist() == [1, 20]
     assert data.temperature.tolist() == [1.0, 0.5]

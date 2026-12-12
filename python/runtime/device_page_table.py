@@ -52,10 +52,9 @@ class DevicePageTables:
         # Rows with queued entries; rewriting one from column 0 flushes first,
         # since one scatter must not write the same cell twice.
         self._pending_row_set = set()
-        # Rows owned by the engine core: it assigns them and sends each
-        # step's writes; ``_core_writes`` holds those not yet flushed.
+        # Rows owned by the engine core: it assigns them and each staged
+        # step carries its writes.
         self.core_owned = False
-        self._core_writes: List[np.ndarray] = []
 
     def bind_core(self) -> None:
         """Hand every row to the engine core (after warmup). Sequences that
@@ -67,15 +66,6 @@ class DevicePageTables:
         self.owner = [None] * (self.capacity + 1)
         self.epoch += 1
         self.core_owned = True
-
-    def stage_core_writes(self, writes) -> None:
-        """Queue one plan's ``table[row][col] = page`` writes, packed as
-        ``[rows..., cols..., pages...]`` int64 (bytes or a ``[3, m]`` array)."""
-        if isinstance(writes, (bytes, bytearray, memoryview)):
-            writes = np.frombuffer(writes, dtype=np.int64).reshape(3, -1)
-        else:
-            writes = np.array(writes, dtype=np.int64).reshape(3, -1)
-        self._core_writes.append(writes)
 
     def apply_device_writes(self, writes: torch.Tensor) -> None:
         """Apply one plan's writes already on the device (``[3, m]`` int64),
@@ -120,14 +110,6 @@ class DevicePageTables:
 
     def flush(self) -> None:
         """Write the queued entries into the device table (stream-ordered)."""
-        if self._core_writes:
-            writes = self._core_writes
-            self._core_writes = []
-            packed = writes[0] if len(writes) == 1 else np.concatenate(writes, axis=1)
-            host = torch.empty(packed.shape, dtype=torch.int64, pin_memory=True)
-            host.numpy()[:] = packed
-            delta = host.to(self.table.device, non_blocking=True)
-            self.table[delta[0], delta[1]] = delta[2].to(torch.int32)
         if not self._pending_pages:
             return
         delta = torch.tensor(

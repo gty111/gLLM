@@ -153,3 +153,31 @@ def test_plan_owns_materializer_then_install_order():
         ("install", MetadataMaterialization.GPU_UNIFORM),
     ]
     assert input_data.forward_metadata_plan is plan
+
+
+def test_host_rows_encode_as_a_staged_plan():
+    import numpy as np
+    import torch
+
+    from gllm.runtime.core_plan import ROW_W, DeviceStep, Plan, encode_rows
+
+    meta = np.zeros((3, ROW_W), dtype=np.int64)
+    meta[:, 0] = [4, 0, 9]          # ctx
+    meta[:, 1] = [1, 3, 2]          # qlen
+    meta[:, 3] = [7, 2, 5]          # table row
+    meta[:, 4] = [1, 1, 2]          # pages
+    ids = np.array([11, 21, 22, 23, 31, 32], dtype=np.int64)
+    sampling = np.empty((3, 3), dtype=np.int32)
+    sampling[0].view(np.float32)[:] = [1.0, 0.7, 1.3]
+    sampling[1].view(np.float32)[:] = [1.0, 0.9, 0.5]
+    sampling[2] = [1, 20, 1000]
+    plan = Plan(encode_rows(meta, ids, sampling))
+    assert plan.staged and plan.num_rows == 3 and plan.num_decode == 0
+    assert plan.meta[:, 2].tolist() == [0, 1, 4]
+    np.testing.assert_array_equal(plan.meta[:, [0, 1, 3, 4]], meta[:, [0, 1, 3, 4]])
+    assert plan.ids.tolist() == ids.tolist()
+    assert plan.sampling.tolist() == sampling.reshape(-1).tolist()
+    step = DeviceStep(plan, torch.from_numpy(plan.words.copy()))
+    assert step.writes is None
+    assert step.query_start.tolist() == [0, 1, 4, 6]
+    assert step.sampling[6:].tolist() == [1, 20, 1000]

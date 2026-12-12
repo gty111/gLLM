@@ -153,10 +153,12 @@ class FakeInputData:
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
-        self.cal_input_seqs = None
+        self.staged_seqs = None
+        self.staged_stream = None
 
-    def cal_input(self, seqs):
-        self.cal_input_seqs = list(seqs)
+    def stage_sequences(self, seqs, *, stream=None):
+        self.staged_seqs = list(seqs)
+        self.staged_stream = stream
 
 
 def test_build_dummy_input_uses_runtime_dummy_seqs(monkeypatch):
@@ -166,10 +168,12 @@ def test_build_dummy_input_uses_runtime_dummy_seqs(monkeypatch):
         memory_manager=mm,
         model_max_length=16,
         create_dummy_seqs=lambda n: ["d"] * n,
+        forward_stream=object(),
     )
     worker = make_worker(model_runner=runner)
     dummy = worker._build_dummy_input(3)
-    assert dummy.cal_input_seqs == ["d", "d", "d"]
+    assert dummy.staged_seqs == ["d", "d", "d"]
+    assert dummy.staged_stream is runner.forward_stream
     assert dummy.kwargs == {
         "use_buffer": False,
         "memory_manager": mm,

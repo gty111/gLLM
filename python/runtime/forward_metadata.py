@@ -1,6 +1,6 @@
 """One forward's metadata contract.
 
-Input metadata can be materialized by the ordinary CPU builders, written
+Input metadata can be materialized from a staged step, written
 directly by the MTP GPU prep, or built on the CPU and patched from
 GPU-resident MTP state.  Those are different *materialization mechanisms*,
 but they must describe the same batch geometry to attention and recurrent

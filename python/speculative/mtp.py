@@ -919,7 +919,7 @@ class MtpMixin:
         """Build ``nd`` dummy MTP-verify seqs (each: ``ctx`` cached + ``qlen`` new).
 
         Each seq references the memory manager's dummy page (all KV reads/writes
-        land there harmlessly), is flagged ``_mtp_verify`` so ``cal_input``
+        land there harmlessly), is flagged ``_mtp_verify`` so ``stage_sequences``
         classifies the batch as verify (prefill-with-context, fp8 decode-sparse
         selector + kernel), and has ``computed_token_num=ctx`` /
         ``to_compute_token_num=qlen`` so ``prepare_input`` builds the exact
@@ -1026,7 +1026,7 @@ class MtpMixin:
             )
         for bucket in iterator:
             seqs = self._create_dummy_verify_seqs(bucket, qlen)
-            self.input_data.cal_and_set_input(seqs=seqs)
+            self.input_data.stage_and_set_input(seqs=seqs)
             # warm up JIT (DeepGEMM/FlashInfer per-M-bucket) outside capture,
             # the drafter's KV write included: a kernel compiled on its first
             # call cannot be compiled inside the capture.
@@ -1432,7 +1432,8 @@ class MtpMixin:
             if mixed_greedy:
                 self.input_data.needs_repetition_penalty = False
             else:
-                self.input_data.prepare_sample()
+                # The prefill rows follow the ``nd`` verify rows.
+                self.input_data.prepare_sample(first_row=nd)
             prefill_tokens_gpu = self.sampler.forward_gpu(
                 prefill_logits, self.input_data
             )

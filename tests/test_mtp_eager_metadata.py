@@ -4,6 +4,7 @@ import pytest
 import torch
 
 import gllm.runtime.model_runner as runner_module
+from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData
 from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.sequence import GenerationSequence
@@ -139,7 +140,14 @@ def test_eager_draft_keeps_new_request_in_decode_partition(
         data.attention_prepared = False
         seen.append(tuple(s.computed_token_num for s in seqs))
 
-    data._materialize_cpu_metadata = materialize
+    def stage(seqs, *, num_decodes=None):
+        plan = ForwardMetadataPlan.from_sequences(seqs, num_decodes=num_decodes)
+        plan.materialize(data, SimpleNamespace(
+            materialization=plan.materialization,
+            materialize_buffers=lambda current, p: materialize(seqs, p),
+        ))
+
+    data.stage_sequences = stage
     data.copy_to_input_buffer = lambda: None
     data.set_mrope_position = lambda value: positions.append(value.clone())
     runner.input_data = data

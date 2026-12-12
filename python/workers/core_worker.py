@@ -57,8 +57,8 @@ from gllm.distributed.parallel_state import (
     set_dp_forward_counts,
 )
 from gllm.runtime.async_runtime import LastTokens
-from gllm.runtime.core_plan import PlanStaging
-from gllm.runtime.input_data import InputData
+from gllm.runtime.core_plan import DeviceStep, PlanStaging
+from gllm.runtime.input_data import InputData, sampling_params
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.runtime.sequence import GenerationSequence
 from gllm.scheduling.distributed import (
@@ -196,7 +196,7 @@ class CoreWorker(Worker):
         hybrid = self._init_state(mm)
         pp = get_pp_size()
         # The core names each running request's device page-table row.
-        tables = getattr(getattr(mr, "input_data", None), "page_tables", None)
+        tables = mr.input_data.page_tables
         # Pipelines and DP attention never speculate.
         spec_k = (mr.speculative_num_draft_tokens
                   if mr.mtp_enabled and pp == 1 and not self._dp else 0)
@@ -219,17 +219,16 @@ class CoreWorker(Worker):
             collect_lag=mr.overlap_depth,
             spec_k=spec_k,
             spec_max_batch=max(int(getattr(mr, "_mtp_max_batch", 0)), 0),
-            table_rows=tables.capacity if tables is not None else 0,
+            table_rows=tables.capacity,
             **hybrid,
         )
-        if tables is not None:
-            tables.bind_core()
+        tables.bind_core()
         self._page_tables = tables
         # The runner reads a request's record (progress, token history) only
         # through the paths below. Without them a plain step's input is staged
         # by the core, so most records are left alone between steps.
         self._records_on_demand = (
-            tables is not None and spec_k == 0 and not mr.mtp_enabled and pp == 1
+            spec_k == 0 and not mr.mtp_enabled and pp == 1
             and not self._dp and not hybrid and not mr.use_mm
             and self.disagg_config is None
         )
@@ -324,12 +323,7 @@ class CoreWorker(Worker):
             # only in their images never share pages.
             mr._mm_precompute_hash(seq)
             hash_prompt = getattr(seq, "hash_token_ids", None)
-            greedy = seq.temperature == 0
-            sampling = (
-                float(seq.temperature) if seq.temperature > 1e-5 else 1.0,
-                float(seq.top_p),
-                1 if greedy else (seq.top_k if seq.top_k != -1 else mr.memory_manager.vocab_size),
-            )
+            sampling = sampling_params(seq, mr.memory_manager.vocab_size)
             # The core converts the id sequences itself (any integer type);
             # a Python-level copy here cost ~40 us per 1k prompt tokens.
             self.core.add_request(
@@ -561,10 +555,6 @@ class CoreWorker(Worker):
                 if width > 1:
                     seq.ssm_block_table = list(run)
                     seq.ssm_num_accepted = 1
-        writes = plan.table_writes
-        if writes is not None and not plan.staged:
-            # A staged step uploads its writes with the rest of its input.
-            self._page_tables.stage_core_writes(writes)
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 
@@ -688,6 +678,18 @@ class CoreWorker(Worker):
                 seq._placeholders.append(n)
         self._launched.append(entry)
 
+    def _upload(self, plan) -> DeviceStep:
+        """Copy the step's device input on the forward stream, in one copy,
+        and apply its page-table writes."""
+        if not plan.staged:
+            raise RuntimeError(f"step {plan.step} has no staged input")
+        stream = self.model_runner.forward_stream
+        step = self._staging.upload(plan, stream)
+        if step.writes is not None:
+            with torch.cuda.stream(stream):
+                self._page_tables.apply_device_writes(step.writes)
+        return step
+
     def _launch_plain(self, plan, seqs, num_decode, reqs) -> _Launched:
         mr = self.model_runner
         if mr.mtp_enabled:
@@ -703,19 +705,9 @@ class CoreWorker(Worker):
             counts, padded = self._dp_join(
                 int(plan.view("qlen").sum()), num_decode == len(seqs))
             self._retire_dummies(mr.overlap_depth)
-        if plan.staged:
-            # The step's whole device input in one copy.
-            step = self._staging.upload(plan, mr.forward_stream)
-            if step.writes is not None:
-                with torch.cuda.stream(mr.forward_stream):
-                    self._page_tables.apply_device_writes(step.writes)
-            input_data.cal_input_staged(seqs, plan, step, num_decodes=num_decode)
-            mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
-        elif self._records_on_demand:
-            raise RuntimeError(f"step {plan.step} has no staged input")
-        else:
-            input_data.cal_input(seqs, num_decodes=num_decode)
-            mr.future_map.set_rows(reqs, mr.forward_stream)
+        step = self._upload(plan)
+        input_data.cal_input_staged(seqs, plan, step, num_decodes=num_decode)
+        mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
         mr.prepare_input_cpu(input_data)
         if self._pipelined:
             self._send_plan(plan, seqs, counts, padded)
@@ -765,13 +757,7 @@ class CoreWorker(Worker):
         forward_stream = mr.forward_stream
         with torch.cuda.stream(forward_stream):
             forward_stream.wait_stream(default_stream)
-            if plan.staged:
-                # The step's input and page-table writes come in its one
-                # copy (``_apply`` left the writes to it).
-                step = self._staging.upload(plan, forward_stream)
-                if step.writes is not None:
-                    self._page_tables.apply_device_writes(step.writes)
-                mr._mtp_staged_step = (plan, step)
+            mr._mtp_staged_step = (plan, self._upload(plan))
             if plan["chain"]:
                 mr.mtp_async_remap(decode)
             if prefill:
@@ -929,9 +915,8 @@ class CoreWorker(Worker):
             mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
         )
         # Rows of the device page table are the first stage's core's.
-        tables = getattr(getattr(mr, "input_data", None), "page_tables", None)
-        if tables is not None:
-            tables.bind_core()
+        tables = mr.input_data.page_tables
+        tables.bind_core()
         self._page_tables = tables
         self._by_req: Dict[int, object] = {}
         self._staging = PlanStaging(mr.forward_stream.device)
@@ -1037,19 +1022,9 @@ class CoreWorker(Worker):
         )
         self._expect_snapshots(seqs, plan["snapshot"])
         reqs = plan.view("req").tolist()
-        if plan.staged:
-            step = self._staging.upload(plan, mr.forward_stream)
-            if step.writes is not None:
-                with torch.cuda.stream(mr.forward_stream):
-                    self._page_tables.apply_device_writes(step.writes)
-            input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
-            mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
-        else:
-            writes = plan.table_writes
-            if writes is not None:
-                self._page_tables.stage_core_writes(writes)
-            input_data.cal_input(seqs, num_decodes=plan.num_decode)
-            mr.future_map.set_rows(reqs, mr.forward_stream)
+        step = self._upload(plan)
+        input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
+        mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
         self._check_snapshots_taken(plan.step)
         if payload.mrope_positions is not None:
             input_data.set_mrope_position(payload.mrope_positions)

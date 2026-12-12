@@ -17,6 +17,7 @@ def _input_data(max_rows=8, max_len=4096):
     mm = SimpleNamespace(
         page_size=PAGE, use_mla=False, use_recurrent_state=False, use_ssm_cache=False,
         dtype=torch.bfloat16, vocab_size=1000, requires_mrope_buffer=True,
+        build_repetition_penalty_mask=lambda seqs: None,
     )
     return InputData(True, mm, max_len, max_running_seqs=max_rows)
 
@@ -34,6 +35,9 @@ class _Seq:
         self.computed_prompt = False
         self.recurrent_state_slot = None
         self.ssm_block_table = None
+        self.temperature = 0.0
+        self.top_p = 1.0
+        self.top_k = -1
 
     @property
     def seq_len(self):
@@ -62,7 +66,7 @@ def _reference(seqs):
 
 
 def _check(idata, seqs):
-    idata.cal_input(seqs)
+    idata.stage_sequences(seqs)
     idata.copy_to_input_buffer()
     torch.cuda.synchronize()
     pos, slots, seq_lens, bt = _reference(seqs)
@@ -169,7 +173,7 @@ def _cpu_view(idata, seqs):
     from gllm.runtime.input_data import InputData
 
     view = InputData(False, idata.memory_manager, 4096)
-    view.cal_input(seqs)
+    view.stage_sequences(seqs)
     return view
 
 
@@ -183,7 +187,7 @@ def test_prebuilt_view_uses_rows_found_while_building_it():
         _check_prebuilt(idata, _cpu_view(idata, [seq]), [seq])
 
 
-def test_prebuilt_view_survives_rows_recycled_before_launch():
+def test_prebuilt_view_refuses_rows_recycled_before_launch():
     idata = _input_data(max_rows=2)  # capacity 64 rows
     pool = list(range(1, 100000))
     kept = _Seq(10_000, list(range(40)))
@@ -196,7 +200,8 @@ def test_prebuilt_view_survives_rows_recycled_before_launch():
         seq.to_compute_token_num = 20
         seq.grow_pages(pool)
         _check(idata, [seq])
-    _check_prebuilt(idata, view, [kept])
+    with pytest.raises(RuntimeError, match="recycled"):
+        _check_prebuilt(idata, view, [kept])
 
 
 def test_growth_queued_by_an_unlaunched_view_still_reaches_the_table():
@@ -307,3 +312,23 @@ def test_core_staged_input_matches_page_tables(rows):
         runner.core.take_outputs()
     assert runner.core.num_live_requests() == 0
     assert runner.steps > 40
+
+
+def test_mixed_step_samples_its_trailing_rows():
+    """A mixed speculative step samples only the rows after its verify rows."""
+    idata = _input_data()
+    pool = list(range(1, 1000))
+    seqs = []
+    for sid, (t, p, k) in enumerate([(0.0, 1.0, -1), (0.7, 0.9, 20), (1.3, 0.5, -1)]):
+        seq = _Seq(sid, list(range(1, 20)))
+        seq.to_compute_token_num = 19
+        seq.temperature, seq.top_p, seq.top_k = t, p, k
+        seq.grow_pages(pool)
+        seqs.append(seq)
+    idata.stage_and_set_input(seqs)
+    idata.seqs = seqs[1:]
+    idata.prepare_sample(first_row=1)
+    torch.cuda.synchronize()
+    assert idata.temperature.float().tolist() == pytest.approx([0.7, 1.3], rel=1e-2)
+    assert idata.top_p.float().tolist() == pytest.approx([0.9, 0.5], rel=1e-2)
+    assert idata.top_k.tolist() == [20, 1000]

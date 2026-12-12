@@ -20,6 +20,7 @@ from collections import deque
 from types import SimpleNamespace
 
 import pytest
+import numpy as np
 import torch
 
 pytest.importorskip("gllm._engine_core")
@@ -29,9 +30,39 @@ from engine_core_sim import (  # noqa: E402
 )
 
 from gllm.runtime.sequence import GenerationSequence  # noqa: E402
+from gllm.runtime import core_plan  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
 from gllm.workers.core_worker import CoreWorker  # noqa: E402
 
+
+
+def encode_plan(*, step=0, num_decode=0, decode_width=1, chain=False, req=(), row=(),
+                ctx=None, qlen=None, device_input=None, samples=None, tokens=(),
+                admitted=(), page_reset=(), page_req=(), page_offset=(), page_count=(),
+                pages=(), state_req=(), state_blocks=(), state_ops=(), snapshot=(),
+                released=(), **_) -> bytes:
+    """An unstaged plan with the given fields (host section only)."""
+    n = len(req)
+    ctx = [0] * n if ctx is None else ctx
+    qlen = [1] * n if qlen is None else qlen
+    device_input = [False] * n if device_input is None else device_input
+    samples = [False] * n if samples is None else samples
+    header = [core_plan.VERSION, step, num_decode, decode_width, int(chain), n, len(tokens), 0, 0, 0,
+              len(admitted), len(page_reset), len(page_req), len(pages), len(state_req),
+              len(state_blocks), len(state_ops), len(snapshot), len(released), len(row)]
+    words = header + [r + 1 for r in req]
+    for field in (req, row, ctx, qlen, [int(x) for x in device_input],
+                  [int(x) for x in samples], tokens):
+        words += list(field)
+    for pair in admitted:
+        words += list(pair)
+    for field in (page_reset, page_req, page_offset, page_count, pages, state_req,
+                  state_blocks):
+        words += list(field)
+    for pair in state_ops:
+        words += list(pair)
+    words += list(snapshot) + list(released)
+    return np.asarray(words, dtype=np.int64).tobytes()
 
 class _InputData:
     use_ssm_cache = False
@@ -40,7 +71,20 @@ class _InputData:
         self.seqs = None
         self.segment = getattr(memory_manager, "segment", None)
 
-    def cal_input(self, seqs, *, num_decodes=None):
+    def cal_input_staged(self, seqs, plan, step, *, num_decodes, num_mtp_verify_rows=0):
+        # The rows run as the step's packed input says, not as the records
+        # (left alone between steps when the runner reads them on demand).
+        assert plan.staged and plan.num_rows == len(seqs)
+        meta, ids = plan.meta, plan.ids.tolist()
+        for seq, (ctx, qlen, start) in zip(seqs, meta[:, :3].tolist()):
+            seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
+            seq.to_compute_tokens = ids[start:start + qlen]
+        self._stage(seqs, num_decodes)
+
+    def stage_sequences(self, seqs, *, num_decodes=None, stream=None):
+        self._stage(seqs, num_decodes)
+
+    def _stage(self, seqs, num_decodes):
         if num_decodes is None:
             # A later pipeline stage: the records' progress says which rows decode.
             num_decodes = sum(1 for s in seqs if s.computed_prompt)
@@ -68,6 +112,44 @@ class _InputData:
             if slot is not None:
                 self.ssm_snapshot_write_slot_per_seq_cpu[i] = slot
         self.candidates = []
+
+
+class _Tables:
+    """The engine core's side of the device page table, without a device:
+    the fake runner reads each record's host page table instead."""
+
+    capacity = 256
+
+    def bind_core(self):
+        pass
+
+    def apply_device_writes(self, writes):
+        assert writes.shape[0] == 3
+
+
+
+class _CpuStaging:
+    """``PlanStaging`` on the host: the device section stays in memory."""
+
+    def __init__(self, device):
+        pass
+
+    def load(self, data):
+        from gllm.runtime.core_plan import Plan
+
+        return Plan(bytes(data))
+
+    def upload(self, plan, stream):
+        from gllm.runtime.core_plan import DeviceStep
+
+        return DeviceStep(plan, torch.from_numpy(plan.words.copy()))
+
+
+@pytest.fixture(autouse=True)
+def _host_staging(monkeypatch):
+    monkeypatch.setattr(core_worker, "PlanStaging", _CpuStaging)
+    # The fake runner's streams are host-side stand-ins.
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
 
 
 class _HybridInputData(_InputData):
@@ -108,6 +190,10 @@ class _LastTokens:
     def set_rows(self, reqs, stream):
         self.rows = list(reqs)
 
+    def set_rows_device(self, reqs, slots, stream):
+        assert slots.tolist() == [r + 1 for r in reqs]
+        self.rows = list(reqs)
+
     def write(self, reqs, tokens, stream):
         for req, tok in zip(reqs, tokens):
             self.last[req] = tok
@@ -136,6 +222,7 @@ class _Runner:
         self.ssm = _StateSegment() if hybrid else None
         self.memory_manager = SimpleNamespace(
             cache_arena=arena, num_pages=pages, page_size=PAGE_SIZE, dummy_page=self.dummy,
+            vocab_size=1000,
             free_rep_slot=lambda seq: None, ssm_segment=self.ssm, dsv4_state_segment=None,
             segment=SimpleNamespace(), ssm_snapshot_stride=1,
         )
@@ -164,7 +251,8 @@ class _Runner:
         self.forward_stream = SimpleNamespace(device=torch.device("cpu"))
         self.next_tokens_bufs = [torch.zeros(64, dtype=torch.long) for _ in range(4)]
         self._buf = 0
-        self.input_data = None
+        # The worker takes the device page table from here at start.
+        self.input_data = SimpleNamespace(page_tables=_Tables())
         self.freed = []
         # Graph bucket per forward (DP attention), and filler steps run.
         self.forwards = []
@@ -551,7 +639,6 @@ def test_core_worker_outputs_match_oracle(monkeypatch, pages, seed):
 def test_core_worker_hybrid_state(monkeypatch, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _HybridInputData)
     # State commands are enqueued on the forward stream; there is none here.
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
     w = _worker(pages, hybrid=True)
     specs = repeat_workload(-seed) if seed < 0 else workload(seed, num_requests=24,
                                                              abort_rate=0.2)
@@ -564,7 +651,6 @@ def test_core_worker_hybrid_state(monkeypatch, pages, seed):
 @pytest.mark.parametrize("pages,seed", [(400, 0), (400, 1), (60, 2), (60, 3)])
 def test_core_worker_speculative(monkeypatch, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _InputData)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     w = _worker(pages, spec_k=2)
     w.model_runner.forward_stream.wait_stream = lambda stream: None
@@ -587,7 +673,6 @@ def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
     to stage 0 by request."""
     monkeypatch.setattr(core_worker, "InputData",
                         _HybridInputData if hybrid else _InputData)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
     pipe = _pipeline(monkeypatch, pages, hybrid)
     w = pipe.leader
     if seed < 0:
@@ -616,7 +701,7 @@ def test_pipeline_page_reset_rebuilds_follower_table(monkeypatch):
     w.admit([GenerationSequence(7, list(range(3, 40)), [EOS], 4, temperature=0)])
 
     def plan(**kw):
-        from gllm.runtime.core_plan import Plan, encode_plan
+        from gllm.runtime.core_plan import Plan
 
         base = dict(page_req=[0], page_offset=[0], req=[0])
         base.update(kw)

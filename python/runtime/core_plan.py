@@ -185,7 +185,10 @@ class PlanStaging:
         host = self._host[i]
         if host is None or host.numel() < n:
             size = max(n, 4096, 0 if host is None else 2 * host.numel())
-            host = self._host[i] = torch.empty(size, dtype=torch.int64, pin_memory=True)
+            # Normal tensors even when first used under inference mode
+            # (warmup), since later steps write them outside it.
+            with torch.inference_mode(False):
+                host = self._host[i] = torch.empty(size, dtype=torch.int64, pin_memory=True)
         words = host.numpy()[:n]
         words[:] = np.frombuffer(data, dtype=np.int64)
         plan = Plan(None, words=words)
@@ -199,7 +202,8 @@ class PlanStaging:
         dev = self._dev[i]
         if dev is None or dev.numel() < hi:
             size = max(hi, 4096, 0 if dev is None else 2 * dev.numel())
-            dev = self._dev[i] = torch.empty(size, dtype=torch.int64, device=self.device)
+            with torch.inference_mode(False):
+                dev = self._dev[i] = torch.empty(size, dtype=torch.int64, device=self.device)
         with torch.cuda.stream(stream):
             dev[lo:hi].copy_(self._host[i][lo:hi], non_blocking=True)
             done = torch.cuda.Event()
@@ -208,30 +212,41 @@ class PlanStaging:
         return DeviceStep(plan, dev)
 
 
-def encode_plan(*, step=0, num_decode=0, decode_width=1, chain=False, req=(), row=(),
-                ctx=None, qlen=None, device_input=None, samples=None, tokens=(),
-                admitted=(), page_reset=(), page_req=(), page_offset=(), page_count=(),
-                pages=(), state_req=(), state_blocks=(), state_ops=(), snapshot=(),
-                released=(), **_) -> bytes:
-    """An unstaged plan with the given fields (tests and tools)."""
-    n = len(req)
-    ctx = [0] * n if ctx is None else ctx
-    qlen = [1] * n if qlen is None else qlen
-    device_input = [False] * n if device_input is None else device_input
-    samples = [False] * n if samples is None else samples
-    header = [VERSION, step, num_decode, decode_width, int(chain), n, len(tokens), 0, 0, 0,
-              len(admitted), len(page_reset), len(page_req), len(pages), len(state_req),
-              len(state_blocks), len(state_ops), len(snapshot), len(released), len(row)]
-    words = header + [r + 1 for r in req]
-    for field in (req, row, ctx, qlen, [int(x) for x in device_input],
-                  [int(x) for x in samples], tokens):
-        words += list(field)
-    for pair in admitted:
-        words += list(pair)
-    for field in (page_reset, page_req, page_offset, page_count, pages, state_req,
-                  state_blocks):
-        words += list(field)
-    for pair in state_ops:
-        words += list(pair)
-    words += list(snapshot) + list(released)
-    return np.asarray(words, dtype=np.int64).tobytes()
+def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray) -> bytes:
+    """A staged plan of rows built on the host, for forwards the engine
+    core does not plan (warmup and graph capture, eager speculative
+    forwards, DP fillers).
+
+    ``meta`` is ``[n, ROW_W]`` (``ctx, qlen, table row, pages`` filled; the
+    query starts are derived here), ``ids`` every row's input ids in row
+    order and ``sampling`` ``int32 [3, n]``: temperature and top-p as
+    ``f32`` bits, then top-k. The host section names no requests."""
+    n = meta.shape[0]
+    header = np.zeros(HEADER, dtype=np.int64)
+    header[_VERSION] = VERSION
+    header[_ROWS] = n
+    header[_STAGED] = 1
+    header[_IDS] = ids.shape[0]
+    rows = np.array(meta, dtype=np.int64)
+    query_start = np.zeros(n + 1, dtype=np.int64)
+    np.cumsum(rows[:, 1], out=query_start[1:])
+    rows[:, 2] = query_start[:-1]
+    halves = np.zeros(2 * ((3 * n + 1) // 2), dtype=np.int32)
+    halves[:3 * n] = np.asarray(sampling, dtype=np.int32).reshape(-1)
+    return np.concatenate((
+        header, np.zeros(n, dtype=np.int64), rows.reshape(-1),
+        np.asarray(ids, dtype=np.int64), query_start, halves.view(np.int64),
+        # req, ctx, qlen, device_input, samples (the row list is empty).
+        np.zeros(5 * n, dtype=np.int64),
+    )).tobytes()
+
+
+
+def shared_host_plan_staging(memory_manager, device) -> PlanStaging:
+    """One :class:`PlanStaging` per memory manager for :func:`encode_rows`
+    steps, apart from the engine core's ring."""
+    staging = getattr(memory_manager, "_host_plan_staging", None)
+    if staging is None:
+        staging = PlanStaging(device)
+        memory_manager._host_plan_staging = staging
+    return staging
