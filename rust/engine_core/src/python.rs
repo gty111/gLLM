@@ -182,7 +182,7 @@ impl EngineCore {
         prompt_logprobs: bool,
         sampling: (f32, f32, i32),
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, prompt_logprobs, sampling };
+        let extras = Extras { hash_prompt, prompt_logprobs, sampling, mrope_delta: 0 };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -249,6 +249,12 @@ impl EngineCore {
     /// on an idle core. Returns the number of pages dropped.
     fn drop_cached_contents(&mut self) -> PyResult<usize> {
         self.core.drop_cached_contents().map_err(err)
+    }
+
+    /// Set a live request's multimodal rotary offset, which every later row
+    /// of it stages; false when the core no longer holds it.
+    fn set_mrope_delta(&mut self, seq_id: u64, delta: i64) -> bool {
+        self.core.set_mrope_delta(seq_id, delta)
     }
 
     /// Request slots released since the last plan; see `BatchPlan.released`.

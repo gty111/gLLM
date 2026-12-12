@@ -212,6 +212,14 @@ impl Core {
         self.by_seq.get(&seq_id).map(|&r| self.rq(r))
     }
 
+    pub fn set_mrope_delta(&mut self, seq_id: u64, delta: i64) -> bool {
+        let Some(&r) = self.by_seq.get(&seq_id) else {
+            return false;
+        };
+        self.rq_mut(r).extras.mrope_delta = delta;
+        true
+    }
+
     pub fn add_request(
         &mut self,
         seq_id: u64,
@@ -1220,6 +1228,7 @@ impl Core {
                 plan.row_pages.push(req.page_table.len() as u32);
                 let (t, top_p, k) = req.extras.sampling;
                 plan.sampling.push((t.to_bits(), top_p.to_bits(), k));
+                plan.mrope_delta.push(req.extras.mrope_delta);
                 if plan.state_width > 0 {
                     if req.state.len() != plan.state_width {
                         bail!("step {step} launches request {} without its state", req.seq_id);

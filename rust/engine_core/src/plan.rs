@@ -24,6 +24,8 @@ pub struct BatchPlan {
     /// Each row's request sampling inputs (with rows): temperature and
     /// top-p as `f32` bits, top-k.
     pub sampling: Vec<(u32, u32, i32)>,
+    /// Each row's multimodal rotary position offset (with rows).
+    pub mrope_delta: Vec<i64>,
     /// Recurrent-state blocks a row's request holds (with rows; 0 without
     /// recurrent state), and each row's blocks, packed by row. The first
     /// holds the request's committed state; a verify step writes its
@@ -158,7 +160,7 @@ impl BatchPlan {
     /// Then the device section, one contiguous run the runner uploads as
     /// is: the table writes (`rows, cols, pages`), each row's
     /// `last_token` slot (`req + 1`), and for a staged step the row meta
-    /// (`ctx, qlen, start, table row, pages, 0, 0, 0` per row), the input
+    /// (`ctx, qlen, start, table row, pages, 0, mrope delta, 0` per row), the input
     /// ids (`-(req + 1)` names `last_token[req]`), the query start
     /// offsets, and the sampling inputs (temperature and top-p as `f32`,
     /// top-k as `i32`, each a run of rows, packed two to a word), then
@@ -217,7 +219,7 @@ impl BatchPlan {
                 let qlen = self.qlen[i] as i64;
                 w.extend_from_slice(&[
                     self.ctx[i] as i64, qlen, start, self.row[i] as i64,
-                    self.row_pages[i] as i64, 0, 0, 0,
+                    self.row_pages[i] as i64, 0, self.mrope_delta[i], 0,
                 ]);
                 start += qlen;
             }

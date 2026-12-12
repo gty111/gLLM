@@ -1096,23 +1096,6 @@ class MtpMixin:
         qsl = [i * qlen for i in range(nd + 1)]
         return v_logits, qsl, v_hidden
 
-    def _mtp_mrope_deltas(self, seqs) -> Optional[List[int]]:
-        """Per-seq mrope position delta (Qwen-VL family), or ``None``.
-
-        Mirrors the decode branch of ``_mm_prepare_cpu``: a decode token's mrope
-        position is ``computed_token_num + delta`` on all three rows, with
-        ``delta`` stashed in the embedding cache at prefill time. A text-only
-        prompt has ``delta == 0``, so a missing entry is not fatal here.
-        """
-        if not self.uses_mrope:
-            return None
-        out = []
-        for s in seqs:
-            info = self.embedding_cache.get(s.seq_id)
-            delta = getattr(info, "mrope_position_delta", None) if info else None
-            out.append(int(delta) if delta is not None else 0)
-        return out
-
     def _mtp_staged_rows(self, nd: int):
         """The engine core's row meta (``[nd, ROW_W]``, host) of this step's
         verify rows."""
@@ -1142,7 +1125,6 @@ class MtpMixin:
             # authoritative context/x1/resume column is overwritten D2D below.
             x1=([0] * len(decode_seqs) if torch.is_tensor(x1) else x1),
             dummy_page=self.memory_manager.dummy_page,
-            mrope_deltas=self._mtp_mrope_deltas(decode_seqs),
             ctx_lens_gpu=(async_state.context_lens if async_state else None),
             x1_gpu=(
                 async_state.relay_tokens
@@ -1516,7 +1498,9 @@ class MtpMixin:
         # core reserved the pages of the whole window (the draft chain writes
         # ctx .. ctx+k-1, the verify ctx .. ctx+k) before planning it.
         ctx_lens = self._mtp_staged_rows(nd)[:, RowField.CTX].tolist()
-        self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(self.memory_manager, decode_seqs)
+        self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(
+            self.memory_manager, decode_seqs,
+            self._mtp_seeds.penalty[self._mtp_staged(nd)[0].view("req")[:nd]])
         self._mtp_prep_epoch += 1
 
         # A target bonus is not a verify input, so it has no KV/GDN state yet:

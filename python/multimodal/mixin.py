@@ -545,6 +545,12 @@ class MmMixin:
         is_multimodal_cpu = torch.isin(input_ids_cpu, placeholder_token_id_cpu)
         return input_ids_cpu, is_multimodal_cpu
 
+    def take_mrope_deltas(self) -> list:
+        """``(seq_id, delta)`` of every request whose multimodal rotary
+        offset became known since the last call."""
+        deltas, self._new_mrope_deltas = self._new_mrope_deltas, []
+        return deltas
+
     def _mm_precompute_hash(self, seq: GenerationSequence) -> None:
         """Pre-build ``seq.hash_token_ids`` before the engine core's prefix
         cache lookup, so distinct multimodal items don't collide on the
@@ -863,6 +869,9 @@ class MmMixin:
                         coverage_len=work.get("coverage_len"),
                     )
                     self.embedding_cache[seq.seq_id] = embedding_info
+                    delta = work["mrope_position_delta"]
+                    if self.uses_mrope and delta:
+                        self._new_mrope_deltas.append((seq.seq_id, int(delta)))
                 else:
                     embedding_info = work["embedding_info"]
 

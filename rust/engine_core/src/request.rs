@@ -37,6 +37,9 @@ pub struct Extras {
     /// Sampling inputs the runner stages per row: temperature, top-p and
     /// top-k, already resolved (greedy is temperature 1 with top-k 1).
     pub sampling: (f32, f32, i32),
+    /// Multimodal rotary position offset of the request's decode tokens,
+    /// set by the runner once its prompt's positions are known.
+    pub mrope_delta: i64,
 }
 
 #[derive(Debug, Clone)]

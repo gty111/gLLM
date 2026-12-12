@@ -206,7 +206,6 @@ class MtpGpuPrep:
         x1: List[int],
         dummy_page: int,
         row_state: Optional[torch.Tensor] = None,
-        mrope_deltas: Optional[List[int]] = None,
         ctx_lens_gpu: Optional[torch.Tensor] = None,
         x1_gpu: Optional[torch.Tensor] = None,
         num_accepted_gpu: Optional[torch.Tensor] = None,
@@ -255,8 +254,8 @@ class MtpGpuPrep:
         # ``_mtp_decode``), so a host-staged row always resumes from it; a
         # chained step overwrites this from the device state below.
         meta[:nd, RowField.NUM_ACCEPTED] = 1
-        if mrope_deltas is not None:
-            meta[:nd, RowField.DELTA] = mrope_deltas
+        # Each request's multimodal rotary offset, as the engine core stages it.
+        meta[:nd, RowField.DELTA] = row_meta[:, RowField.DELTA]
         if bucket > nd:
             meta[nd:bucket] = self.pad_row()
 

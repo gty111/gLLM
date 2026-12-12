@@ -423,6 +423,10 @@ class CoreWorker(Worker):
             set_dp_forward_counts(None)
 
     def _publish(self) -> None:
+        if self.model_runner.use_mm:
+            # Later rows of these requests stage their rotary offset.
+            for seq_id, delta in self.model_runner.take_mrope_deltas():
+                self.core.set_mrope_delta(seq_id, delta)
         # Slots released after the last launch: no plan may carry them soon.
         self._release(self.core.take_released(), between_plans=True)
         self._send_frees()
@@ -498,10 +502,13 @@ class CoreWorker(Worker):
 
     def _apply(self, plan) -> None:
         self._release(plan["released"])
+        mr = self.model_runner
         for req, seq_id in plan["admitted"]:
             seq = self._waiting[seq_id]
             seq._core_req = req
             self._by_req[req] = seq
+            if mr.mtp_enabled:
+                mr._mtp_seeds.admit(req, seq.repetition_penalty)
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 

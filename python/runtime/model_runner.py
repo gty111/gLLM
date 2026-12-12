@@ -321,6 +321,9 @@ class ModelRunner(
 
         # embedding cache: seq_id => embedding
         self.embedding_cache: Dict[int, EmbeddingInfo] = {}
+        # ``(seq_id, mrope delta)`` learned since the worker last handed them
+        # to the engine core, which stages each request's delta in its rows.
+        self._new_mrope_deltas: List[tuple] = []
 
         self._init_disagg_state()
 
