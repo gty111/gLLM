@@ -65,7 +65,8 @@ def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
                            tokens=torch.zeros(6, dtype=torch.long))
     # The rows as the step stages them.
     data.num_decode_rows = lambda: 1
-    data.row_span = lambda i: (data.seqs[i].computed_token_num, data.seqs[i].seq_len)
+    data.row_span = lambda i: (data.seqs[i].computed_token_num,
+                               data.seqs[i].computed_token_num + data.seqs[i].to_compute_token_num)
     indices, values = runner._mtp_shifted_visual_inputs(data)
     assert indices.tolist() == [4]
     torch.testing.assert_close(values, features[2:3, :4])

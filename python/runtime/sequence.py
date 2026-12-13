@@ -93,12 +93,7 @@ class GenerationSequence:
         # them by seq_id across prefill chunks.
         self.prompt_logprobs_enabled = prompt_logprobs_enabled
         self.num_prompt_logprobs = num_prompt_logprobs
-        # used for prefix cache and chunked prefill
-        self.computed_token_num = 0
-        self.to_compute_token_num = 0
         self.mm_contents = mm_contents
-        # used to remove redundant token_ids
-        self.to_compute_tokens = None
         # Alternate "view" of ``token_ids`` used *only* for prefix-cache
         # hashing. Multimodal pipelines splice content-derived ids into the
         # placeholder positions here so that VL prompts with identical text
@@ -114,7 +109,3 @@ class GenerationSequence:
 
     def append(self, token_id):
         self.token_ids.append(token_id)
-
-    @property
-    def seq_len(self):
-        return self.computed_token_num + self.to_compute_token_num

@@ -293,10 +293,10 @@ class MtpHeadDrafter(Drafter):
             # One query per request at its shifted draft position. That
             # position can lie inside a request's prompt on its first decode,
             # so the decode partition is the caller's, not re-inferred.
-            r.prepare_input(decode_seqs, num_decodes=nd, lead=(
+            r.prepare_input(decode_seqs, rows=(
                 [ctx_lens[i] + j + MTP_DRAFT_POS_OFFSET for i in range(nd)],
                 [[x1[i] if j == 0 else drafts_cols[i][-1]] for i in range(nd)],
-            ), layout=layout)
+            ), num_decodes=nd, layout=layout)
             # ``mtp.forward`` reaches the same attention backend as an ordinary
             # model forward.  The graph path prepares its static draft plan in
             # ``_step_forward*``; eager fallback must prepare the dynamic
@@ -572,13 +572,13 @@ class MtpHeadDrafter(Drafter):
         vocab = r.memory_manager.vocab_size
         sparse_top_k = r._sparse_kpad_capture - r._SPARSE_TIE_MARGIN
         for bucket in iterator:
-            seqs = r.create_dummy_seqs(bucket)
+            seqs, rows = r.create_dummy_seqs(bucket)
             self._d_nd = bucket
 
             def reset_inputs():
                 # A chain run advances positions / slots / lengths in place;
                 # restart every warm-up and capture from the dummy batch.
-                self.input.stage_and_set_input(seqs, num_decodes=bucket)
+                self.input.stage_and_set_input(seqs, rows, num_decodes=bucket)
                 self._d_tok[:bucket].zero_()
                 self._d_hidden[:bucket].zero_()
 

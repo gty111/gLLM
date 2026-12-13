@@ -988,10 +988,8 @@ class ModelRunner(
         # The arena reserves its whole address range but maps only the pages
         # the warmup forwards touch; the rest is mapped once their peak is
         # known (``finalize_auto_capacity``).
-        warmup_pages = 1 + sum(
-            -(-seq.seq_len // self.page_size)
-            for seq in self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
-        )
+        _, (_, prefill_ids) = self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
+        warmup_pages = 1 + sum(-(-len(ids) // self.page_size) for ids in prefill_ids)
         if self._full_cuda_graph_on:
             warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
         self.memory_manager.init(reserve_dummy_page=True, warmup_kv_pages=warmup_pages)
@@ -1026,16 +1024,15 @@ class ModelRunner(
 
     def prepare_input(
         self, seqs: List[GenerationSequence] = None, input_data: InputData = None,
-        *, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
-        lead=None, layout=None,
+        *, rows=None, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
+        layout=None,
     ):
-        """Stage ``seqs`` (see :meth:`InputData.stage_sequences` for the
-        partition, ``lead`` rows and row ``layout``) or install a prebuilt
+        """Stage ``seqs`` over ``rows`` (see :meth:`InputData.stage_sequences`
+        for the rows, partition and row ``layout``) or install a prebuilt
         input."""
-        # An explicit partition is only for caller-owned sequence metadata.
-        # Prebuilt inputs already carry their own immutable partition.
+        # Prebuilt inputs already carry their own rows and partition.
         if input_data is not None and (
-            num_decodes is not None or num_mtp_verify_rows or lead is not None
+            rows is not None or num_decodes is not None or num_mtp_verify_rows
             or layout is not None
         ):
             raise ValueError("prebuilt input already owns its decode partition")
@@ -1044,8 +1041,8 @@ class ModelRunner(
         else:
             assert seqs is not None
             self.input_data.stage_and_set_input(
-                seqs, num_decodes=num_decodes,
-                num_mtp_verify_rows=num_mtp_verify_rows, lead=lead, layout=layout,
+                seqs, rows, num_decodes=num_decodes or 0,
+                num_mtp_verify_rows=num_mtp_verify_rows, layout=layout,
             )
         if self.use_mm and is_first_pp_rank():
             # Verify rows embed and position like decode rows.
@@ -1060,7 +1057,8 @@ class ModelRunner(
             self.prepare_input_embeddings(input_embeddings)
 
     def create_dummy_seqs(self, size):
-        """Dummy 1-token decode seqs (graph capture / bucket padding).
+        """``(seqs, rows)`` of ``size`` dummy 1-token decode rows (graph
+        capture / bucket padding): one cached token, token id 2.
 
         Host staging puts every row on the page table's dummy row, so its
         dummy KV goes to the reserved ``dummy_page``, as ``pad_for_cuda_graph``
@@ -1072,13 +1070,11 @@ class ModelRunner(
         seqs = [
             GenerationSequence(idx, [1, 2], [], output_len=1) for idx in range(size)
         ]
-        for seq in seqs:
-            seq.computed_token_num = 1
-            seq.to_compute_token_num = 1
-        return seqs
+        return seqs, ([1] * size, [[2]] * size)
 
     def create_dummy_prefill_seqs(self, total_tokens):
-        """Build a dummy *prefill* batch totalling ``total_tokens`` tokens.
+        """``(seqs, rows)`` of a dummy *prefill* batch totalling
+        ``total_tokens`` tokens.
 
         The largest single forward the engine can issue is a full prefill of
         ``max_num_batched_tokens`` tokens (the input buffers are sized to
@@ -1102,19 +1098,14 @@ class ModelRunner(
         # valid; tile as many as needed (peak activation depends on the *total*
         # token count, not how it is split across sequences).
         per_seq = max(1, min(total_tokens, self.model_max_length))
-        seqs = []
+        seqs, ids = [], []
         remaining = total_tokens
-        idx = 0
         while remaining > 0:
             length = min(per_seq, remaining)
-            seq = GenerationSequence(idx, [1] * length, [], output_len=1)
-            seq.prompt_len = length
-            seq.computed_token_num = 0
-            seq.to_compute_token_num = length
-            seqs.append(seq)
+            seqs.append(GenerationSequence(len(seqs), [1] * length, [], output_len=1))
+            ids.append([1] * length)
             remaining -= length
-            idx += 1
-        return seqs
+        return seqs, ([0] * len(seqs), ids)
 
     def flashinfer_autotune(self):
         """Context that tunes FlashInfer kernels on the forwards run inside.
@@ -1148,8 +1139,8 @@ class ModelRunner(
         workspace there *before* graph capture begins; the run is synchronized
         on return so all that lazy init has completed).
         """
-        seqs = self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
-        self.input_data.stage_and_set_input(seqs)
+        self.input_data.stage_and_set_input(
+            *self.create_dummy_prefill_seqs(self.max_num_batched_tokens))
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         if self.uses_mrope:
             self.input_data.set_mrope_position(

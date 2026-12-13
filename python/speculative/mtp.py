@@ -914,20 +914,19 @@ class MtpMixin:
         return (q.float() / noise).argmax(dim=-1).to(torch.int64)
 
     def _create_dummy_verify_seqs(self, nd: int, qlen: int, ctx: int = 1):
-        """Build ``nd`` dummy MTP-verify seqs (each: ``ctx`` cached + ``qlen`` new).
+        """``(seqs, rows)`` of ``nd`` dummy MTP-verify rows (each: ``ctx``
+        cached + ``qlen`` new).
 
         Host staging puts every dummy row on the page table's dummy row and
         its state on the padding block 0, so all KV reads and writes land
         there harmlessly; staged as verify rows they build the uniform 1+k
         shape the captured graph expects.
         """
-        seqs = []
-        for i in range(nd):
-            s = GenerationSequence(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
-            s.computed_token_num = ctx
-            s.to_compute_token_num = qlen
-            seqs.append(s)
-        return seqs
+        seqs = [
+            GenerationSequence(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
+            for i in range(nd)
+        ]
+        return seqs, ([ctx] * nd, [[1] * qlen] * nd)
 
     def _verify_capture_sizes(self) -> List[int]:
         """Decode buckets that get a verify graph.
@@ -982,8 +981,8 @@ class MtpMixin:
             )
         try:
             for bucket in iterator:
-                seqs = self._create_dummy_verify_seqs(bucket, qlen)
-                self.input_data.stage_and_set_input(seqs, num_mtp_verify_rows=bucket)
+                self.input_data.stage_and_set_input(
+                    *self._create_dummy_verify_seqs(bucket, qlen), num_mtp_verify_rows=bucket)
                 for graphs, direct_prefix in graph_sets:
                     self.input_data.qsa_verify_direct_prefix = direct_prefix
                     # Warm up the target and the drafter's KV write outside capture.
@@ -1275,7 +1274,7 @@ class MtpMixin:
         else:
             self.prepare_input(
                 verify_and_prefill, num_mtp_verify_rows=nd,
-                lead=(ctx_lens, [[x1[i]] + drafts[i] for i in range(nd)]),
+                rows=(ctx_lens, [[x1[i]] + drafts[i] for i in range(nd)]),
                 layout=RowLayout.of_plan(self._mtp_staged(nd)[0]),
             )
         if mixed_gpu_prep is not None:

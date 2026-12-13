@@ -266,20 +266,17 @@ class InputData:
         self.needs_repetition_penalty = self.repetition_penalty is not None
 
     def stage_sequences(
-        self, seqs: List[GenerationSequence], *, num_decodes: int = 0,
-        num_mtp_verify_rows: int = 0, lead=None, layout: Optional[RowLayout] = None,
+        self, seqs: List[GenerationSequence], rows, *, num_decodes: int = 0,
+        num_mtp_verify_rows: int = 0, layout: Optional[RowLayout] = None,
         stream: Optional[torch.cuda.Stream] = None,
     ):
-        """Materialize ``seqs`` as a staged step built on the host, for the
-        forwards the engine core does not plan: warmup and graph capture,
-        eager speculative forwards and DP fillers.
+        """Materialize a staged step built on the host, for the forwards the
+        engine core does not plan: warmup and graph capture, eager
+        speculative forwards and DP fillers.
 
-        Each row computes ``to_compute_token_num`` tokens after its
-        ``computed_token_num`` cached ones: ``to_compute_tokens`` when set,
-        else the sequence's own. ``lead = (ctx, ids)`` instead gives the
-        first ``len(ctx)`` rows' cached context and token ids, for the
-        speculative rows a sequence does not describe. The leading
-        ``num_decodes`` rows are decode rows, or the leading
+        ``rows = (ctx, ids)`` gives each row's cached context and the token
+        ids it computes; ``seqs`` give only the rows' sampling settings. The
+        leading ``num_decodes`` rows are decode rows, or the leading
         ``num_mtp_verify_rows`` rows verify rows. The step's input and
         page-table growth are uploaded on ``stream`` (the current stream by
         default), which must order them before the forward."""
@@ -288,45 +285,14 @@ class InputData:
             raise ValueError("verify rows lead a batch without decode rows")
         if not 0 <= num_decodes <= n:
             raise ValueError("decode rows outside the batch")
-        lead_ctx, lead_ids = lead if lead is not None else ((), ())
-        num_lead = len(lead_ctx)
-        if len(lead_ids) != num_lead or num_lead > n:
-            raise ValueError("leading rows do not fit the batch")
+        row_ctx, row_ids = rows
+        if len(row_ctx) != n or len(row_ids) != n:
+            raise ValueError(f"{len(row_ctx)} staged rows for a batch of {n}")
         mm = self.memory_manager
         meta = np.zeros((n, ROW_W), dtype=np.int64)
-        ids: List[int] = []
-        for i in range(num_lead):
-            meta[i, RowField.CTX] = lead_ctx[i]
-            meta[i, RowField.QLEN] = len(lead_ids[i])
-            ids.extend(lead_ids[i])
-        num_positions = len(ids)
-        for i in range(num_lead, n):
-            seq = seqs[i]
-            computed = seq.computed_token_num
-            meta[i, RowField.CTX] = computed
-            meta[i, RowField.QLEN] = seq.to_compute_token_num
-            ids.extend(
-                seq[computed:seq.seq_len] if seq.to_compute_tokens is None
-                else seq.to_compute_tokens
-            )
-            num_positions += seq.seq_len - computed
-        if len(ids) != num_positions or int(meta[:, RowField.QLEN].sum()) != num_positions:
-            rows = [
-                {
-                    "seq_id": s.seq_id,
-                    "tokens": len(s.token_ids),
-                    "computed": s.computed_token_num,
-                    "to_compute": s.to_compute_token_num,
-                    "seq_len": s.seq_len,
-                    "prompt_len": s.prompt_len,
-                    "tail": s.token_ids[-6:],
-                }
-                for s in seqs[num_lead:]
-            ]
-            raise RuntimeError(
-                "input token/position shape mismatch: "
-                f"tokens={len(ids)} positions={num_positions} rows={rows}"
-            )
+        meta[:, RowField.CTX] = row_ctx
+        meta[:, RowField.QLEN] = [len(row) for row in row_ids]
+        ids = [token for row in row_ids for token in row]
         stream = torch.cuda.current_stream() if stream is None else stream
         tables = mm._device_page_tables
         if layout is None:
@@ -584,13 +550,13 @@ class InputData:
             self._set_mla_metadata()
 
     def stage_and_set_input(
-        self, seqs: List[GenerationSequence], *, num_decodes: int = 0,
-        num_mtp_verify_rows: int = 0, lead=None, layout: Optional[RowLayout] = None,
+        self, seqs: List[GenerationSequence], rows, *, num_decodes: int = 0,
+        num_mtp_verify_rows: int = 0, layout: Optional[RowLayout] = None,
     ):
         """:meth:`stage_sequences` into this input's buffers."""
         self.stage_sequences(
-            seqs, num_decodes=num_decodes,
-            num_mtp_verify_rows=num_mtp_verify_rows, lead=lead, layout=layout,
+            seqs, rows, num_decodes=num_decodes,
+            num_mtp_verify_rows=num_mtp_verify_rows, layout=layout,
         )
         self.copy_to_input_buffer()
 

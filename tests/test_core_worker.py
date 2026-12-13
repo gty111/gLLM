@@ -413,9 +413,7 @@ class _Runner:
 
     def create_dummy_seqs(self, size):
         seqs = [GenerationSequence(i, [1, 2], [], output_len=1) for i in range(size)]
-        for seq in seqs:
-            seq.computed_token_num = seq.to_compute_token_num = 1
-        return seqs
+        return seqs, ([1] * size, [[2]] * size)
 
     def run_batch_async(self, dp_padded_size=None):
         seqs = self.input_data.seqs

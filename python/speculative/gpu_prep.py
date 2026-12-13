@@ -54,7 +54,7 @@ from gllm.runtime.sequence import GenerationSequence
 MTP_DRAFT_POS_OFFSET = -1
 
 # A CUDA-graph padding row holds what ``ModelRunner.create_dummy_seqs``'s
-# 1-token dummy sequence holds -- one cached token, token id 1, SSM resume
+# 1-token dummy row holds -- one cached token, token id 1, SSM resume
 # column 1 -- and reads one page from the page table's dummy-page row, so its
 # writes land in the reserved dummy page.
 PAD_ROW = {

@@ -136,8 +136,8 @@ class CudaGraphMixin:
         try:
             if self._full_cuda_graph_on and warmup_per_bucket:
                 for size in self.capture_sizes:
-                    seqs = self.create_dummy_seqs(size)
-                    self.input_data.stage_and_set_input(seqs, num_decodes=size)
+                    self.input_data.stage_and_set_input(
+                        *self.create_dummy_seqs(size), num_decodes=size)
                     if self.uses_mrope:
                         self.input_data.set_mrope_position(
                             torch.zeros((3, size), device="cpu")
@@ -150,8 +150,8 @@ class CudaGraphMixin:
             with capture_ctx:
                 if self._full_cuda_graph_on:
                     for size in iterator:
-                        seqs = self.create_dummy_seqs(size)
-                        self.input_data.stage_and_set_input(seqs, num_decodes=size)
+                        self.input_data.stage_and_set_input(
+                            *self.create_dummy_seqs(size), num_decodes=size)
                         if self.uses_mrope:
                             self.input_data.set_mrope_position(
                                 torch.zeros((3, size), device="cpu")
@@ -219,13 +219,12 @@ class CudaGraphMixin:
             for bucket in iterator:
                 seq_id = -(1_000_000 + bucket)
                 seq = GenerationSequence(seq_id, [1] * bucket, [], output_len=1)
-                seq.to_compute_token_num = bucket
                 try:
                     # Dynamic Attention/SSM boundaries are not executed while
                     # capturing, so graph-resident regions only need a correctly
                     # shaped activation. Skip token embedding, multimodal prep,
                     # and backend metadata construction for the synthetic row.
-                    self.input_data.stage_and_set_input([seq])
+                    self.input_data.stage_and_set_input([seq], ([0], [[1] * bucket]))
                     capture_hidden = self.input_hidden_states[:bucket]
                     capture_hidden.zero_()
                     runner.capture_bucket(
