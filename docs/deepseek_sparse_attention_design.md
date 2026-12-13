@@ -21,8 +21,8 @@ with `quantization_config.scale_fmt="ue8m0"`.
 
 V3.2's config and weights are a strict superset of V3 — identical MLA
 projections, MoE block, YaRN RoPE, FP8 block-quant — so everything except
-attention is inherited from `gllm/models/deepseek_v2.py`. The additions live in
-`gllm/models/deepseek_v32.py`:
+attention is inherited from `python/models/deepseek_v2.py`. The additions live in
+`python/models/deepseek_v32.py`:
 
 - **`DeepseekV32Indexer`**: a lightweight side path
   (`self_attn.indexer.{wq_b, wk, k_norm, weights_proj}`). Per token it computes a
@@ -70,7 +70,7 @@ one DSA-specific:
 
 ### 3.1 MoE double-sigmoid (primary, affects all DeepSeek-V3 models)
 
-`gllm/layers/moe/topk.py::fused_grouped_topk` pre-computed `scores =
+`python/layers/moe/topk.py::fused_grouped_topk` pre-computed `scores =
 gating.sigmoid()` and fed **that** to `sgl_kernel.moe_fused_gate`, which applies
 sigmoid **internally** — i.e. `sigmoid(sigmoid(logits))`. Because sigmoid is
 monotonic the ranking is mostly preserved (so it degraded a few points rather
@@ -93,7 +93,7 @@ un-aligned path. Confirmed against the reference `inference/kernel.py::act_quant
 (`round_scale=True`) and HF `deep_gemm.per_token_cast_to_fp8(use_ue8m0=True)`.
 
 **Fix**: a `round_scale` constexpr in the Triton per-token-group quant kernels
-(`gllm/layers/quantization/fp8.py`), enabled **from config**
+(`python/layers/quantization/fp8.py`), enabled **from config**
 (`quantization_config.scale_fmt == "ue8m0"`) — threaded through the dense linear
 path (`fp8LinearMethod`, bypassing the sgl/flashinfer fast paths which don't
 round) **and** the MoE experts (`_fp8_quantize` via `Fp8MoEMethod`). DeepGEMM's
@@ -103,7 +103,7 @@ measurably changes output.
 
 ### 3.3 CUDA-graph gibberish (DSA-specific, pre-existing)
 
-With CUDA graph enabled (the api_server default), V3.2 produced pure gibberish
+With CUDA graph enabled (the server default), V3.2 produced pure gibberish
 (`1. (1# # -*- coding ...`). Bisecting proved it was **not** the MoE/UE8M0 fixes
 (neutralizing both still gibberished under graph). Root cause: the decode
 selector used `max_L = int(decode_seq_lens_cpu.max().item())` — a **data-dependent
@@ -188,13 +188,34 @@ multiple of 64 (SM90) / 128 (SM100+). Under TP the per-rank head count is smalle
 
 ---
 
+### Per-forward layout (`layers/attention/sparse/deepseek.py`)
+
+Much of each layer's selection and attention setup depends only on the
+batch:
+- the position-to-slot map and validity mask over the block-table width;
+- the paged indexer kernel schedule (`get_paged_mqa_logits_metadata`);
+- the verify batch's per-query causal lengths and expanded block table;
+- the host copies of the prefill layout;
+- FlashMLA's sparse tile schedule (`get_mla_metadata`).
+
+`DsaSparseBackend` keeps these values in a per-forward memo that the
+runner prepares. The first DSA layer builds each value and the other 60
+layers reuse it. Inside a captured decode or verify graph the build is
+recorded once. Values are unchanged.
+
+Only a prepared forward shares the memo: MTP draft chains advance
+`seq_lens` in place without rebuilding the metadata. DeepSeek V4 keeps its
+decode index memo in the same structure (`DeepseekV4SparseBackend`).
+
+---
+
 ## 6. FP8 MLA cache: sparse-prefill dequant (gather-only)
 
 The V3.2 FP8-packed MLA cache uses a 656-byte/token layout (512 fp8 nope + 4×fp32
 per-tile scales + 64 bf16 rope). `flash_mla_sparse_fwd` needs a bf16 latent buffer
 its physical-slot indices can address, so the cache is dequantized first.
 
-`dequant_mla_fp8_slots` (`gllm/layers/ops/cache_kernels.py`): dequantizes **only
+`dequant_mla_fp8_slots` (`python/layers/ops/cache_kernels.py`): dequantizes **only
 the physical slots the top-k actually references** (`torch.unique(topk_indices)`,
 ≥0) into a **full-width, physical-slot-indexed** bf16 buffer. Unreferenced rows
 are never written (the kernel never reads them), so absolute slots index the
@@ -288,9 +309,9 @@ RULER eval client: `benchmarks/evaluate_ruler.py` (buckets 4096/8192/16384).
 
 ```
 # bf16 MLA cache (default), CUDA graph on:
-python -m gllm.entrypoints.api_server --model-path <V3.2> \
+gllm-frontend --model-path <V3.2> --port 8100 -- \
   --tp 8 --enable-ep --page-size 64 --mla-decode-backend flashmla \
-  --gpu-memory-util 0.6 --maxd 512 --model-max-length 8192 --port 8100
+  --gpu-memory-util 0.6 --maxd 512 --model-max-length 8192
 
 # FP8 MLA cache (smaller KV, ~1pt MMLU trade-off):
 #   add  --mla-cache-dtype fp8

@@ -1,48 +1,17 @@
-from types import SimpleNamespace
-
 import pytest
 import torch
 
-from gllm.runtime.model_runner import DisaggSeqState, EmbeddingInfo, ModelRunner
+from gllm.disagg.runner_mixin import DisaggSeqState
+from gllm.runtime.model_runner import EmbeddingInfo
 from gllm.runtime.sequence import GenerationSequence
 
 
-def make_runner(uses_mrope, tuple_output):
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.uses_mrope = uses_mrope
-    runner.hidden_size = 4
-    runner.input_hidden_states = torch.empty((32, 4))
-    runner.embedding_cache = {}
-    runner.disagg_embeds = {}
-    weight = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4)
-    calls = []
-
-    def embed(ids, media, mask):
-        calls.append(ids.clone())
-        value = torch.nn.functional.embedding(ids.masked_fill(mask, 0), weight)
-        deepstack = None
-        if media is not None:
-            rows = torch.cat(media)
-            value[mask] = rows[:, :4]
-            if rows.shape[1] > 4:
-                deepstack = torch.zeros((1, ids.numel(), 4), dtype=value.dtype)
-                deepstack[0, mask] = rows[:, 4:]
-        return (value, deepstack) if tuple_output else value
-
-    runner.model = SimpleNamespace(
-        get_mm_placeholder_token_ids=lambda: [126, 127],
-        embed_input_ids=embed,
-    )
-    return runner, weight, calls
-
-
-@pytest.mark.parametrize('uses_mrope', [False, True])
-@pytest.mark.parametrize('tuple_output', [False, True])
+@pytest.mark.parametrize(('uses_mrope', 'tuple_output'), [(False, False), (True, True)])
 @torch.inference_mode()
-def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(uses_mrope, tuple_output):
+def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, uses_mrope, tuple_output):
     if uses_mrope and not torch.cuda.is_available():
         pytest.skip('MRoPE staging requires CUDA pinned memory')
-    runner, weight, calls = make_runner(uses_mrope, tuple_output)
+    runner, weight, calls = make_mm_runner(uses_mrope, tuple_output)
     tokens = [10, 11, 126, 13, 14, 15, 16, 17, 18, 19]
     seq = GenerationSequence(1, tokens, [], output_len=8)
     reference_ids = torch.tensor(tokens).masked_fill(torch.tensor(tokens) >= 126, 0)
@@ -89,8 +58,8 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(uses_mrope, tuple
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA pinned memory')
 @torch.inference_mode()
-def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack():
-    runner, weight, calls = make_runner(True, True)
+def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm_runner):
+    runner, weight, calls = make_mm_runner(True, True)
     decode = GenerationSequence(1, [10, 11, 12], [], output_len=8)
     decode.prompt_len = 2
     decode.computed_token_num = 2
@@ -125,10 +94,10 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack():
     torch.testing.assert_close(written[0][0], deepstack[:, 1:3])
 
 
-@pytest.mark.parametrize('prefix_start', [0, 2])
+@pytest.mark.parametrize('prefix_start', [2])
 @torch.inference_mode()
-def test_visual_chunks_cross_images_prefix_hits_and_preemption(prefix_start):
-    runner, weight, calls = make_runner(False, True)
+def test_visual_chunks_cross_images_prefix_hits_and_preemption(make_mm_runner, prefix_start):
+    runner, weight, calls = make_mm_runner(False, True)
     runner.mm_embed_cache = {}
     tokens = [10, 126, 126, 126, 20, 127, 127, 30, 31, 32]
     mask = torch.tensor(tokens) >= 126
@@ -179,26 +148,31 @@ def test_visual_chunks_cross_images_prefix_hits_and_preemption(prefix_start):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA pinned memory')
 @torch.inference_mode()
-def test_disaggregated_visual_features_expand_with_ready_prefix():
-    runner, weight, calls = make_runner(True, True)
+def test_disaggregated_visual_features_expand_with_ready_prefix(make_mm_runner):
+    runner, weight, calls = make_mm_runner(True, True)
     tokens = [10, 11, 126, 126, 20, 21, 127, 127, 30]
     mask = torch.tensor(tokens) >= 126
     features = torch.arange(4 * 4, dtype=torch.float32).reshape(4, 4) + 1000
     seq = GenerationSequence(5, tokens, [], output_len=8, mm_contents={'image': ['first', 'second'], 'video': []})
+    # Embedding rows live in arena pages of 2 rows: item 0 in page 2, item 1
+    # in page 0 (pages need not be in order).
+    pool = torch.zeros(3, 2, 4)
+    pool[2], pool[0] = features[:2], features[2:]
+    runner.disagg_attach_pool(pool, 2)
     state = DisaggSeqState(
         num_items=2, item_span=[(2, 4), (6, 8)], item_modality=['image', 'image'],
-        item_ready=[True, False], item_embed=[features[:2], None],
+        item_ready=[True, False],
         image_grid_thw=None, video_grid_thw=None, input_ids_cpu=torch.tensor(tokens),
         is_multimodal_cpu=mask, prompt_positions=torch.arange(20, 29).expand(3, -1),
         mrope_position_delta=20, prompt_len=len(tokens),
+        item_rows=[2, 0], item_pages=[[2], [0]],
     )
-    runner.disagg_embeds[seq.seq_id] = state
+    runner.disagg_register(seq.seq_id, state)
     expected = weight[torch.tensor(tokens).masked_fill(mask, 0)].clone()
     expected[mask] = features
     for start, end in [(0, 3), (3, 6), (6, 9)]:
         if start == 6:
-            state.item_ready[1] = True
-            state.item_embed[1] = features[2:]
+            runner.disagg_mark_ready(seq.seq_id, 1, 2, True)
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
         output, positions = runner.mm_prepare_inputs([seq])

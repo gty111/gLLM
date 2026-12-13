@@ -35,6 +35,13 @@ addresses refer to that machine. Tool execution remains the client's responsibil
 
 ## Supported tool flow
 
+- Client-executed tool search (`type: "tool_search", execution: "client"`).
+  Search calls return native `tool_search_call` items with object arguments;
+  the client performs discovery and returns `tool_search_output` with the
+  discovered function/custom tools or namespaces. Those definitions become
+  callable on subsequent turns, including stored continuations. Tools marked
+  `defer_loading: true` are omitted until discovered. Hosted tool search is
+  not supported.
 - Function tools and custom tools, including tools grouped in a namespace.
   Namespaces require `name`, `description`, and `tools`. Two namespaces may use
   the same leaf tool name; calls retain their namespace in the response and history.
@@ -43,7 +50,12 @@ addresses refer to that machine. Tool execution remains the client's responsibil
   corresponding `response.custom_tool_call_input.*` events.
 - Stateless continuation with `function_call_output` or `custom_tool_call_output`.
   Send the original user message and accumulated history on each request. Tool
-  outputs may be strings or arrays of text content parts.
+  Outputs may be strings or arrays of text, image, and supported file parts.
+  Image results retain their tool-call identity and their order relative to
+  text, and use the same vision path as user images. Image URLs/data URLs and
+  inline image files require a vision-capable model and chat template; text
+  files are expanded into text. Files API IDs, PDF files, and audio remain
+  unsupported. Stored continuations also retain these tool results.
   Consecutive call items attach to the preceding assistant message, preserving
   its text and call order. This keeps a progress statement and its calls inside
   one assistant message in the model's chat template. User/tool/instruction
@@ -64,8 +76,8 @@ no encrypted reasoning items.
 
 When `max_output_tokens` is omitted or null, the output budget is the configured
 context length minus the tokenized input length, including the chat template
-and image tokens. An explicit limit is preserved; requests that leave no output
-space or whose input plus output budget exceeds the context window are rejected.
+and image tokens. A limit larger than the context length is rejected; a smaller limit that
+does not fit next to the input is reduced to the space that is left.
 The budget includes reasoning, answer text, and tool-call tokens. EOS can end a
 response before the budget is exhausted. Limits explicitly supplied by a proxy
 still apply. Chat Completions uses the same remaining-context default; legacy
@@ -81,17 +93,15 @@ These checks report unsuccessful generation; they do not retry requests or
 prevent repetitive reasoning during generation.
 
 Grammar checks validate generated input **after generation**, rather than
-constraining token sampling. Lark formats use Python Lark; the empty-line regex
-forms used by Codex patches (`/(.*)/` and `/.*/`) are adapted to optional nonempty
-terminals. Other grammar dialect differences are not translated.
+constraining token sampling. Regex formats are checked; Lark formats are
+accepted but their output is not checked yet.
 
 Invalid or undeclared generated tool calls are not published. Non-streaming
 requests return HTTP 500 with `invalid_tool_output`; streams terminate with a
 `response.failed` event using the Responses error code `server_error` and a
-diagnostic message. Invalid grammar definitions are rejected before inference.
+diagnostic message. Invalid regex definitions are rejected before inference.
 
-Hosted tools, forced tool choices, stored responses, `previous_response_id`,
-background requests, and multimodal tool results are not supported. Unsupported
+Hosted tools, forced tool choices, and background requests are not supported. Unsupported
 capabilities return an error. This endpoint does not implement the complete
 OpenAI Responses API.
 
@@ -99,13 +109,9 @@ OpenAI Responses API.
 
 Run in a Linux gLLM environment with its dependencies installed:
 
-```sh
-python -m pytest -q tests/test_codex_responses.py tests/test_openai_protocol_compat.py tests/test_tool_parsers.py tests/test_reasoning_output.py tests/test_responses_history.py
-```
-
-These tests validate response objects and streaming events with the OpenAI Python
-SDK, including failed custom calls, namespace collisions, Qwen3.8 XML markup,
-text and regex tools, and Codex patch grammars.
+`rust/frontend/parity/compare_servers.py` covers the Responses cases (text,
+thinking, function and custom tools, stored turns, `previous_response_id`,
+streamed events) between two server builds; see its README.
 
 History tests also cover generated Responses items replayed as assistant/tool
 messages. To check the rendered boundaries against an actual local Qwen3.8

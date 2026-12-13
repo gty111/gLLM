@@ -35,8 +35,6 @@ def test_support_reason_accepts_sm100_bf16(monkeypatch):
     ("override", "reason"),
     [
         ({"activation": "gelu"}, "activation"),
-        ({"scoring_func": "sigmoid"}, "scoring_func"),
-        ({"use_grouped_topk": True}, "grouped"),
         ({"intermediate_size_per_partition": 96}, "aligned"),
     ],
 )

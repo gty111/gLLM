@@ -46,14 +46,17 @@ vision-light workloads.
 | Component | Entry point | Role |
 |-----------|-------------|------|
 | **Discovery registry** | `gllm.entrypoints.discovery_server` | A tiny ZMQ rendezvous service. The LM and encoders register with it and discover each other (TTL leases, heartbeats, ADD/REMOVE events). |
-| **LM node** | `gllm.entrypoints.lm_server` | Frontend + scheduler + PP0 worker + KV/SSM cache, **without the vision tower**. Serves the OpenAI-compatible API. |
+| **LM node** | `gllm-frontend ... -- --skip-visual` | Front end + scheduler + PP0 worker + KV/SSM cache, **without the vision tower**. Serves the OpenAI-compatible API. |
 | **Encoder node** | `gllm.entrypoints.encoder_server` | **Vision tower only**. Runs the ViT per item and writes embeddings back to the LM over NIXL. One process per GPU; run several replicas. |
 
 Two planes:
 
 - **Control plane (ZMQ):** the LM pushes `EncoderJob`s to encoders; encoders
-  push `MmItemMeta` (per-item metadata) back to the LM.
-- **Data plane (NIXL/UCX):** visual embedding tensors go GPU→GPU directly.
+  push `MmItemMeta` (per-item metadata) back to the LM, which replies with the
+  cache-arena pages for the item's rows (`EmbTarget`).
+- **Data plane (NIXL/UCX):** visual embedding rows go GPU→GPU directly, from
+  the encoder's paged send buffer into those pages of the LM's cache arena
+  (on every LM TP rank). Prefill reads them in place.
 
 **Discovery does the wiring for you.** Once every process points at the same
 discovery endpoint, hosts/ports are advertised and resolved automatically — you
@@ -66,8 +69,9 @@ cases (sections 7 and 9).
 ## 3. Supported models
 
 Encoder disaggregation is wired for the Qwen-VL families (LM side skips the
-vision tower, encoder side skips the language model, and output stays
-byte-identical to the monolith). Verified:
+vision tower, encoder side skips the language model, and image output stays
+byte-identical to the monolith; video is decoded differently on the encoder —
+see section 6.1). Verified:
 
 | Model | Architecture | Notes |
 |-------|--------------|-------|
@@ -87,10 +91,20 @@ byte-identical to the monolith). Verified:
 
 - NIXL (UCX backend) available for GPU→GPU transfer.
 - **One GPU per process:** each encoder/LM binds a single card via
-  `--encoder-gpu` / `--lm-gpu` (it sets `CUDA_VISIBLE_DEVICES` internally).
+  `--encoder-gpu` on the encoder (it sets `CUDA_VISIBLE_DEVICES` internally);
+  pin the LM node with `CUDA_VISIBLE_DEVICES` (one ordinal per TP rank).
   Make sure the target card is free.
 - Keep the LM↔encoder NIXL traffic within the same NUMA domain (cross-NUMA UCX
   wireup can fail — see section 9).
+- Video inputs on the encoder use **torchcodec**, which needs the FFmpeg shared
+  libraries (`libavcodec`, `libavformat`, ...) on the library path. Without
+  them the encoder logs a warning and falls back to whole-video PyAV decoding
+  (no NVDEC, no segmenting/streaming).
+- **NVDEC** (GPU video decoding, the default) additionally needs the driver's
+  `libnvcuvid.so`, shipped in the `libnvidia-decode-<driver>` package and only
+  present in containers started with the `video` driver capability
+  (`NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`). If it is missing the
+  encoder logs `NVDEC unavailable ...` and decodes on the CPU instead.
 - `python` below refers to the gLLM environment's interpreter; `$MODEL` is the
   path to a supported model directory.
 
@@ -108,10 +122,9 @@ DISC=127.0.0.1:9500   # registry address; reused for bind and connect
 # 1) Discovery registry
 python -m gllm.entrypoints.discovery_server --listen $DISC &
 
-# 2) LM node (port 8100). Vision tower is skipped by default on this entry point.
-python -m gllm.entrypoints.lm_server \
-    --model-path $MODEL --lm-gpu 2 --port 8100 \
-    --discovery-endpoint $DISC &
+# 2) LM node (port 8100) on GPU 2, without the vision tower.
+CUDA_VISIBLE_DEVICES=2 gllm-frontend --model-path $MODEL --port 8100 -- \
+    --skip-visual --discovery-endpoint $DISC &
 
 # 3) Encoder node (vision only)
 python -m gllm.entrypoints.encoder_server \
@@ -125,7 +138,7 @@ control-plane ports = ephemeral, prefix caching on, `--gpu-memory-util 0.9`,
 
 Readiness:
 
-- LM log shows `Uvicorn running on http://0.0.0.0:8100` and
+- LM log shows `serving on http://0.0.0.0:8100` and
   `encoder ... connected; live encoders=N`.
 - Encoder log shows `READY; entering job loop` / `serving jobs`.
 
@@ -159,7 +172,7 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 | Flag | Applies to | Purpose |
 |------|-----------|---------|
 | `--model-path` | LM, encoder | Same model directory on both sides. |
-| `--lm-gpu` / `--encoder-gpu` | LM / encoder | Physical GPU to bind. |
+| `CUDA_VISIBLE_DEVICES` / `--encoder-gpu` | LM / encoder | Physical GPU(s) to bind. |
 | `--port` | LM | OpenAI API port (default 8000). |
 | `--discovery-endpoint` | LM, encoder | Registry `HOST:PORT`. **If omitted on the LM, it falls back to a plain text-only server.** |
 | `--listen` | discovery | Registry bind address (default `0.0.0.0:9500`). |
@@ -169,7 +182,7 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 | Flag | Default | Purpose |
 |------|---------|---------|
 | `--encoder-dp` (LM) | `1` | Number of encoder replicas to wait for before dispatching. |
-| `--gpu-memory-util` | `0.9` | Memory fraction. |
+| `--gpu-memory-util` | `0.9` | Share of the GPU memory free before the weights load that the engine may use in all. |
 | `--maxd` (LM) | `512` | Max concurrent decode slots. **Drives SSM cache size for hybrid models — see section 8.** |
 | `--enable-prefix-caching` / `--no-...` (LM) | on | Prefix caching. |
 | `--schedule-method` (LM) | `chunked_prefill` | Scheduling mode. |
@@ -184,15 +197,24 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 | `--meta-port` (LM) | `0` (ephemeral) | Fixed port for the per-item meta intake (pin it behind a firewall). |
 | `--nixl-backend` (LM / encoder) | `UCX` | NIXL transport backend. The data-plane endpoint is auto-negotiated via the exchanged metadata, so there is no port to configure (UCX picks ephemeral ports; same-host encoders need no distinct NIXL port). |
 | `--zmq-listen` (encoder) | `0.0.0.0:0` | Job control-plane port (ephemeral by default). |
-| `--max-vis-tokens` (encoder) | `16384` | Upper bound on N_vis per item; sizes the send buffer. |
+| `--max-vis-tokens` (encoder) | `16384` | Rows of the paged send buffer; one image or video segment must fit. |
 | `--mm-embed-cache-size` (encoder) | `256` (MB) | Per-replica content_hash→embedding dedup cache. |
+
+### Video decoding (encoder)
+
+| Flag | Default | Purpose |
+|------|---------|---------|
+| `--video-decode-device` | `auto` | `auto` = NVDEC when torchcodec + `libnvcuvid` are usable, else multi-threaded CPU; `cuda` / `cpu` to force. |
+| `--video-decode-segments` | `16` | Time segments per video; each is decoded, preprocessed, encoded and sent on its own (`1` = whole video). |
+| `--video-decode-workers` | `8` | Concurrent segment decoders (NVDEC sessions or CPU decoders), shared by all requests. |
+| `--video-decode-threads` | `0` | FFmpeg threads per CPU decoder (`0` = auto). |
 
 ### Environment variables
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `GLLM_DISAGG_OVERLAP` | `0` | **Intra-request** encode/prefill overlap (see below). |
-| `GLLM_DISAGG_REDISPATCH_TIMEOUT_S` | `20.0` | Re-dispatch in-flight jobs after this timeout (watchdog). |
+| `GLLM_DISAGG_REDISPATCH_TIMEOUT_S` | `20.0` | Move an item to another encoder after this long without progress. With a single encoder the item keeps waiting (the encoder is busy, not dead: dead encoders drop out of discovery, and encoders report failed items for immediate re-dispatch). |
 | `GLLM_DISAGG_MAX_REDISPATCH` | `5` | Max re-dispatch attempts per item. |
 | `GLLM_ENC_FAIL_FIRST_N` | `0` | **Test only:** make an encoder drop its first N jobs to exercise re-dispatch. |
 
@@ -217,6 +239,40 @@ Note: regardless of this flag, the LM can still prefill/decode request A while
 the encoders work on request B — that cross-request pipelining is inherent to
 the two-plane design and is not gated by `GLLM_DISAGG_OVERLAP`.
 
+### 6.1 Encoder pipeline and segment-streamed video
+
+The encoder serves items through a cross-request pipeline
+(`python/engine/encoder_pipeline.py`): a planning pool computes each item's grid,
+token count and hash; decode workers decode and preprocess *segments* (a whole
+image, or one time slice of a video) from a shared priority queue (FCFS by
+arrival, then segment order); a GPU thread runs the ViT; the main thread posts
+the NIXL writes asynchronously and notifies the LM. Planning, decoding, ViT and
+transfer of different requests overlap.
+
+Videos are split into `--video-decode-segments` time segments:
+
+- The token count is derived from the container metadata and the processor's
+  sampling/resize rule, so `MmItemMeta` (gate A) is sent **before decoding**.
+- Segments are decoded concurrently; each segment is preprocessed with the
+  whole-video resize target and encoded on its own. Qwen-VL vision towers
+  attend within a temporal patch group, so the concatenated segment embeddings
+  are bit-identical to encoding the whole video at once.
+- Each segment is written to its rows' LM pages and announced with a
+  partial notification (`embp:seq:item:rows`); the last one sends the regular
+  `emb:seq:item`. With `GLLM_DISAGG_OVERLAP=1` the LM prefills the landed rows
+  while later segments are still being decoded/encoded; with `0` it still
+  waits for the whole item.
+
+Differences from the monolith for video:
+
+- Frames are decoded with torchcodec (NVDEC or FFmpeg) instead of PyAV;
+  YUV→RGB rounding differs by up to a few levels per channel, so video
+  embeddings are not byte-identical to the monolith (images are unaffected).
+- A streamed video's content hash (prefix-cache / embed-cache key) is derived
+  from the source (bytes, or path + size + mtime + head/tail bytes) and the
+  sampling plan, not from pixel values, so it differs from the monolith's hash.
+- Only the sampled frames are decoded (the monolith decodes every frame).
+
 ---
 
 ## 7. Multiple encoders (DP, e.g. E3LM1)
@@ -231,9 +287,8 @@ DISC=127.0.0.1:9500   # registry address; reused for bind and connect
 
 python -m gllm.entrypoints.discovery_server --listen $DISC &
 
-python -m gllm.entrypoints.lm_server \
-    --model-path $MODEL --lm-gpu 4 --port 8100 \
-    --discovery-endpoint $DISC --encoder-dp 3 --maxd 64 &
+CUDA_VISIBLE_DEVICES=4 gllm-frontend --model-path $MODEL --port 8100 -- \
+    --skip-visual --discovery-endpoint $DISC --encoder-dp 3 --maxd 64 &
 
 for g in 5 6 7; do
   python -m gllm.entrypoints.encoder_server \
@@ -256,13 +311,19 @@ from one cache arena. There is no fixed SSM sub-pool or snapshot-count limit:
 the active workload determines the mix, and prefix snapshots are reclaimed in
 LRU order when KV or live recurrent state needs space.
 
-- `--gpu-memory-util` controls the total arena budget.
+- `--gpu-memory-util` bounds everything the engine allocates (weights, activations, graphs, cache arena) as a share of the memory free before the weights load.
 - `--maxd` remains the scheduling concurrency bound, but does not preallocate
   or reserve `maxd` SSM entries.
 - `--ssm-snapshot-stride-tokens` controls snapshot granularity, not capacity.
   A larger stride reduces snapshot-copy work at the cost of recomputing a
   longer prefix tail after a cache hit.
 - Dense models use the existing KV-only allocation path.
+
+Visual embeddings received from encoders live in the same arena (`mm_embed`
+pages, sized by the item's actual row count) from the moment the item's meta
+arrives until the request's prefill has consumed them; allocating them may
+evict idle prefix-cache pages. They may hold at most a quarter of the arena,
+so requests waiting on encoders cannot starve running requests' KV cache.
 
 ---
 
@@ -328,22 +389,21 @@ bottleneck.
 
 ## 11. Validating correctness (byte-identical to monolith)
 
-Run a **monolith** (`api_server`) and a **disaggregated stack** side by side,
+Run a **monolith** (`gllm-frontend` without `--skip-visual`) and a **disaggregated stack** side by side,
 ask the same question about the same image, and the outputs should be identical
 byte-for-byte (greedy decoding + prefix cache, cold == warm).
 
 ```bash
-# Monolith (api_server) on port 8200
-python -m gllm.entrypoints.api_server --model-path $MODEL --port 8200 \
+# Monolith on port 8200
+gllm-frontend --model-path $MODEL --port 8200 -- \
     --pp 1 --tp 1 --disable-cuda-graph &
 
-# Compare disagg(8100) vs mono(8200)
-python tests/disagg_vlbug_check.py \
-    --disagg-port 8100 --mono-port 8200 \
-    --image /tmp/test_img.png --repeats 3 --max-tokens 128
+# Then send the same image request to both stacks (e.g. with
+# examples/mm_chat.py or curl) and diff the responses byte-for-byte.
 ```
 
-Expect `ALL GOOD: True` (`disagg == monolith: True`, no SVG).
+Expect identical outputs (`disagg == monolith`) for images. Video requests are
+not byte-identical (different decoder, see section 6.1).
 
 > Note: with chunked prefill, bf16 rounding at chunk boundaries causes *expected*
 > tiny numerical differences (independent of disaggregation); under greedy
@@ -369,7 +429,7 @@ Expect `ALL GOOD: True` (`disagg == monolith: True`, no SVG).
 
 ```bash
 # Kill the stack (LM / encoder / discovery / monolith) and clean up stray workers
-ps -eo pid,cmd | grep -E "lm_server|encoder_server|api_server|discovery_server" \
+ps -eo pid,cmd | grep -E "gllm-frontend|engine_server|gllm.entrypoints.worker|encoder_server|discovery_server" \
   | grep -v grep | awk '{print $1}' | xargs -r kill -9
 for w in $(ps -eo pid,ppid,cmd | grep multiprocessing | grep -v grep | awk '$2==1{print $1}'); do
   kill -9 $w

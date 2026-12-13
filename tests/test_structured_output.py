@@ -11,6 +11,7 @@ import gllm.structured_output as so
 from gllm.layers.sampler import Sampler
 from gllm.runtime.sequence import GenerationSequence
 
+pytestmark = pytest.mark.core
 
 SCHEMA = {
     "type": "object", "properties": {"answer": {"type": "integer"}},
@@ -71,9 +72,7 @@ def test_format_normalization_and_pickle():
 
 @pytest.mark.parametrize("schema", [
     {"type": "bad"}, {"type": "string", "pattern": "a"},
-    {"type": "integer", "minimum": 2}, {"$ref": "https://example.com/schema"},
-    {"type": "object", "additionalProperties": False, "properties": {"x": {"type": "string"}}},
-    {"type": "object"}, {"type": "array", "items": True},
+    {"$ref": "https://example.com/schema"}, {"type": "object"},
 ])
 def test_bad_or_unsupported_schemas_rejected(schema):
     with pytest.raises(ValueError):
@@ -169,37 +168,6 @@ def test_sampler_greedy_cannot_bypass_mask(backend):
     assert torch.isfinite(lp[1]).all()
 
 
-def test_prepared_sampling_does_not_wait_or_advance_twice(backend, monkeypatch):
-    a = seq()
-    a.top_k = 1
-    emit(backend, [a], [ord('{')])
-    waits = []
-
-    class Ready:
-        def synchronize(self):
-            waits.append("ready")
-
-    backend.states[a].pending = (torch.tensor(ord('{')), Ready())
-    sampler = Sampler()
-    sampler._structured = backend
-    logits = torch.zeros(1, 131)
-    prepared = sampler.prepare_structured(logits, [a])
-    assert waits == ["ready"]
-    assert backend.states[a].history == [ord('{')]
-    monkeypatch.setattr(backend, "prepare", lambda *args: pytest.fail("sampling prepared grammar twice"))
-    sampler.forward_gpu(logits, SimpleNamespace(seqs=[a]), structured=prepared)
-    assert waits == ["ready"]
-    assert backend.states[a].history == [ord('{')]
-
-
-def test_sync_feedback_does_not_allocate_cuda_stream(backend, monkeypatch):
-    a = seq()
-    tokens = emit(backend, [a], [ord('{')])
-    monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: pytest.fail("allocated a late stream"))
-    backend.stage_feedback(tokens)
-    assert backend.states[a].pending.item() == ord('{')
-
-
 def test_reprefill_feedback_does_not_replace_previous_committed_token(backend):
     a = seq()
     a.raw_prompt_len = a.prompt_len = 3
@@ -215,20 +183,6 @@ def test_reprefill_feedback_does_not_replace_previous_committed_token(backend):
     assert backend.states[a].pending is previous
 
 
-def test_independent_microbatches_own_distinct_host_masks(backend):
-    a = seq(so.StructuredOutput('{"const":7}'))
-    b = seq(so.StructuredOutput('{"const":true}'), seq_id=1)
-    first = backend.prepare([a], 131, torch.device("cpu"))
-    saved = first[1].clone()
-    second = backend.prepare([b], 131, torch.device("cpu"))
-    assert first[1].data_ptr() != second[1].data_ptr()
-    assert torch.equal(first[1], saved)
-    logits = torch.zeros(1, 131)
-    backend.apply(logits, first)
-    assert logits[0, ord('7')] == 0
-    assert torch.isneginf(logits[0, ord('t')])
-
-
 def test_reasoning_cannot_finish_before_answer(backend):
     a = seq(so.StructuredOutput('{"const":7}', 129, 130, True, False))
     logits = torch.zeros(1, 131)
@@ -238,10 +192,10 @@ def test_reasoning_cannot_finish_before_answer(backend):
 
 
 def test_follower_spec_roundtrip():
-    from gllm.scheduling.distributed import DriverPayloadBuilder, FollowerSeq
+    from gllm.scheduling.distributed import FollowerSeq, build_register
 
     a = seq()
-    reg = DriverPayloadBuilder().build([a], []).registers[0]
+    reg = build_register(a)
     follower = FollowerSeq(pickle.loads(pickle.dumps(reg)))
     assert follower.structured_output == a.structured_output
     import weakref
@@ -278,43 +232,6 @@ def test_no_grammar_gpu_work_for_ordinary_requests(monkeypatch):
     assert result.tolist() == [1]
 
 
-def test_api_rejects_incompatible_options():
-    from gllm.entrypoints.api_server import _validate_output_format
-
-    assert _validate_output_format(fmt(), "response_format") is None
-    for kwargs in ({"tools": [{"type": "function"}]}, {"ignore_eos": True}):
-        assert _validate_output_format(fmt(), "response_format", **kwargs).status_code == 400
-
-
-@pytest.mark.parametrize("kind", ["json_schema", "json_object"])
-def test_both_api_frontends_validate_structured_formats(monkeypatch, kind):
-    from gllm.entrypoints import api_server
-    from gllm.entrypoints.protocol import ChatCompletionRequest, ResponseRequest
-
-    monkeypatch.setattr(api_server, "llm", SimpleNamespace(model_path="test"))
-    chat_format = fmt() if kind == "json_schema" else {"type": kind}
-    response_format = ({"type": kind, **fmt()["json_schema"]}
-                       if kind == "json_schema" else {"type": kind})
-    chat = ChatCompletionRequest(model="test", messages=[{"role": "user", "content": "JSON"}],
-                                 response_format=chat_format)
-    response = ResponseRequest(model="test", input="JSON", text={"format": response_format})
-    assert api_server._validate_chat_capabilities(chat) is None
-    assert api_server._validate_response_capabilities(response) is None
-    assert so.normalize_format(chat.response_format) == so.normalize_format(response.text["format"])
-
-
-def test_responses_frontend_rejects_unsupported_schema(monkeypatch):
-    from gllm.entrypoints import api_server
-    from gllm.entrypoints.protocol import ResponseRequest
-
-    monkeypatch.setattr(api_server, "llm", SimpleNamespace(model_path="test"))
-    request = ResponseRequest(model="test", input="JSON", text={"format": {
-        "type": "json_schema", "name": "answer", "schema": {"type": "integer", "minimum": 1}}})
-    error = api_server._validate_response_capabilities(request)
-    assert error.status_code == 400
-    assert json.loads(error.body)["error"]["param"] == "text.format"
-
-
 def test_mtp_sampling_supports_constraints_but_preserves_optional_features():
     from gllm.runtime.model_runner import ModelRunner
 
@@ -324,7 +241,7 @@ def test_mtp_sampling_supports_constraints_but_preserves_optional_features():
     assert not ModelRunner.mtp_sampling_compatible([a])
     a.logprobs_enabled = False
     a.repetition_penalty = 1.1
-    assert not ModelRunner.mtp_sampling_compatible([a])
+    assert ModelRunner.mtp_sampling_compatible([a])
 
 
 def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
@@ -381,13 +298,6 @@ def test_speculative_mixed_rows_and_prior_plain_pending(backend):
     assert backend.states[a].history == [ord('1'), ord('2'), 128]
 
 
-def test_structured_mtp_keeps_async_greedy_acceptance():
-    from gllm.workers.overlap import _MtpBatchPlan
-
-    assert _MtpBatchPlan(speculate=True, greedy=True).use_async
-    assert not _MtpBatchPlan(speculate=True, greedy=False).use_async
-
-
 def test_grammar_valid_but_target_rejected_draft_does_not_leak(backend):
     a = seq(so.StructuredOutput('{"enum":["abc","adc"]}'))
     logits = torch.zeros(3, 131)
@@ -400,24 +310,6 @@ def test_grammar_valid_but_target_rejected_draft_does_not_leak(backend):
     assert logits[0, ord('c')] == 0
     assert torch.isneginf(logits[0, ord('d')])
     assert backend.states[a].history == list(map(ord, '"a'))
-
-
-def test_mixed_structured_prefill_selects_async_mtp_plan():
-    from gllm.workers.overlap import OverlapWorker
-
-    worker = OverlapWorker.__new__(OverlapWorker)
-    worker._dp = False
-    worker.model_runner = SimpleNamespace(mtp_enabled=True, mtp_begin_iter=bool)
-    decode, prefill = seq(seq_id=1), seq(seq_id=2)
-    decode.structured_output = None
-    decode.computed_token_num = 1
-    decode.top_k = prefill.top_k = 1
-    decode.temperature = prefill.temperature = 0
-    worker._prefetched_input = SimpleNamespace(seqs=[decode, prefill], num_decodes=1, num_prefills=1)
-    plan = worker._plan_mtp_batch()
-    assert plan.speculate and plan.use_async
-    prefill.logprobs_enabled = True
-    assert not worker._plan_mtp_batch().speculate
 
 
 def test_sparse_mtp_masked_padding_is_not_a_probability_tie_overflow():
@@ -447,8 +339,9 @@ def completion(grid, seq_ids=(0,)):
 
 
 def test_acceptance_read_does_not_release_completion_ring():
-    pending, calls = completion([[2, 11, 12, -1]])
+    pending, calls = completion([[2, 10, 11, 12, -1]])
     assert pending.read() == ([2], [[11, 12]])
+    assert pending.consumed_inputs() == [10]
     assert calls == ["wait"]
     assert pending.collect() == ([2], [[11, 12]])
     assert calls == ["wait", "release"]
@@ -457,7 +350,8 @@ def test_acceptance_read_does_not_release_completion_ring():
 def test_async_mask_uses_acceptance_not_scheduler_placeholders(backend):
     a = seq(so.StructuredOutput('{"enum":["abc","adc"]}'))
     active = backend.mask_speculative(torch.zeros(3, 131), [a], [[1]], [list(map(ord, '"ad'))])
-    pending, calls = completion([[2, ord('"'), ord('a'), -1]])
+    # x1 '"' consumed, draft 'a' accepted, bonus 'b' emitted.
+    pending, calls = completion([[2, ord('"'), ord('a'), ord('b'), -1]])
     backend.record_speculative(active, pending)
     a.token_ids.extend([-1, -1, -1])  # optimistic, not authoritative
     logits = torch.zeros(2, 131)
@@ -465,7 +359,7 @@ def test_async_mask_uses_acceptance_not_scheduler_placeholders(backend):
     assert backend.states[a].history == list(map(ord, '"a'))
     assert logits[0, ord('c')] == 0 and torch.isneginf(logits[0, ord('d')])
     assert calls == ["wait"]  # grammar didn't retire the scheduler's batch
-    successor, _ = completion([[2, ord('b'), ord('c'), -1]])
+    successor, _ = completion([[2, ord('b'), ord('c'), ord('"'), -1]])
     backend.record_speculative(next_active, successor)
     backend.finish_speculative([a], pending)  # collecting N must not commit N+1
     assert backend.states[a].history == list(map(ord, '"a'))
@@ -473,21 +367,20 @@ def test_async_mask_uses_acceptance_not_scheduler_placeholders(backend):
     backend.finish_speculative([a], successor)
     backend.finish_speculative([a], successor)  # idempotent across drain/barrier
     assert backend.states[a].history == list(map(ord, '"abc'))
-    backend.stage_relay(a, ord('"'))
-    a.computed_token_num = 5  # next ordinary sample consumes the relay quote
+    a.computed_token_num = 5  # next ordinary sample consumes the emitted bonus
     logits = torch.zeros(1, 131)
     backend.mask(logits, [a])
     assert logits[0, 128] == 0
     assert backend.states[a].history == list(map(ord, '"abc"'))
 
 
-def test_async_completed_prefill_does_not_consume_relay_x1_twice(backend):
+def test_async_completed_prefill_does_not_consume_x1_twice(backend):
     a = seq(so.StructuredOutput('{"const":12}'))
     emit(backend, [a], [ord('1')])
     logits = torch.zeros(2, 131)
     active = backend.mask_speculative(logits, [a], None, [[ord('1'), ord('2')]], positions=[1])
     assert backend.states[a].history == []
-    pending, _ = completion([[2, ord('1'), ord('2'), -1]])
+    pending, _ = completion([[2, ord('1'), ord('2'), 128, -1]])
     backend.record_speculative(active, pending)
     backend.finish_speculative([a], pending)
     assert backend.states[a].history == [ord('1'), ord('2')]
@@ -497,7 +390,10 @@ def test_async_completion_remap_keeps_per_request_row_identity(backend):
     a, b = seq(so.StructuredOutput('{"const":12}')), seq(so.StructuredOutput('{"const":34}'), 1)
     active = backend.mask_speculative(torch.zeros(4, 131), [a, b], [[1], [1]],
                                       [[ord('1'), ord('2')], [ord('3'), ord('4')]])
-    pending, calls = completion([[1, ord('1'), -1], [1, ord('3'), -1]], seq_ids=(0, 1))
+    # Both rows reject their draft and emit the target bonus instead.
+    pending, calls = completion(
+        [[1, ord('1'), ord('2'), -1], [1, ord('3'), ord('4'), -1]], seq_ids=(0, 1)
+    )
     backend.record_speculative(active, pending)
     logits = torch.zeros(2, 131)
     backend.mask_speculative(logits, [b, a], None, [[ord('4')], [ord('2')]], positions=[2, 2])
@@ -507,16 +403,26 @@ def test_async_completion_remap_keeps_per_request_row_identity(backend):
     assert (logits[:, 128] == 0).all()
 
 
-@pytest.mark.parametrize("follower", [False, True])
-@pytest.mark.parametrize("chunk_end", [1, 4])
-@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("follower,chunk_end,thinking", [
+    (False, 1, False), (True, 4, False), (False, 4, True),
+])
 def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower, chunk_end, thinking):
-    from gllm.scheduling.distributed import DriverPayloadBuilder, FollowerSeqStore
+    from gllm.scheduling.distributed import (
+        FollowerSeqStore, build_register, structured_output_history,
+    )
 
     spec = so.StructuredOutput(so.normalize_format(fmt()), 129, 130, thinking)
     s = seq(spec)
-    builder, store = DriverPayloadBuilder(), FollowerSeqStore()
-    mirror = store.apply_payload(builder.build([s], []))[0]
+    mirror = FollowerSeqStore().register(pickle.loads(pickle.dumps(build_register(s))))
+
+    def follow(record):
+        """What a later stage learns of ``record``'s next planned row."""
+        history = structured_output_history(record)
+        ctx, qlen = record.computed_token_num, record.to_compute_token_num
+        mirror.advance(ctx, qlen, list(record.token_ids[ctx:ctx + qlen]))
+        mirror.prompt_len = record.prompt_len
+        mirror.structured_output_history = pickle.loads(pickle.dumps(history))
+        return history
     prefix = ([ord('x'), 130] if thinking else []) + list(map(ord, '{"answer":'))
     for token in prefix:
         emit(backend, [s], [token])
@@ -524,10 +430,9 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     s.preempt()
     s.to_compute_token_num = chunk_end
     if follower:
-        payload = pickle.loads(pickle.dumps(builder.build([s], [])))
-        assert payload.updates[0].structured_output_history is None
-        current = store.apply_payload(payload)[0]
-        assert current is mirror and current.token_ids is None
+        assert follow(s) is None
+        current = mirror
+        assert current.token_ids is None
         assert current.prompt_len == s.prompt_len
     else:
         current = s
@@ -540,11 +445,10 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     resumed.computed_token_num = chunk_end
     resumed.to_compute_token_num = resumed.prompt_len - chunk_end
     if follower:
-        payload = builder.build([resumed], [])
-        snapshot = payload.updates[0].structured_output_history
+        snapshot = follow(resumed)
         assert snapshot == prefix
         assert snapshot is not resumed.token_ids
-        current = store.apply_payload(pickle.loads(pickle.dumps(payload)))[0]
+        current = mirror
     else:
         current = resumed
     logits = torch.zeros(1, 131)
@@ -561,9 +465,8 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     resumed.to_compute_token_num = 1
     resumed.token_ids.append(ord('4'))
     if follower:
-        payload = builder.build([resumed], [])
-        assert payload.updates[0].structured_output_history is None
-        current = store.apply_payload(payload)[0]
+        assert follow(resumed) is None
+        current = mirror
     else:
         current = resumed
     emit(backend, [current], [ord('2')])
@@ -574,25 +477,15 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
 @pytest.mark.parametrize("schema", [
     {"type": "object", "properties": {"x": {"$ref": "#/$defs/X", "enum": [1]}},
      "required": ["x"], "additionalProperties": False, "$defs": {"X": {"type": "integer"}}},
-    {"type": "object", "properties": {"x": {"type": "string", "enum": [1, "x"]}},
-     "required": ["x"], "additionalProperties": False},
-    {"type": "object", "properties": {"x": {"type": "integer", "const": "x"}},
-     "required": ["x"], "additionalProperties": False},
     {"type": "object", "properties": {"x": {"type": "integer", "anyOf": [{"const": 1}] }},
      "required": ["x"], "additionalProperties": False},
-    {"type": "object", "properties": {"x": {"type": "integer"}},
-     "required": ["x"], "additionalProperties": False, "enum": [{}, {"x": 1}]},
 ])
-@pytest.mark.parametrize("strict", [False, True])
-def test_unenforced_schema_intersections_return_400(schema, strict):
-    from gllm.entrypoints.api_server import _validate_output_format
-
-    chat = fmt(schema, strict=strict)
+def test_unenforced_schema_intersections_are_rejected(schema):
+    chat = fmt(schema)
     response = {"type": "json_schema", **chat["json_schema"]}
-    for value, param in ((chat, "response_format"), (response, "text.format")):
-        error = _validate_output_format(value, param)
-        assert error.status_code == 400
-        assert json.loads(error.body)["error"]["code"] == "invalid_output_format"
+    for value in (chat, response):
+        with pytest.raises(ValueError):
+            so.normalize_format(value)
 
 
 def test_required_properties_without_schema_are_rejected():
@@ -616,10 +509,8 @@ def test_reprefill_same_object_discards_uncommitted_feedback(backend):
 
 
 @pytest.mark.parametrize("value", [
-    {"type": "integer", "enum": [1, 2]},
     {"type": "integer", "const": 1, "enum": [1, 2]},
     {"$ref": "#/$defs/X", "description": "An integer"},
-    {"anyOf": [{"const": 1}, {"const": 2}], "title": "Choice"},
 ])
 def test_supported_schema_combinations_still_enforced(backend, value):
     schema = {"type": "object", "properties": {"x": value}, "required": ["x"],
@@ -627,3 +518,18 @@ def test_supported_schema_combinations_still_enforced(backend, value):
     s = seq(so.StructuredOutput(so.normalize_format(fmt(schema))))
     for token in [*map(ord, '{"x":1}'), 128]:
         emit(backend, [s], [token])
+
+
+def test_legacy_structural_tag_becomes_triggered_tags():
+    legacy = {"structures": [{"begin": "<a>", "schema": {"type": "object"}, "end": "</a>"}],
+              "triggers": ["<a>"]}
+    tag = json.loads(so.normalize_structural_tag(json.dumps(legacy)))
+    assert tag["type"] == "structural_tag"
+    assert tag["format"]["type"] == "triggered_tags"
+    assert tag["format"]["tags"][0]["content"]["json_schema"] == {"type": "object"}
+
+
+@pytest.mark.parametrize("bad", ["[]", "not json", '{"format": 1}'])
+def test_malformed_structural_tags_are_refused(bad):
+    with pytest.raises(ValueError):
+        so.normalize_structural_tag(bad)

@@ -1,21 +1,17 @@
-"""Output limits use actual prompt lengths and are shared by all entrypoints."""
+"""Output limits use actual prompt lengths."""
 
-import asyncio
-import json
 from types import SimpleNamespace
 
 import pytest
-from pydantic import ValidationError
+import torch
 
 from gllm.engine.llm import LLM
-from gllm.entrypoints import api_server
-from gllm.entrypoints.protocol import (
-    ChatCompletionRequest,
-    CompletionRequest,
-    ResponseRequest,
-)
+from gllm.layers import sampler as sampler_module
 from gllm.runtime.id_allocator import IDAllocator
-from gllm.utils import StreamOutput, get_finish_reason
+from gllm.runtime.input_data import InputData
+from gllm.runtime.sequence import GenerationSequence
+
+pytestmark = pytest.mark.core
 
 
 def make_engine(context=262144):
@@ -23,11 +19,42 @@ def make_engine(context=262144):
     engine.model_max_length = context
     engine.model_path = "test"
     engine.generation_config = SimpleNamespace(
-        temperature=None, top_p=None, repetition_penalty=None,
+        temperature=None, top_p=None, top_k=None, repetition_penalty=None,
     )
     engine.finish_tokens = [99]
     engine.id_allocator = IDAllocator()
     return engine
+
+
+@pytest.mark.parametrize("requested,configured,expected", [
+    (None, 20, 20),
+    (1, 20, 1),
+    (5, 20, 5),
+    (None, None, 1),
+    (None, 1, 1),
+])
+def test_engine_top_k_sampling_defaults(requested, configured, expected):
+    from gllm.layers.sampler import Sampler
+
+    engine = make_engine()
+    engine.generation_config.top_k = configured
+    seq = engine.allocate_seq([1, 2], top_k=requested)
+    assert seq.top_k == expected
+    flags = Sampler._get_sampling_flags(SimpleNamespace(seqs=[seq]))
+    assert flags["is_all_greedy"] == (expected == 1)
+
+
+def test_engine_zero_temperature_overrides_model_sampling_defaults():
+    from gllm.layers.sampler import Sampler
+
+    engine = make_engine()
+    engine.generation_config.temperature = 1.0
+    engine.generation_config.top_k = 20
+    engine.generation_config.top_p = 0.95
+    seq = engine.allocate_seq([1, 2], temperature=0)
+    assert seq.temperature == 0
+    assert seq.top_k == 1
+    assert Sampler._get_sampling_flags(SimpleNamespace(seqs=[seq]))["is_all_greedy"]
 
 
 @pytest.mark.parametrize("prompt_len,requested,expected", [
@@ -73,7 +100,9 @@ def test_default_budget_survives_cache_progress_and_preemption():
     assert not seq.is_finish
     seq.append(13)
     assert seq.is_finish
-    assert get_finish_reason(seq) == "length"
+    # The budget, not a finish token, ended it.
+    assert seq.token_ids[-1] not in seq.finish_tokens
+    assert len(seq.token_ids) - seq.raw_prompt_len == seq.output_len
 
 
 def test_default_budget_still_stops_at_eos():
@@ -81,7 +110,7 @@ def test_default_budget_still_stops_at_eos():
     seq.computed_token_num = 2
     seq.append(99)
     assert seq.is_finish
-    assert get_finish_reason(seq) == "stop"
+    assert seq.token_ids[-1] in seq.finish_tokens
 
 
 @pytest.mark.parametrize("requested,expected", [(None, 2), (1, 1), (2, 2)])
@@ -94,6 +123,7 @@ def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expect
     pending = _PendingSeq(seq, [SimpleNamespace(
         item_idx=0, modality="image",
         meta=SimpleNamespace(num_tokens=4, grid_thw=(1, 2, 2), content_hash="image"),
+        pages=[0],
     )])
     coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
     coordinator.image_token_id = 126
@@ -127,116 +157,67 @@ def test_disagg_rejects_budget_that_no_longer_fits(requested, image_tokens):
     assert not pending.admitted
 
 
-class FakeStream:
-    def __init__(self, seq):
-        self.seq = seq
+@pytest.mark.parametrize("device", ["cpu"])
+def test_zero_temperature_uses_argmax_without_sampling(monkeypatch, device):
+    seq = GenerationSequence(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0.95)
+    assert seq.top_k == 1
+    data = SimpleNamespace(seqs=[seq])
+    logits = torch.tensor([[2.0, 5.0, 1.0]], device=device)
 
-    async def __aiter__(self):
-        self.seq.append(99)
-        yield StreamOutput("hello")
+    def unexpected_sampling(*args):
+        pytest.fail("Zero temperature must bypass random sampling")
 
-
-REQUESTS = {
-    "chat": (ChatCompletionRequest, api_server.create_chat_completion,
-             {"messages": [{"role": "user", "content": "hi"}]}, "max_completion_tokens"),
-    "responses": (ResponseRequest, api_server.create_response,
-                  {"input": "hi"}, "max_output_tokens"),
-    "completions": (CompletionRequest, api_server.create_completion,
-                    {"prompt": "hi"}, "max_tokens"),
-}
-
-
-@pytest.mark.parametrize("endpoint", REQUESTS)
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("limit", ["omitted", None, 7])
-def test_api_budget_reaches_engine(monkeypatch, endpoint, streaming, limit):
-    engine = make_engine(context=8192)
-    engine.model_runner = SimpleNamespace(
-        encode=lambda *args, **kwargs: [1] * 100,
-        extract_modify_mm=lambda messages: None,
+    monkeypatch.setattr(sampler_module, "_fused_top_k_top_p_sample", unexpected_sampling)
+    result, logprobs = sampler_module.Sampler().forward_gpu(
+        logits, data, return_logprobs=True, num_logprobs=2
     )
-    allocated = []
-
-    async def add_requests(raw, *args, **kwargs):
-        kwargs.pop("dp_index", None)
-        seq = engine.allocate_seq(*args, **kwargs)
-        allocated.append(seq)
-        return FakeStream(seq)
-
-    engine.add_requests_async = add_requests
-    monkeypatch.setattr(api_server, "llm", engine)
-    monkeypatch.setattr(api_server, "tool_parser", None)
-    cls, handler, fields, limit_field = REQUESTS[endpoint]
-    fields = dict(fields)
-    if limit != "omitted":
-        fields[limit_field] = limit
-    request = cls(model="test", stream=streaming, **fields)
-    raw = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
-
-    async def run():
-        result = await handler(request, raw)
-        assert result.status_code == 200
-        if streaming:
-            chunks = [chunk async for chunk in result.body_iterator]
-            assert chunks
-        else:
-            assert json.loads(result.body)
-
-    asyncio.run(run())
-    expected = 7 if limit == 7 else 8092
-    if endpoint == "completions" and limit == "omitted":
-        expected = 16  # Preserve the legacy Completions API default.
-    assert len(allocated) == 1
-    assert allocated[0].output_len == expected
+    assert result.tolist() == [1]
+    torch.testing.assert_close(logprobs[0], logits.float().log_softmax(-1)[:, 1])
 
 
-@pytest.mark.parametrize("endpoint", REQUESTS)
-@pytest.mark.parametrize("prompt_len,limit", [(8, None), (9, None), (7, 2)])
-def test_api_returns_context_error_without_enqueuing(monkeypatch, endpoint, prompt_len, limit):
-    engine = make_engine(context=8)
-    engine.model_runner = SimpleNamespace(
-        encode=lambda *args, **kwargs: [1] * prompt_len,
-        extract_modify_mm=lambda messages: None,
+@pytest.mark.parametrize("device", ["cpu"])
+def test_mixed_batch_keeps_zero_temperature_rows_greedy(monkeypatch, device):
+    seqs = [
+        GenerationSequence(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0),
+        GenerationSequence(2, [1], [], output_len=4, temperature=0.5, top_k=3, top_p=0.7),
+    ]
+    data = SimpleNamespace(
+        seqs=seqs,
+        temperature=torch.tensor([1.0, 0.5], device=device),
+        top_k=torch.tensor([seq.top_k for seq in seqs], device=device),
+        top_p=torch.tensor([seq.top_p for seq in seqs], device=device),
     )
-    # No add_requests_async: a regression that enqueues must fail the test.
-    monkeypatch.setattr(api_server, "llm", engine)
-    cls, handler, fields, limit_field = REQUESTS[endpoint]
-    request = cls(model="test", **fields, **{limit_field: limit})
-    response = asyncio.run(handler(request, SimpleNamespace()))
-    assert response.status_code == 400
-    assert json.loads(response.body)["error"]["code"] == "context_length_exceeded"
+    # A tie tests that greedy rows use argmax rather than a top-k sampler's
+    # handling of equal probabilities. The sampled row must retain its draw.
+    logits = torch.tensor([[5.0, 5.0, 1.0], [1.0, 3.0, 2.0]], device=device)
+    expected = torch.stack([logits[0], logits[1] / 0.5]).softmax(-1)
+
+    def sample(probs, top_k, top_p):
+        assert torch.isfinite(probs).all()
+        torch.testing.assert_close(probs, expected)
+        assert top_k.tolist() == [1, 3]
+        torch.testing.assert_close(top_p, torch.tensor([1.0, 0.7], device=device))
+        return torch.tensor([1, 0], device=device)
+
+    monkeypatch.setattr(sampler_module, "_fused_top_k_top_p_sample", sample)
+    result = sampler_module.Sampler().forward_gpu(logits, data)
+    assert result.tolist() == [0, 0]
 
 
-@pytest.mark.parametrize("endpoint", REQUESTS)
-@pytest.mark.parametrize("limit", [0, -1])
-def test_nonpositive_api_limits_are_invalid(endpoint, limit):
-    cls, _, fields, limit_field = REQUESTS[endpoint]
-    with pytest.raises(ValidationError):
-        cls(model="test", **fields, **{limit_field: limit})
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
+    from gllm.runtime.input_data import pack_sampling
 
-
-@pytest.mark.parametrize("fields,expected", [
-    ({"max_tokens": 9}, 9),
-    ({"max_tokens": 9, "max_completion_tokens": 7}, 7),
-])
-def test_legacy_chat_limit_and_modern_precedence(monkeypatch, fields, expected):
-    captured = []
-    engine = make_engine(context=8192)
-    engine.model_runner = SimpleNamespace(
-        encode=lambda *args, **kwargs: [1, 2],
-        extract_modify_mm=lambda messages: None,
+    data = InputData.__new__(InputData)
+    data.seqs = [
+        SimpleNamespace(temperature=0, top_k=20, top_p=0.95),
+        SimpleNamespace(temperature=0.5, top_k=20, top_p=0.95),
+    ]
+    data.memory_manager = SimpleNamespace(
+        dtype=torch.float32, vocab_size=32, build_repetition_penalty_mask=lambda seqs: None
     )
-
-    async def add_requests(raw, *args, **kwargs):
-        kwargs.pop("dp_index", None)
-        seq = engine.allocate_seq(*args, **kwargs)
-        captured.append(seq.output_len)
-        return FakeStream(seq)
-
-    engine.add_requests_async = add_requests
-    monkeypatch.setattr(api_server, "llm", engine)
-    monkeypatch.setattr(api_server, "tool_parser", None)
-    request = ChatCompletionRequest(model="test", messages=[], **fields)
-    raw = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
-    assert asyncio.run(api_server.create_chat_completion(request, raw)).status_code == 200
-    assert captured == [expected]
+    sampling = pack_sampling(data.seqs, 32).reshape(-1)
+    data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling).cuda())
+    data.prepare_sample()
+    assert data.top_k.tolist() == [1, 20]
+    assert data.temperature.tolist() == [1.0, 0.5]

@@ -9,7 +9,11 @@ boundary -- scaling the hidden state by ``tp_size`` with no error raised.
 
 from types import SimpleNamespace
 
+import pytest
+
 from gllm.layers.fused_allreduce_norm import link_fused_reduces
+
+pytestmark = pytest.mark.core
 
 
 def _stack(*deferred):

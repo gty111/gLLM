@@ -57,6 +57,19 @@ Constrained syntax does not guarantee factual or semantic correctness.
 
 Types, object `properties` / `required` / `additionalProperties`, array `items`,
 `enum`, `const`, `anyOf`, local `$ref`, `$defs` and `definitions` are supported.
+String `minLength` / `maxLength` bounds are supported on explicitly typed string
+nodes (including nullable strings). Bounds must be nonnegative integers, with
+`minLength <= maxLength` when both are present. Schemas are passed directly to
+XGrammar's `compile_json_schema`, including string length constraints; gLLM
+does not rewrite its grammar. This supports ordinary title schemas such as
+`minLength: 1` and `maxLength: 36`.
+
+String escaping and length enforcement follow the pinned XGrammar version.
+In XGrammar 0.2.7, the bounded-string rule excludes JSON escape sequences and
+can accept some unescaped control characters. Consequently, length-constrained
+strings do not support the full range of valid JSON string representations.
+Compilation uses the existing per-process compiler cache.
+
 `title`, `description`, `default`, and `$schema` are accepted as annotations.
 Other keywords (including numeric ranges, string patterns, and array length
 bounds) are rejected with HTTP 400 rather than silently ignored. Boolean
@@ -77,7 +90,14 @@ constrained, but these additional strict-shape requirements are not imposed.
 
 ## Runtime behavior and limits
 
-- Ordinary requests do not allocate masks or perform grammar GPU operations.
+- Ordinary requests without native reasoning do not allocate masks or perform
+  grammar GPU operations. Native reasoning requests use an EOS-only guard even
+  without a JSON schema, including requests with tools. This guard does not
+  compile a grammar or constrain tool arguments. It shares literal-boundary
+  rules with the API parser and permits EOS only when the reasoning block can
+  close at EOF. The output-token budget still applies; this does not guarantee
+  that a model will eventually produce an answer. Explicit `ignore_eos` retains
+  its existing behavior.
 - Compilers are cached per tokenizer/vocabulary/stop-token set; mutable matchers
   are request-local and never serialized over IPC.
 - After preemption, intermediate re-prefill samples are discarded. The final
@@ -87,6 +107,9 @@ constrained, but these additional strict-shape requirements are not imposed.
   actual generation prefix. Reasoning is unconstrained until its closing marker;
   EOS is masked during reasoning. Models with other reasoning conventions need
   an adapter or thinking disabled before using this feature.
+- The EOS-only guard uses the API's literal-aware boundary rules. The JSON
+  grammar's existing native-token reasoning transition is unchanged; this
+  change does not add full reasoning/tool structural constraints or retries.
 - The ordinary forward CUDA Graph remains enabled. CPU matching and GPU mask
   application take place outside the model graph.
 - Overlap retains GPU model execution but grammar preparation waits for the
@@ -159,13 +182,8 @@ or copy a second speculative-execution framework.
 
 ## Tests
 
-CPU tests: `pytest -q tests/test_structured_output.py`.
+CPU tests: `pytest -q tests/test_structured_output.py tests/test_structured_string_lengths.py`.
 
-`tests/run_structured_output.py` is a Slurm-only online integration harness for
-Qwen3.8-27B: greedy and random sampling, mixed schemas and ordinary requests,
-streaming, reasoning, chunked prefill, truncation, Chat/Responses, TP2, PP2,
-overlap, and an ordinary-request baseline. The `before` mode runs the same
-structured suite against `--baseline`; fixed JSON B1/B32 trials compare latency,
-throughput and output parity before and after grammar-aware MTP. It writes server logs and JSON
-results to its `--output` directory. GPU jobs use partition `normal`, job name
-`dev`, and CUDA devices 2 and 3.
+Online behaviour (JSON Schema with and without thinking, `json_object`, tool
+calls) is compared between two server builds by
+`rust/frontend/parity/compare_servers.py`; see its README.

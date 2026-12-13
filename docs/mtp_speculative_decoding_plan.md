@@ -128,7 +128,7 @@ Hard assumptions to relax (all in the **decode** path):
 
 ## 4. Component plan
 
-### 4.1 Model layer — `gllm/models/deepseek_mtp.py` (new)
+### 4.1 Model layer — `python/models/deepseek_mtp.py` (new)
 
 A thin module reusing existing V2/V3.2 building blocks:
 
@@ -162,7 +162,7 @@ Notes:
   needed. The head is only *built* when spec decoding is enabled, so today's
   "MTP weights silently skipped" behavior is preserved when it's off.
 
-### 4.2 Proposer — `gllm/spec_decode/mtp_proposer.py` (new)
+### 4.2 Proposer — `python/spec_decode/mtp_proposer.py` (new)
 
 Owns the **draft loop** (runs inside the worker, after the target forward):
 
@@ -191,7 +191,7 @@ Each draft step:
 * for DSA: honor `index_share_for_mtp_iteration` (reuse last full layer's top-k)
   in stage 2; in stage 1 just recompute the indexer (correct, slightly slower).
 
-### 4.3 Verifier + rejection sampler — `gllm/layers/sampler.py` (extend)
+### 4.3 Verifier + rejection sampler — `python/layers/sampler.py` (extend)
 
 Add `verify_draft_tokens(target_logits, draft_tokens, draft_probs=None)`.
 
@@ -213,7 +213,7 @@ accept/reject scan directly. Keep it separate from `forward_gpu`.
   proposer (store them in the chain loop).
 * Returns per-seq `num_accepted ∈ [1, k+1]` and the committed token ids.
 
-### 4.4 Scheduler + sequence state — `gllm/scheduling/scheduler.py`, `gllm/runtime/sequence.py`
+### 4.4 Scheduler + sequence state — `python/scheduling/scheduler.py`, `python/runtime/sequence.py`
 
 * When spec is on, for each decode seq **pre-allocate `k` extra KV slots** (so the
   draft chain has somewhere to write): `to_compute_token_num` becomes `1+k` on the
@@ -231,7 +231,7 @@ accept/reject scan directly. Keep it separate from `forward_gpu`.
   * finish / logprob / stream handling as today, but possibly emitting multiple
     tokens per step.
 
-### 4.5 Memory manager — `gllm/runtime/memory_manager.py` (extend)
+### 4.5 Memory manager — `python/runtime/memory_manager.py` (extend)
 
 Verified API: a sequence's page list is `seq.page_table` (list of page ids); pages
 are freed via `segment.free(page_num)` → `IDAllocator.free` (a FIFO free-list).
@@ -496,18 +496,18 @@ MTP is a constructor concern, not an env var. `LLM(...)` (→ `ModelRunner`) tak
 | param | default | meaning |
 | --- | --- | --- |
 | `mtp_enabled` | `None` | `None` = **auto-detect**: enable iff the checkpoint has `num_nextn_predict_layers >= 1`. `True`/`False` force on/off. |
-| `mtp_k` | `3` | draft chain length (tokens drafted per target forward). |
+| `speculative_num_draft_tokens` | `None` | Startup proposal count; omitted values resolve centrally to MTP=3 or DSpark=7. |
 
 `mtp_enabled` is stamped onto `config.mtp_enabled` and read by `deepseek_v32.py`
 (`want_mtp = config.mtp_enabled and num_nextn >= 1`) to decide whether to build
 `self.mtp = DeepseekMTP(...)`. `ModelRunner.init()` sets
-`_mtp_k = mtp_k if model.mtp is not None else 0`.
+`speculative_num_draft_tokens = 0 when no speculative backend is active`.
 
 Usage:
 ```python
 LLM(model, tp_size=8)                 # V3.2 → MTP auto-on, k=3, fused, graphs
 LLM(model, tp_size=8, mtp_enabled=False)  # force off
-LLM(model, tp_size=8, mtp_k=2)            # shorter draft chain
+LLM(model, tp_size=8, speculative_num_draft_tokens=2)            # shorter draft chain
 ```
 
 ### 10.2 Environment variables
@@ -576,7 +576,7 @@ Three graph families, all captured at init on a dedicated stream:
   slot_mapping / seq_lens in the static input buffers between replays.
   When `_mtp_can_sample`, a second **sampled** draft step is captured
   (`_draft_step_forward_sampled`: forward + `_mtp_probs_static` + Gumbel draw + q
-  stash into `_d_q`), replayed by `_draft_chain_graph_sampled`.
+  stash into `_d_q`), replayed by `_draft_chain_graph(sampled=True)`.
 * **Verify** — `_capture_verify_graphs` captures the uniform `1+k`-query verify
   forward (fp8 decode-sparse kernel via `is_mtp_verify` metadata, see
   `attention.py::_forward_verify_sparse`).
@@ -621,20 +621,20 @@ was removed. Fused C=1 speedup ~2.09×.
 
 ### 10.9 Key files (as-built)
 
-* `gllm/models/deepseek_mtp.py` — `DeepseekMTP` head (layer-61 nextn block).
-* `gllm/runtime/model_runner.py` — `_mtp_decode` (draft→verify→accept), `_draft_chain_*`,
+* `python/models/deepseek_mtp.py` — `DeepseekMTP` head (layer-61 nextn block).
+* `python/speculative/mtp.py` — `_mtp_decode` (draft→verify→accept), `_draft_chain_*`,
   `_capture_{draft,verify}_graphs`, `_gumbel_argmax`, `_mtp_probs_static`,
-  `step_once` fused fast-path, `_record_mtp_metrics`.
-* `gllm/layers/attention.py` — `_forward_verify_sparse` (fp8 verify kernel).
-* `gllm/runtime/input_data.py` — `is_mtp_verify` metadata + verify prefill-with-context path.
-* `gllm/workers/overlap.py` — `_run_mtp_sync`, all-rank sampling in `run_batch_async`.
-* `gllm/workers/worker.py` — hard-exit (`os._exit`) crash/shutdown handlers (avoids NCCL
+  `_record_mtp_metrics` (`MtpMixin`, mixed into `python/runtime/model_runner.py`).
+* `python/layers/attention/mla.py` — `_forward_verify_sparse` (fp8 verify kernel).
+* `python/runtime/input_data.py` — `is_mtp_verify` metadata + verify prefill-with-context path.
+* `python/workers/overlap.py` — `_run_mtp_sync`, all-rank sampling in `run_batch_async`.
+* `python/workers/worker.py` — hard-exit (`os._exit`) crash/shutdown handlers (avoids NCCL
   destroy deadlock), MTP token-list broadcast skip.
 
-Removed during cleanup: `gllm/spec_decode/mtp_proposer.py` (superseded by the
+Removed during cleanup: `python/spec_decode/mtp_proposer.py` (superseded by the
 `_draft_chain_*` methods) and its `spec_decode/` package.
 
-### 10.10 GPU-native input prep (`gllm/speculative/gpu_prep.py`)
+### 10.10 GPU-native input prep (`python/speculative/gpu_prep.py`)
 
 An MTP step prepares **two** batches (the draft chain's batch×1 and the verify
 batch's uniform `1+k`) on top of whatever the scheduler already prepared. Doing
@@ -662,8 +662,6 @@ mid-step `drafts.tolist()` folded into the single end-of-step packed D2H
 (`[n_accepted | bonus | drafts]`); and `mtp_fused_prep_eligible` /
 `prepare_input_mtp_fused`, which skip the scheduler-side decode prep that a fused
 step would only overwrite.
-
-Env vars: `GLLM_MTP_GPUPREP=0` reverts to the CPU builders (both paths are kept).
 
 Result at nd=64 greedy: host prep 4.3 ms → 1.3 ms, step 12.4 → 8.3 ms, decode
 throughput **8.8k → 10.9k tok/s** (nd=20: 3.1k → 4.5k). Token streams are

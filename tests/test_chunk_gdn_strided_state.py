@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from gllm.layers.ops.fla import chunk_gated_delta_rule
+from gllm.layers.ops.state_snapshot import copy_prefill_history_checkpoints
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -120,3 +121,63 @@ def test_chunk_gdn_reads_strided_value_projection_bitwise_exact():
         reference_state[state_indices.long()],
         strided_state[state_indices.long()],
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_chunk_gdn_checkpoint_matches_separate_prefix_forward():
+    torch.manual_seed(23)
+    prefix, end, total = 256, 371, 489
+    q, k, v = [
+        torch.randn(1, total, 2, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    ]
+    g = -torch.rand((1, total, 2), device="cuda") * 0.04
+    beta = torch.rand_like(g)
+
+    def metadata(values):
+        return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+    backing = torch.randn(5, 2 * 128 * 128 + 32, device="cuda")
+    state = backing[:, :2 * 128 * 128].view(5, 2, 128, 128)
+    initial = state.clone()
+
+    def forward(span, state, bounds, indices, checkpoints=None):
+        return chunk_gated_delta_rule(
+            q[:, span], k[:, span], v[:, span], g[:, span], beta[:, span],
+            initial_state=state, initial_state_indices=metadata(indices),
+            cu_seqlens=metadata(bounds), use_qk_l2norm_in_kernel=True,
+            checkpoints=checkpoints,
+        )[0]
+
+    output = forward(slice(None), state, [0, end, total], [1, 3],
+                     metadata([[prefix, 2], [-1, -1]]))
+    expected_prefix = initial.clone()
+    forward(slice(prefix), expected_prefix, [0, prefix], [1])
+    torch.testing.assert_close(state[2], expected_prefix[1], atol=0, rtol=0)
+    assert torch.equal(state[4], initial[4])
+
+    expected_full = initial.clone()
+    reference = forward(slice(None), expected_full, [0, end, total], [1, 3])
+    assert torch.equal(output, reference)
+    assert torch.equal(state[[1, 3]], expected_full[[1, 3]])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("layout", ["conv", "position_learning", "token_history"])
+def test_in_chunk_checkpoint_copies_packed_history(layout):
+    bounds = torch.tensor([0, 71, 149, 237], device="cuda", dtype=torch.int32)
+    checkpoints = torch.tensor(
+        [[64, 1], [-1, -1], [64, 4]], device="cuda", dtype=torch.int32,
+    )
+    inputs = torch.arange(237 * 20, device="cuda").reshape(237, 20)[:, :7]
+    state = torch.full((6, 5, 3, 7), -1, device="cuda", dtype=inputs.dtype)[:, 2]
+    if layout == "conv":
+        state = torch.full((6, 7, 3), -1, device="cuda", dtype=inputs.dtype).transpose(1, 2)
+    elif layout == "token_history":
+        inputs = inputs[:, 0]
+        state = state[:, :, 0]
+
+    copy_prefill_history_checkpoints(inputs, state, bounds, checkpoints)
+    assert torch.equal(state[1], inputs[61:64])
+    assert torch.equal(state[4], inputs[210:213])
+    assert (state[[0, 2, 3, 5]] == -1).all()

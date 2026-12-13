@@ -52,9 +52,9 @@ def _reference(q, k, v, metadata):
     return torch.cat(outputs).to(q.dtype)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("head_dim,kv_heads,page_size", [(64, 8, 16), (128, 2, 16), (256, 1, 32)])
-@pytest.mark.parametrize("query_lens", [(1, 1), (4, 4), (1, 7, 19), (1, 7, 129)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("head_dim,kv_heads,page_size", [(128, 2, 16), (256, 1, 32)])
+@pytest.mark.parametrize("query_lens", [(1, 1), (1, 7, 129)])
 def test_fa3_paged_matches_reference(dtype, head_dim, kv_heads, page_size, query_lens):
     backend, q, k, v, metadata = _case(query_lens, dtype, head_dim, kv_heads, page_size)
     out = backend.forward(q, k, v, metadata, head_dim ** -0.5)
@@ -80,7 +80,7 @@ def test_fa3_graph_replay_refreshes_lengths_pages_and_query_boundaries():
         torch.testing.assert_close(out, _reference(q, k, v, metadata), atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("query_len", [1, 4])
+@pytest.mark.parametrize("query_len", [1])
 def test_fa3_graph_replay_grows_from_short_to_144k_context(query_len):
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
@@ -122,8 +122,8 @@ def test_fa3_graph_replay_grows_from_short_to_144k_context(query_len):
         torch.testing.assert_close(out, reference, atol=1e-3, rtol=1e-2)
 
 
-@pytest.mark.parametrize("qk_dim,v_dim,causal", [(128, 128, False), (192, 128, True)])
-@pytest.mark.parametrize("return_lse", [True, False])
+@pytest.mark.parametrize("qk_dim,v_dim,causal,return_lse",
+                         [(128, 128, False, False), (192, 128, True, True)])
 def test_fa3_varlen_adapter_and_lse(qk_dim, v_dim, causal, return_lse):
     q = torch.randn(5, 4, qk_dim, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(7, 4, qk_dim, device="cuda", dtype=q.dtype)

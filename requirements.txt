@@ -1,17 +1,17 @@
-pydantic >= 2.11.7
 numpy
 tqdm
-transformers >= 5.11.0
+transformers >= 5.26.0
 tiktoken >= 0.13.0 # Kimi K2.x tokenizer
-fastapi[standard] >= 0.115.0
 openai >= 2.53.0
 logger
 # Keep the CUDA build explicit: the unqualified aarch64 wheel on PyPI is CPU-only.
 # pyproject.toml routes uv's PyTorch resolution to the CUDA 13.0 wheel index.
 torch==2.13.0+cu130
 torchvision==0.28.0+cu130
+torchcodec==0.15.0+cu130 # NVDEC video decoding on encoder-disaggregated nodes
 cuda-python>=13
 zmq
+msgspec
 aiohttp
 datasets
 pillow
@@ -22,13 +22,14 @@ sglang-kernel==0.4.6.post1
 sgl-deep-gemm==0.1.5.post2 # DeepSeek V3.2 DSA FP8 index scoring
 # PyPI's source archive omits csrc; install the complete, reproducible source.
 fast-hadamard-transform @ git+https://github.com/Dao-AILab/fast-hadamard-transform.git@v1.1.0.post2 # DeepSeek V4 indexer Q/K rotation
-flashinfer-python[cu13]==0.6.17 # Blackwell kernels aligned with the SGLang stack
-flashinfer-cubin==0.6.17 # prebuilt cubins for flashinfer (avoids first-run JIT)
-flashinfer-jit-cache==0.6.17+cu130
-flash-attn-4[cu13]==4.0.0b26
-nvidia-cutlass-dsl[cu13]==4.6.0.dev0 # exact version required by flash-attn-4
-quack-kernels==0.5.3
+flashinfer-python[cu13]==0.7.6.post1 # Blackwell kernels, incl. QSA block-sparse prefill (prims_ts)
+flashinfer-cubin==0.7.6.post1 # prebuilt cubins for flashinfer (avoids first-run JIT)
+flashinfer-jit-cache==0.7.6.post1+cu130
+flash-attn-4[cu13]==4.0.0b42
+nvidia-cutlass-dsl[cu13]==4.8.0 # flashinfer prims_ts supports CuTe DSL 4.7/4.8 only
+quack-kernels==0.6.5
 torch-c-dlpack-ext==0.1.5
-lark>=1.2.2,<2 # Validate Responses custom-tool input grammars
-xgrammar==0.1.34 # Token-level JSON / JSON Schema constrained decoding
+apache-tvm-ffi>=0.1.12,<0.2 # Marlin JIT compiler and tensor bindings
+ninja # Build Marlin CUDA kernels on first use
+xgrammar==0.2.7 # Token-level JSON / JSON Schema constrained decoding
 jsonschema>=4.18,<5 # Validate supported schema subset before admission

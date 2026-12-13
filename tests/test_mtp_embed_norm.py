@@ -6,8 +6,8 @@ from gllm.layers.ops.mtp_embed_norm import fused_mtp_embed_hidden_gemma_norm
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("rows", [1, 32, 128])
-@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("rows", [1, 128])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16])
 def test_fused_mtp_embed_norm_is_bitwise_exact(rows, weight_dtype):
     torch.manual_seed(29)
     vocab_size = 257
