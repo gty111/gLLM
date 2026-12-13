@@ -22,3 +22,15 @@ def staged(seqs, num_decodes=0):
     rows = StagedRows(ctx, qlen, torch.tensor(ids, dtype=torch.long), qsl,
                       np.array(samples), np.array(nxt))
     return {"num_decodes": num_decodes, "rows": rows}
+
+
+def structured_rows(seqs):
+    """Each row's input end and whether its sample counts, as the engine
+    core would stage the records' current spans."""
+    ends = [s.computed_token_num + s.to_compute_token_num for s in seqs]
+    return ends, [end >= s.prompt_len for s, end in zip(seqs, ends)]
+
+
+def structured_mask(backend, logits, seqs):
+    """``StructuredSampler.mask`` over the records' current spans."""
+    return backend.mask(logits, seqs, *structured_rows(seqs))

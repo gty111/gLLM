@@ -5,6 +5,7 @@ import torch
 
 import gllm.runtime.model_runner as model_runner_module
 from gllm.runtime.model_runner import ModelRunner
+from staged_rows import staged
 
 pytestmark = pytest.mark.core
 
@@ -24,7 +25,9 @@ def _seq(seq_id, token_ids, top):
         seq_id=seq_id,
         token_ids=list(token_ids),
         raw_prompt_len=len(token_ids),
+        prompt_len=len(token_ids),
         computed_token_num=0,
+        to_compute_token_num=len(token_ids),
         prompt_logprobs_enabled=True,
         num_prompt_logprobs=top,
         prompt_logprobs_data=None,
@@ -41,7 +44,7 @@ def test_prompt_logprobs_project_bounded_rows_and_match_one_shot(monkeypatch):
     runner.model = SimpleNamespace(logits_from_hidden=head)
     runner.model_loader = SimpleNamespace(vocab_size=vocab)
     seqs = [_seq(1, torch.randint(vocab, (11,)).tolist(), 3), _seq(2, torch.randint(vocab, (6,)).tolist(), 0)]
-    runner.input_data = SimpleNamespace(query_start_loc_cpu=torch.tensor([0, 11, 17]))
+    runner.input_data = SimpleNamespace(staged_rows=lambda: staged(seqs)["rows"])
     hidden = torch.randn(17, hidden_size)
 
     runner._compute_prompt_logprobs(seqs, hidden)
@@ -62,3 +65,31 @@ def test_prompt_logprobs_project_bounded_rows_and_match_one_shot(monkeypatch):
     assert set(runner._last_prompt_logprobs) == {1, 2}
 
 
+
+
+def test_chunked_prompt_takes_the_next_token_from_the_plan():
+    """A chunk that stops short of the prompt end predicts the plan's next
+    prompt token at its last position; the record's history is not read."""
+    torch.manual_seed(1)
+    vocab, hidden_size = 16, 4
+    head = _Head(torch.randn(hidden_size, vocab))
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.model = SimpleNamespace(logits_from_hidden=head)
+    runner.model_loader = SimpleNamespace(vocab_size=vocab)
+    prompt = torch.randint(vocab, (9,)).tolist()
+    seq = _seq(3, prompt, 0)
+    hidden = torch.randn(9, hidden_size)
+    full = torch.log_softmax((hidden @ head.weight).float(), dim=-1)
+    for start, end in ((0, 4), (4, 9)):
+        seq.computed_token_num, seq.to_compute_token_num = start, end - start
+        rows = staged([seq])["rows"]
+        seq.token_ids = None  # the plan carries every target
+        runner.input_data = SimpleNamespace(staged_rows=lambda: rows)
+        runner._compute_prompt_logprobs([seq], hidden[start:end])
+        seq.token_ids = prompt
+    assert seq.prompt_logprobs_data[0] is None
+    for pos in range(1, 9):
+        token, value, _, _ = seq.prompt_logprobs_data[pos]
+        assert token == prompt[pos]
+        assert abs(value - full[pos - 1, token].item()) < 1e-6
+    assert set(runner._last_prompt_logprobs) == {3}

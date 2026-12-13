@@ -1338,6 +1338,8 @@ class MtpMixin:
             prefill_logits = selected_logits[num_verify_tokens:]
 
             self.input_data.seqs = extra_prefill_seqs
+            # The prefill rows follow the ``nd`` verify rows.
+            self.input_data.sample_first_row = nd
             mixed_greedy = all(
                 seq.top_k == 1 and seq.repetition_penalty == 1.0
                 for seq in extra_prefill_seqs
@@ -1345,7 +1347,6 @@ class MtpMixin:
             if mixed_greedy:
                 self.input_data.needs_repetition_penalty = False
             else:
-                # The prefill rows follow the ``nd`` verify rows.
                 self.input_data.prepare_sample(first_row=nd)
             prefill_tokens_gpu = self.sampler.forward_gpu(
                 prefill_logits, self.input_data
@@ -1569,9 +1570,8 @@ class MtpMixin:
                     ready.synchronize()
                 rows = host.tolist()
                 structured_active = self.sampler._structured.mask_speculative(
-                    v_logits, decode_seqs,
-                    None if x1_is_gpu else [s.token_ids[:-1] for s in decode_seqs],
-                    [row[1:] for row in rows], positions=[row[0] for row in rows],
+                    v_logits, decode_seqs, [row[0] for row in rows],
+                    [row[1:] for row in rows],
                 )
 
         # Target p follows ordinary sampling; proposal q records the actual

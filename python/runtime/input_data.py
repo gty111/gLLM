@@ -252,6 +252,7 @@ class InputData:
         each a run of its rows."""
         sampling = self.staged_dev.sampling
         rows = sampling.shape[0] // 3
+        self.sample_first_row = first_row
         lo, hi = first_row, first_row + len(self.seqs)
         if hi > rows:
             raise RuntimeError(f"sampling rows {lo}..{hi} of a {rows}-row step")
@@ -426,6 +427,7 @@ class InputData:
         # Views of the pinned plan; the device section is on its way.
         self.staged_dev = device
         self.row_meta_cpu = meta
+        self.sample_first_row = 0
         self.tokens_cpu = torch.from_numpy(step.ids)
         self.mrope_positions_cpu = None
         ctx = meta[:, RowField.CTX].astype(np.int32)
@@ -792,6 +794,7 @@ class InputData:
         "row_req_cpu",
         "row_samples_cpu",
         "row_next_cpu",
+        "sample_first_row",
         "row_pages_cpu",
         "block_table_cols",
         "max_seq_len",

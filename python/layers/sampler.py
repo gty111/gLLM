@@ -103,14 +103,22 @@ class Sampler:
         self.tokenizer = tokenizer
         self._structured = None
 
-    def prepare_structured(self, logits, seqs):
+    def prepare_structured(self, logits, input_data):
+        """Advance the grammars of ``input_data.seqs`` to this step's rows
+        (the staged rows from ``input_data.sample_first_row`` on)."""
+        seqs = input_data.seqs
         if not any(getattr(s, "structured_output", None) is not None for s in seqs):
             return None
         if self._structured is None:
             from gllm.structured_output import StructuredSampler
 
             self._structured = StructuredSampler(self.tokenizer)
-        return self._structured.prepare(seqs, logits.shape[-1], logits.device)
+        rows = input_data.staged_rows()
+        first = input_data.sample_first_row or 0
+        span = range(first, first + len(seqs))
+        ends = [int(rows.ctx[i] + rows.qlen[i]) for i in span]
+        samples = [rows.finishes_prompt(i) for i in span]
+        return self._structured.prepare(seqs, ends, samples, logits.shape[-1], logits.device)
 
     def forward_gpu(
         self,
@@ -138,7 +146,7 @@ class Sampler:
         active = None
         if any(getattr(s, "structured_output", None) is not None for s in input_data.seqs):
             if structured is None:
-                structured = self.prepare_structured(logits, input_data.seqs)
+                structured = self.prepare_structured(logits, input_data)
             active = self._structured.apply(logits, structured)
 
         if flags["is_all_greedy"]:

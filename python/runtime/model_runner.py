@@ -1261,10 +1261,10 @@ class ModelRunner(
         run the LM head over this chunk's positions, then record the logprob of
         the *actual* next prompt token at each position (plus top-k). Handles
         chunked prefill by filling only the positions this chunk covers;
-        prefix-cache-skipped positions stay ``None``. Needs the full prompt
-        ``token_ids`` + ``raw_prompt_len``: works on the real ``GenerationSequence``
-        (PP=1) and on the ``FollowerSeq`` mirror (PP>1), which carries those
-        fields when ``prompt_logprobs_enabled``.
+        prefix-cache-skipped positions stay ``None``. The targets come from
+        the staged rows: a chunk's own input ids, then the plan's next prompt
+        token after a chunk that stops short; a record supplies only its
+        ``raw_prompt_len`` and settings.
 
         Runs on both PP=1 and the PP>1 output-rank follower. Under PP>1 the
         completed lists are stashed in ``self._last_prompt_logprobs`` (keyed on
@@ -1291,7 +1291,7 @@ class ModelRunner(
         project = getattr(self.model, "logits_from_hidden", None)
         if project is None:
             return
-        qsl = self.input_data.query_start_loc_cpu
+        rows = self.input_data.staged_rows()
         vocab_size = getattr(getattr(self, "model_loader", None), "vocab_size", None)
         rows_per_step = max(
             1, _PROMPT_LOGPROBS_STEP_BYTES // (4 * (vocab_size or (1 << 18)))
@@ -1299,17 +1299,21 @@ class ModelRunner(
         for i, seq in enumerate(seqs):
             if not getattr(seq, "prompt_logprobs_enabled", False):
                 continue
-            c0 = seq.computed_token_num
+            c0, end, ids = rows.span(i)
             prompt_len = seq.raw_prompt_len
-            start = int(qsl[i])
-            n = int(qsl[i + 1]) - start
+            start = int(rows.qsl[i])
+            n = end - c0
             # positions p=c0+j predict prompt token p+1; only p+1 <= prompt_len-1
             # is a prompt token (the last position predicts the first generated
             # token, handled by the generation-logprobs path).
             jmax = min(n, prompt_len - 1 - c0)
             if jmax <= 0:
                 continue
-            target_ids = seq.token_ids[c0 + 1 : c0 + 1 + jmax]
+            # The chunk's later inputs, then (when every position predicts a
+            # prompt token) the next prompt token, which the plan names.
+            target_ids = ids[1:1 + jmax].tolist()
+            if jmax == n:
+                target_ids.append(int(rows.next[i]))
             target = torch.tensor(
                 target_ids, device=hidden_states.device, dtype=torch.long
             ).view(-1, 1)
@@ -1843,7 +1847,7 @@ class OverlapModelRunner(ModelRunner):
                 # The current forward is already enqueued. Advance grammar
                 # from the previous authoritative D2H result while it runs;
                 # only mask application and sampling follow on the GPU stream.
-                structured = self.sampler.prepare_structured(logits, seqs)
+                structured = self.sampler.prepare_structured(logits, self.input_data)
                 if is_output_rank() and any(s.logprobs_enabled for s in seqs):
                     lp_k = min(
                         self._max_top_logprobs,

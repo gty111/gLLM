@@ -38,6 +38,8 @@ from gllm.speculative.relay import DraftSeeds  # noqa: E402
 # Whether each request's latest staged row samples, by seq_id (follower
 # records take no new attributes).
 _SAMPLES = {}
+# ``id(record) -> (ctx, qlen, inputs)``: each stage record's latest staged row.
+_ROWS = {}
 
 
 def _stage_rows(seqs, plan, first=0):
@@ -47,8 +49,7 @@ def _stage_rows(seqs, plan, first=0):
     samples = plan.view("samples").tolist()
     for i, seq in enumerate(seqs, first):
         ctx, qlen, start = meta[i, :3].tolist()
-        seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
-        seq.to_compute_tokens = ids[start:start + qlen]
+        _ROWS[id(seq)] = (ctx, qlen, ids[start:start + qlen])
         _SAMPLES[seq.seq_id] = bool(samples[i])
 
 
@@ -268,11 +269,6 @@ class _Runner:
         if self.begin_calls % 7 == 0:
             return False
         live = self.live or ()
-        for s, c in zip(seqs, ctx):
-            if s.seq_id not in live and s._tracked:
-                # The core's progress is the record's: everything before the
-                # one uncached token.
-                assert c == len(s.token_ids) - 1, (s.seq_id, c, len(s.token_ids))
         return all(s.seq_id in live or self.relay.get(s.seq_id) == c
                    for s, c in zip(seqs, ctx))
 
@@ -322,8 +318,6 @@ class _Runner:
             ctx = self.dev_ctx[req]
             # The staged context bounds the device's from above.
             assert ctx <= staged_ctx[i]
-            if seq._tracked:
-                assert staged_ctx[i] == len(seq.token_ids) - 1
             context = self._read(seq, ctx) + [x1]
             drafts = []
             for _ in range(k):
@@ -373,7 +367,7 @@ class _Runner:
         return [self.kv[(pages[p // PAGE_SIZE], p % PAGE_SIZE)] for p in range(end)]
 
     def _resolve(self, seq, req):
-        inputs = list(seq.to_compute_tokens)
+        inputs = list(_ROWS[id(seq)][2])
         if inputs and inputs[0] < 0:
             assert inputs[0] == -(req + 1)
             inputs[0] = self.future_map.last[req]
@@ -389,8 +383,8 @@ class _Runner:
         assert self._pages(seq)[0] != self.dummy
         if inputs is None:
             inputs = self._resolve(seq, req)
-        assert len(inputs) == seq.to_compute_token_num
-        ctx = seq.computed_token_num
+        ctx, qlen, _ = _ROWS[id(seq)]
+        assert len(inputs) == qlen
         for j, tok in enumerate(inputs):
             self._write(seq, ctx + j, tok)
         end = ctx + len(inputs)

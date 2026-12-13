@@ -1,4 +1,3 @@
-import copy
 import gc
 import json
 import pickle
@@ -8,6 +7,7 @@ import pytest
 import torch
 
 import gllm.structured_output as so
+from staged_rows import staged, structured_mask, structured_rows
 from gllm.layers.sampler import Sampler
 from gllm.runtime.sequence import GenerationSequence
 
@@ -54,15 +54,18 @@ def seq(spec=None, seq_id=0):
     return s
 
 
-def emit(backend, seqs, tokens):
+def emit(backend, seqs, tokens, spans=None):
+    """Sample ``tokens`` under the grammar; ``spans`` stage the rows when
+    the records do not carry progress."""
+    spans = seqs if spans is None else spans
     logits = torch.zeros(len(seqs), 131)
     for row, token in enumerate(tokens):
         logits[row, token] = 10
-    active = backend.mask(logits, seqs)
+    active = backend.mask(logits, seqs, *structured_rows(spans))
     result = logits.argmax(-1)
     assert result.tolist() == tokens
     backend.record(active, result)
-    for s in seqs:
+    for s in spans:
         s.computed_token_num += 1
     return result
 
@@ -100,7 +103,7 @@ def test_illegal_token_mask_and_plain_row(backend):
     a, plain = seq(), seq(seq_id=1)
     plain.structured_output = None
     logits = torch.zeros(2, 131)
-    active = backend.mask(logits, [a, plain])
+    active = structured_mask(backend, logits, [a, plain])
     assert torch.isneginf(logits[0, ord("x")])
     assert logits[0, ord("{")] == 0
     assert torch.equal(logits[1], torch.zeros(131))
@@ -133,7 +136,7 @@ def test_async_feedback_waits_previous_copy_event(backend):
 def test_chunked_prefill_and_preemption(backend):
     a = seq()
     a.raw_prompt_len = a.prompt_len = 3
-    active = backend.mask(torch.zeros(1, 131), [a])
+    active = structured_mask(backend, torch.zeros(1, 131), [a])
     assert not active and not backend.states
     a.computed_token_num = 2
     emit(backend, [a], [ord('{')])
@@ -170,7 +173,9 @@ def test_sampler_greedy_cannot_bypass_mask(backend):
     logits = torch.zeros(1, 131)
     logits[0, ord('x')] = 100
     logits[0, ord('{')] = 10
-    tokens, lp = sampler.forward_gpu(logits, SimpleNamespace(seqs=[a]), True, 20)
+    data = SimpleNamespace(seqs=[a], sample_first_row=0,
+                           staged_rows=lambda: staged([a])["rows"])
+    tokens, lp = sampler.forward_gpu(logits, data, True, 20)
     assert tokens.tolist() == [ord('{')]
     assert torch.isfinite(lp[0]).all()
     assert torch.isfinite(lp[1]).all()
@@ -184,7 +189,7 @@ def test_reprefill_feedback_does_not_replace_previous_committed_token(backend):
     backend.stage_feedback(tokens)
     previous = backend.states[a].pending
     a.computed_token_num = 0  # intermediate chunk after preemption
-    active = backend.mask(torch.zeros(1, 131), [a])
+    active = structured_mask(backend, torch.zeros(1, 131), [a])
     assert active == []
     backend.record(active, torch.tensor([0]))
     backend.stage_feedback(torch.tensor([0]))
@@ -194,7 +199,7 @@ def test_reprefill_feedback_does_not_replace_previous_committed_token(backend):
 def test_reasoning_cannot_finish_before_answer(backend):
     a = seq(so.StructuredOutput('{"const":7}', 129, 130, True, False))
     logits = torch.zeros(1, 131)
-    backend.mask(logits, [a])
+    structured_mask(backend, logits, [a])
     assert torch.isneginf(logits[0, 128])
     assert logits[0, 130] == 0
 
@@ -256,7 +261,7 @@ def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
     a = seq(so.StructuredOutput('{"const":{"x":1}}'))
     candidates = [[ord('{'), ord('x'), ord('!')]]
     logits = torch.zeros(3, 131)
-    active = backend.mask_speculative(logits, [a], [[1]], candidates)
+    active = backend.mask_speculative(logits, [a], [1], candidates)
     assert torch.isneginf(logits[0, ord('x')])
     assert logits[0, ord('"')] == 0
     assert torch.isfinite(logits[1:]).all()  # unreachable, no all-inf softmax
@@ -266,7 +271,7 @@ def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
     # Next relay consumes the bonus once and sees only committed history.
     logits = torch.zeros(3, 131)
     active = backend.mask_speculative(
-        logits, [a], [[1, ord('{')]], [[ord('"'), ord('x'), ord('"')]])
+        logits, [a], [2], [[ord('"'), ord('x'), ord('"')]])
     assert logits[0, ord('x')] == 0
     assert logits[2, ord(':')] == 0
     backend.commit_speculative(active, [[ord('"'), ord('x'), ord('"')]], [ord(':')])
@@ -274,7 +279,7 @@ def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
     # Relay-to-plain handoff stages ':' as the next uncached token.
     a.computed_token_num = 5
     logits = torch.zeros(1, 131)
-    backend.mask(logits, [a])
+    structured_mask(backend, logits, [a])
     assert backend.states[a].history == list(map(ord, '{"x":'))
     assert logits[0, ord('1')] == 0
 
@@ -282,13 +287,13 @@ def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
 def test_speculative_thinking_boundary_eos_and_preemption(backend):
     a = seq(so.StructuredOutput('{"const":7}', 129, 130, True))
     logits = torch.zeros(3, 131)
-    active = backend.mask_speculative(logits, [a], [[1]], [[ord('a'), 130, ord('7')]])
+    active = backend.mask_speculative(logits, [a], [1], [[ord('a'), 130, ord('7')]])
     assert torch.isneginf(logits[0, 128])
     assert logits[1, ord('7')] == 0 and torch.isneginf(logits[1, ord('x')])
     assert logits[2, 128] == 0
     backend.commit_speculative(active, [[ord('a'), 130, ord('7')]], [128])
     # A preempted context can rewind beyond the end-thinking boundary.
-    backend.mask_speculative(torch.zeros(1, 131), [a], [[1]], [[ord('b')]])
+    backend.mask_speculative(torch.zeros(1, 131), [a], [1], [[ord('b')]])
     assert backend.states[a].history == [] and backend.states[a].thinking
 
 
@@ -297,7 +302,7 @@ def test_speculative_mixed_rows_and_prior_plain_pending(backend):
     plain.structured_output = None
     emit(backend, [a], [ord('1')])
     logits = torch.zeros(4, 131)
-    active = backend.mask_speculative(logits, [plain, a], [[1], [1, ord('1')]],
+    active = backend.mask_speculative(logits, [plain, a], [1, 2],
                                       [[0, 0], [ord('2'), 128]])
     assert torch.isfinite(logits[:2]).all()
     assert logits[2, 128] == 0
@@ -309,12 +314,12 @@ def test_speculative_mixed_rows_and_prior_plain_pending(backend):
 def test_grammar_valid_but_target_rejected_draft_does_not_leak(backend):
     a = seq(so.StructuredOutput('{"enum":["abc","adc"]}'))
     logits = torch.zeros(3, 131)
-    active = backend.mask_speculative(logits, [a], [[1]], [list(map(ord, '"ad'))])
+    active = backend.mask_speculative(logits, [a], [1], [list(map(ord, '"ad'))])
     assert logits[1, ord('b')] == logits[1, ord('d')] == 0
     # Target chooses b, not grammar-valid d. Only quote+a were accepted.
     backend.commit_speculative(active, [list(map(ord, '"a'))], [ord('b')])
     logits = torch.zeros(1, 131)
-    backend.mask_speculative(logits, [a], [[1] + list(map(ord, '"a'))], [[ord('b')]])
+    backend.mask_speculative(logits, [a], [3], [[ord('b')]])
     assert logits[0, ord('c')] == 0
     assert torch.isneginf(logits[0, ord('d')])
     assert backend.states[a].history == list(map(ord, '"a'))
@@ -357,13 +362,13 @@ def test_acceptance_read_does_not_release_completion_ring():
 
 def test_async_mask_uses_acceptance_not_scheduler_placeholders(backend):
     a = seq(so.StructuredOutput('{"enum":["abc","adc"]}'))
-    active = backend.mask_speculative(torch.zeros(3, 131), [a], [[1]], [list(map(ord, '"ad'))])
+    active = backend.mask_speculative(torch.zeros(3, 131), [a], [1], [list(map(ord, '"ad'))])
     # x1 '"' consumed, draft 'a' accepted, bonus 'b' emitted.
     pending, calls = completion([[2, ord('"'), ord('a'), ord('b'), -1]])
     backend.record_speculative(active, pending)
     a.token_ids.extend([-1, -1, -1])  # optimistic, not authoritative
     logits = torch.zeros(2, 131)
-    next_active = backend.mask_speculative(logits, [a], None, [[ord('b'), ord('c')]], positions=[3])
+    next_active = backend.mask_speculative(logits, [a], [3], [[ord('b'), ord('c')]])
     assert backend.states[a].history == list(map(ord, '"a'))
     assert logits[0, ord('c')] == 0 and torch.isneginf(logits[0, ord('d')])
     assert calls == ["wait"]  # grammar didn't retire the scheduler's batch
@@ -377,7 +382,7 @@ def test_async_mask_uses_acceptance_not_scheduler_placeholders(backend):
     assert backend.states[a].history == list(map(ord, '"abc'))
     a.computed_token_num = 5  # next ordinary sample consumes the emitted bonus
     logits = torch.zeros(1, 131)
-    backend.mask(logits, [a])
+    structured_mask(backend, logits, [a])
     assert logits[0, 128] == 0
     assert backend.states[a].history == list(map(ord, '"abc"'))
 
@@ -386,7 +391,7 @@ def test_async_completed_prefill_does_not_consume_x1_twice(backend):
     a = seq(so.StructuredOutput('{"const":12}'))
     emit(backend, [a], [ord('1')])
     logits = torch.zeros(2, 131)
-    active = backend.mask_speculative(logits, [a], None, [[ord('1'), ord('2')]], positions=[1])
+    active = backend.mask_speculative(logits, [a], [1], [[ord('1'), ord('2')]])
     assert backend.states[a].history == []
     pending, _ = completion([[2, ord('1'), ord('2'), 128, -1]])
     backend.record_speculative(active, pending)
@@ -396,7 +401,7 @@ def test_async_completed_prefill_does_not_consume_x1_twice(backend):
 
 def test_async_completion_remap_keeps_per_request_row_identity(backend):
     a, b = seq(so.StructuredOutput('{"const":12}')), seq(so.StructuredOutput('{"const":34}'), 1)
-    active = backend.mask_speculative(torch.zeros(4, 131), [a, b], [[1], [1]],
+    active = backend.mask_speculative(torch.zeros(4, 131), [a, b], [1, 1],
                                       [[ord('1'), ord('2')], [ord('3'), ord('4')]])
     # Both rows reject their draft and emit the target bonus instead.
     pending, calls = completion(
@@ -404,7 +409,7 @@ def test_async_completion_remap_keeps_per_request_row_identity(backend):
     )
     backend.record_speculative(active, pending)
     logits = torch.zeros(2, 131)
-    backend.mask_speculative(logits, [b, a], None, [[ord('4')], [ord('2')]], positions=[2, 2])
+    backend.mask_speculative(logits, [b, a], [2, 2], [[ord('4')], [ord('2')]])
     assert backend.states[a].history == [ord('1')]
     assert backend.states[b].history == [ord('3')]
     assert calls == ["wait"]
@@ -414,53 +419,33 @@ def test_async_completion_remap_keeps_per_request_row_identity(backend):
 @pytest.mark.parametrize("follower,chunk_end,thinking", [
     (False, 1, False), (True, 4, False), (False, 4, True),
 ])
-def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower, chunk_end, thinking):
-    from gllm.scheduling.distributed import (
-        FollowerSeqStore, build_register, structured_output_history,
-    )
+def test_reprefill_keeps_grammar_on_the_same_record(backend, follower, chunk_end, thinking):
+    """A preemption keeps the request's slot, so the record (a later
+    stage's included) and its grammar outlive it: the re-prefill's spans
+    alone bring the grammar back to the committed outputs."""
+    from gllm.scheduling.distributed import FollowerSeqStore, build_register
 
     spec = so.StructuredOutput(so.normalize_format(fmt()), 129, 130, thinking)
     s = seq(spec)
-    mirror = FollowerSeqStore().register(pickle.loads(pickle.dumps(build_register(s))))
-
-    def follow(record):
-        """What a later stage learns of ``record``'s next planned row."""
-        history = structured_output_history(record)
-        ctx, qlen = record.computed_token_num, record.to_compute_token_num
-        mirror.advance(ctx, qlen, list(record.token_ids[ctx:ctx + qlen]))
-        mirror.prompt_len = record.prompt_len
-        mirror.structured_output_history = pickle.loads(pickle.dumps(history))
-        return history
+    current = s
+    if follower:
+        current = FollowerSeqStore().register(pickle.loads(pickle.dumps(build_register(s))))
+        assert current.token_ids is None
+    # The plan's rows; a later stage's record carries no progress.
+    span = SimpleNamespace(computed_token_num=0, to_compute_token_num=1,
+                           prompt_len=current.raw_prompt_len)
     prefix = ([ord('x'), 130] if thinking else []) + list(map(ord, '{"answer":'))
     for token in prefix:
-        emit(backend, [s], [token])
-        s.token_ids.append(token)
-    _preempt(s)
-    s.to_compute_token_num = chunk_end
-    if follower:
-        assert follow(s) is None
-        current = mirror
-        assert current.token_ids is None
-        assert current.prompt_len == s.prompt_len
-    else:
-        current = s
-    assert backend.mask(torch.zeros(1, 131), [current]) == []
-
-    # schedule_prefill_batch deep-copies each unfinished chunk. The resumed
-    # driver object has no WeakKeyDictionary entry; the follower keeps its
-    # object identity but receives a changed prefill boundary and history.
-    resumed = copy.deepcopy(s)
-    resumed.computed_token_num = chunk_end
-    resumed.to_compute_token_num = resumed.prompt_len - chunk_end
-    if follower:
-        snapshot = follow(resumed)
-        assert snapshot == prefix
-        assert snapshot is not resumed.token_ids
-        current = mirror
-    else:
-        current = resumed
+        emit(backend, [current], [token], [span])
+    # Preempted: the plan prefills the prompt and the committed outputs
+    # again; only its final chunk samples.
+    total = current.raw_prompt_len + len(prefix)
+    span.prompt_len = total
+    span.computed_token_num, span.to_compute_token_num = 0, chunk_end
+    assert backend.mask(torch.zeros(1, 131), [current], *structured_rows([span])) == []
+    span.computed_token_num, span.to_compute_token_num = chunk_end, total - chunk_end
     logits = torch.zeros(1, 131)
-    active = backend.mask(logits, [current])
+    active = backend.mask(logits, [current], *structured_rows([span]))
     assert backend.states[current].history == prefix
     assert not backend.states[current].thinking
     assert logits[0, ord('4')] == 0
@@ -469,17 +454,10 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     backend.stage_feedback(torch.tensor([ord('4')]))
 
     # The first ordinary decode must consume the new sample exactly once.
-    resumed.computed_token_num = resumed.prompt_len
-    resumed.to_compute_token_num = 1
-    resumed.token_ids.append(ord('4'))
-    if follower:
-        assert follow(resumed) is None
-        current = mirror
-    else:
-        current = resumed
-    emit(backend, [current], [ord('2')])
-    emit(backend, [current], [ord('}')])
-    emit(backend, [current], [128])
+    span.computed_token_num, span.to_compute_token_num = total, 1
+    emit(backend, [current], [ord('2')], [span])
+    emit(backend, [current], [ord('}')], [span])
+    emit(backend, [current], [128], [span])
 
 
 @pytest.mark.parametrize("schema", [
