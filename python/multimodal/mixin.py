@@ -305,17 +305,9 @@ class MmMixin:
                     input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(
                         seq
                     )
-                    mm_bundle_key, item_hashes = self._build_mm_content_hashes(
-                        mm_input, image_grid_thw, video_grid_thw
-                    )
-                    if item_hashes:
-                        seq.hash_token_ids = self._splice_mm_pad_ids(
-                            seq.token_ids,
-                            is_multimodal_cpu,
-                            item_hashes,
-                        )
-                    else:
-                        seq.hash_token_ids = None
+                    mm_bundle_key = self._mm_item_hashes(
+                        seq, mm_input, image_grid_thw, video_grid_thw,
+                        is_multimodal_cpu)
 
                 if self.uses_mrope:
                     prompt_positions, mrope_position_delta = (
@@ -589,23 +581,13 @@ class MmMixin:
             return
         if seq.mm_contents is None:
             return
-        if (
-            seq.hash_token_ids is not None
-            or getattr(seq, "_mm_precomputed", None) is not None
-        ):
+        if getattr(seq, "_mm_precomputed", None) is not None:
             return  # already built (e.g. preemption + re-schedule).
 
         mm_input, image_grid_thw, video_grid_thw = self._mm_run_processor(seq)
         input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(seq)
-        mm_bundle_key, item_hashes = self._build_mm_content_hashes(
-            mm_input, image_grid_thw, video_grid_thw
-        )
-        if item_hashes:
-            seq.hash_token_ids = self._splice_mm_pad_ids(
-                seq.token_ids, is_multimodal_cpu, item_hashes
-            )
-        else:
-            seq.hash_token_ids = None
+        mm_bundle_key = self._mm_item_hashes(
+            seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu)
 
         seq._mm_precomputed = {
             "mm_input": mm_input,
@@ -615,6 +597,28 @@ class MmMixin:
             "is_multimodal_cpu": is_multimodal_cpu,
             "mm_bundle_key": mm_bundle_key,
         }
+
+    def _mm_item_hashes(
+        self, seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu,
+    ) -> Optional[bytes]:
+        """Set ``seq.hash_token_ids`` and return the prompt's media key.
+
+        The front end sends each item's digest and the spliced prompt; a
+        request without them hashes its processor outputs here."""
+        item_hashes = getattr(seq, "mm_item_hashes", None)
+        if item_hashes:
+            if seq.hash_token_ids is None:
+                seq.hash_token_ids = self._splice_mm_pad_ids(
+                    seq.token_ids, is_multimodal_cpu, item_hashes)
+            return hashlib.sha256(b"".join(item_hashes)).digest()
+        mm_bundle_key, item_hashes = self._build_mm_content_hashes(
+            mm_input, image_grid_thw, video_grid_thw
+        )
+        seq.hash_token_ids = (
+            self._splice_mm_pad_ids(seq.token_ids, is_multimodal_cpu, item_hashes)
+            if item_hashes else None
+        )
+        return mm_bundle_key
 
     @staticmethod
     def _build_mm_content_hashes(

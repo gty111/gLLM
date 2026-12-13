@@ -46,6 +46,8 @@ class MediaItem(msgspec.Struct, array_like=True):
     # Or the processor outputs, already computed by the front end (which then
     # sends a prompt with the placeholders expanded).
     tensors: Optional[List[Tensor]] = None
+    # Digest of the item's processor outputs, from the front end.
+    hash: Optional[bytes] = None
 
 
 class Request(msgspec.Struct, array_like=True):
@@ -70,6 +72,9 @@ class Request(msgspec.Struct, array_like=True):
     # Processor outputs of all ``media`` items, already merged per name in
     # prompt order (the items then carry only their modality).
     media_tensors: Optional[List[Tensor]] = None
+    # The prompt as the prefix cache keys it (media positions carry ids
+    # derived from their item's digest), from the front end.
+    hash_token_ids: Optional[List[int]] = None
 
 
 class Control(msgspec.Struct, array_like=True):
@@ -272,6 +277,11 @@ def seq_from_request(req: Request) -> GenerationSequence:
     )
     seq.mm_items = (
         [(item.modality, item.ref) for item in req.disagg_items] if req.disagg_items else None
+    )
+    seq.hash_token_ids = req.hash_token_ids
+    seq.mm_item_hashes = (
+        [item.hash for item in req.media]
+        if req.media and all(item.hash for item in req.media) else None
     )
     seq.requested_output_len = req.requested_output_len
     seq.model_max_length = req.model_max_length
