@@ -214,6 +214,8 @@ class CudaGraphMixin:
         # pool reuse and makes startup scale linearly with Python GC work.
         gc.collect()
         torch.cuda.empty_cache()
+        drafter = getattr(self, "_drafter", None)
+        follower = None
         stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullcontext()
         with stream_ctx:
             for bucket in iterator:
@@ -231,6 +233,13 @@ class CudaGraphMixin:
                         self.input_data,
                         capture_hidden,
                     )
+                    if follower is None and drafter is not None:
+                        follower = drafter.follow_piecewise(runner) or False
+                    if follower:
+                        # The draft head's KV refresh, replayed right after.
+                        follower.capture_bucket(
+                            self.input_data, runner.static_output[:bucket]
+                        )
                 finally:
                     self.embedding_cache.pop(seq_id, None)
                     self._disagg_free(seq_id)

@@ -17,6 +17,7 @@ from tqdm import tqdm
 from gllm.distributed.parallel_state import get_local_rank, is_first_pp_rank
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData, RowLayout
+from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
 from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import apply_speculative_penalties
@@ -38,6 +39,9 @@ class MtpHeadDrafter(Drafter):
         self._q_slot = 0
         # Static buffers + the aliasing ``InputData``, built at capture time.
         self.input = None
+        # Piecewise graphs of the KV refresh, following the target's mixed
+        # forward bucket for bucket (``follow_piecewise``).
+        self.kv_runner = None
 
     # Pipeline interface
     def has_graph(self, n, *, sampled, sparse):
@@ -179,16 +183,59 @@ class MtpHeadDrafter(Drafter):
 
         head = r.model.mtp
         write_kv = getattr(head, "write_kv", None)
+        visual_inputs = r._mtp_shifted_visual_inputs(input_data)
+        r._mtp_prefill_visual = {}
+        if visual_inputs is None and self._replay_kv(input_data, target_hidden[:ntok]):
+            return
         if write_kv is None:
             # A replayed graph leaves the Python-side attention plan empty.
             r._prepare_attention_metadata(input_data)
             write_kv = head.forward
-        visual_inputs = r._mtp_shifted_visual_inputs(input_data)
         if visual_inputs is None:
             write_kv(input_data, target_hidden[:ntok], shifted)
         else:
             write_kv(input_data, target_hidden[:ntok], shifted, visual_inputs=visual_inputs)
-        r._mtp_prefill_visual = {}
+
+    def follow_piecewise(self, target):
+        """Capture the KV refresh next to the target's mixed forward.
+
+        The refresh reads the target's output in place and its token stream
+        from the fixed ``refresh_tokens`` buffer, so each target bucket gets a
+        refresh graph with no copy in between. Heads whose blocks have no
+        piecewise boundaries stay eager: their dynamic cores would be baked
+        into the graph. The graph runs the head's full forward, whose layers
+        know how to run under a step layout; a model's ``write_kv`` shortcut
+        may read per-step state, so it stays on the eager path.
+        """
+        r = self.runner
+        head = getattr(r.model, "mtp", None)
+        if head is None or not any(
+            getattr(m, "supports_piecewise_cuda_graph", False) for m in head.modules()
+        ):
+            return None
+        tokens = r._mtp_staging.refresh_tokens
+        if tokens.numel() < target.capture_sizes[-1]:
+            return None
+        # Capture embeds the whole bucket: every id must be in range.
+        tokens.zero_()
+
+        def forward(input_data, hidden):
+            return head.forward(input_data, hidden, tokens[: hidden.shape[0]])
+
+        self.kv_runner = PiecewiseGraphRunner.follow(target, forward)
+        logger.info("MTP head KV refresh: piecewise graphs follow the mixed buckets")
+        return self.kv_runner
+
+    def _replay_kv(self, input_data, hidden) -> bool:
+        """Run the refresh on its piecewise graph; ``False`` to stay eager."""
+        runner = self.kv_runner
+        if runner is None or not runner.can_run(hidden.shape[0]):
+            return False
+        layout = runner.mixed_graph
+        if layout is None or not (layout.attention or layout.sequences):
+            # The attention core breaks out of the graph and reads the plan.
+            self.runner._prepare_attention_metadata(input_data)
+        return runner.run(input_data, hidden) is not None
 
     def capture_verify_kv(self, input_data, target_hidden, bucket, qlen):
         """Fold the post-verify head KV pass into the verify graph.
