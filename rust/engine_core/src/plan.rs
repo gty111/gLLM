@@ -26,6 +26,10 @@ pub struct BatchPlan {
     pub sampling: Vec<(u32, u32, i32)>,
     /// Each row's multimodal rotary position offset (with rows).
     pub mrope_delta: Vec<i64>,
+    /// Each verify row's first query token when the host knows it (with
+    /// rows; 0 for other rows and for a chained row, whose token only the
+    /// device holds).
+    pub anchor: Vec<i32>,
     /// Recurrent-state blocks a row's request holds (with rows; 0 without
     /// recurrent state), and each row's blocks, packed by row. The first
     /// holds the request's committed state; a verify step writes its
@@ -147,7 +151,7 @@ impl Output {
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
 pub const PLAN_HEADER: usize = 16;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 5;
+pub const PLAN_VERSION: i64 = 7;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -160,11 +164,16 @@ impl BatchPlan {
     /// Then the device section, one contiguous run the runner uploads as
     /// is: the table writes (`rows, cols, pages`), each row's
     /// `last_token` slot (`req + 1`), and for a staged step the row meta
-    /// (`ctx, qlen, start, table row, pages, 0, mrope delta, 0` per row), the input
+    /// (`ctx, qlen, start, table row, pages, anchor, mrope delta, accepted`
+    /// per row; `accepted` is 1 on a verify row, which resumes from its
+    /// committed state, and 0 elsewhere), the input
     /// ids (`-(req + 1)` names `last_token[req]`), the query start
     /// offsets, and the sampling inputs (temperature and top-p as `f32`,
     /// top-k as `i32`, each a run of rows, packed two to a word), then
-    /// each row's `state width` recurrent-state blocks.
+    /// each row's `state width` recurrent-state blocks and, with recurrent
+    /// state, two runs of rows: whether the row starts from cached context,
+    /// and the snapshot block that receives its state at the row end (-1
+    /// for none, or for a snapshot inside the row).
     ///
     /// A step is staged when the core names device page-table rows.
     /// A verify row's ids are `-(req + 1)` and `width - 1` zeros: the
@@ -188,7 +197,7 @@ impl BatchPlan {
             }
         };
         let num_ids: usize = if staged { (0..n).map(ids_of).sum() } else { 0 };
-        let mut w: Vec<i64> = Vec::with_capacity(PLAN_HEADER + 24 * n + self.tokens.len() + 2 * num_ids);
+        let mut w: Vec<i64> = Vec::with_capacity(PLAN_HEADER + 26 * n + self.tokens.len() + 2 * num_ids);
         w.extend_from_slice(&[
             PLAN_VERSION,
             self.step as i64,
@@ -219,7 +228,8 @@ impl BatchPlan {
                 let qlen = self.qlen[i] as i64;
                 w.extend_from_slice(&[
                     self.ctx[i] as i64, qlen, start, self.row[i] as i64,
-                    self.row_pages[i] as i64, 0, self.mrope_delta[i], 0,
+                    self.row_pages[i] as i64, self.anchor[i] as i64, self.mrope_delta[i],
+                    (i < verify) as i64,
                 ]);
                 start += qlen;
             }
@@ -252,6 +262,14 @@ impl BatchPlan {
             w.extend(halves.chunks(2).map(|p| ((p[1] as u64) << 32 | p[0] as u64) as i64));
             debug_assert_eq!(self.row_state.len(), n * self.state_width);
             w.extend(self.row_state.iter().map(|&b| b as i64));
+            if self.state_width > 0 {
+                w.extend(self.ctx.iter().map(|&c| (c > 0) as i64));
+                w.extend((0..n).map(|i| match self.snapshot.get(i) {
+                    Some(&block) if block >= 0
+                        && self.snapshot_end[i] == self.ctx[i] + self.qlen[i] => block as i64,
+                    _ => -1,
+                }));
+            }
         }
         // Host section.
         w.extend(self.req.iter().map(|&x| x as i64));

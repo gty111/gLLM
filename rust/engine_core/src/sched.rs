@@ -1248,6 +1248,11 @@ impl Core {
             let ctx = if row.chunk { row.ctx } else { req.computed };
             let verifying = i < verify;
             let qlen = if verifying { width } else { row.qlen };
+            if self.cfg.table_rows > 0 {
+                // A verify row's first input is the request's newest token;
+                // absent while a launched step's tokens are pending.
+                plan.anchor.push(if verifying { req.tokens.get(ctx).copied().unwrap_or(0) } else { 0 });
+            }
             let device = verifying || ctx >= req.prompt_len;
             if device {
                 plan.num_decode += 1;

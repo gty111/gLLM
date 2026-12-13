@@ -1,4 +1,4 @@
-"""Pinned staging must survive launch-current/collect-previous overlap."""
+"""MTP input staging from the engine core's rows, and its device kernels."""
 
 from types import SimpleNamespace
 
@@ -14,9 +14,10 @@ from gllm.speculative.mtp import MtpMixin
 from gllm.runtime.sequence import GenerationSequence
 
 
-def _rows(prep, seqs, ctx_lens):
-    """The row meta an engine core would stage for ``seqs``: their contexts,
-    and page-table rows written through ``prep``'s table."""
+def _rows(prep, seqs, ctx_lens, anchors=None):
+    """The row meta an engine core would stage for verify rows ``seqs``:
+    their contexts, anchor tokens and page-table rows written through
+    ``prep``'s table; as ``row_meta`` and ``device_meta`` keywords."""
     import numpy as np
 
     from gllm.runtime.input_kernels import ROW_W
@@ -28,7 +29,9 @@ def _rows(prep, seqs, ctx_lens):
     meta[:, RowField.CTX] = ctx_lens
     meta[:, RowField.TABLE] = np.arange(len(seqs))
     meta[:, RowField.PAGES] = [len(s.page_table) for s in seqs]
-    return meta
+    meta[:, RowField.X1] = anchors if anchors is not None else 0
+    meta[:, RowField.NUM_ACCEPTED] = 1
+    return {"row_meta": meta, "device_meta": torch.from_numpy(meta).cuda()}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -45,8 +48,7 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
     assert runner.mtp_context_compatible([len(seq) - 1])
     reserved_length = len(seq) + 1 + runner.speculative_num_draft_tokens
     seq.page_table = list(range((reserved_length + 15) // 16))
-    prep.push_meta([seq], 1, epoch=1, row_meta=_rows(prep, [seq], [len(seq)]), x1=[10], dummy_page=0,
-    )
+    prep.push_meta([seq], 1, epoch=1, dummy_page=0, **_rows(prep, [seq], [len(seq)], [10]))
     torch.cuda.synchronize()
     assert prep.pt_cols == 15000
     row = prep._d_rows[0, RowField.TABLE].item()
@@ -59,10 +61,9 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("second_epoch", [3])
-def test_overlapping_staging_keeps_first_host_payload(second_epoch):
+def test_staging_lays_out_core_rows_padding_and_chained_state():
     prep = MtpGpuPrep(
-        max_bs=2,
+        max_bs=3,
         page_tables=DevicePageTables(4, 8, torch.device("cuda")),
         bt_width=4,
         page_size=16,
@@ -70,41 +71,32 @@ def test_overlapping_staging_keeps_first_host_payload(second_epoch):
         device=torch.device("cuda"),
     )
     seq = SimpleNamespace(seq_id=7, page_table=[2, 3])
-    states = [torch.tensor([blocks], device="cuda") for blocks in ([1, 2, 3, 4], [5, 6, 7, 8])]
-    first_meta = torch.empty_like(prep._d_rows)
-    first_pages = torch.empty_like(prep.page_tables.table[0])
-    first_states = torch.empty_like(prep._d_bt)
-    second_meta = torch.empty_like(prep._d_rows)
-    stream = torch.cuda.Stream()
-    # Warm copy machinery before delaying the stream; lazy initialization
-    # would otherwise synchronize and hide premature host-buffer reuse.
-    prep.push_meta([seq], 2, epoch=0, row_meta=_rows(prep, [seq], [10]), x1=[1], dummy_page=0,
-                   row_state=states[0])
-    torch.cuda.synchronize()
-    with torch.cuda.stream(stream):
-        torch.cuda._sleep(200_000_000)
-        prep.push_meta([seq], 2, epoch=1, row_meta=_rows(prep, [seq], [20]), x1=[123], dummy_page=0,
-                       row_state=states[0])
-        first_meta.copy_(prep._d_rows)
-        first_pages.copy_(prep.page_tables.table[prep._d_rows[0, RowField.TABLE]])
-        first_states.copy_(prep._d_bt)
-        seq.page_table = [5, 6]
-        # Consecutive epochs alternate slots; epoch 3 exercises guarded reuse.
-        prep.push_meta([seq],
-            2,
-            epoch=second_epoch,
-            row_meta=_rows(prep, [seq], [30]),
-            x1=[456],
-            dummy_page=0,
-            row_state=states[1],
-        )
-        second_meta.copy_(prep._d_rows)
-    stream.synchronize()
-    assert first_meta[:, RowField.CTX].tolist() == [20, 1]
-    assert first_meta[:, RowField.X1].tolist() == [123, 1]
-    assert first_pages[:2].tolist() == [2, 3]
-    assert first_states[0].tolist() == [1, 2, 3, 4]
-    assert second_meta[:, RowField.CTX].tolist() == [30, 1]
+    state = torch.tensor([[1, 2, 3, 4]], device="cuda")
+    prep.push_meta([seq], 3, epoch=0, dummy_page=9, row_state=state,
+                   **_rows(prep, [seq], [20], [123]))
+    rows = prep._d_rows[:3].tolist()
+    # The core's row, as staged: context, page-table row, pages, anchor.
+    assert [rows[0][f] for f in (RowField.CTX, RowField.TABLE, RowField.PAGES,
+                                 RowField.X1, RowField.NUM_ACCEPTED)] == [20, 0, 2, 123, 1]
+    # Padding rows read the dummy page.
+    pad = prep.pad_row().tolist()
+    assert rows[1] == pad and rows[2] == pad
+    assert prep.page_tables.table[pad[RowField.TABLE]].tolist() == [9] * 8
+    assert prep._d_bt[:3].tolist() == [[1, 2, 3, 4], [0] * 4, [0] * 4]
+    # Same step and bucket: staged once.
+    prep.push_meta([seq], 3, epoch=0, dummy_page=9, row_state=state,
+                   **_rows(prep, [seq], [99], [5]))
+    assert prep._d_rows[0, RowField.CTX].item() == 20
+    # A chained step takes context, anchor and accepted count from the device.
+    prep.push_meta(
+        [seq], 2, epoch=1, dummy_page=9, row_state=state,
+        ctx_lens_gpu=torch.tensor([31], device="cuda"),
+        x1_gpu=torch.tensor([456], device="cuda"),
+        num_accepted_gpu=torch.tensor([3], device="cuda"),
+        **_rows(prep, [seq], [30]),
+    )
+    row = prep._d_rows[0].tolist()
+    assert [row[RowField.CTX], row[RowField.X1], row[RowField.NUM_ACCEPTED]] == [31, 456, 3]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

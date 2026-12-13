@@ -421,34 +421,29 @@ class InputData:
                 state[:, 0].astype(np.int32))
         if self.use_ssm_cache:
             self._cal_ssm_metadata(
-                seqs, ctx, qlen, state, step.view("snapshot"),
+                ctx, qlen, step.ssm, state, step.view("snapshot"),
                 step.view("snapshot_end"))
         if self.use_mla:
             self._cal_mla_metadata()
 
-    def _cal_ssm_metadata(
-        self, seqs: List[GenerationSequence], ctx, qlen, state=None,
-        snapshots=None, snapshot_ends=None,
-    ):
-        """Build the GDN-only initial-state flag + snapshot target from each
-        row's cached context ``ctx`` and query length ``qlen``, and with
-        speculative decoding the rows' ``state`` blocks as the verify block
-        table.
+    def _cal_ssm_metadata(self, ctx, qlen, ssm, state=None, snapshots=None, snapshot_ends=None):
+        """The GDN-only rows of a staged step, which the engine core packs in
+        ``ssm`` (``[2, rows]``, also on the device), and with speculative
+        decoding the rows' ``state`` blocks as the verify block table.
 
-        * ``has_initial_state_per_seq[i]`` = True when the row has cached
-          context. This covers both chunked-prefill continuation and prefix-cache
-          hits whose snapshot the plan's state ops already copied into the
+        * ``has_initial_state_per_seq[i]``: the row has cached context. This
+          covers both chunked-prefill continuation and prefix-cache hits
+          whose snapshot the plan's state ops already copied into the
           working slot.
-        * ``ssm_snapshot_write_slot_per_seq[i]`` = snapshot block that
+        * ``ssm_snapshot_write_slot_per_seq[i]``: the snapshot block that
           receives the row's working state at the end of this forward, or
-          -1. ``snapshots`` holds the engine core's choice per row (prefill
-          rows only, with prefix caching on) and ``snapshot_ends`` the
-          sequence length whose state it captures: the row end, or a point
-          inside the row (a chunk checkpoint).
+          -1.
+        * A snapshot inside a row (a chunk checkpoint, from ``snapshots``
+          and ``snapshot_ends``) is staged separately.
         """
-        bs = len(seqs)
-        has_init = np.asarray(ctx) > 0
-        snap_targets = np.full(bs, -1, dtype=np.int32)
+        if ssm is None:
+            raise RuntimeError("a staged step of a recurrent model carries no SSM rows")
+        has_init, snap_targets = ssm[0], ssm[1]
         checkpoint_rows = []
         self.ssm_chunk_checkpoints = None
         if snapshots is not None and len(snapshots):
@@ -460,15 +455,9 @@ class InputData:
                         f"row {i} snapshots at {point}, outside ({ctx[i]}, {end}]")
                 if point < end:
                     checkpoint_rows.append((i, point - int(ctx[i]), int(snapshots[i])))
-                else:
-                    snap_targets[i] = snapshots[i]
 
-        self.has_initial_state_per_seq_cpu = torch.as_tensor(
-            has_init, device="cpu"
-        ).pin_memory()
-        self.ssm_snapshot_write_slot_per_seq_cpu = (
-            torch.as_tensor(snap_targets, device="cpu").pin_memory()
-        )
+        self.has_initial_state_per_seq_cpu = torch.from_numpy(has_init > 0)
+        self.ssm_snapshot_write_slot_per_seq_cpu = torch.from_numpy(snap_targets.astype(np.int32))
         self.ssm_snapshot_src_idx_cpu = torch.empty(
             0, dtype=torch.long, device="cpu", pin_memory=True
         )
@@ -486,7 +475,7 @@ class InputData:
         # ``recurrent_state_slot_per_seq`` is all there is.
         if state is not None and state.shape[1] > 1:
             self.ssm_block_table_2d_cpu = torch.from_numpy(state.astype(np.int32))
-            self.ssm_num_accepted_cpu = torch.ones(len(seqs), dtype=torch.int32)
+            self.ssm_num_accepted_cpu = torch.ones(len(ctx), dtype=torch.int32)
         else:
             self.ssm_block_table_2d_cpu = None
             self.ssm_num_accepted_cpu = None
@@ -517,13 +506,10 @@ class InputData:
             self.recurrent_state_slot_per_seq[:n_seqs].copy_(staged.state[:, 0])
 
         if self.use_ssm_cache:
-            n_seqs = self.has_initial_state_per_seq_cpu.shape[0]
-            self.has_initial_state_per_seq[:n_seqs].copy_(
-                self.has_initial_state_per_seq_cpu, non_blocking=True
-            )
-            self.ssm_snapshot_write_slot_per_seq[:n_seqs].copy_(
-                self.ssm_snapshot_write_slot_per_seq_cpu, non_blocking=True
-            )
+            # The core's rows, already on the device.
+            n_seqs = staged.ssm.shape[1]
+            self.has_initial_state_per_seq[:n_seqs].copy_(staged.ssm[0])
+            self.ssm_snapshot_write_slot_per_seq[:n_seqs].copy_(staged.ssm[1])
             n_snapshot = self.ssm_snapshot_src_idx_cpu.shape[0]
             if n_snapshot:
                 self.ssm_snapshot_src_idx[:n_snapshot].copy_(

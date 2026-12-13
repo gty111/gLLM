@@ -1097,15 +1097,15 @@ class MtpMixin:
                 [s.seq_id for s in decode_seqs]
             ):
                 async_state = candidate
+        nd = len(decode_seqs)
+        plan, device = self._mtp_staged(nd)
         gp.push_meta(
             decode_seqs,
             bucket,
             epoch=self._mtp_prep_epoch,
-            row_meta=self._mtp_staged_rows(len(decode_seqs)),
-            row_state=self._mtp_staged(len(decode_seqs))[1].state,
-            # Host values are only staging fallbacks for a chained step; the
-            # authoritative context/x1/resume column is overwritten D2D below.
-            x1=([0] * len(decode_seqs) if torch.is_tensor(x1) else x1),
+            row_meta=plan.meta[:nd],
+            device_meta=device.meta[:nd],
+            row_state=device.state,
             dummy_page=self.memory_manager.dummy_page,
             ctx_lens_gpu=(async_state.context_lens if async_state else None),
             x1_gpu=(

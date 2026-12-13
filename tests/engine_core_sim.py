@@ -523,7 +523,11 @@ class RustDriver:
         expect = []
         for i, r in enumerate(plan["req"]):
             qlen = plan["qlen"][i]
-            assert meta[i] == [plan["ctx"][i], qlen, start, rows[i], len(self.tables[r]), 0, 0, 0]
+            assert meta[i][:5] == [plan["ctx"][i], qlen, start, rows[i], len(self.tables[r])]
+            # Anchor token and accepted count only on verify rows (a chained
+            # row's anchor is 0: only the device holds it); no mrope delta.
+            assert meta[i][6] == 0 and meta[i][7] == int(i < verify)
+            assert meta[i][5] >= 0 and (i < verify or meta[i][5] == 0)
             start += qlen
             if i < verify:
                 expect.extend([-(r + 1)] + [0] * (width - 1))
@@ -533,6 +537,14 @@ class RustDriver:
                 expect.extend(plan["tokens"][at:at + qlen])
                 at += qlen
         assert ids == expect, "staged input ids"
+        if plan.state_width:
+            # The SSM rows: cached context, and the row-end snapshot block.
+            ctx, qlen = plan["ctx"], plan["qlen"]
+            snaps, ends = plan["snapshot"], plan["snapshot_end"]
+            has_init, targets = plan.ssm.tolist()
+            assert has_init == [int(c > 0) for c in ctx]
+            assert targets == [s if s >= 0 and e == c + q else -1
+                               for s, e, c, q in zip(snaps, ends, ctx, qlen)], "row-end snapshots"
 
     # ---- runner ----
 

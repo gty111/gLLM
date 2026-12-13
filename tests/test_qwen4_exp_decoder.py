@@ -35,9 +35,13 @@ def stage(data, seqs, *, num_mtp_verify_rows=0, snapshots=None, snapshot_ends=No
     if snapshots is not None:
         ends = (data.row_ctx_cpu + data.row_qlen_cpu if snapshot_ends is None
                 else np.asarray(snapshot_ends))
-        data._cal_ssm_metadata(seqs, data.row_ctx_cpu, data.row_qlen_cpu,
-                               recorded_state(seqs, data.state_width()), np.asarray(snapshots),
-                               ends)
+        snaps, ctx, qlen = np.asarray(snapshots), data.row_ctx_cpu, data.row_qlen_cpu
+        # The SSM rows the core packs: cached context, row-end snapshots.
+        ssm = np.stack([(ctx > 0).astype(np.int64),
+                        np.where((snaps >= 0) & (ends == ctx + qlen), snaps, -1)])
+        data.staged_dev.ssm.copy_(torch.from_numpy(ssm))
+        data._cal_ssm_metadata(ctx, qlen, ssm, recorded_state(seqs, data.state_width()),
+                               snaps, ends)
     data.copy_to_input_buffer()
     if num_accepted is not None:
         data.ssm_num_accepted[:len(num_accepted)].copy_(

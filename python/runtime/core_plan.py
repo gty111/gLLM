@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 HEADER = 16
-VERSION = 5
+VERSION = 7
 ROW_W = 8
 
 # Header word of each count.
@@ -65,6 +65,11 @@ class Plan:
             at += (3 * n + 1) // 2
             self.state_at = (at, at + n * self.state_width)
             at += n * self.state_width
+            # With recurrent state: per row, whether it starts from cached
+            # context, then its row-end snapshot block (-1 for none).
+            ssm = 2 * n if self.state_width else 0
+            self.ssm_at = (at, at + ssm)
+            at += ssm
         self.device_end = at
         self._host = {}
         for name, size in (
@@ -117,6 +122,13 @@ class Plan:
             return None
         return self._dev(self.state_at).reshape(self.num_rows, self.state_width)
 
+    @property
+    def ssm(self) -> Optional[np.ndarray]:
+        """``[2, rows]``: has cached context, row-end snapshot block."""
+        if not self.state_width:
+            return None
+        return self._dev(self.ssm_at).reshape(2, self.num_rows)
+
     # ---- the field names, as lists ----------------------------------------
 
     def __getitem__(self, name: str):
@@ -150,7 +162,7 @@ class Plan:
 class DeviceStep:
     """A staged step's device-section views (see :class:`Plan`)."""
 
-    __slots__ = ("writes", "slots", "meta", "ids", "query_start", "sampling", "state")
+    __slots__ = ("writes", "slots", "meta", "ids", "query_start", "sampling", "state", "ssm")
 
     def __init__(self, plan: Plan, dev):
         def span(at):
@@ -165,6 +177,7 @@ class DeviceStep:
         self.sampling = span(plan.sampling_at).view(torch.int32)[: 3 * plan.num_rows]
         self.state = (span(plan.state_at).view(plan.num_rows, plan.state_width)
                       if plan.state_width else None)
+        self.ssm = span(plan.ssm_at).view(2, plan.num_rows) if plan.state_width else None
 
 
 class PlanStaging:
@@ -246,6 +259,9 @@ def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
     header[_IDS] = ids.shape[0]
     state = np.zeros((n, 0), dtype=np.int64) if state is None else np.asarray(state, dtype=np.int64)
     header[_STATE_WIDTH] = state.shape[1]
+    # No snapshots: whether each row starts from cached context, then -1s.
+    ssm = (np.concatenate(((np.asarray(meta)[:, 0] > 0).astype(np.int64), np.full(n, -1, dtype=np.int64)))
+           if state.shape[1] else np.zeros(0, dtype=np.int64))
     rows = np.array(meta, dtype=np.int64)
     query_start = np.zeros(n + 1, dtype=np.int64)
     np.cumsum(rows[:, 1], out=query_start[1:])
@@ -255,7 +271,7 @@ def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
     return np.concatenate((
         header, np.zeros(n, dtype=np.int64), rows.reshape(-1),
         np.asarray(ids, dtype=np.int64), query_start, halves.view(np.int64),
-        state.reshape(-1),
+        state.reshape(-1), ssm,
         # req, ctx, qlen, device_input, samples (the row list is empty),
         # next (-1: no row runs short of a prompt end).
         np.zeros(5 * n, dtype=np.int64), np.full(n, -1, dtype=np.int64),
