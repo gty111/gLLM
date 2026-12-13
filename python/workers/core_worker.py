@@ -21,10 +21,11 @@ device for its successor, and scatters each row's last committed token into
 
 Runner records are the frontend's ``GenerationSequence`` objects. They keep
 what the model needs per request (sampling parameters, structured-output and
-repetition-penalty state, prompt logprobs). Only a request that uses one of
-those (or a configuration that reads records, such as multimodal input or
-pipelines) has its record kept in step: its progress fields are overwritten
-from each plan, and its ``token_ids`` follow one discipline: launching a
+repetition-penalty state, prompt logprobs). Everything else (staged input,
+the multimodal prep, later pipeline stages) follows the plan, so only a
+request that uses one of those has its record kept in step: its progress
+fields are overwritten from each plan, and its ``token_ids`` follow one
+discipline: launching a
 sampling row appends placeholders (the verify window for a speculative row,
 else one), and collecting it replaces the oldest ones with the committed
 tokens. A speculative step reads its rows' progress from the plan and their
@@ -221,12 +222,6 @@ class CoreWorker(Worker):
             **hybrid,
         )
         self._page_tables = tables
-        # The runner reads a request's record (progress, token history) only
-        # through the paths below. Without them a plain step's input is staged
-        # by the core, so most records are left alone between steps.
-        self._records_on_demand = (
-            pp == 1 and not self._dp and not mr.use_mm and self.disagg_config is None
-        )
         # Later stages follow the plans.
         self._pipelined = pp > 1
         # Released between plans: the later stages learn of them by seq_id.
@@ -285,7 +280,7 @@ class CoreWorker(Worker):
             # Whether launch and collect keep the record's progress and token
             # history in step: the repetition penalty, grammars and prompt
             # logprobs read them.
-            seq._tracked = not self._records_on_demand or bool(
+            seq._tracked = bool(
                 seq.structured_output is not None
                 or seq.repetition_penalty != 1.0
                 or seq.prompt_logprobs_enabled
@@ -548,7 +543,7 @@ class CoreWorker(Worker):
         speculative = width > 1
         by_req = self._by_req
         seqs = [by_req[req] for req in reqs]
-        if self._records_on_demand and not speculative and not any(seq._tracked for seq in seqs):
+        if not speculative and not any(seq._tracked for seq in seqs):
             # The staged input carries every row; the records stay as admitted.
             entry = self._launch_plain(plan, seqs, num_decode, reqs)
             self._launched.append(entry)

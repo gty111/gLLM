@@ -49,6 +49,10 @@ def _stage_rows(seqs, plan, first=0):
         ctx, qlen, start = meta[i, :3].tolist()
         seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
         seq.to_compute_tokens = ids[start:start + qlen]
+        if i >= plan.num_decode:
+            # A preempted request's prompt grows to its whole history.
+            end = ctx + qlen
+            seq.prompt_len = end if samples[i] else max(seq.prompt_len, end + 1)
         _SAMPLES[seq.seq_id] = bool(samples[i])
 
 
