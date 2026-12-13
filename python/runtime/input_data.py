@@ -84,6 +84,33 @@ class PrebuiltCpuMetadataMaterializer:
         input_data._copy_prebuilt_cpu_metadata(self.source)
 
 
+class StagedRows(NamedTuple):
+    """Per row of a staged step: cached context, query length, input ids
+    (``ids[qsl[i]:qsl[i + 1]]``), whether it samples, and the token after a
+    prefill chunk that stops short of its prompt end (else -1)."""
+
+    ctx: np.ndarray
+    qlen: np.ndarray
+    ids: torch.Tensor
+    qsl: torch.Tensor
+    samples: np.ndarray
+    next: np.ndarray
+
+    def span(self, i: int):
+        """Row ``i``'s ``(start, end, ids)``."""
+        start = int(self.ctx[i])
+        return start, start + int(self.qlen[i]), self.ids[int(self.qsl[i]):int(self.qsl[i + 1])]
+
+    def finishes_prompt(self, i: int) -> Optional[bool]:
+        """Whether prefill row ``i`` reaches its prompt end; None for a step
+        built on the host, whose rows carry neither flag."""
+        if self.samples[i]:
+            return True
+        if self.next[i] >= 0:
+            return False
+        return None
+
+
 class InputData:
     def __init__(
         self,
@@ -375,18 +402,33 @@ class InputData:
         )
         plan.materialize(self, StagedInputMaterializer(seqs, step, device))
 
-    def staged_rows(self):
-        """Each row's cached context and query length, as staged."""
-        return self.row_ctx_cpu, self.row_qlen_cpu
+    def staged_rows(self) -> "StagedRows":
+        """The staged rows, which describe a step without its records."""
+        return StagedRows(self.row_ctx_cpu, self.row_qlen_cpu, self.tokens_cpu,
+                          self.query_start_loc_cpu, self.row_samples_cpu, self.row_next_cpu)
 
-    def num_leading_decode_tokens(self) -> int:
-        """Tokens of the leading rows whose prompt is computed: the rows a
-        VL forward embeds as text after the multimodal pass."""
+    def num_decode_rows(self) -> int:
+        """Leading rows whose prompt is computed (decode or verify rows)."""
+        if getattr(self, "row_meta_cpu", None) is not None:
+            return max(self.num_decodes, self.num_mtp_verify_rows)
         seqs = self.seqs
         k = 0
         while k < len(seqs) and seqs[k].computed_prompt:
             k += 1
-        return int(self.query_start_loc_cpu[k])
+        return k
+
+    def row_span(self, i: int):
+        """Row ``i``'s ``(start, end)`` token positions."""
+        if getattr(self, "row_meta_cpu", None) is not None:
+            start = int(self.row_ctx_cpu[i])
+            return start, start + int(self.row_qlen_cpu[i])
+        seq = self.seqs[i]
+        return seq.computed_token_num, seq.seq_len
+
+    def num_leading_decode_tokens(self) -> int:
+        """Tokens of the leading rows whose prompt is computed: the rows a
+        VL forward embeds as text after the multimodal pass."""
+        return int(self.query_start_loc_cpu[self.num_decode_rows()])
 
     def _materialize_staged(self, seqs, step, device, plan) -> None:
         n = len(seqs)

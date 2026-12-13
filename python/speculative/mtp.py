@@ -1205,14 +1205,15 @@ class MtpMixin:
         if not chunks:
             return None
         offsets, values = [], []
-        for row, seq in enumerate(input_data.seqs):
-            if seq.computed_prompt or getattr(seq, "mm_contents", None) is None:
+        for row in range(input_data.num_decode_rows(), len(input_data.seqs)):
+            seq = input_data.seqs[row]
+            if getattr(seq, "mm_contents", None) is None:
                 continue
             chunk = chunks.get(seq.seq_id)
             if chunk is None:
                 continue
             start, end, indices, visual = chunk
-            if (start, end) != (seq.computed_token_num, seq.seq_len):
+            if (start, end) != input_data.row_span(row):
                 raise RuntimeError("MTP visual inputs do not match the scheduled prefill span")
             if indices.numel():
                 offsets.append(indices + int(input_data.query_start_loc_cpu[row]))

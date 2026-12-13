@@ -92,7 +92,8 @@ class MtpHeadDrafter(Drafter):
             return False
         mm_seqs = [s for s in input_data.seqs
                    if getattr(s, "mm_contents", None) is not None]
-        mm_prefills = [s for s in mm_seqs if not s.computed_prompt]
+        mm_prefills = [s for s in input_data.seqs[input_data.num_decode_rows():]
+                       if getattr(s, "mm_contents", None) is not None]
         visual_chunks = getattr(r, "_mtp_prefill_visual", {})
         if mm_seqs and (
             not is_first_pp_rank()

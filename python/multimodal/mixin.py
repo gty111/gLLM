@@ -196,9 +196,10 @@ class MmMixin:
     ) -> Dict:
         """CPU phase of :meth:`mm_prepare_inputs`.
 
-        ``rows = (ctx, qlen)``, the staged per-row cached context and query
-        length, positions the decode rows; speculative rows are staged
-        without describing them on their sequences.
+        ``rows`` (:class:`~gllm.runtime.input_data.StagedRows`, or a
+        ``(ctx, qlen)`` pair that positions only the decode rows) describes
+        each row as staged: a request's record need not follow its progress.
+        Without it the records' progress fields describe the rows.
 
         Computes mrope positions and collects per-seq prefill work to run in
         :meth:`_mm_prepare_gpu`. Decode seqs (``seq.computed_prompt``) only
@@ -236,13 +237,16 @@ class MmMixin:
             )
             batch_positions.append(decode_positions)
 
-        for seq in seqs[num_decodes:]:
+        for i in range(num_decodes, len(seqs)):
+            seq = seqs[i]
+            start, end, ids, finishes = self._mm_prefill_span(seq, rows, i)
+            span = {"seq": seq, "start": start, "end": end, "ids": ids, "finishes": finishes}
             if seq.seq_id in self.disagg_embeds:
                 # Encoder-disaggregation overlap: this seq was
                 # admitted before all its visual embeddings landed. Embed only
                 # the span-aligned *ready prefix*; rebuild when more items land.
                 self._mm_disagg_collect(
-                    seq,
+                    span,
                     self.disagg_embeds[seq.seq_id],
                     prefill_works,
                     batch_positions,
@@ -253,12 +257,12 @@ class MmMixin:
                 # Materialize only the scheduled span, including on prefix hits
                 # and re-prefill after preemption. A full-prompt embedding can
                 # otherwise consume gigabytes even with a small prefill budget.
-                input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(
-                    seq, seq.computed_token_num, seq.seq_len
+                input_ids_cpu = (
+                    ids if ids is not None
+                    else torch.tensor(seq.token_ids[start:end], device="cpu")
                 )
-                positions = torch.arange(
-                    seq.computed_token_num, seq.seq_len, device="cpu"
-                )
+                is_multimodal_cpu = self._mm_placeholder_mask(input_ids_cpu)
+                positions = torch.arange(start, end, device="cpu")
                 batch_positions.append(
                     positions.unsqueeze(0).expand(3, -1)
                     if self.uses_mrope
@@ -266,8 +270,8 @@ class MmMixin:
                 )
                 prefill_works.append(
                     {
+                        **span,
                         "kind": "text",
-                        "seq": seq,
                         "input_ids_cpu": input_ids_cpu,
                         "is_multimodal_cpu": is_multimodal_cpu,
                     }
@@ -330,9 +334,8 @@ class MmMixin:
                             second_per_grid_ts=None,
                         )
                     )
-                    batch_positions.append(
-                        prompt_positions[:, seq.computed_token_num : seq.seq_len]
-                    )
+                    batch_positions.append(self._mm_span_positions(
+                        prompt_positions, mrope_position_delta, start, end))
                 else:
                     # Kimi: plain 1-D positions over the full prompt. Stored in
                     # EmbeddingInfo so decode can extrapolate; ``mrope_position
@@ -340,13 +343,12 @@ class MmMixin:
                     prompt_positions = torch.arange(len(seq.token_ids), device="cpu")
                     mrope_position_delta = None
                     batch_positions.append(
-                        prompt_positions[seq.computed_token_num : seq.seq_len]
-                    )
+                        self._mm_span_positions(prompt_positions, None, start, end))
 
                 prefill_works.append(
                     {
+                        **span,
                         "kind": "uncached",
-                        "seq": seq,
                         "input_ids_cpu": input_ids_cpu,
                         "is_multimodal_cpu": is_multimodal_cpu,
                         "mm_input": mm_input,
@@ -358,24 +360,13 @@ class MmMixin:
                 )
             else:
                 embedding_info = self.embedding_cache[seq.seq_id]
-                if self.uses_mrope:
-                    batch_positions.append(
-                        embedding_info.prompt_positions[
-                            :, seq.computed_token_num : seq.seq_len
-                        ]
-                    )
-                else:
-                    batch_positions.append(
-                        embedding_info.prompt_positions[
-                            seq.computed_token_num : seq.seq_len
-                        ]
-                    )
+                batch_positions.append(self._mm_span_positions(
+                    embedding_info.prompt_positions,
+                    embedding_info.mrope_position_delta if self.uses_mrope else None,
+                    start, end,
+                ))
                 prefill_works.append(
-                    {
-                        "kind": "cached",
-                        "seq": seq,
-                        "embedding_info": embedding_info,
-                    }
+                    {**span, "kind": "cached", "embedding_info": embedding_info}
                 )
 
         # Qwen-VL packs positions as (3, N) and concatenates on the token axis
@@ -429,6 +420,42 @@ class MmMixin:
         if self.uses_mrope:
             positions = positions.unsqueeze(0).expand(3, -1)
         return positions, total
+
+    @staticmethod
+    def _mm_prefill_span(seq, rows, i):
+        """Prefill row ``i``'s ``(start, end, ids, finishes_prompt)``: from
+        the staged rows when they describe it, else from ``seq``'s progress
+        (``ids`` None: read ``seq.token_ids``)."""
+        if rows is not None and len(rows) > 2:
+            start, end, ids = rows.span(i)
+            finishes = rows.finishes_prompt(i)
+            if finishes is None:
+                finishes = end == seq.prompt_len
+            return start, end, ids, finishes
+        start, end = seq.computed_token_num, seq.seq_len
+        return start, end, None, end == seq.prompt_len
+
+    @staticmethod
+    def _mm_span_positions(prompt_positions, delta, start, end):
+        """Positions ``[start, end)`` from the prompt's grid. Past the grid
+        (output tokens prefilled again after a preemption) the text positions
+        continue with the prompt's rotary offset."""
+        n = prompt_positions.shape[-1]
+        if end <= n:
+            return prompt_positions[..., start:end]
+        tail = torch.arange(max(start, n), end, device="cpu") + int(delta or 0)
+        if prompt_positions.dim() == 2:
+            tail = tail.unsqueeze(0).expand(prompt_positions.shape[0], -1)
+        if start >= n:
+            return tail
+        return torch.cat((prompt_positions[..., start:], tail), dim=-1)
+
+    def _mm_placeholder_mask(self, input_ids_cpu: torch.Tensor) -> torch.Tensor:
+        """Which of ``input_ids_cpu`` are multimodal placeholders (on CPU)."""
+        placeholder_token_id_cpu = torch.tensor(
+            self.model.get_mm_placeholder_token_ids(), device="cpu"
+        )
+        return torch.isin(input_ids_cpu, placeholder_token_id_cpu)
 
     def _mm_run_processor(
         self, seq: GenerationSequence
@@ -539,11 +566,7 @@ class MmMixin:
         the previous batch's forward.
         """
         input_ids_cpu = torch.tensor(seq.token_ids[start:end], device="cpu")
-        placeholder_token_id_cpu = torch.tensor(
-            self.model.get_mm_placeholder_token_ids(), device="cpu"
-        )
-        is_multimodal_cpu = torch.isin(input_ids_cpu, placeholder_token_id_cpu)
-        return input_ids_cpu, is_multimodal_cpu
+        return input_ids_cpu, self._mm_placeholder_mask(input_ids_cpu)
 
     def take_mrope_deltas(self) -> list:
         """``(seq_id, delta)`` of every request whose multimodal rotary
@@ -875,21 +898,31 @@ class MmMixin:
                 else:
                     embedding_info = work["embedding_info"]
 
-                start, end = seq.computed_token_num, seq.seq_len
+                start, end, ids = work["start"], work["end"], work["ids"]
                 mask = embedding_info.is_multimodal_cpu
-                if mask is None or end > mask.numel():
+                # Past a whole prompt's mask come text tokens (outputs
+                # prefilled again); past a partial one, missing embeddings.
+                if mask is None or (
+                    end > mask.numel() and embedding_info.coverage_len is not None
+                ):
                     raise RuntimeError(
                         f"Visual metadata does not cover prefill span [{start}, {end})"
                     )
-                input_ids_cpu = torch.tensor(seq.token_ids[start:end], device="cpu")
+                input_ids_cpu = (
+                    ids if ids is not None
+                    else torch.tensor(seq.token_ids[start:end], device="cpu")
+                )
                 mask_cpu = mask[start:end]
+                if mask_cpu.numel() < end - start:
+                    mask_cpu = torch.cat((mask_cpu, torch.zeros(
+                        end - start - mask_cpu.numel(), dtype=mask_cpu.dtype)))
                 visual_start = int(mask[:start].sum())
                 visual_count = int(mask_cpu.sum())
                 if getattr(self, "mtp_enabled", False) and getattr(
                     getattr(self.model, "mtp", None), "supports_visual_inputs", False
                 ):
                     self._mtp_prefill_visual[seq.seq_id] = self._mtp_visual_chunk(
-                        seq, embedding_info, visual_start
+                        seq, embedding_info, visual_start, start, end
                     )
                 if visual_count:
                     # Slice by placeholder ordinal, not by image boundaries:
@@ -912,7 +945,7 @@ class MmMixin:
             else:
                 embedding, deepstack_chunk = embed_result, None
 
-            if seq.seq_len == seq.prompt_len:
+            if work["finishes"]:
                 # Retain position metadata for decode, but no request-owned
                 # visual tensors after prefill has completed.
                 embedding_info.multimodal_embeddings = None
@@ -966,7 +999,7 @@ class MmMixin:
 
         return torch.concat(batch_embeddings)
 
-    def _mtp_visual_chunk(self, seq, info, visual_start):
+    def _mtp_visual_chunk(self, seq, info, visual_start, start, end):
         """Visual replacements for the MTP input shifted one token left.
 
         Include the *next* chunk's first visual row when the boundary splits
@@ -974,14 +1007,16 @@ class MmMixin:
         synchronization is needed. Deepstack residuals belong to the target
         layers, not to the MTP head's input embedding.
         """
-        start, end = seq.computed_token_num, seq.seq_len
         mask = info.is_multimodal_cpu
         shifted_end = min(end + 1, seq.prompt_len)
-        if shifted_end > mask.numel():
+        if info.coverage_len is None:
+            # The whole prompt's mask: text follows it.
+            shifted_end = min(end + 1, mask.numel())
+        elif shifted_end > mask.numel():
             # A disaggregated encoder has not supplied the lookahead row yet.
             return None
         indices = mask[start + 1:shifted_end].nonzero(as_tuple=True)[0]
-        first = visual_start + int(mask[start])
+        first = visual_start + (int(mask[start]) if start < mask.numel() else 0)
         visual = info.multimodal_embeddings
         values = None if indices.numel() == 0 else visual[
             first:first + indices.numel(), :self.hidden_size

@@ -56,12 +56,15 @@ def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
     media = image_seq()
     media.computed_token_num, media.to_compute_token_num = 2, 2
     _, features = install_visual(runner, media)
-    chunk = runner._mtp_visual_chunk(media, runner.embedding_cache[media.seq_id], 1)
+    chunk = runner._mtp_visual_chunk(media, runner.embedding_cache[media.seq_id], 1, 2, 4)
     runner._mtp_prefill_visual = {media.seq_id: chunk}
     decode = GenerationSequence(1, [1, 2], [], output_len=8)
     decode.computed_token_num = decode.prompt_len
     data = SimpleNamespace(seqs=[decode, media], query_start_loc_cpu=torch.tensor([0, 4, 6]),
                            tokens=torch.zeros(6, dtype=torch.long))
+    # The rows as a host-built step stages them: from the records.
+    data.num_decode_rows = lambda: 1
+    data.row_span = lambda i: (data.seqs[i].computed_token_num, data.seqs[i].seq_len)
     indices, values = runner._mtp_shifted_visual_inputs(data)
     assert indices.tolist() == [4]
     torch.testing.assert_close(values, features[2:3, :4])

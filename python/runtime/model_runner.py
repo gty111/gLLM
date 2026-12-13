@@ -1045,10 +1045,8 @@ class ModelRunner(
             )
         if self.use_mm and is_first_pp_rank():
             # Verify rows embed and position like decode rows.
-            if num_mtp_verify_rows:
-                num_decodes = num_mtp_verify_rows
             input_embeddings, mrope_positions = self.mm_prepare_inputs(
-                self.input_data.seqs, num_decodes=num_decodes,
+                self.input_data.seqs, num_decodes=self.input_data.num_decode_rows(),
                 rows=self.input_data.staged_rows(),
             )
             # Kimi keeps the plain 1-D positions set by ``stage_and_set_input``
@@ -1651,7 +1649,8 @@ class OverlapModelRunner(ModelRunner):
                 "prepare_input_gpu"
             )
             self._pending_mm_ctx = self._mm_prepare_cpu(
-                self.input_data.seqs, rows=self.input_data.staged_rows()
+                self.input_data.seqs, num_decodes=self.input_data.num_decode_rows(),
+                rows=self.input_data.staged_rows(),
             )
         else:
             self._pending_mm_ctx = None
