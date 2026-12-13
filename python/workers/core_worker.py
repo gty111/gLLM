@@ -475,7 +475,7 @@ class CoreWorker(Worker):
                 # A plan's own releases reach the later stages with it.
                 self._follower_frees.append(seq.seq_id)
             mr.free_follower_state(seq.seq_id, req)
-            mr.memory_manager.free_rep_slot(seq)
+            mr.memory_manager.free_rep_slot(seq.seq_id)
             # A speculative completion materializes no state for it.
             seq._core_req = None
 
@@ -641,11 +641,12 @@ class CoreWorker(Worker):
         self._note_committed(entry, tokens)
         if not self._polls_frontend():
             return tokens
+        shipped = None
         if self._pipelined:
-            logprobs = self._collect_sidecar(entry)
+            logprobs, shipped = self._collect_sidecar(entry)
         else:
             logprobs = self._logprob_rows(entry)
-        prompt = self._prompt_logprobs(entry)
+        prompt = self._prompt_logprobs(entry, shipped)
         if logprobs is None and not prompt:
             return tokens
         return tokens, logprobs or [], prompt
@@ -681,23 +682,27 @@ class CoreWorker(Worker):
             rows[i] = (sampled[i], ids[i][:n], vals[i][:n]) if k > 0 else (sampled[i], [], [])
         return rows
 
-    @staticmethod
-    def _prompt_logprobs(entry: _Launched) -> list:
+    def _prompt_logprobs(self, entry: _Launched, shipped=None) -> list:
         """``(row, logprobs)`` of each prompt the step completed, once per
-        request: the core sends them with the row's token."""
+        request: the core sends them with the row's token. A pipelined step
+        takes them from the last stage's sidecar (``shipped``)."""
         out = []
         for i, seq in enumerate(entry.seqs):
-            if (entry.samples[i] and seq.prompt_logprobs_enabled
-                    and not seq._prompt_logprobs_sent and seq.prompt_logprobs_data is not None):
-                out.append((i, seq.prompt_logprobs_data))
-                seq._prompt_logprobs_sent = True
+            if not (entry.samples[i] and seq.prompt_logprobs_enabled):
+                continue
+            if self._pipelined:
+                data = shipped.get(seq.seq_id) if shipped else None
+            else:
+                data = self.model_runner.take_prompt_logprobs(seq.seq_id)
+            if data is not None:
+                out.append((i, data))
         return out
 
     def _collect_sidecar(self, entry: _Launched):
         """Logprobs of a pipelined step, which the last stage sends: per row
-        as ``_logprob_rows``, after the prompt logprobs reach the records."""
+        as ``_logprob_rows``, and the prompt logprobs it completed."""
         if not any(seq.logprobs_enabled or seq.prompt_logprobs_enabled for seq in entry.seqs):
-            return None
+            return None, None
         sidecar = self.comm.recv_tokens(block=True)
         if not (isinstance(sidecar, tuple) and len(sidecar) == 3
                 and sidecar[0] == "overlap_logprobs"):
@@ -705,14 +710,12 @@ class CoreWorker(Worker):
         _, logprobs, prompt_logprobs = sidecar
         rows = [None] * len(entry.seqs)
         for i, seq in enumerate(entry.seqs):
-            if prompt_logprobs and seq.seq_id in prompt_logprobs:
-                seq.prompt_logprobs_data = prompt_logprobs[seq.seq_id]
             if logprobs is None or not (entry.samples[i] and seq.logprobs_enabled):
                 continue
             n = seq.num_top_logprobs
             sampled, ids, vals = logprobs[i]
             rows[i] = (sampled, ids[:n], vals[:n])
-        return rows
+        return rows, prompt_logprobs
 
     def _collect_speculative(self, entry: _Launched):
         mr = self.model_runner
@@ -782,7 +785,7 @@ class CoreWorker(Worker):
         if seq is not None:
             if self._by_req.get(seq._req) is seq:
                 del self._by_req[seq._req]
-            mr.memory_manager.free_rep_slot(seq)
+            mr.memory_manager.free_rep_slot(seq.seq_id)
         mr.free_follower_state(seq_id)
 
     def _follow(self, plan, payload) -> list:
@@ -850,7 +853,7 @@ class CoreWorker(Worker):
                     (sampled[i], ids[i] if ids else [], vals[i] if vals else [])
                     for i in range(batch_size)
                 ]
-            self.comm.send_tokens(("overlap_logprobs", logprobs, mr.last_prompt_logprobs))
+            self.comm.send_tokens(("overlap_logprobs", logprobs, mr.take_prompt_logprobs()))
         self._in_flight.append((copy_done, input_data))
         self._retire(self._lag)
 

@@ -943,14 +943,15 @@ class MemoryManager:
         # not even GPU memory). ``_rep_pool`` is a ``[num_slots + 1, vocab]``
         # tensor: row 0 is an immutable all-ones sentinel reused for every
         # seq with ``repetition_penalty == 1.0`` (multiplying through it is a
-        # no-op), rows ``1..num_slots`` are per-seq persistent rows. Each seq
-        # incrementally scatters only its newly generated token(s) into its
-        # row, and the per-step ``[batch, vocab]`` mask is a single
-        # ``index_select`` gather over the slot ids -- O(batch) work per step
-        # instead of the previous O(sum(len(token_ids))) full rebuild.
+        # no-op), rows ``1..num_slots`` are per-request persistent rows. A row
+        # is seeded with its request's prompt; each output reaches it on the
+        # device, and the per-step ``[batch, vocab]`` mask is a single
+        # ``index_select`` gather over the slot ids.
         self.max_running_seqs = max_running_seqs
         self._rep_pool: Optional[torch.Tensor] = None
         self._rep_free_slots: Optional[deque] = None
+        # ``seq_id -> pool row`` of each request with a penalty.
+        self._rep_slots: Dict[int, int] = {}
 
     @property
     def use_ssm_cache(self) -> bool:
@@ -1534,25 +1535,27 @@ class MemoryManager:
         self._rep_pool = torch.cat([self._rep_pool, new_rows], dim=0)
         self._rep_free_slots.extend(range(old_rows, old_rows + extra))
 
-    def free_rep_slot(self, seq: GenerationSequence) -> None:
-        if seq.rep_slot is None:
-            return
+    def rep_slot(self, seq) -> int:
+        """``seq``'s pool row, or the all-ones row 0 without a penalty."""
+        if getattr(seq, "repetition_penalty", 1.0) == 1.0:
+            return 0
+        return self._rep_slots.get(seq.seq_id, 0)
+
+    def free_rep_slot(self, seq_id: int) -> None:
+        slot = self._rep_slots.pop(seq_id, None)
         # Lazy reset: the row is re-filled with ones when the slot is handed
-        # to the next seq (see ``build_repetition_penalty_mask``), so we only
-        # need to return the id and clear the per-seq bookkeeping here.
-        if self._rep_free_slots is not None:
-            self._rep_free_slots.append(seq.rep_slot)
-        seq.rep_slot = None
-        seq.rep_filled = 0
+        # to the next request (see ``build_repetition_penalty_mask``).
+        if slot is not None:
+            self._rep_free_slots.append(slot)
 
     def build_repetition_penalty_mask(self, seqs: List[GenerationSequence]):
         """Return a ``[batch, vocab]`` scaling-penalty mask, or ``None``.
 
-        Incremental + persistent: every seq with ``repetition_penalty != 1.0``
-        owns a pool row that is updated with only its newly appended tokens
-        each step; the batch mask is gathered from those rows in one op.
-        Mirrors the semantics of the old from-scratch builder (penalty value
-        at already-seen token positions, 1.0 elsewhere).
+        Persistent: a request with ``repetition_penalty != 1.0`` gets a pool
+        row on first use, seeded with its prompt (the record as admitted);
+        its outputs reach the row on the device, as the next step's inputs
+        (:meth:`apply_resolved_repetition_tokens`) or through the
+        speculative commit. The batch mask gathers those rows in one op.
         """
         active = [
             seq
@@ -1564,37 +1567,24 @@ class MemoryManager:
             return None
 
         self._ensure_rep_pool()
-
-        # 1) Allocate slots for new seqs and collect the (slot, token) pairs
-        #    that still need scattering -- only the suffix of token_ids that
-        #    has not been seen yet (one token per decode step in steady state).
         new_slots: List[int] = []
         new_tokens: List[int] = []
         new_pens: List[float] = []
         reset_slots: List[int] = []
         for seq in active:
-            if seq.rep_slot is None:
-                if not self._rep_free_slots:
-                    self._grow_rep_pool(self.max_running_seqs)
-                seq.rep_slot = self._rep_free_slots.popleft()
-                # Reset a (possibly reused) row back to the all-ones baseline
-                # (done in bulk below, after ``_grow_rep_pool`` may have
-                # rebuilt ``self._rep_pool`` via torch.cat).
-                reset_slots.append(seq.rep_slot)
-                seq.rep_filled = 0
-            n_total = len(seq.token_ids)
-            if n_total > seq.rep_filled:
-                suffix = seq.token_ids[seq.rep_filled :]
-                # Overlap scheduling represents an in-flight sampled token as a
-                # negative FutureMap slot.  It is not a vocabulary id (negative
-                # indexing would accidentally penalize a token near the end of
-                # the vocabulary).  The overlap runner scatters the resolved GPU
-                # token through ``apply_resolved_repetition_tokens`` below.
-                resolved = [token for token in suffix if token >= 0]
-                new_slots.extend([seq.rep_slot] * len(resolved))
-                new_tokens.extend(resolved)
-                new_pens.extend([seq.repetition_penalty] * len(resolved))
-                seq.rep_filled = n_total
+            if seq.seq_id in self._rep_slots:
+                continue
+            if not self._rep_free_slots:
+                self._grow_rep_pool(self.max_running_seqs)
+            slot = self._rep_slots[seq.seq_id] = self._rep_free_slots.popleft()
+            # Reset a (possibly reused) row back to the all-ones baseline
+            # (in bulk below, after ``_grow_rep_pool`` may have rebuilt the
+            # pool via torch.cat).
+            reset_slots.append(slot)
+            prompt = [token for token in seq.token_ids if token >= 0]
+            new_slots.extend([slot] * len(prompt))
+            new_tokens.extend(prompt)
+            new_pens.extend([seq.repetition_penalty] * len(prompt))
 
         # ``self._rep_pool`` is only stable to capture *after* the allocation
         # loop, since ``_grow_rep_pool`` may have replaced it via torch.cat.
@@ -1607,19 +1597,8 @@ class MemoryManager:
             pen_t = async_tensor_h2d(new_pens, self.dtype, "cuda", True)
             pool[slot_t, token_t] = pen_t
 
-        # 2) Gather the per-batch rows in a single op. Seqs with penalty 1.0
-        #    (or no slot) map to the row-0 all-ones sentinel.
-        batch_slots = [
-            (
-                seq.rep_slot
-                if (
-                    getattr(seq, "repetition_penalty", 1.0) != 1.0
-                    and seq.rep_slot is not None
-                )
-                else 0
-            )
-            for seq in seqs
-        ]
+        # Requests without a penalty map to the row-0 all-ones sentinel.
+        batch_slots = [self.rep_slot(seq) for seq in seqs]
         batch_slots_t = async_tensor_h2d(batch_slots, torch.long, "cuda", True)
         return pool.index_select(0, batch_slots_t)
 
@@ -1641,12 +1620,10 @@ class MemoryManager:
         slots = []
         penalties = []
         for row, seq in enumerate(input_data.seqs[:num_decodes]):
-            if (
-                getattr(seq, "repetition_penalty", 1.0) != 1.0
-                and getattr(seq, "rep_slot", None) is not None
-            ):
+            slot = self.rep_slot(seq)
+            if slot:
                 rows.append(row)
-                slots.append(seq.rep_slot)
+                slots.append(slot)
                 penalties.append(seq.repetition_penalty)
         if not rows:
             return

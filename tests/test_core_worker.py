@@ -210,7 +210,7 @@ class _Runner:
         self.memory_manager = SimpleNamespace(
             cache_arena=arena, num_pages=pages, page_size=PAGE_SIZE, dummy_page=self.dummy,
             vocab_size=1000,
-            free_rep_slot=lambda seq: None, ssm_segment=self.ssm, dsv4_state_segment=None,
+            free_rep_slot=lambda seq_id: None, ssm_segment=self.ssm, dsv4_state_segment=None,
             segment=SimpleNamespace(), ssm_snapshot_stride=1,
         )
         # The worker takes the device page table from here at start.
@@ -723,3 +723,23 @@ def _check(w, specs, aborts):
         w.core.tick(w)
         w._publish()
     assert w.core.cache_stats[1] == hits
+
+
+def test_pipelined_step_takes_prompt_logprobs_from_the_sidecar():
+    """A pipelined first stage reports the prompt logprobs the last stage
+    shipped with the step, once, on the row that finished the prompt."""
+    worker = CoreWorker.__new__(CoreWorker)
+    worker._pipelined = True
+    data = [None, (5, -0.5, [], [])]
+    sidecar = ("overlap_logprobs", [(-0.1, [3], [-0.1]), None], {7: data})
+    worker.comm = SimpleNamespace(recv_tokens=lambda block: sidecar)
+    seqs = [
+        SimpleNamespace(seq_id=7, logprobs_enabled=True, num_top_logprobs=1,
+                        prompt_logprobs_enabled=True),
+        SimpleNamespace(seq_id=8, logprobs_enabled=False, num_top_logprobs=0,
+                        prompt_logprobs_enabled=False),
+    ]
+    entry = SimpleNamespace(seqs=seqs, samples=[1, 0])
+    rows, shipped = worker._collect_sidecar(entry)
+    assert rows == [(-0.1, [3], [-0.1]), None]
+    assert worker._prompt_logprobs(entry, shipped) == [(0, data)]

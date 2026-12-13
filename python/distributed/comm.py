@@ -63,7 +63,7 @@ class IPCPackage:
         # (no-logprobs) path so it adds nothing to the pickled payload.
         self.logprobs = []
         # Prompt-token logprobs, keyed by seq_id, sent once when a seq finishes
-        # prefill. Each value is the seq's ``prompt_logprobs_data`` list
+        # prefill. Each value is a list
         # (per prompt position: ``None`` or ``(token_id, logprob, ids, vals)``).
         self.prompt_logprobs = {}
         # Sleep-mode command result (dict) from a column driver; ``None`` on

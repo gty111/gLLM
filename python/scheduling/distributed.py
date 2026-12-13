@@ -165,7 +165,7 @@ class FollowerSeq:
                          if n not in ("prompt_token_ids", "needs_token_id_accumulation")),
         "_req",
         # Stage-local.
-        "token_ids", "prompt_logprobs_data", "rep_slot", "rep_filled",
+        "token_ids",
     )
 
     def __init__(self, reg: SeqRegister):
@@ -178,11 +178,6 @@ class FollowerSeq:
         self.token_ids: Optional[List[int]] = (
             list(reg.prompt_token_ids) if reg.needs_token_id_accumulation else None
         )
-        # Filled by ``_compute_prompt_logprobs`` on the output rank.
-        self.prompt_logprobs_data = None
-        # This stage's repetition-penalty pool slot; every stage owns its own.
-        self.rep_slot = None
-        self.rep_filled = 0
 
 
 class FollowerSeqStore:

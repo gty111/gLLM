@@ -30,8 +30,15 @@ def _seq(seq_id, token_ids, top):
         to_compute_token_num=len(token_ids),
         prompt_logprobs_enabled=True,
         num_prompt_logprobs=top,
-        prompt_logprobs_data=None,
     )
+
+
+def _runner():
+    runner = ModelRunner.__new__(ModelRunner)
+    runner._prompt_logprobs, runner._prompt_logprobs_ready = {}, {}
+    runner._prompt_logprobs_done = set()
+    runner.mtp_enabled = runner.use_mm = False
+    return runner
 
 
 def test_prompt_logprobs_project_bounded_rows_and_match_one_shot(monkeypatch):
@@ -40,7 +47,7 @@ def test_prompt_logprobs_project_bounded_rows_and_match_one_shot(monkeypatch):
     head = _Head(torch.randn(hidden_size, vocab))
     # 4 rows x 32 vocab x 4 bytes per LM-head call.
     monkeypatch.setattr(model_runner_module, "_PROMPT_LOGPROBS_STEP_BYTES", 4 * vocab * 4)
-    runner = ModelRunner.__new__(ModelRunner)
+    runner = _runner()
     runner.model = SimpleNamespace(logits_from_hidden=head)
     runner.model_loader = SimpleNamespace(vocab_size=vocab)
     seqs = [_seq(1, torch.randint(vocab, (11,)).tolist(), 3), _seq(2, torch.randint(vocab, (6,)).tolist(), 0)]
@@ -51,18 +58,20 @@ def test_prompt_logprobs_project_bounded_rows_and_match_one_shot(monkeypatch):
 
     assert max(head.rows) <= 4
     assert sum(head.rows) == 10 + 5
+    assert set(runner._prompt_logprobs_ready) == {1, 2}
     for seq, start in ((seqs[0], 0), (seqs[1], 11)):
+        data = runner.take_prompt_logprobs(seq.seq_id)
         n = seq.raw_prompt_len - 1
         full = torch.log_softmax((hidden[start:start + n] @ head.weight).float(), dim=-1)
-        assert seq.prompt_logprobs_data[0] is None
+        assert data[0] is None
         for j in range(n):
-            token, value, top_ids, top_vals = seq.prompt_logprobs_data[j + 1]
+            token, value, top_ids, top_vals = data[j + 1]
             assert token == seq.token_ids[j + 1]
             assert abs(value - full[j, token].item()) < 1e-6
             vals, ids = torch.topk(full[j], seq.num_prompt_logprobs) if seq.num_prompt_logprobs else ([], [])
             assert top_ids == list(map(int, ids))
             assert top_vals == [float(v) for v in vals]
-    assert set(runner._last_prompt_logprobs) == {1, 2}
+    assert runner.take_prompt_logprobs() == {}
 
 
 
@@ -73,7 +82,7 @@ def test_chunked_prompt_takes_the_next_token_from_the_plan():
     torch.manual_seed(1)
     vocab, hidden_size = 16, 4
     head = _Head(torch.randn(hidden_size, vocab))
-    runner = ModelRunner.__new__(ModelRunner)
+    runner = _runner()
     runner.model = SimpleNamespace(logits_from_hidden=head)
     runner.model_loader = SimpleNamespace(vocab_size=vocab)
     prompt = torch.randint(vocab, (9,)).tolist()
@@ -87,9 +96,19 @@ def test_chunked_prompt_takes_the_next_token_from_the_plan():
         runner.input_data = SimpleNamespace(staged_rows=lambda: rows)
         runner._compute_prompt_logprobs([seq], hidden[start:end])
         seq.token_ids = prompt
-    assert seq.prompt_logprobs_data[0] is None
+        assert (3 in runner._prompt_logprobs_ready) == (end == 9)
+    data = runner.take_prompt_logprobs()[3]
+    assert data[0] is None
     for pos in range(1, 9):
-        token, value, _, _ = seq.prompt_logprobs_data[pos]
+        token, value, _, _ = data[pos]
         assert token == prompt[pos]
         assert abs(value - full[pos - 1, token].item()) < 1e-6
-    assert set(runner._last_prompt_logprobs) == {3}
+    # A re-prefill after preemption neither recomputes nor resends them.
+    calls = len(head.rows)
+    seq.computed_token_num, seq.to_compute_token_num = 0, 9
+    rows = staged([seq])["rows"]
+    runner.input_data = SimpleNamespace(staged_rows=lambda: rows)
+    runner._compute_prompt_logprobs([seq], hidden)
+    assert len(head.rows) == calls and runner.take_prompt_logprobs() == {}
+    runner.free_follower_state(3)
+    assert 3 not in runner._prompt_logprobs_done

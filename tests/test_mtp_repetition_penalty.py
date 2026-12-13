@@ -98,7 +98,7 @@ def test_only_accepted_prefix_survives_async_placeholders_and_slot_reuse(accepte
     seq.token_ids[3:] = [13, 17, 17, 23][:accepted+1]
     compacted = SpeculativeRepetitionPenalty.prepare(manager, [seq], _penalties(seq))
     torch.testing.assert_close(compacted.history, expected, rtol=0, atol=0)
-    manager.free_rep_slot(seq)
+    manager.free_rep_slot(seq.seq_id)
     # Force reuse of the old slot, as after request completion or preemption.
     manager._rep_free_slots = deque([int(state.slots[0].item())])
     replacement = GenerationSequence(2, [31], [], output_len=16, repetition_penalty=0.8)

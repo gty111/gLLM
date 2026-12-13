@@ -1,7 +1,7 @@
 import gc
 import time
 from contextlib import nullcontext as _nullcontext
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -188,13 +188,14 @@ class ModelRunner(
         # sampled tokens (incl. over the token socket under PP>1). ``None`` when
         # the last batch requested no logprobs.
         self._last_logprobs = None
-        # Prompt logprobs that finished prefill on the most recent forward,
-        # keyed by seq_id (``{seq_id: prompt_logprobs_data}``). Only used under
-        # PP>1, where the output-rank follower computes them and ships them to
-        # rank 0 over the token socket alongside the sampled tokens; rank 0
-        # attaches them in ``process_output``. Empty on the common path. (PP=1
-        # attaches directly from the local seq in the scheduler instead.)
-        self._last_prompt_logprobs = {}
+        # Prompt logprobs per seq_id: lists still filling across prefill
+        # chunks, completed lists not yet claimed (by the first stage's
+        # collect, or the PP output rank's sidecar), and the requests whose
+        # prompt is done, so a re-prefill after preemption neither recomputes
+        # nor resends them. All dropped in ``free_follower_state``.
+        self._prompt_logprobs: Dict[int, list] = {}
+        self._prompt_logprobs_ready: Dict[int, list] = {}
+        self._prompt_logprobs_done: Set[int] = set()
 
         self.use_mm = self.model_loader.use_mm
         self.use_mla = self.model_loader.use_mla
@@ -570,10 +571,13 @@ class ModelRunner(
     # representation. All are populated in ``init`` (or ``__init__`` where
     # noted) and read only afterwards.
 
-    @property
-    def last_prompt_logprobs(self):
-        """Prompt logprobs that finished prefill on the latest forward."""
-        return self._last_prompt_logprobs
+    def take_prompt_logprobs(self, seq_id: Optional[int] = None):
+        """Claim ``seq_id``'s completed prompt logprobs (``None`` while
+        incomplete), or every completed list as ``{seq_id: list}``."""
+        if seq_id is not None:
+            return self._prompt_logprobs_ready.pop(seq_id, None)
+        ready, self._prompt_logprobs_ready = self._prompt_logprobs_ready, {}
+        return ready
 
     @property
     def mtp_max_batch(self) -> int:
@@ -1266,10 +1270,10 @@ class ModelRunner(
         token after a chunk that stops short; a record supplies only its
         ``raw_prompt_len`` and settings.
 
-        Runs on both PP=1 and the PP>1 output-rank follower. Under PP>1 the
-        completed lists are stashed in ``self._last_prompt_logprobs`` (keyed on
-        the prefill-completing step) for the worker to ship to rank 0 over the
-        token socket; under PP=1 the scheduler attaches directly from the seq.
+        Runs on both PP=1 and the PP>1 output-rank follower. A completed list
+        waits in ``self._prompt_logprobs_ready`` until claimed through
+        :meth:`take_prompt_logprobs`: by the collect of the step under PP=1,
+        or by the output rank's sidecar to the first stage under PP>1.
 
         TP>1: ``logits_from_hidden`` -> ``ParallelLMHead`` issues a
         ``tensor_model_parallel_all_gather``, so this MUST be invoked on *every*
@@ -1281,8 +1285,6 @@ class ModelRunner(
         ranks, so the collective is balanced. Each rank computes the same
         result; only the output rank's copy is actually shipped (others drop).
         """
-        # Reset each call so stale completions don't re-ship under PP>1.
-        self._last_prompt_logprobs = {}
         if not any(getattr(s, "prompt_logprobs_enabled", False) for s in seqs):
             return
         # Models expose ``logits_from_hidden`` to project arbitrary positions to
@@ -1297,7 +1299,8 @@ class ModelRunner(
             1, _PROMPT_LOGPROBS_STEP_BYTES // (4 * (vocab_size or (1 << 18)))
         )
         for i, seq in enumerate(seqs):
-            if not getattr(seq, "prompt_logprobs_enabled", False):
+            if (not getattr(seq, "prompt_logprobs_enabled", False)
+                    or seq.seq_id in self._prompt_logprobs_done):
                 continue
             c0, end, ids = rows.span(i)
             prompt_len = seq.raw_prompt_len
@@ -1337,11 +1340,12 @@ class ModelRunner(
             if k == 0:
                 top_vals = [[] for _ in range(jmax)]
                 top_ids = [[] for _ in range(jmax)]
-            if seq.prompt_logprobs_data is None:
-                seq.prompt_logprobs_data = [None] * prompt_len
+            data = self._prompt_logprobs.get(seq.seq_id)
+            if data is None:
+                data = self._prompt_logprobs[seq.seq_id] = [None] * prompt_len
             for j in range(jmax):
                 pos = c0 + 1 + j
-                seq.prompt_logprobs_data[pos] = (
+                data[pos] = (
                     target_ids[j],
                     sampled[j],
                     top_ids[j],
@@ -1349,10 +1353,11 @@ class ModelRunner(
                 )
             # The prompt finishes prefill this step once the chunk reaches the
             # end of the prompt (c0 + n >= prompt_len). At that point every
-            # position 1..prompt_len-1 is filled, so the list is complete --
-            # record it for the PP>1 socket path (harmless/ignored under PP=1).
+            # position 1..prompt_len-1 is filled, so the list is complete.
             if c0 + n >= prompt_len:
-                self._last_prompt_logprobs[seq.seq_id] = seq.prompt_logprobs_data
+                del self._prompt_logprobs[seq.seq_id]
+                self._prompt_logprobs_ready[seq.seq_id] = data
+                self._prompt_logprobs_done.add(seq.seq_id)
 
     @torch.inference_mode()
     def step_once(self, dp_padded_size: Optional[int] = None):
@@ -1477,8 +1482,11 @@ class ModelRunner(
         Drops the draft seed of the request's slot ``req`` (when it held
         one) and, for VL on the first PP rank, the ``embedding_cache`` row
         (otherwise each finished VL request leaks a multimodal-embedding
-        tensor).
+        tensor), and its prompt logprobs.
         """
+        self._prompt_logprobs.pop(seq_id, None)
+        self._prompt_logprobs_ready.pop(seq_id, None)
+        self._prompt_logprobs_done.discard(seq_id)
         if req is not None and self.mtp_enabled:
             self._mtp_seeds.release(req)
         if self.use_mm and is_first_pp_rank():

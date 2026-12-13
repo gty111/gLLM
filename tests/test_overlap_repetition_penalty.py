@@ -49,5 +49,5 @@ def test_resolved_tokens_update_pool_and_mask_without_host_sync():
     assert mask[0, 13].cpu() == pen_a and mask[0, 3].cpu() == pen_a
     assert mask[2, 19].cpu() == pen_b and mask[2, 9].cpu() == pen_b
     assert torch.all(mask[1] == 1)
-    assert manager._rep_pool[a.rep_slot, 13].cpu() == pen_a
-    assert manager._rep_pool[b.rep_slot, 19].cpu() == pen_b
+    assert manager._rep_pool[manager.rep_slot(a), 13].cpu() == pen_a
+    assert manager._rep_pool[manager.rep_slot(b), 19].cpu() == pen_b

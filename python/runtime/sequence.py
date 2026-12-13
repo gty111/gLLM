@@ -89,31 +89,16 @@ class GenerationSequence:
         # -> IPC package), so no per-seq scratch slot is needed.
         self.logprobs_enabled = logprobs_enabled
         self.num_top_logprobs = num_top_logprobs
-        # Prompt-token logprobs (``prompt_logprobs``). Accumulated on the
-        # worker across (possibly chunked) prefill into ``prompt_logprobs_data``
-        # -- a list of length ``raw_prompt_len`` where index 0 is ``None`` (no
-        # preceding context) and later entries are
-        # ``(token_id, logprob, top_ids, top_vals)``. Sent to the frontend once
-        # via the IPC package on the step the prompt finishes prefill;
-        # ``_prompt_logprobs_sent`` guards against re-sending on later decodes.
+        # Prompt-token logprobs (``prompt_logprobs``); the runner accumulates
+        # them by seq_id across prefill chunks.
         self.prompt_logprobs_enabled = prompt_logprobs_enabled
         self.num_prompt_logprobs = num_prompt_logprobs
-        self.prompt_logprobs_data = None
-        self._prompt_logprobs_sent = False
         # used for prefix cache and chunked prefill
         self.computed_token_num = 0
         self.to_compute_token_num = 0
         self.mm_contents = mm_contents
         # used to remove redundant token_ids
         self.to_compute_tokens = None
-        # Persistent per-seq slot in the repetition-penalty mask pool
-        # (``MemoryManager._rep_pool``). ``None`` means no slot yet / the seq
-        # has ``repetition_penalty == 1.0`` and needs none. ``rep_filled`` is
-        # the number of ``token_ids`` already scattered into that pool row, so
-        # each decode step only scatters the newly appended token(s) instead
-        # of rebuilding the seq's whole history. Reset on free/preempt.
-        self.rep_slot: Optional[int] = None
-        self.rep_filled: int = 0
         # Alternate "view" of ``token_ids`` used *only* for prefix-cache
         # hashing. Multimodal pipelines splice content-derived ids into the
         # placeholder positions here so that VL prompts with identical text
