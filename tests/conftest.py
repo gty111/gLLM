@@ -73,6 +73,8 @@ def make_mm_runner():
 def pytest_addoption(parser):
     parser.addoption("--full", action="store_true",
                      help="run every test, not only the core set")
+    parser.addoption("--fuzz-seeds", type=int, default=0,
+                     help="seeds for test_engine_core_fuzz.py (default: a few, more with --full)")
 
 
 def pytest_configure(config):

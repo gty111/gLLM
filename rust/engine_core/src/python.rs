@@ -273,6 +273,11 @@ impl EngineCore {
             .map(|r| (r.tokens.clone(), r.pending, r.computed, r.page_table.clone()))
     }
 
+    /// Raise if a structural invariant of the core is broken (tests only).
+    fn check(&self) -> PyResult<()> {
+        self.core.check().map_err(err)
+    }
+
     fn num_free_pages(&self) -> usize {
         self.core.kv.num_free()
     }

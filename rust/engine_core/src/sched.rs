@@ -11,6 +11,9 @@ use crate::request::{Extras, Request};
 use crate::{bail, Result};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
+#[path = "check.rs"]
+mod check;
+
 /// One row of a scheduled step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {

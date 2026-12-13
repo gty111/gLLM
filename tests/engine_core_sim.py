@@ -450,8 +450,7 @@ def _plan_record(rows, ops):
     return ([(r[0], r[1], r[2], tuple(r[4]), r[6], tuple(r[7]), r[8]) for r in rows], ops)
 
 
-# Device page-table rows: twice the batch row limit, as the runner sizes it.
-TABLE_ROWS = 16
+# Device page-table rows are twice the batch row limit, as the runner sizes them.
 LIMITS = dict(maxd=8, maxp=64, max_num_batched_tokens=64, minp=1, iterp=1,
               init_new_token_ratio=0.1, min_new_token_ratio=0.1)
 
@@ -460,7 +459,7 @@ class RustDriver:
     """``EngineCore.tick`` with this object as its runner."""
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
-                 state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64):
+                 state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
@@ -471,9 +470,11 @@ class RustDriver:
         self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
                                schedule_method=method, spec_k=spec_k,
                                spec_max_batch=spec_max_batch, collect_lag=collect_lag(pp),
-                               pp_size=pp, table_rows=TABLE_ROWS,
+                               pp_size=pp, table_rows=2 * maxd,
                                snapshot_alignment=snapshot_alignment,
-                               **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp))
+                               **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp,
+                                                maxd=maxd))
+        self.table_rows = 2 * maxd
         self.gpu = Gpu()
         self.policy = Policy()
         self.trace = Trace()
@@ -502,7 +503,7 @@ class RustDriver:
         if writes is not None:
             rows, cols, pages = np.frombuffer(writes, dtype=np.int64).reshape(3, -1).tolist()
             for row, col, page in zip(rows, cols, pages):
-                assert 0 <= row < TABLE_ROWS
+                assert 0 <= row < self.table_rows
                 self.device_table.setdefault(row, {})[col] = page
         rows = plan["row"]
         assert len(rows) == len(plan["req"]) and len(set(rows)) == len(rows), "rows shared in a step"
@@ -585,6 +586,7 @@ class RustDriver:
         if aborts:
             self.core.add_aborts(aborts)
         self.core.tick(self)
+        self.core.check()
         for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
             self.trace.record(seq_ids, tokens, free_ids, dict(errors))
 

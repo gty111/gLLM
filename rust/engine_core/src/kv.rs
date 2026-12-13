@@ -461,3 +461,67 @@ impl KvCache {
         Ok(())
     }
 }
+
+impl KvCache {
+    /// Check page and state-block ownership against the requests that hold
+    /// them: `tables` are the page tables of every request that still owns
+    /// pages, `states` their working blocks in allocation order. Returns the
+    /// first broken invariant.
+    pub fn check(&self, tables: &[&[u32]], states: &[&[u32]], reserved: &[u32]) -> Result<()> {
+        let mut holders = vec![0usize; self.num_pages];
+        for table in tables {
+            for &p in *table {
+                let Some(n) = holders.get_mut(p as usize) else {
+                    bail!("page {p} is outside the cache");
+                };
+                *n += 1;
+            }
+        }
+        for &p in reserved {
+            if holders[p as usize] != 0 {
+                bail!("reserved page {p} is in a page table");
+            }
+        }
+        let live = self.arena.slots(self.group, "live")?;
+        let mut is_live = vec![false; self.num_pages];
+        for &p in &live {
+            is_live[p] = true;
+        }
+        let refs = self.prefix.as_ref().map(|p| p.refs());
+        for p in 0..self.num_pages {
+            let reserved_page = reserved.contains(&(p as u32));
+            if let Some(refs) = &refs {
+                if refs[p] != holders[p] {
+                    bail!("page {p}: {} prefix references for {} page tables", refs[p], holders[p]);
+                }
+            } else if holders[p] > 1 {
+                bail!("page {p} is in {} page tables without a prefix cache", holders[p]);
+            }
+            if is_live[p] != (holders[p] > 0 || reserved_page) {
+                bail!("page {p}: live {} with {} holders", is_live[p], holders[p]);
+            }
+        }
+        let Some(state) = &self.state else {
+            if states.iter().any(|s| !s.is_empty()) {
+                bail!("a request holds state blocks without recurrent state");
+            }
+            return Ok(());
+        };
+        let mut owned = std::collections::BTreeSet::from([DUMMY_BLOCK as usize]);
+        for blocks in states {
+            for &b in *blocks {
+                if b == DUMMY_BLOCK || !owned.insert(b as usize) {
+                    bail!("state block {b} is held twice");
+                }
+            }
+        }
+        let live: std::collections::BTreeSet<usize> =
+            self.arena.slots(state.working, "live")?.into_iter().collect();
+        if live != owned {
+            let leaked: Vec<_> = live.difference(&owned).collect();
+            let unowned: Vec<_> = owned.difference(&live).collect();
+            bail!("state blocks: leaked {leaked:?}, held but free {unowned:?}");
+        }
+        Ok(())
+    }
+}
