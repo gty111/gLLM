@@ -188,6 +188,10 @@ class MixedGraphLayout:
         ]
         self._host_done = [None] * HOST_BUFFERS
         self._host_next = 0
+        # (plan, bucket) the device metadata was last filled for: the next
+        # forward over the same step (the draft head's KV refresh) reuses it.
+        # Plans are fresh objects per step, so identity names the step.
+        self._prepared = None
         self.verify_count = self._field(self.buffer, "count")
         self.page_size = int(page_size)
         self.block_table = block_table
@@ -302,6 +306,14 @@ class MixedGraphLayout:
         ``capture`` accepts the synthetic capture request, which the eager
         path would classify by its length alone.
         """
+        plan = getattr(input_data, "forward_metadata_plan", None)
+        prepared, self._prepared = self._prepared, None
+        if (
+            not capture and plan is not None and prepared is not None
+            and prepared[0] is plan and prepared[1] == bucket
+        ):
+            # Reused once: every later forward prepares again.
+            return True
         qsl = input_data.query_start_loc_cpu.numpy()
         n = qsl.shape[0] - 1
         verify_rows = int(getattr(input_data, "num_mtp_verify_rows", 0) or 0)
@@ -343,6 +355,8 @@ class MixedGraphLayout:
         self._host_next = (slot + 1) % HOST_BUFFERS
         if self.sequences or self.attention:
             self._gather(input_data, R_bound, P_bound)
+        if not capture and plan is not None:
+            self._prepared = (plan, bucket)
         return True
 
     def _gather(self, input_data, R_bound, P_bound):
