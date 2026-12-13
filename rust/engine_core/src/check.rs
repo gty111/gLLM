@@ -92,11 +92,10 @@ impl Core {
             bail!("{owned_rows} owned and {} free of {} page-table rows", free_rows.len(), self.row_owner.len());
         }
         for (r, req) in self.reqs.iter().enumerate() {
-            if let Some(row) = req.as_ref().and_then(|q| q.table_row) {
-                if self.row_owner.get(row as usize).copied().flatten() != Some(r as u32) {
+            if let Some(row) = req.as_ref().and_then(|q| q.table_row)
+                && self.row_owner.get(row as usize).copied().flatten() != Some(r as u32) {
                     bail!("request {} holds page-table row {row}, owned elsewhere", req.as_ref().unwrap().seq_id);
                 }
-            }
         }
 
         // Cache ownership.

@@ -151,11 +151,10 @@ fn commit_state_column(req: &mut Request, col: usize) {
 /// token, within its remaining output budget.
 fn output_prefix_length(tokens: &[i32], remaining: usize, finish: &[i32], ignore_eos: bool) -> usize {
     let count = tokens.len().min(remaining);
-    if !ignore_eos {
-        if let Some(i) = tokens[..count].iter().position(|t| finish.contains(t)) {
+    if !ignore_eos
+        && let Some(i) = tokens[..count].iter().position(|t| finish.contains(t)) {
             return i + 1;
         }
-    }
     count
 }
 
@@ -578,7 +577,7 @@ impl Core {
     /// Index the page closed by the committed token at `pos` once a launched
     /// step has written that token; until then remember it.
     fn register_boundary(&mut self, req: &mut Request, pos: usize, written: bool) -> Result<()> {
-        if (pos + 1) % self.cfg.page_size != 0 {
+        if !(pos + 1).is_multiple_of(self.cfg.page_size) {
             return Ok(());
         }
         if written {
@@ -930,7 +929,7 @@ impl Core {
                 let end = ctx + to_compute;
                 let aligned = end / stride * stride;
                 let can_export = self.can_export_in_chunk_snapshot(ctx, stride);
-                if end % stride != 0 && aligned > ctx && !can_export {
+                if !end.is_multiple_of(stride) && aligned > ctx && !can_export {
                     to_compute = aligned - ctx;
                 }
             }
@@ -967,7 +966,7 @@ impl Core {
     fn can_export_in_chunk_snapshot(&self, ctx: usize, stride: usize) -> bool {
         self.cfg.state.as_ref().is_some_and(|state| {
             let align = state.snapshot_alignment;
-            align != 0 && ctx % align == 0 && stride % align == 0
+            align != 0 && ctx.is_multiple_of(align) && stride.is_multiple_of(align)
         })
     }
 
@@ -1033,11 +1032,10 @@ impl Core {
             self.check_preempt(needed, rn)?;
         }
         let mut num = budget.min(self.decode.len());
-        if let Some(tb) = token_budget {
-            if num > 0 {
+        if let Some(tb) = token_budget
+            && num > 0 {
                 num = num.min(tb / self.cfg.reservation_width(num));
             }
-        }
         let mut rows = Vec::with_capacity(num);
         for _ in 0..num {
             let Some(r) = self.decode.pop_front() else { break };
@@ -1261,7 +1259,7 @@ impl Core {
                 let end = checkpoint_grid.filter(|_| ctx % alignment == 0)
                     .map_or(end, |stride| end / stride * stride);
                 let page_size = self.cfg.page_size;
-                if end > ctx && end % page_size == 0 && end / page_size <= req.page_table.len() {
+                if end > ctx && end.is_multiple_of(page_size) && end / page_size <= req.page_table.len() {
                     capture.push((i, req.page_table[end / page_size - 1], end));
                 }
             }
@@ -1302,11 +1300,10 @@ impl Core {
             .filter(|&i| self.row_used[i] != step + 1)
             .min_by_key(|&i| self.row_used[i])
             .ok_or_else(|| crate::EngineError(format!("step {step} has more rows than the device page table")))?;
-        if let Some(owner) = self.row_owner[row].take() {
-            if let Some(req) = self.reqs[owner as usize].as_mut() {
+        if let Some(owner) = self.row_owner[row].take()
+            && let Some(req) = self.reqs[owner as usize].as_mut() {
                 req.table_row = None;
             }
-        }
         Ok(row as u32)
     }
 

@@ -411,7 +411,7 @@ impl KvCache {
             return Ok(());
         };
         let n = pos + 1;
-        if n % self.page_size != 0 {
+        if !n.is_multiple_of(self.page_size) {
             return Ok(());
         }
         let idx = n / self.page_size - 1;
@@ -437,7 +437,7 @@ impl KvCache {
             return Ok(None);
         };
         let page = page as usize;
-        if n_tokens == 0 || n_tokens % stride != 0 || !prefix.cacheable(page)? {
+        if n_tokens == 0 || !n_tokens.is_multiple_of(stride) || !prefix.cacheable(page)? {
             return Ok(None);
         }
         if let Some(slot) = prefix.prepare_snapshot(page)? {

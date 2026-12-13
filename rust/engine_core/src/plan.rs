@@ -227,7 +227,7 @@ impl BatchPlan {
             for i in 0..n {
                 if i < verify {
                     w.push(-(self.req[i] as i64 + 1));
-                    w.extend(std::iter::repeat(0).take(self.decode_width - 1));
+                    w.extend(std::iter::repeat_n(0, self.decode_width - 1));
                 } else if self.device_input[i] {
                     w.push(-(self.req[i] as i64 + 1));
                 } else {

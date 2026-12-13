@@ -100,5 +100,5 @@ content-derived ids in `GenerationSequence.hash_token_ids`.
 
 ```sh
 pytest -q tests/test_prefix_cache_reuse.py tests/test_ssm_snapshot_publication.py
-cargo test --manifest-path rust/engine_core/Cargo.toml
+cargo test --manifest-path rust/Cargo.toml -p gllm-engine-core
 ```

@@ -9,6 +9,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
+/// A runner's `collect` result: token rows, per-row logprobs, prompt logprobs by row.
+type CollectParts<'py> = (Bound<'py, PyAny>, Vec<Option<LogprobRow>>, Vec<(usize, Vec<PromptLogprob>)>);
+
 fn err(e: EngineError) -> PyErr {
     PyRuntimeError::new_err(e.0)
 }
@@ -58,8 +61,7 @@ impl Runner for PyRunner<'_, '_> {
             let Ok(parts) = v.cast::<PyTuple>() else {
                 return Ok(Collected::tokens(rows(&v)?));
             };
-            let (r, logprobs, prompt): (Bound<'_, PyAny>, Vec<Option<LogprobRow>>, Vec<(usize, Vec<PromptLogprob>)>) =
-                parts.extract()?;
+            let (r, logprobs, prompt): CollectParts<'_> = parts.extract()?;
             let rows = rows(&r)?;
             let mut by_row = vec![None; if prompt.is_empty() { 0 } else { rows.len() }];
             for (i, p) in prompt {
@@ -316,7 +318,7 @@ fn encode_output<'py>(
     prompt_logprobs: Vec<(u64, Vec<PromptLogprob>)>,
 ) -> Bound<'py, PyBytes> {
     let out = crate::plan::Output {
-        seq_ids, tokens, free_ids, errors, logprobs, prompt_logprobs, ..Default::default()
+        seq_ids, tokens, free_ids, errors, logprobs, prompt_logprobs,
     };
     PyBytes::new(py, &crate::wire::encode_output(&out))
 }
