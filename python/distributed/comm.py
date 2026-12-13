@@ -187,10 +187,12 @@ class zmqComm:
                         self.ctx, tok_path, zmq.PULL
                     )
                 else:
+                    # The port goes to the output rank once this rank has
+                    # received the PP-other ranks' addresses below: the
+                    # output rank is one of them and sends its address first.
                     self.token_socket, port_token = make_pull_random(
                         self.ctx, self.master_addr
                     )
-                    send_obj_list([port_token], get_output_rank())
 
         # Every PP-0 rank becomes a column driver. For ``pp_size == 1``
         # the loop is empty, ``schedule_other_sockets`` stays an empty
@@ -281,6 +283,8 @@ class zmqComm:
                             self.ctx, self.host_addr
                         )
                         send_obj_list([self.host_addr, port_input], 0)
+            if pp_rank == 0 and tp_rank == 0 and pp_size > 1 and self.launch_mode != "normal":
+                send_obj_list([port_token], get_output_rank())
         else:
             # PP-other rank: pull from its own column driver
             # (rank ``tp_rank`` on PP=0).
