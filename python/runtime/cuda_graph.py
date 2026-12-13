@@ -363,12 +363,9 @@ class CudaGraphMixin:
             return False
         if not runner.can_run(num_tokens):
             return False
-        # Visual embeddings and deepstack residuals have request-dependent
-        # side buffers. Text-only traffic on a VL checkpoint is supported, but
-        # actual media stays eager until those side buffers are bucketed too.
-        if any(s.mm_contents is not None for s in self.input_data.seqs):
-            return False
-
+        # Media runs on the graphs too: visual embeddings are merged into the
+        # input before them, and deepstack residuals sit in a fixed buffer
+        # the forward reads in place (zero on rows without media).
         self._prepare_attention_metadata(self.input_data)
         hidden_states = self._piecewise_input_embeddings(num_tokens)
         if hidden_states is None:

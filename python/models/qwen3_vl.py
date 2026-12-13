@@ -529,6 +529,8 @@ class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
             )
 
         if self.use_deepstack:
+            # One fixed buffer per level, read in place by the forward (and
+            # the graphs that capture it); rows without media stay zero.
             self.deepstack_input_embeds = [
                 torch.zeros(
                     config.max_num_batched_tokens,
@@ -613,20 +615,11 @@ class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
 
         num_tokens = deepstack_input_embeds.size(1)
         end = offset + num_tokens
-        cur_len = self.deepstack_input_embeds[0].size(0)
-        if end > cur_len:
-            # Grow to at least ``end`` rows. We don't preserve the existing
-            # contents because the runner zeros the buffer before writing
-            # chunks anyway; a fresh ``zeros`` is cheaper than a copy.
-            self.deepstack_input_embeds = [
-                torch.zeros(
-                    end,
-                    self.config.text_config.hidden_size,
-                    device=self.deepstack_input_embeds[0].device,
-                    dtype=self.deepstack_input_embeds[0].dtype,
-                )
-                for _ in range(self.deepstack_num_level)
-            ]
+        # The buffer keeps its address: captured graphs read it in place.
+        if end > self.deepstack_input_embeds[0].size(0):
+            raise RuntimeError(
+                f"deepstack rows {offset}:{end} exceed the "
+                f"{self.deepstack_input_embeds[0].size(0)}-row buffer")
         for idx in range(self.deepstack_num_level):
             self.deepstack_input_embeds[idx][offset:end].copy_(
                 deepstack_input_embeds[idx]

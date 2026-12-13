@@ -1294,7 +1294,6 @@ class MtpMixin:
         if (
             self._piecewise_runner is not None
             and self.input_data.embedding_size == total_tokens
-            and all(seq.mm_contents is None for seq in verify_and_prefill)
             and self._piecewise_runner.can_run(total_tokens)
         ):
             self._prepare_attention_metadata(self.input_data)
