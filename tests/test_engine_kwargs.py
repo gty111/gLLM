@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from gllm.entrypoints import cli_args, engine_server
+from gllm.entrypoints import cli_args, worker
 from gllm.runtime.config import EngineConfig
 
 _FIELDS = {f.name for f in dataclasses.fields(EngineConfig)}
@@ -24,19 +24,19 @@ def _parse(parser_builder, argv):
         sys.argv = old
 
 
-def test_engine_server_forwards_all_parser_defined_engine_fields():
-    args = _parse(engine_server.build_arg_parser, ["engine_server", "--model-path", "/tmp/x"])
+def test_worker_forwards_all_parser_defined_engine_fields():
+    args = _parse(worker.build_arg_parser, ["engine_server", "--model-path", "/tmp/x"])
     kwargs = cli_args.engine_kwargs(args)
     # Every parser arg whose dest is an EngineConfig field must be forwarded.
     missing = {n for n in vars(args) if n in _FIELDS and n not in kwargs}
     assert not missing
     # Entrypoint-owned args never leak in.
-    assert "host" not in kwargs and "ipc_prefix" not in kwargs
+    assert "node_addr" not in kwargs and "ipc_prefix" not in kwargs
     # Topology args arrive under their EngineConfig names.
     assert kwargs["pp_size"] == 1 and kwargs["dp_size"] == 1
     assert kwargs["use_ep"] is False
-    assert kwargs["launch_mode"] == "normal"
-    assert kwargs["worker_ranks"] is None and kwargs["assigned_layers"] is None
+    assert kwargs["nnodes"] == 1 and kwargs["node_rank"] == 0
+    assert kwargs["assigned_layers"] is None
     # Renames/tri-state conversions still work.
     assert kwargs["tp_size"] == args.tp
     assert kwargs["mtp_enabled"] is None
@@ -45,28 +45,35 @@ def test_engine_server_forwards_all_parser_defined_engine_fields():
 def test_workers_rebuild_the_full_engine_config_from_cli_args():
     """Front-end-started workers build ``EngineConfig`` from the CLI alone, so
     every field but the disaggregation config must come from a parser arg."""
-    args = _parse(engine_server.build_arg_parser, ["engine_server", "--model-path", "/tmp/x"])
+    args = _parse(worker.build_arg_parser, ["engine_server", "--model-path", "/tmp/x"])
     kwargs = cli_args.engine_kwargs(args)
     assert _FIELDS - set(kwargs) == {"disagg_config"}
 
 
 def test_engine_layout_helpers_match_the_rank_grid():
-    from gllm.engine.llm import ipc_paths, node_worker_ranks, rank_layout
+    from gllm.entrypoints.worker import ipc_paths, rank_layout
 
     config = EngineConfig(model_path="/tmp/x", pp_size=2, tp_size=2, dp_size=2)
-    assert node_worker_ranks(config) == list(range(8))
+    assert config.node_ranks() == list(range(8)) and config.launch_mode == "normal"
     # global_rank = pp * (dp * tp) + dp * tp + tp
     assert rank_layout(5, config) == (1, 1, 0)
     assert rank_layout(6, config) == (1, 0, 1)
     plain = EngineConfig(model_path="/tmp/x", pp_size=2, tp_size=4)
     assert [rank_layout(r, plain) for r in (0, 3, 4, 7)] == [(0, 0, 0), (0, 3, 0), (1, 0, 0), (1, 3, 0)]
-    master = EngineConfig(model_path="/tmp/x", tp_size=8, launch_mode="master", worker_ranks="0,1,2,3")
-    assert node_worker_ranks(master) == [0, 1, 2, 3]
+    nodes = dict(model_path="/tmp/x", tp_size=8, nnodes=2, master_addr="10.0.0.1", master_port="29500")
+    head = EngineConfig(**nodes)
+    assert head.node_ranks() == [0, 1, 2, 3] and head.launch_mode == "master"
+    other = EngineConfig(**nodes, node_rank=1)
+    assert other.node_ranks() == [4, 5, 6, 7] and other.launch_mode == "slave"
+    with pytest.raises(ValueError, match="evenly"):
+        EngineConfig(**{**nodes, "tp_size": 3})
+    with pytest.raises(ValueError, match="master-addr"):
+        EngineConfig(model_path="/tmp/x", tp_size=8, nnodes=2)
     assert ipc_paths("p") == ("ipc:///tmp/p_gllm_schedule", "ipc:///tmp/p_gllm_output", "ipc:///tmp/p_gllm_token")
 
 
-def test_engine_server_ep_flag_and_disagg_lm_flags():
-    args = _parse(engine_server.build_arg_parser,
+def test_worker_ep_flag_and_disagg_lm_flags():
+    args = _parse(worker.build_arg_parser,
                   ["engine_server", "--model-path", "/tmp/x", "--enable-ep", "--skip-visual",
                    "--discovery-endpoint", "127.0.0.1:9500", "--encoder-dp", "2"])
     assert cli_args.engine_kwargs(args)["use_ep"] is True
@@ -77,10 +84,8 @@ def test_engine_server_ep_flag_and_disagg_lm_flags():
 
 def test_engine_config_validation():
     base = dict(model_path="/tmp/x")
-    with pytest.raises(ValueError, match="launch_mode"):
-        EngineConfig(**base, launch_mode="bogus")
-    with pytest.raises(ValueError, match="worker_ranks"):
-        EngineConfig(**base, launch_mode="master")
+    with pytest.raises(ValueError, match="node_rank"):
+        EngineConfig(**base, nnodes=2, node_rank=2, master_addr="10.0.0.1", master_port="1")
     with pytest.raises(ValueError, match="pp_size"):
         EngineConfig(**base, pp_size=0)
     # Sane defaults pass.
@@ -98,7 +103,7 @@ def _dspark_engine_options():
 
 
 def test_dspark_cli_forwards_explicit_backend_and_local_draft():
-    args = _parse(engine_server.build_arg_parser, [
+    args = _parse(worker.build_arg_parser, [
         "server", "--model-path", "/tmp/target",
         "--speculative-backend", "dspark", "--dspark-model-path", "/tmp/draft",
     ])
@@ -205,7 +210,7 @@ def test_effective_speculative_backend_selection(dspark, mtp, name, overlap, gra
 
 
 def test_runtime_width_cli_forwards_common_proposal_count():
-    args = _parse(engine_server.build_arg_parser, [
+    args = _parse(worker.build_arg_parser, [
         "server", "--model-path", "/tmp/target", "--speculative-backend", "mtp",
         "--speculative-num-draft-tokens", "2",
     ])
@@ -217,24 +222,17 @@ def test_runtime_width_cli_forwards_common_proposal_count():
     assert config.resolve_num_draft_tokens("mtp") == 2
 
 
-def test_runtime_width_llm_forwards_common_count_before_worker_construction(monkeypatch):
-    from gllm.engine import llm as module
-
-    captured = {}
-
-    class CapturedConfig(Exception):
-        pass
-
-    def capture(**kwargs):
-        captured.update(kwargs)
-        raise CapturedConfig
-
-    monkeypatch.setattr(module, "init_logger", lambda: None)
-    monkeypatch.setattr(module, "EngineConfig", capture)
-    with pytest.raises(CapturedConfig):
-        module.LLM.__init__(object(), model_path="/tmp/target",
-                            speculative_num_draft_tokens=2)
-    assert captured["speculative_num_draft_tokens"] == 2 and "mtp_k" not in captured
+def test_engine_argv_round_trips_through_the_worker_parser():
+    """The offline engine hands its kwargs to the workers as a command line."""
+    values = dict(tp_size=2, pp_size=2, use_ep=True, enable_prefix_caching=False,
+                  mtp_enabled=False, piecewise_cuda_graph=None, gpu_memory_util=0.5,
+                  speculative_num_draft_tokens=2)
+    argv = cli_args.engine_argv(**values)
+    args = _parse(worker.build_arg_parser, ["worker", "--model-path", "/tmp/x", *argv])
+    kwargs = cli_args.engine_kwargs(args)
+    assert {k: kwargs[k] for k in values} == values
+    with pytest.raises(TypeError, match="no_such_flag"):
+        cli_args.engine_argv(no_such_flag=1)
 
 
 @pytest.mark.parametrize("count", [0, "3"])
@@ -313,13 +311,11 @@ def test_runtime_width_default_and_checkpoint_maximum_remain_compatible():
 
 def test_runtime_width_cli_rejects_removed_mtp_k():
     with pytest.raises(SystemExit):
-        _parse(engine_server.build_arg_parser, ["server", "--model-path", "/tmp/target", "--mtp-k", "3"])
+        _parse(worker.build_arg_parser, ["server", "--model-path", "/tmp/target", "--mtp-k", "3"])
 
 
 def test_runtime_width_python_rejects_removed_mtp_k():
-    from gllm.engine.llm import LLM
-
     with pytest.raises(TypeError, match="mtp_k"):
         EngineConfig(model_path="/tmp/target", mtp_k=3)
     with pytest.raises(TypeError, match="mtp_k"):
-        LLM(model_path="/tmp/target", mtp_k=3)
+        cli_args.engine_argv(mtp_k=3)

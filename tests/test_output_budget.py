@@ -5,56 +5,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from gllm.engine.llm import LLM
 from gllm.layers import sampler as sampler_module
-from gllm.runtime.id_allocator import IDAllocator
 from gllm.runtime.input_data import InputData
-from gllm.runtime.sequence import GenerationSequence
+from gllm.runtime.sequence import GenerationSequence, resolve_output_len
 
 pytestmark = pytest.mark.core
 
 
-def make_engine(context=262144):
-    engine = LLM.__new__(LLM)
-    engine.model_max_length = context
-    engine.model_path = "test"
-    engine.generation_config = SimpleNamespace(
-        temperature=None, top_p=None, top_k=None, repetition_penalty=None,
-    )
-    engine.finish_tokens = [99]
-    engine.id_allocator = IDAllocator()
-    return engine
-
-
-@pytest.mark.parametrize("requested,configured,expected", [
-    (None, 20, 20),
-    (1, 20, 1),
-    (5, 20, 5),
-    (None, None, 1),
-    (None, 1, 1),
-])
-def test_engine_top_k_sampling_defaults(requested, configured, expected):
-    from gllm.layers.sampler import Sampler
-
-    engine = make_engine()
-    engine.generation_config.top_k = configured
-    seq = engine.allocate_seq([1, 2], top_k=requested)
-    assert seq.top_k == expected
-    flags = Sampler._get_sampling_flags(SimpleNamespace(seqs=[seq]))
-    assert flags["is_all_greedy"] == (expected == 1)
-
-
-def test_engine_zero_temperature_overrides_model_sampling_defaults():
-    from gllm.layers.sampler import Sampler
-
-    engine = make_engine()
-    engine.generation_config.temperature = 1.0
-    engine.generation_config.top_k = 20
-    engine.generation_config.top_p = 0.95
-    seq = engine.allocate_seq([1, 2], temperature=0)
-    assert seq.temperature == 0
-    assert seq.top_k == 1
-    assert Sampler._get_sampling_flags(SimpleNamespace(seqs=[seq]))["is_all_greedy"]
+def make_seq(tokens, requested=None, context=262144):
+    """A request as the worker receives it from the front end."""
+    seq = GenerationSequence(1, list(tokens), [99], resolve_output_len(len(tokens), requested, context))
+    seq.requested_output_len = requested
+    seq.model_max_length = context
+    return seq
 
 
 @pytest.mark.parametrize("prompt_len,requested,expected", [
@@ -63,31 +26,21 @@ def test_engine_zero_temperature_overrides_model_sampling_defaults():
     (180000, 16384, 16384),
     (180000, 82144, 82144),
 ])
-def test_engine_resolves_budget(prompt_len, requested, expected):
-    engine = make_engine()
-    tokens = [1] * prompt_len
-    assert engine.check_seq_length(tokens, requested)
-    seq = engine.allocate_seq(tokens, requested)
-    assert seq.output_len == expected
-    assert seq.requested_output_len == requested
+def test_budget_fills_the_context(prompt_len, requested, expected):
+    assert resolve_output_len(prompt_len, requested, 262144) == expected
 
 
 @pytest.mark.parametrize("prompt_len,requested", [
     (262144, None), (262145, None), (262144, 1),
     (180000, 82145), (1, 0), (1, -1),
 ])
-def test_invalid_budget_is_rejected_before_id_allocation(prompt_len, requested):
-    engine = make_engine()
-    tokens = [1] * prompt_len
-    assert not engine.check_seq_length(tokens, requested)
+def test_invalid_budget_is_rejected(prompt_len, requested):
     with pytest.raises(ValueError):
-        engine.allocate_seq(tokens, requested)
-    assert engine.id_allocator.get_num_used_ids() == 0
+        resolve_output_len(prompt_len, requested, 262144)
 
 
 def test_default_budget_survives_cache_progress_and_preemption():
-    engine = make_engine(context=8)
-    seq = engine.allocate_seq([1, 2, 3, 4])
+    seq = make_seq([1, 2, 3, 4], context=8)
     seq.computed_token_num = 3  # Prefix hits must not enlarge the budget.
     assert seq.output_len == 4
     seq.append(10)
@@ -104,7 +57,7 @@ def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expect
     from gllm.layers.rotary_embedding import MRotaryEmbedding
     from gllm.runtime.model_runner import ModelRunner
 
-    seq = make_engine(context=8).allocate_seq([1, 126, 2], requested)
+    seq = make_seq([1, 126, 2], requested, context=8)
     pending = _PendingSeq(seq, [SimpleNamespace(
         item_idx=0, modality="image",
         meta=SimpleNamespace(num_tokens=4, grid_thw=(1, 2, 2), content_hash="image"),
@@ -130,7 +83,7 @@ def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expect
 def test_disagg_rejects_budget_that_no_longer_fits(requested, image_tokens):
     from gllm.disagg.lm_manager import DisaggCoordinator, DisaggEvents, _PendingSeq
 
-    seq = make_engine(context=8).allocate_seq([1, 126, 2], requested)
+    seq = make_seq([1, 126, 2], requested, context=8)
     pending = _PendingSeq(seq, [SimpleNamespace(meta=SimpleNamespace(num_tokens=image_tokens))])
     coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
     coordinator.image_token_id = 126

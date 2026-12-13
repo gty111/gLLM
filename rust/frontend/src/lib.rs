@@ -1,8 +1,18 @@
+pub mod arena;
+pub mod backend;
+pub mod http;
+pub mod launcher;
+pub mod render;
+pub mod server;
+pub mod sleep;
+pub mod wire;
 pub mod chat_input;
 
 #[cfg(feature = "python")]
 mod literals;
 #[cfg(feature = "python")]
 mod python;
+#[cfg(feature = "python")]
+mod python_engine;
 #[cfg(feature = "python")]
 mod reasoning;

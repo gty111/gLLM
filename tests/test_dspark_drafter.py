@@ -329,26 +329,6 @@ def test_deepseek_v4_mapping_conforms_and_maps_to_mtp_keys():
         assert mapping.checkpoint_key(name) == expected, name
 
 
-def _llm(speculative_backend, temperature=1.0, top_k=20, repetition_penalty=None):
-    from gllm.engine.llm import LLM
-    from gllm.runtime.id_allocator import IDAllocator
-
-    llm = LLM.__new__(LLM)
-    llm.config = SimpleNamespace(speculative_backend=speculative_backend)
-    llm.generation_config = SimpleNamespace(
-        temperature=temperature, top_p=0.95, top_k=top_k, repetition_penalty=repetition_penalty
-    )
-    llm.model_max_length = 1024
-    llm.finish_tokens = [2]
-    llm.id_allocator = IDAllocator(0, 99)
-    return llm
-
-
-def test_dspark_keeps_checkpoint_sampling_defaults():
-    seq = _llm("dspark", repetition_penalty=1.05).allocate_seq([1, 2, 3], output_len=8)
-    assert (seq.temperature, seq.top_k, seq.repetition_penalty) == (1.0, 20, 1.05)
-
-
 @pytest.mark.parametrize("seqs,expected", [
     ([dict(temperature=0, top_k=20), dict(temperature=0.7, top_k=20)], True),
     ([dict(temperature=0, top_k=20, logprobs_enabled=True)], False),

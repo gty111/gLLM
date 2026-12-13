@@ -1,8 +1,9 @@
 //! OpenAI-compatible HTTP API plus gLLM's control routes.
 
-mod chat;
+pub mod chat;
 mod completions;
 mod convert;
+pub mod generate;
 mod responses;
 pub mod types;
 
@@ -156,6 +157,7 @@ pub fn router(state: Arc<AppState>, max_body: usize) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::completions))
+        .route("/inference/v1/generate", post(generate::generate))
         .route("/v1/responses", post(responses::create_response))
         .route("/server_info", get(server_info))
         .route("/start_profile", post(start_profile))

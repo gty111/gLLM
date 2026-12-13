@@ -1,12 +1,11 @@
 import argparse
-import inspect
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import gllm.runtime.model_runner as model_runner_module
-from gllm.engine.llm import LLM
+from gllm.entrypoints.cli_args import engine_argv
 from gllm.entrypoints.cli_args import add_runtime_args
 from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.piecewise_cuda_graph import (
@@ -30,12 +29,9 @@ def test_piecewise_cuda_graph_defaults_on_for_cli_and_library():
     parser = argparse.ArgumentParser()
     add_runtime_args(parser)
     assert parser.parse_args([]).piecewise_cuda_graph == "on"
-    assert (
-        inspect.signature(LLM.__init__)
-        .parameters["piecewise_cuda_graph"]
-        .default
-        is True
-    )
+    # The offline engine starts workers with the CLI defaults.
+    assert engine_argv() == []
+    assert engine_argv(piecewise_cuda_graph=False) == ["--piecewise-cuda-graph", "off"]
 
 
 def test_capture_registers_eager_break_without_executing_it(monkeypatch):

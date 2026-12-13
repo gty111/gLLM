@@ -229,16 +229,23 @@ fn free_port(addr: &str) -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+/// Whether these engine arguments run a node other than node 0: workers
+/// only, which node 0's front end reaches over the network.
+pub fn is_headless(engine_args: &[String]) -> bool {
+    Topology::parse(engine_args).is_ok_and(|t| t.node_rank > 0)
+}
+
 /// The part of the engine arguments that decides which workers this node runs.
 #[derive(Debug, PartialEq)]
 struct Topology {
     num_workers: usize,
+    node_rank: usize,
     master_addr: String,
     master_port: Option<String>,
 }
 
 impl Topology {
-    /// Reads `--tp/--pp/--dp`, `--launch-mode`, `--ranks` and the rendezvous
+    /// Reads `--tp/--pp/--dp`, `--nnodes`, `--node-rank` and the rendezvous
     /// address the way the engine's argument parser does (`--flag value` or
     /// `--flag=value`). The workers check the count against their own layout.
     fn parse(args: &[String]) -> Result<Self> {
@@ -263,14 +270,22 @@ impl Topology {
         let tp = size(value("--tp"), "--tp")?;
         let pp = size(value("--pp"), "--pp")?;
         let dp = size(value("--dp"), "--dp")?;
-        let mode = value("--launch-mode").unwrap_or_else(|| "normal".into());
-        let num_workers = match mode.as_str() {
-            "normal" => tp * pp * dp,
-            "master" => value("--ranks").context("--ranks is required with --launch-mode master")?.split(',').count(),
-            other => bail!("the front end cannot run --launch-mode {other}; slave nodes run gllm.entrypoints.engine_server"),
-        };
+        let nnodes = size(value("--nnodes"), "--nnodes")?;
+        let node_rank = value("--node-rank").map_or(Ok(0), |v| v.parse::<usize>().with_context(|| format!("invalid --node-rank {v:?}")))?;
+        if node_rank >= nnodes {
+            bail!("--node-rank {node_rank} is not below --nnodes {nnodes}");
+        }
+        let world = tp * pp * dp;
+        if world % nnodes != 0 {
+            bail!("{world} ranks (pp x dp x tp) do not split evenly over {nnodes} nodes");
+        }
+        if nnodes > 1 && value("--master-port").is_none() {
+            bail!("--master-port is required with --nnodes > 1: every node must use the same one");
+        }
+        let num_workers = world / nnodes;
         Ok(Self {
             num_workers,
+            node_rank,
             master_addr: value("--master-addr").unwrap_or_else(|| "0.0.0.0".into()),
             master_port: value("--master-port"),
         })
@@ -311,14 +326,23 @@ mod tests {
     #[test]
     fn topology_counts_local_workers() {
         let t = Topology::parse(&args(&["--tp", "2", "--pp=2", "--max-model-len", "8192"])).unwrap();
-        assert_eq!(t, Topology { num_workers: 4, master_addr: "0.0.0.0".into(), master_port: None });
+        assert_eq!(t, Topology { num_workers: 4, node_rank: 0, master_addr: "0.0.0.0".into(), master_port: None });
         let t = Topology::parse(&args(&["--dp", "2", "--tp", "4", "--master-port", "29600"])).unwrap();
         assert_eq!((t.num_workers, t.master_port.as_deref()), (8, Some("29600")));
-        let t = Topology::parse(&args(&["--launch-mode", "master", "--ranks", "0,1,2,3", "--tp", "8"])).unwrap();
-        assert_eq!(t.num_workers, 4);
         assert_eq!(Topology::parse(&args(&[])).unwrap().num_workers, 1);
-        assert!(Topology::parse(&args(&["--launch-mode", "slave", "--ranks", "4"])).is_err());
         assert!(Topology::parse(&args(&["--tp", "0"])).is_err());
+    }
+
+    #[test]
+    fn nodes_split_the_world_evenly() {
+        let t = Topology::parse(&args(&["--tp", "8", "--pp", "2", "--nnodes", "2", "--node-rank", "1", "--master-port", "1"])).unwrap();
+        assert_eq!((t.num_workers, t.node_rank), (8, 1));
+        // Every node must use the same rendezvous port.
+        assert!(Topology::parse(&args(&["--tp", "8", "--nnodes", "2"])).is_err());
+        assert!(Topology::parse(&args(&["--tp", "3", "--nnodes", "2", "--master-port", "1"])).is_err());
+        assert!(Topology::parse(&args(&["--tp", "2", "--nnodes", "2", "--node-rank", "2", "--master-port", "1"])).is_err());
+        assert!(is_headless(&args(&["--tp", "2", "--nnodes", "2", "--node-rank", "1", "--master-port", "1"])));
+        assert!(!is_headless(&args(&["--tp", "2", "--nnodes", "2", "--master-port", "1"])));
     }
 
     #[tokio::test]

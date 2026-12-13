@@ -38,8 +38,10 @@ class EngineConfig:
     # different defaults), only ``LLM`` itself consumes it.
     master_addr: str = "0.0.0.0"
     master_port: Optional[str] = None
-    launch_mode: str = "normal"
-    worker_ranks: Optional[str] = None
+    # Multi-node: the world (pp x dp x tp ranks) is split evenly over
+    # ``nnodes`` nodes in node-rank order; node 0 runs the front end.
+    nnodes: int = 1
+    node_rank: int = 0
     pp_size: int = 1
     tp_size: int = 1
     dp_size: int = 1
@@ -94,15 +96,16 @@ class EngineConfig:
     def __post_init__(self):
         # Internal consistency lives here, next to the fields, so entrypoints
         # only forward values and never re-validate them.
-        if self.launch_mode not in ("normal", "master", "slave"):
-            raise ValueError(f"Invalid launch_mode: {self.launch_mode!r}")
-        if self.launch_mode != "normal" and not self.worker_ranks:
-            raise ValueError(
-                f"launch_mode={self.launch_mode!r} requires --ranks (worker_ranks)"
-            )
-        for name in ("pp_size", "tp_size", "dp_size"):
+        for name in ("pp_size", "tp_size", "dp_size", "nnodes"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
+        if not 0 <= self.node_rank < self.nnodes:
+            raise ValueError(f"node_rank must be in [0, nnodes), got {self.node_rank}")
+        world = self.pp_size * self.dp_size * self.tp_size
+        if world % self.nnodes:
+            raise ValueError(f"{world} ranks (pp x dp x tp) do not split evenly over {self.nnodes} nodes")
+        if self.nnodes > 1 and (self.master_port is None or self.master_addr in ("0.0.0.0", "")):
+            raise ValueError("multi-node needs --master-addr (node 0's address) and --master-port on every node")
         if self.gpu_memory_util is not None and not 0 < self.gpu_memory_util <= 1:
             raise ValueError("gpu_memory_util must be in (0, 1]")
         if self.sleep_idle_timeout < 0:
@@ -155,8 +158,21 @@ class EngineConfig:
                 raise ValueError("DSpark does not support disaggregation or assigned_layers")
 
     @property
+    def launch_mode(self) -> str:
+        """``normal`` on one node, else ``master`` on node 0 and ``slave``
+        on the others (they reach node 0's ranks over TCP)."""
+        if self.nnodes == 1:
+            return "normal"
+        return "master" if self.node_rank == 0 else "slave"
+
+    def node_ranks(self) -> list:
+        """Global ranks of the workers this node runs, in local-rank order."""
+        per_node = self.pp_size * self.dp_size * self.tp_size // self.nnodes
+        return list(range(self.node_rank * per_node, (self.node_rank + 1) * per_node))
+
+    @property
     def supports_full_sleep(self) -> bool:
-        return self.launch_mode == "normal" and self.disagg_config is None
+        return self.nnodes == 1 and self.disagg_config is None
 
     def resolve_num_draft_tokens(self, backend: str) -> int:
         """Resolve once during startup; runtime consumers use the loaded model.

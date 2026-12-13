@@ -30,11 +30,11 @@ fn invalid(message: impl Into<String>, param: &str) -> ApiError {
 }
 
 pub fn tool(value: &Value) -> Result<ChatTool, ApiError> {
-    _offline_tokenizer::chat_input::tool(value).map_err(|message| invalid(message, "tools"))
+    crate::chat_input::tool(value).map_err(|message| invalid(message, "tools"))
 }
 
 pub fn message(value: &Value) -> Result<ChatMessage, ApiError> {
-    _offline_tokenizer::chat_input::message(value).map_err(|message| invalid(message, "messages"))
+    crate::chat_input::message(value).map_err(|message| invalid(message, "messages"))
 }
 
 pub fn tool_choice(value: &Value) -> Result<ChatToolChoice, ApiError> {

@@ -203,6 +203,7 @@ fn render_deepseek(py: Python<'_>, variant: &str, input: &str) -> PyResult<Strin
 #[pymodule]
 fn _offline_tokenizer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OfflineTokenizer>()?;
+    module.add_class::<crate::python_engine::Engine>()?;
     module.add_class::<ReasoningGuard>()?;
     module.add_function(wrap_pyfunction!(render_deepseek, module)?)?;
     Ok(())

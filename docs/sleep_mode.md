@@ -75,7 +75,7 @@ graphs again. Allow startup time when planning the first request after a
 level 2 sleep. `/start_profile` and `/stop_profile` answer 500 while the
 workers are stopped.
 
-Level 2 supports workers launched locally by the frontend (`--launch-mode normal`)
+Level 2 supports a single-node engine (`--nnodes 1`, the default)
 without encoder disaggregation. It releases memory owned by those workers.
 
 ## Failures

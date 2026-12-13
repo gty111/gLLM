@@ -1,635 +1,179 @@
+"""Offline inference: the Rust front end in-process.
+
+:class:`LLM` starts the same workers and runs requests through the same Rust
+code as ``gllm-frontend`` (tokenizer, chat template, media preprocessing,
+sampling defaults and output budget), with the routes called directly instead
+of over HTTP: :meth:`LLM.generate` is ``/inference/v1/generate`` (token ids in,
+token ids out) and :meth:`LLM.chat` is ``/v1/chat/completions``.
+"""
+
+import atexit
+import json
 import sys
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Union
 
-import torch.multiprocessing as mp
 import tqdm
-from logger import logger
 
-from gllm.distributed.comm import IPCPackage, zmqComm
-from gllm.runtime.config import EngineConfig
-from gllm.runtime.id_allocator import IDAllocator
-from gllm.runtime.model_runner import OverlapModelRunner
-from gllm.runtime.sequence import GenerationSequence, resolve_output_len
-from gllm.utils import (
-    find_free_port,
-    get_model_load_pbar,
-    init_logger,
-    random_uuid,
-)
-from gllm.workers.core_worker import CoreWorker
-from gllm.workers.worker import run_worker
+from gllm.entrypoints import cli_args
 
 
-def _resolve_sampling_param(value, config_value, default):
-    """Caller override > generation config > hardcoded default."""
-    if value is not None:
-        return value
-    return default if config_value is None else config_value
+@dataclass
+class GenerateOutput:
+    prompt_token_ids: List[int]
+    token_ids: List[int]
+    text: str
+    finish_reason: Optional[str]
 
 
-
-def node_worker_ranks(config: EngineConfig) -> List[int]:
-    """Global ranks of the workers this node runs, in local-rank order."""
-    if config.launch_mode == "normal":
-        return list(range(config.pp_size * config.tp_size * config.dp_size))
-    if config.worker_ranks is None:
-        raise SystemExit("--ranks is required when the launch mode is master/slave")
-    ranks = [int(i) for i in config.worker_ranks.split(",")]
-    assert ranks, "--ranks is empty"
-    return ranks
+@dataclass
+class ChatOutput:
+    text: Optional[str]
+    finish_reason: Optional[str]
+    reasoning_content: Optional[str] = None
+    tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
 
 
-def rank_layout(rank: int, config: EngineConfig):
-    """``(pp_rank, tp_rank, dp_rank)`` of a global rank.
-
-    With DP the world is a pp x dp x tp grid,
-    ``global_rank = pp * S + dp * tp_size + tp`` with ``S = dp_size * tp_size``
-    (the per-stage size): attention is TP within each DP group and experts are
-    sharded across a stage's S ranks. It reduces to the plain pp x tp layout
-    when ``dp_size == 1``.
-    """
-    stage_size = config.dp_size * config.tp_size
-    within = rank % stage_size
-    return rank // stage_size, within % config.tp_size, within // config.tp_size
+class RequestError(RuntimeError):
+    """A request the engine refused (the HTTP server's error body)."""
 
 
-def ipc_paths(prefix: str):
-    """Front-end socket paths ``(schedule, output, token)`` under ``prefix``."""
-    return tuple(f"ipc:///tmp/{prefix}_gllm_{name}" for name in ("schedule", "output", "token"))
+def _response(body: str) -> dict:
+    out = json.loads(body)
+    if "error" in out:
+        raise RequestError(out["error"].get("message"))
+    return out
 
 
-def build_worker(config: EngineConfig, model_runner, local_rank: int, rank: int, host,
-                 paths, alive, load_progress, media_arena=None) -> CoreWorker:
-    """The worker object of one global rank (run it with ``run_worker``)."""
-    pp_rank, tp_rank, dp_rank = rank_layout(rank, config)
-    comm = zmqComm(host, config.launch_mode, config.master_addr, *paths,
-                   dp_rank=dp_rank, dp_size=config.dp_size)
-    # The Rust engine core schedules on every first-stage rank.
-    worker = CoreWorker(config, model_runner, local_rank, pp_rank, tp_rank, comm,
-                        alive, load_progress)
-    # DP bookkeeping (logging + is_dp_attn); per-replica, set as attributes
-    # rather than growing the Worker signature.
-    worker.dp_rank = dp_rank
-    worker.dp_size = config.dp_size
-    worker.media_arena = media_arena
-    return worker
+def _sampling(**kwargs) -> dict:
+    return {k: v for k, v in kwargs.items() if v is not None}
+
 
 class LLM:
-    # Sleep mode: while set, newly arrived requests stay in ``wait_lists``
-    # (aborts still flow) because the workers' memory is being released or is
-    # released.
-    _hold_new_requests = False
-    # Path of the front end's shared-memory media arena; local workers map it.
-    media_arena = None
+    """Offline engine.
+
+    ``engine_kwargs`` are the engine arguments of ``gllm-frontend ... --``
+    with underscores (``tp_size`` for ``--tp``, ``pp_size`` for ``--pp``);
+    ones left out keep the server's defaults.
+    """
 
     def __init__(
         self,
-        model_path,
-        host=None,
-        master_addr: str = "0.0.0.0",
-        master_port: str = None,
-        launch_mode: str = "normal",
-        worker_ranks: str = None,
-        load_format: str = "auto",
-        gpu_memory_util=None,
-        page_size=16,
-        # ``maxd`` caps the number of concurrently running (decode) sequences,
-        # which also sizes ``max_running_seqs``. Hybrid GDN/Mamba models claim
-        # their working/checkpoint state dynamically from the same physical
-        # cache arena as KV; ``maxd`` is therefore an admission/buffer bound,
-        # not a separately preallocated SSM cache size.
-        maxd=512,
-        maxp=2048,
-        minp=32,
-        iterp=8,
-        init_new_token_ratio=0.7,
-        min_new_token_ratio=0.1,
-        enable_prefix_caching=True,
-        pp_size=1,
-        tp_size=1,
-        dp_size=1,
-        use_ep=True,
-        assigned_layers=None,
-        schedule_method="chunked_prefill",
-        disable_cuda_graph=False,
-        piecewise_cuda_graph=True,
-        max_piecewise_cuda_graph_tokens=None,
-        max_cuda_graph_bs=512,
-        model_max_length=8192,
-        mm_processor_min_pixels=None,
-        mm_processor_max_pixels=None,
-        disagg_config=None,
-        attention_backend="flashinfer",
-        mla_decode_backend="fa4",
-        mla_cache_dtype="bf16",
-        mamba_ssm_cache_dtype="auto",
-        ple_cpu_offload=False,
-        mtp_enabled=None,
-        mtp_max_batch=0,
-        ssm_snapshot_stride_tokens=256,
-        speculative_backend=None,
-        dspark_model_path=None,
-        speculative_num_draft_tokens=None,
-        sleep_mode=True,
-        sleep_idle_timeout=0.0,
-        sleep_idle_level=1,
+        model_path: str,
+        *,
+        tool_call_parser: Optional[str] = None,
+        reasoning_parser: Optional[str] = None,
+        media_arena_gb: float = 4.0,
+        log_level: str = "warn",
+        **engine_kwargs,
     ):
-        init_logger()
-        # Single configuration object handed to the model runner and the
-        # workers; the kwargs above stay the public constructor signature.
-        config = EngineConfig(
-            model_path=model_path,
-            master_addr=master_addr,
-            master_port=master_port,
-            launch_mode=launch_mode,
-            worker_ranks=worker_ranks,
-            load_format=load_format,
-            gpu_memory_util=gpu_memory_util,
-            page_size=page_size,
-            maxd=maxd,
-            maxp=maxp,
-            minp=minp,
-            iterp=iterp,
-            init_new_token_ratio=init_new_token_ratio,
-            min_new_token_ratio=min_new_token_ratio,
-            enable_prefix_caching=enable_prefix_caching,
-            pp_size=pp_size,
-            tp_size=tp_size,
-            dp_size=dp_size,
-            use_ep=use_ep,
-            assigned_layers=assigned_layers,
-            schedule_method=schedule_method,
-            disable_cuda_graph=disable_cuda_graph,
-            piecewise_cuda_graph=piecewise_cuda_graph,
-            max_piecewise_cuda_graph_tokens=max_piecewise_cuda_graph_tokens,
-            max_cuda_graph_bs=max_cuda_graph_bs,
-            model_max_length=model_max_length,
-            mm_processor_min_pixels=mm_processor_min_pixels,
-            mm_processor_max_pixels=mm_processor_max_pixels,
-            disagg_config=disagg_config,
-            attention_backend=attention_backend,
-            mla_decode_backend=mla_decode_backend,
-            mla_cache_dtype=mla_cache_dtype,
-            mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
-            ple_cpu_offload=ple_cpu_offload,
-            speculative_backend=speculative_backend,
-            dspark_model_path=dspark_model_path,
-            speculative_num_draft_tokens=speculative_num_draft_tokens,
-            mtp_enabled=mtp_enabled,
-            mtp_max_batch=mtp_max_batch,
-            ssm_snapshot_stride_tokens=ssm_snapshot_stride_tokens,
-            sleep_mode=sleep_mode,
-            sleep_idle_timeout=sleep_idle_timeout,
-            sleep_idle_level=sleep_idle_level,
+        from gllm._offline_tokenizer import Engine
+
+        argv = cli_args.engine_argv(**engine_kwargs)
+        self.model_path = model_path
+        self._engine = Engine(
+            model_path,
+            argv,
+            python=sys.executable,
+            tool_call_parser=tool_call_parser,
+            reasoning_parser=reasoning_parser,
+            media_arena_gb=media_arena_gb,
+            log_level=log_level,
         )
-        self.config = config
-        self.model_path = config.model_path
-        self.load_format = config.load_format
-        # Encoder-disaggregation config (gllm.disagg.config.DisaggConfig) or
-        # None for the monolith. The role flags feed the model loader (parent
-        # process); the whole object is forwarded to the spawned worker for the
-        # LM-side manager. ``is_disagg_lm`` is the request-time gate read by the
-        # api server.
-        self.disagg_config = config.disagg_config
-        self.is_disagg_lm = bool(disagg_config is not None and disagg_config.is_lm)
-        self.model_runner = OverlapModelRunner(config)
-        self.pp_size = pp_size
-        self.tp_size = tp_size
-        # Data-parallel (DP) attention + Expert-Parallel MoE. Run ``dp_size``
-        # full-model replicas (one per GPU). Each replica owns its own
-        # scheduler + KV cache and serves a disjoint shard of requests
-        # (round-robined by the frontend), so the MLA latent KV cache is
-        # *sharded* across replicas instead of being replicated on every TP
-        # rank. The routed experts are in turn sharded across all replicas with
-        # ``EP = dp_size * tp_size`` (here tp_size == 1): each MoE layer gathers
-        # the global batch, runs its ``1/dp_size`` expert shard, and all-reduces
-        # the result (see ``DeepseekV2MOE._forward_dp_ep``).
-        self.dp_size = dp_size
-        # Round-robin cursor used by the frontend to spread new requests across
-        # DP replicas.
-        self._dp_rr = 0
-        self.use_ep = use_ep
-        self.host = host
-        self.master_addr = master_addr
-        # Auto-allocate a free NCCL rendezvous port when unset, so offline /
-        # library usage (constructing the engine directly) gets a working port
-        # without the caller having to pick one.
-        if master_port is None:
-            master_port = str(find_free_port(master_addr))
-            logger.info(f"Auto-selected NCCL master_port {master_port}")
-        self.master_port = master_port
-        # Workers read the rendezvous port from the shared config, so publish
-        # the auto-selected value back onto it.
-        config.master_port = master_port
-        self.launch_mode = launch_mode
-        self.worker_ranks = worker_ranks
-        self.id_allocator = IDAllocator(0, 99999)
-        self.finish_tokens = (
-            self.model_runner.model_loader.generation_config.eos_token_id
-        )
-        if type(self.finish_tokens) == int:
-            self.finish_tokens = [self.finish_tokens]
-        self.model_max_length = self.model_runner.model_max_length
-        self.generation_config = self.model_runner.model_loader.generation_config
+        self.max_model_len = self._engine.max_model_len
+        atexit.register(self.shutdown)
 
-        self.assigned_layers = assigned_layers
-        self.schedule_method = schedule_method
+    def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+        return self._engine.encode(text, add_special_tokens)
 
-        logger.info(f"Schedule method: {schedule_method}")
+    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+        return self._engine.decode(list(token_ids), skip_special_tokens)
 
-        self.wait_lists: List[GenerationSequence] = []
-        self.abort_ids: List[int] = []
-        self.running_maps: Dict[int, GenerationSequence] = dict()  # seq_id => GenerationSequence
-        # Guards the newly-arrived ``wait_lists`` / ``abort_ids`` hand-off queues.
-        # The async server runs both request intake (``add_requests``) and the
-        # engine step (``send_ipc_package``) on the event loop's default
-        # ``ThreadPoolExecutor`` (many threads via ``make_async``), so the two
-        # touch these lists concurrently. Without this lock a request appended in
-        # the window between the dispatch loop and the ``wait_lists = []`` reset
-        # was silently dropped -- never sent to any worker, its stream never
-        # finished, and the client hung forever (a rare tail-of-run stall under
-        # high concurrency). Snapshot-and-clear under the lock makes it atomic.
-        self._pending_lock = threading.Lock()
-
-        self.init_workers()
-
-        self.wait_workers()
-
-    def wait_workers(self):
-        while True:
-            num_worker_start = 0
-            for i in self.mp_alive:
-                if i == -1:
-                    sys.exit(1)
-                num_worker_start += i
-            if num_worker_start == self.num_workers:
-                break
-            time.sleep(1)
-
-    def init_workers(self):
-        self.act_worker_ranks = node_worker_ranks(self.config)
-        self.num_workers = len(self.act_worker_ranks)
-
-        self.ctx = mp.get_context("spawn")
-        self.mp_alive = self.ctx.Array("i", self.num_workers)
-        self.mp_load_progress = self.ctx.Array("i", self.num_workers * 2)
-
-        # An external front end picks the prefix and owns the frontend sockets.
-        ipc_path_prefix = getattr(self, "ipc_prefix", None) or random_uuid()
-        self.schedule_path, self.output_path, self.token_path = ipc_paths(ipc_path_prefix)
-
-        self._init_frontend_comm()
-
-        logger.info(
-            f"Launching worker {self.act_worker_ranks}, PP size {self.pp_size}, TP size {self.tp_size}"
-        )
-        self._launch_workers()
-
-    def _init_frontend_comm(self):
-        """Create the frontend ZeroMQ sockets on their owning thread."""
-        self.comm = zmqComm(
-            self.host,
-            self.launch_mode,
-            self.master_addr,
-            self.schedule_path,
-            self.output_path,
-            self.token_path,
-            frontend=True,
-            dp_size=self.dp_size,
-        )
-        self.comm.init()
-
-    def _launch_workers(self):
-        # Build every worker process object first (cheap), then fire all the
-        # ``process.start()`` calls concurrently. For the spawn start method
-        # ``start()`` blocks the parent while it pickles the worker and writes
-        # the bootstrap pipe, so launching serially makes the parent pay that
-        # cost N times in sequence. The processes themselves are independent,
-        # so starting them from a thread pool overlaps the per-worker spawn
-        # latency. The expensive work (NCCL rendezvous, weight load, CUDA graph
-        # capture) already runs concurrently inside the children.
-        self.process_list = []
-        paths = (self.schedule_path, self.output_path, self.token_path)
-        for local_rank, rank in enumerate(self.act_worker_ranks):
-            worker = build_worker(self.config, self.model_runner, local_rank, rank, self.host,
-                                  paths, self.mp_alive, self.mp_load_progress,
-                                  self.media_arena)
-            self.process_list.append(self.ctx.Process(target=run_worker, args=(worker,), daemon=True))
-
-        if self.num_workers == 1:
-            self.process_list[0].start()
-        else:
-            with ThreadPoolExecutor(max_workers=self.num_workers) as pool:
-                futures = [pool.submit(p.start) for p in self.process_list]
-                for f in futures:
-                    # Re-raise any spawn failure in the parent instead of
-                    # silently leaving a half-launched fleet.
-                    f.result()
-
-        if self.load_format == "auto":
-            self.load_progress()
-
-    def load_progress(self):
-        total_weights = 0
-        while True:
-            self.check_worker_alive()
-            ready = True
-            total_weights = 0
-            for i in range(self.num_workers):
-                if self.mp_load_progress[i * 2] == 0:
-                    ready = False
-                    continue
-                total_weights += self.mp_load_progress[i * 2]
-            if ready:
-                break
-        pbar = get_model_load_pbar(total_weights)
-        last_total_weights = 0
-        while True:
-            self.check_worker_alive()
-            cur_total_weights = 0
-            for i in range(self.num_workers):
-                cur_total_weights += self.mp_load_progress[i * 2 + 1]
-            pbar.update(cur_total_weights - last_total_weights)
-            last_total_weights = cur_total_weights
-            if cur_total_weights == total_weights:
-                break
-
-    def check_worker_alive(self):
-        for i in self.mp_alive:
-            if i == -1:
-                sys.exit(1)
-
-    def add_requests(self, requests: List[GenerationSequence]):
-        with self._pending_lock:
-            self.wait_lists.extend(requests)
-
-    def recv_ipc_package(self):
-        """
-        return: number of finished requests in each schedule
-
-        Drains *all* output packages currently queued. Under DP attention the
-        ``dp_size`` replicas each PUSH their own output packages into the shared
-        frontend PULL (fan-in), so more than one package can be waiting per
-        schedule tick; draining keeps the frontend from lagging behind the
-        replicas. Each package is self-describing (its own ``act_schedule_ids``
-        aligned with ``next_tokens``), so ordering across replicas is irrelevant
-        -- everything is keyed by ``seq_id`` via ``running_maps``.
-        """
-        num_finish = 0
-        while True:
-            ipc_package: IPCPackage = self.comm.recv_output()
-            if ipc_package is None:
-                break
-            num_finish += self._apply_ipc_package(ipc_package)
-        return num_finish
-
-    def _apply_ipc_package(self, ipc_package):
-        if ipc_package is not None:
-            for idx, id in enumerate(ipc_package.act_schedule_ids):
-                # Under overlap scheduling a worker can emit a trailing token
-                # for a sequence it freed one step earlier (EOS detected after
-                # the next step was already launched), so the driver may have
-                # popped ``id`` already. Drop such a stale post-free token
-                # instead of crashing the engine on a missing running_maps key.
-                seq: GenerationSequence = self.running_maps.get(id)
-                if seq is None:
-                    continue
-                if len(ipc_package.next_tokens) != 0:
-                    token_id = ipc_package.next_tokens[idx]
-                    # MTP: a per-seq entry may be a LIST of committed tokens.
-                    tokens = token_id if isinstance(token_id, list) else [token_id]
-                    for t in tokens:
-                        seq.append(t)
-            # Aborts (including queued requests) carry free_ids without any
-            # acted token rows. Retire them independently, exactly once.
-            retired = []
-            for id in ipc_package.free_ids:
-                if self.running_maps.pop(id, None) is None:
-                    continue
-                retired.append(id)
-            self.free_finish_ids(retired)
-            if getattr(ipc_package, "request_errors", {}):
-                from gllm.runtime.sequence import RequestCapacityError
-                raise RequestCapacityError(next(iter(ipc_package.request_errors.values())))
-            return len(retired)
-        return 0
-
-    def send_ipc_package(self, log=True):
-        # Atomically claim the pending intake so a concurrent ``add_requests``
-        # (running on another executor thread) can't have a request dropped in
-        # the gap between reading ``wait_lists`` and clearing it. Anything that
-        # arrives after this swap simply goes to the next tick's fresh list.
-        with self._pending_lock:
-            hold = self._hold_new_requests
-            if (hold or len(self.wait_lists) == 0) and len(self.abort_ids) == 0:
-                return
-            if hold:
-                wait_lists = []
-            else:
-                wait_lists = self.wait_lists
-                self.wait_lists = []
-            abort_ids = self.abort_ids
-            self.abort_ids = []
-
-        for seq in wait_lists:
-            self.running_maps[seq.seq_id] = seq
-        if self.dp_size > 1:
-            self._send_ipc_package_dp(wait_lists, abort_ids, log)
-            return
-        ipc_package = IPCPackage(wait_lists)
-        if len(abort_ids) != 0:
-            logger.warning(
-                f"Abort {len(abort_ids)} request(s) due to loss of network connection"
-            )
-        ipc_package.abort_ids = abort_ids
-        ipc_package.log = log
-        self.comm.send_ipc_package(ipc_package)
-
-    def _send_ipc_package_dp(self, wait_lists, abort_ids, log=True):
-        """Spread new requests across DP replicas; broadcast aborts to all.
-
-        New sequences are sent one per package so zmq delivers each to exactly
-        one replica (that replica then owns the seq's KV for its whole lifetime).
-        Sequences are round-robined across replicas. Aborts don't carry replica ownership on
-        the frontend, so they are broadcast to every replica; a replica that
-        doesn't own the seq_id simply ignores the unknown id.
-
-        ``wait_lists`` / ``abort_ids`` are the snapshots already claimed (and
-        cleared from ``self``) by :meth:`send_ipc_package` under the lock.
-        """
-        sent = set()
-        for seq in wait_lists:
-            pkg = IPCPackage([seq])
-            pkg.log = log
-            self.comm.send_ipc_package_to_dp(pkg, self._dp_rr)
-            sent.add(self._dp_rr)
-            self._dp_rr = (self._dp_rr + 1) % self.dp_size
-        if wait_lists:
-            # Replicas run every forward together: wake the ones that got no
-            # request, which may be blocked waiting for input.
-            for rank in range(self.dp_size):
-                if rank not in sent:
-                    wake = IPCPackage([])
-                    wake.log = log
-                    self.comm.send_ipc_package_to_dp(wake, rank)
-        if len(abort_ids) != 0:
-            logger.warning(
-                f"Abort {len(abort_ids)} request(s) due to loss of network connection"
-            )
-            abort_pkg = IPCPackage([])
-            abort_pkg.abort_ids = abort_ids
-            abort_pkg.log = log
-            self.comm.broadcast_ipc_package_to_dp(abort_pkg)
-
-    def send_control_command(self, control_cmd: str):
-        ipc_package = IPCPackage([])
-        ipc_package.control_cmd = control_cmd
-        if self.dp_size > 1:
-            # Control commands (profiler start/stop) must reach every replica.
-            self.comm.broadcast_ipc_package_to_dp(ipc_package)
-        else:
-            self.comm.send_ipc_package(ipc_package)
-
-    def start_profile(self):
-        self.send_control_command("start_profile")
-
-    def stop_profile(self):
-        self.send_control_command("stop_profile")
-
-    def schedule(self, log=True):
-        self.check_worker_alive()
-        num_finish_seqs = self.recv_ipc_package()
-        self.send_ipc_package(log)
-        return num_finish_seqs
-
-    def check_seq_length(self, token_ids: List[int], output_len: Optional[int]):
-        try:
-            resolve_output_len(len(token_ids), output_len, self.model_max_length)
-        except ValueError as exc:
-            logger.warning(f"Ignore seq: {exc}")
-            return False
-        return True
-
-    def allocate_seq(
-        self,
-        token_ids: List[int],
-        output_len=None,
-        ignore_eos=False,
-        temperature=None,
-        top_p=None,
-        top_k=None,
-        repetition_penalty=None,
-        mm_contents=None,
-        mm_items=None,
-        logprobs_enabled=False,
-        num_top_logprobs=0,
-        prompt_logprobs_enabled=False,
-        num_prompt_logprobs=0,
-        structured_output=None,
-    ):
-        # Validate before allocating an id, including for direct engine callers
-        # that bypass the HTTP length check. None means all remaining context.
-        requested_output_len = output_len
-        if structured_output is not None and ignore_eos:
-            raise ValueError("Structured output does not support ignore_eos.")
-        output_len = resolve_output_len(
-            len(token_ids), output_len, self.model_max_length
-        )
-        # Models without a ``generation_config.json`` (e.g. Qwen3.5-0.8B)
-        # leave the HF ``GenerationConfig`` defaults as ``None``, which then
-        # crashes ``InputData.prepare_sample``'s ``async_tensor_h2d`` H2D
-        # copy. Fall back to neutral greedy defaults when both the caller
-        # and the model config leave the field unset.
-        gen = self.generation_config
-        temperature = _resolve_sampling_param(temperature, gen.temperature, 1.0)
-        top_p = _resolve_sampling_param(top_p, gen.top_p, 1.0)
-        # Honor the model's sampling defaults; explicit top_k=1 still selects
-        # greedy decoding, as does an absent caller and model default.
-        top_k = _resolve_sampling_param(top_k, gen.top_k, 1)
-        repetition_penalty = _resolve_sampling_param(
-            repetition_penalty, gen.repetition_penalty, 1.0
-        )
-        seq = GenerationSequence(
-            self.id_allocator.allocate(),
-            token_ids,
-            self.finish_tokens,
-            output_len,
-            ignore_eos,
-            temperature,
-            top_p,
-            top_k,
-            repetition_penalty,
-            mm_contents,
-            logprobs_enabled,
-            num_top_logprobs,
-            prompt_logprobs_enabled,
-            num_prompt_logprobs,
-            structured_output=structured_output,
-        )
-        # Encoder-disaggregation: the ordered raw mm items the encoder will
-        # process. Present only on the disaggregated LM frontend; ``None`` for
-        # text and for the monolith path.
-        seq.mm_items = mm_items
-        # Disaggregated vision expands its skeleton after encoder metadata
-        # arrives. Retain the original request to resolve against that length.
-        seq.requested_output_len = requested_output_len
-        seq.model_max_length = self.model_max_length
-        return seq
-
-    def free_finish_ids(self, finish_ids: List[int]):
-        for id in finish_ids:
-            self.id_allocator.free(id)
+    def _run(self, route, bodies: List[dict], progress_bar: bool) -> List[dict]:
+        bar = tqdm.tqdm(total=len(bodies), ncols=100, disable=not progress_bar)
+        responses = route([json.dumps(b) for b in bodies], lambda: bar.update(1))
+        bar.close()
+        return [_response(r) for r in responses]
 
     def generate(
         self,
-        prompts: List[str] = None,
-        tokens: List[List[int]] = None,
-        output_lens: List[int] = None,
-        temperature=None,
-        top_p=None,
-        top_k=None,
+        prompts: Optional[List[str]] = None,
+        tokens: Optional[List[List[int]]] = None,
+        output_lens: Optional[List[Optional[int]]] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        repetition_penalty: Optional[float] = None,
+        ignore_eos: bool = False,
+        stop: Optional[Union[str, List[str]]] = None,
         progress_bar: bool = True,
-        log_stats: bool = False,
-    ):
-        seqs: List[GenerationSequence] = []
-        assert prompts is not None or tokens is not None
-        num_seqs = len(prompts) if prompts is not None else len(tokens)
-        for idx in range(num_seqs):
-            token_ids = (
-                tokens[idx]
-                if tokens is not None
-                else self.model_runner.encode(prompts[idx])
+    ) -> List[GenerateOutput]:
+        """Complete raw prompts (text, tokenized without a chat template, or
+        token ids). Unset sampling parameters take the model's defaults; an
+        unset output length runs to the end of the context."""
+        assert (prompts is None) != (tokens is None), "pass prompts or tokens"
+        if tokens is None:
+            tokens = [self.encode(p) for p in prompts]
+        bodies = []
+        for i, ids in enumerate(tokens):
+            params = _sampling(
+                max_tokens=output_lens[i] if output_lens is not None else None,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repetition_penalty=repetition_penalty,
+                stop=stop,
             )
-            output_len_each = output_lens[idx] if output_lens is not None else None
-            if self.check_seq_length(token_ids, output_len_each):
-                seq = self.allocate_seq(
-                    token_ids, output_len_each, False, temperature, top_p, top_k
-                )
-                seqs.append(seq)
-        self.add_requests(seqs)
+            params["ignore_eos"] = ignore_eos
+            bodies.append({"token_ids": list(ids), "sampling_params": params,
+                           "return_token_ids": True, "output_mode": "text"})
+        outputs = []
+        for r in self._run(self._engine.generate, bodies, progress_bar):
+            choice = r["choices"][0]
+            outputs.append(GenerateOutput(r["prompt_token_ids"], choice["token_ids"],
+                                          choice.get("text", ""), choice["finish_reason"]))
+        return outputs
 
-        # Set ``progress_bar=False`` (e.g. when piping to a log file) to skip
-        # the tqdm bar: off-TTY tqdm cannot rewrite the line in place and would
-        # emit a fresh progress line on every refresh -> thousands of spam
-        # lines. We track progress with our own counter (a ``disable=True``
-        # tqdm is a no-op whose ``.n`` never advances, so it cannot drive the
-        # loop condition). ``log_stats=True`` re-enables the TP0 scheduler's
-        # own periodic ``#wait #run #prefill #decode memory_util`` status line
-        # (the same one the online server prints), off by default here.
-        pbar = tqdm.tqdm(total=len(seqs), ncols=100, disable=not progress_bar)
-        done = 0
-        while done != len(seqs):
-            num_finish_seqs = self.schedule(log=log_stats)
-            if num_finish_seqs:
-                done += num_finish_seqs
-                pbar.update(num_finish_seqs)
-        pbar.close()
+    def chat(
+        self,
+        messages: Union[List[dict], List[List[dict]]],
+        max_tokens: Optional[Union[int, List[Optional[int]]]] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        repetition_penalty: Optional[float] = None,
+        progress_bar: bool = True,
+        **request,
+    ) -> List[ChatOutput]:
+        """Chat completions for one conversation or a list of them, in
+        OpenAI message format (images as ``image_url`` parts with http or
+        data URLs). ``max_tokens`` may give one cap per conversation. Other
+        ``/v1/chat/completions`` fields (``tools``,
+        ``chat_template_kwargs``, ``response_format``, ...) pass through."""
+        conversations = [messages] if messages and isinstance(messages[0], dict) else messages
+        base = {"model": self._engine.model, **request}
+        base.update(_sampling(temperature=temperature, top_p=top_p, top_k=top_k,
+                              repetition_penalty=repetition_penalty))
+        caps = max_tokens if isinstance(max_tokens, list) else [max_tokens] * len(conversations)
+        bodies = [{**base, **_sampling(max_tokens=cap), "messages": c}
+                  for c, cap in zip(conversations, caps)]
+        outputs = []
+        for r in self._run(self._engine.chat, bodies, progress_bar):
+            choice, usage = r["choices"][0], r["usage"]
+            message = choice["message"]
+            outputs.append(ChatOutput(
+                text=message.get("content"),
+                finish_reason=choice["finish_reason"],
+                reasoning_content=message.get("reasoning_content"),
+                tool_calls=message.get("tool_calls") or [],
+                prompt_tokens=usage["prompt_tokens"],
+                completion_tokens=usage["completion_tokens"],
+            ))
+        return outputs
 
-        for seq in seqs:
-            seq.prompt = self.model_runner.decode(seq[: seq.raw_prompt_len])
-            seq.output = self.model_runner.decode(seq[seq.raw_prompt_len :])
-
-        return seqs
+    def shutdown(self) -> None:
+        engine = self.__dict__.pop("_engine", None)
+        if engine is not None:
+            engine.shutdown()
