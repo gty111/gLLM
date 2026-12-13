@@ -1298,9 +1298,7 @@ class MtpMixin:
             and self._piecewise_runner.can_run(total_tokens)
         ):
             self._prepare_attention_metadata(self.input_data)
-            self._fixup_vl_decode_embeddings(
-                self.input_data.num_leading_decode_tokens()
-            )
+            self._fixup_vl_decode_embeddings()
             mixed_embeddings = self.input_hidden_states[:total_tokens]
             with torch.profiler.record_function("gllm::mtp_target_mixed_piecewise"):
                 all_hidden = self._piecewise_runner.run(

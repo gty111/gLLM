@@ -1174,8 +1174,7 @@ class ModelRunner(
         if is_first_pp_rank() and self.use_mm:
             # See ``_fixup_vl_decode_embeddings`` for why this is required
             # without overlap scheduling.
-            num_decode_tokens = self.input_data.num_leading_decode_tokens()
-            self._fixup_vl_decode_embeddings(num_decode_tokens)
+            self._fixup_vl_decode_embeddings()
             output = self.model(
                 self.input_data,
                 (
@@ -1770,15 +1769,9 @@ class OverlapModelRunner(ModelRunner):
                     self.model.ret_residual,
                 )
 
-            # This per-row Python sum only feeds the VL re-embed, which is a
-            # no-op unless ``use_mm``. It runs between the previous batch's
-            # last GPU work and this batch's forward, so on a text model it
-            # was pure bubble.
+            # The VL re-embed of the leading text tokens.
             if self.use_mm:
-                num_decode_tokens = (
-                    self.input_data.num_leading_decode_tokens()
-                )
-                self._fixup_vl_decode_embeddings(num_decode_tokens)
+                self._fixup_vl_decode_embeddings()
 
             num_cal_tokens = self._run_forward_on_stream(
                 num_cal_tokens, dp_padded_size=dp_padded_size

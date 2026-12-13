@@ -50,7 +50,6 @@ def test_staged_partition_ignores_records_and_counts_verify_rows():
     )
     data.num_decode_rows = lambda: InputData.num_decode_rows(data)
     assert InputData.num_decode_rows(data) == 2
-    assert InputData.num_leading_decode_tokens(data) == 8
     assert InputData.row_span(data, 2) == (30, 35)
 
 
@@ -94,3 +93,82 @@ def test_prebuilt_input_embeds_verify_rows_as_decode_rows(monkeypatch):
     )
     model_runner.ModelRunner.prepare_input(runner, input_data=object())
     assert seen == {"num_decodes": 2, "rows": "rows"}
+
+
+def _text_owner(**kw):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(**{"uses_mrope": True, "disagg_embeds": {}, **kw})
+
+
+def test_steps_without_media_skip_the_host_pass():
+    """A step whose prefill rows carry no media embeds and positions every
+    token on the device; one media row (or a pending disaggregated encode)
+    keeps the multimodal pass."""
+    from types import SimpleNamespace
+
+    from gllm.multimodal.mixin import MmMixin
+
+    owner = _text_owner()
+    owner._mm_text_only = lambda seqs, nd: MmMixin._mm_text_only(owner, seqs, nd)
+    media = SimpleNamespace(seq_id=1, mm_contents={"image": [object()]})
+    text = SimpleNamespace(seq_id=2, mm_contents=None)
+    rows = SimpleNamespace(qsl=torch.tensor([0, 2, 9, 14]))
+    # A media request's decode row does not count.
+    ctx = MmMixin._mm_prepare_cpu(owner, [media, text, text], num_decodes=1, rows=rows)
+    assert ctx["num_text_tokens"] == 14 and ctx["num_decode_tokens"] == 2
+    assert ctx["mrope_positions"] is None and ctx["prefill_works"] == []
+    assert not MmMixin._mm_text_only(owner, [text, media], 1)
+    owner.disagg_embeds = {2: object()}
+    assert not MmMixin._mm_text_only(owner, [media, text], 1)
+    assert not MmMixin._mm_text_only(_text_owner(uses_mrope=False), [text], 0)
+
+
+def test_text_mrope_positions_add_each_rows_delta():
+    """Device-derived positions of a step without media match the host
+    pass: the plain position plus the row's rotary offset on all axes."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from gllm.runtime.input_data import InputData
+    from gllm.runtime.input_kernels import ROW_W, RowField
+
+    ctx, qlen, delta = [5, 9, 0, 3], [1, 1, 4, 2], [-3, 40, 0, 0]
+    meta = np.zeros((4, ROW_W), dtype=np.int64)
+    meta[:, RowField.DELTA] = delta
+    positions = torch.cat([torch.arange(c, c + n) for c, n in zip(ctx, qlen)])
+    data = SimpleNamespace(
+        tokens_cpu=torch.zeros(8), positions=positions,
+        mrope_positions=torch.full((3, 16), -1, dtype=torch.long),
+        row_meta_cpu=meta, row_qlen_cpu=np.array(qlen, dtype=np.int32))
+    InputData.derive_text_mrope_positions(data)
+    want = positions + torch.tensor(np.repeat(delta, qlen))
+    assert torch.equal(data.mrope_positions[:, :8], want.expand(3, -1))
+    assert data.mrope_positions_cpu.shape == (3, 8)
+    assert InputData.get_position(data).data_ptr() == data.mrope_positions.data_ptr()
+
+
+def test_text_tokens_embed_prompt_placeholders_as_zero():
+    """The leading text tokens embed from their ids; a prompt token naming a
+    media placeholder embeds as id 0, decode tokens as sampled."""
+    from types import SimpleNamespace
+
+    import gllm.multimodal.mixin as mixin
+
+    table = torch.nn.Embedding(16, 4)
+    model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(embed_tokens=table)),
+                            get_mm_placeholder_token_ids=lambda: [9])
+    hidden = torch.zeros(8, 4)
+    owner = SimpleNamespace(
+        use_mm=True, model=model, input_hidden_states=hidden, _vl_text_tokens=(6, 2),
+        input_data=SimpleNamespace(embedding_size=6, tokens=torch.tensor([9, 3, 4, 9, 5, 9, 7, 7])))
+    owner._mm_placeholder_ids = lambda: mixin.MmMixin._mm_placeholder_ids(owner)
+    orig = mixin.is_first_pp_rank
+    mixin.is_first_pp_rank = lambda: True
+    with torch.no_grad():
+        mixin.MmMixin._fixup_vl_decode_embeddings(owner)
+    mixin.is_first_pp_rank = orig
+    with torch.no_grad():
+        want = table(torch.tensor([9, 3, 4, 0, 5, 0]))
+    assert torch.equal(hidden[:6], want) and torch.equal(hidden[6:], torch.zeros(2, 4))

@@ -212,6 +212,15 @@ class MmMixin:
         """
         if num_decodes is not None and not 0 <= num_decodes <= len(seqs):
             raise ValueError("decode partition is outside the current batch")
+        if self._mm_text_only(seqs, num_decodes):
+            # No row carries media: the forward embeds every token from its
+            # id and derives the positions on the device.
+            return {
+                "prefill_works": [],
+                "mrope_positions": None,
+                "num_decode_tokens": int(rows.qsl[num_decodes]),
+                "num_text_tokens": int(rows.qsl[-1]),
+            }
         batch_positions: List[torch.Tensor] = []
         prefill_works: List[Dict] = []
         num_decode_tokens = 0
@@ -369,6 +378,16 @@ class MmMixin:
             "num_decode_tokens": num_decode_tokens,
         }
 
+    def _mm_text_only(self, seqs, num_decodes: int) -> bool:
+        """Whether no prefill row of the step carries media, for a Qwen-VL
+        model, whose text embedding is the token embedding."""
+        if not self.uses_mrope:
+            return False
+        return all(
+            seq.mm_contents is None and seq.seq_id not in self.disagg_embeds
+            for seq in seqs[num_decodes:]
+        )
+
     def _mm_decode_positions(self, seqs: List[GenerationSequence], ctx, qlen):
         """Positions for a block of decode rows, staged with cached context
         ``ctx`` and ``qlen`` query tokens each, built in one pass.
@@ -412,6 +431,15 @@ class MmMixin:
         if start >= n:
             return tail
         return torch.cat((prompt_positions[..., start:], tail), dim=-1)
+
+    def _mm_placeholder_ids(self) -> torch.Tensor:
+        """The model's media placeholder ids, on the device."""
+        ids = getattr(self, "_mm_placeholder_ids_dev", None)
+        if ids is None:
+            ids = self._mm_placeholder_ids_dev = torch.tensor(
+                self.model.get_mm_placeholder_token_ids(),
+                device=self.input_hidden_states.device)
+        return ids
 
     def _mm_placeholder_mask(self, input_ids_cpu: torch.Tensor) -> torch.Tensor:
         """Which of ``input_ids_cpu`` are multimodal placeholders (on CPU)."""
@@ -802,6 +830,21 @@ class MmMixin:
         # buffer-write at the end of this method stitches the non-``None``
         # chunks into the right rows of the model's deepstack buffer.
         batch_deepstack: List[Optional[torch.Tensor]] = []
+        # Leading tokens the forward embeds from their ids: the decode rows,
+        # or every row of a step without media.
+        num_text_tokens = ctx.get("num_text_tokens")
+        self._vl_text_tokens = (
+            num_text_tokens or ctx["num_decode_tokens"], ctx["num_decode_tokens"])
+        if num_text_tokens is not None:
+            if not num_text_tokens:
+                return None
+            # Overwritten by ``_fixup_vl_decode_embeddings`` before the
+            # forward reads it.
+            return torch.empty(
+                (num_text_tokens, self.hidden_size),
+                device=self.input_hidden_states.device,
+                dtype=self.input_hidden_states.dtype,
+            )
         works = ctx["prefill_works"]
         media_embeddings = self._mm_batch_prefill_media(works)
         for index, work in enumerate(works):
@@ -992,25 +1035,31 @@ class MmMixin:
         input_embeddings = self._mm_prepare_gpu(ctx)
         return input_embeddings, ctx["mrope_positions"]
 
-    def _fixup_vl_decode_embeddings(self, num_decode_tokens: int) -> None:
-        """Re-embed decode-token IDs into the front of ``input_hidden_states``.
+    def _fixup_vl_decode_embeddings(self) -> None:
+        """Embed the leading text tokens into ``input_hidden_states``.
 
         ``_mm_prepare_gpu`` inserts an ``torch.empty()`` placeholder for the
-        decode rows of every VL batch and relies on this method to overwrite
-        those rows with the real text embeddings *before* the model forward
-        reads them. Both the no-overlap base path (:meth:`forward`) and the
+        decode rows of every VL batch (every row of a batch without media)
+        and relies on this method to overwrite those rows with the real text
+        embeddings *before* the model forward reads them. Prompt tokens that
+        name a media placeholder embed as id 0, as the multimodal pass
+        embeds text. Both the no-overlap base path (:meth:`forward`) and the
         overlap path (:meth:`OverlapModelRunner.run_batch_async`) must call
         this; otherwise the model consumes uninitialized memory for every
         decode token and silently produces garbage from the first decode
         step onward.
         """
+        num_tokens, num_decode_tokens = getattr(self, "_vl_text_tokens", (0, 0))
         if (
             self.use_mm
             and is_first_pp_rank()
             and self.input_data.embedding_size > 0
-            and num_decode_tokens > 0
+            and num_tokens > 0
         ):
-            decode_embeds = self.model.language_model.model.embed_tokens(
-                self.input_data.tokens[:num_decode_tokens]
-            )
-            self.input_hidden_states[:num_decode_tokens] = decode_embeds
+            ids = self.input_data.tokens[:num_tokens]
+            if num_tokens > num_decode_tokens:
+                ids = ids.clone()
+                prompt = ids[num_decode_tokens:]
+                prompt.masked_fill_(torch.isin(prompt, self._mm_placeholder_ids()), 0)
+            self.input_hidden_states[:num_tokens] = (
+                self.model.language_model.model.embed_tokens(ids))

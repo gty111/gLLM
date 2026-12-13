@@ -333,8 +333,7 @@ class CudaGraphMixin:
         if embedding_size:
             if embedding_size != num_tokens:
                 return None
-            num_decode_tokens = self.input_data.num_leading_decode_tokens()
-            self._fixup_vl_decode_embeddings(num_decode_tokens)
+            self._fixup_vl_decode_embeddings()
             return self.input_hidden_states[:num_tokens]
 
         embed = getattr(self.model, "embed_input_ids", None)

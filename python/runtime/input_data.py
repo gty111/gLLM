@@ -375,11 +375,6 @@ class InputData:
         start = int(self.row_ctx_cpu[i])
         return start, start + int(self.row_qlen_cpu[i])
 
-    def num_leading_decode_tokens(self) -> int:
-        """Tokens of the leading rows whose prompt is computed: the rows a
-        VL forward embeds as text after the multimodal pass."""
-        return int(self.query_start_loc_cpu[self.num_decode_rows()])
-
     def _materialize_staged(self, seqs, step, device, plan) -> None:
         n = len(seqs)
         meta = step.meta
@@ -505,8 +500,8 @@ class InputData:
         self._derive_device_metadata()
         num_tokens = self.tokens_cpu.shape[0]
         if (
-            hasattr(self, "mrope_positions_cpu")
-            and self.mrope_positions_cpu is not None
+            getattr(self, "mrope_positions_cpu", None) is not None
+            and not self.mrope_positions_cpu.is_meta
         ):
             self.mrope_positions[:, : self.mrope_positions_cpu.shape[1]].copy_(
                 self.mrope_positions_cpu, non_blocking=True
@@ -848,12 +843,32 @@ class InputData:
         else:
             return self.positions[: self.tokens_cpu.shape[0]]
 
-    def set_mrope_position(self, mrope_positions: torch.Tensor):
+    def set_mrope_position(self, mrope_positions: Optional[torch.Tensor]):
+        """Install the step's ``[3, n]`` mrope positions; ``None`` derives
+        them on the device for a step without media rows."""
+        if mrope_positions is None:
+            self.derive_text_mrope_positions()
+            return
         self.mrope_positions_cpu = mrope_positions
         if self.use_buffer:
             self.mrope_positions[:, : self.mrope_positions_cpu.shape[1]].copy_(
                 self.mrope_positions_cpu, non_blocking=True
             )
+
+    def derive_text_mrope_positions(self) -> None:
+        """mrope positions of a step whose rows carry no media, written on
+        the device: each token's position plus its row's rotary offset (the
+        plan's ``DELTA``, non-zero only for a media request's later rows) on
+        all three axes."""
+        n = int(self.tokens_cpu.shape[0])
+        positions = self.mrope_positions[:, :n]
+        positions.copy_(self.positions[:n].expand(3, -1))
+        delta = self.row_meta_cpu[:, RowField.DELTA]
+        if delta.any():
+            per_token = np.repeat(delta, self.row_qlen_cpu.astype(np.int64))
+            positions += torch.from_numpy(per_token).to(positions.device)
+        # ``get_position`` reads the buffer through this shape.
+        self.mrope_positions_cpu = torch.empty((3, n), device="meta")
 
     def get_seq_lens(self):
         return self.seq_lens[: self.seq_lens_cpu.shape[0]]

@@ -10,11 +10,18 @@ from staged_rows import staged
 @pytest.mark.parametrize(('uses_mrope', 'tuple_output'), [(False, False), (True, True)])
 @torch.inference_mode()
 def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, uses_mrope, tuple_output):
-    if uses_mrope and not torch.cuda.is_available():
-        pytest.skip('MRoPE staging requires CUDA pinned memory')
     runner, weight, calls = make_mm_runner(uses_mrope, tuple_output)
     tokens = [10, 11, 126, 13, 14, 15, 16, 17, 18, 19]
     seq = GenerationSequence(1, tokens, [], output_len=8)
+    if uses_mrope:
+        # A Qwen-VL step without media embeds and positions on the device.
+        seq.computed_token_num, seq.to_compute_token_num = 3, 4
+        ctx = runner._mm_prepare_cpu([seq], **staged([seq]))
+        assert ctx['prefill_works'] == [] and ctx['mrope_positions'] is None
+        output = runner._mm_prepare_gpu(ctx)
+        assert output.shape == (4, weight.shape[1]) and runner._vl_text_tokens == (4, 0)
+        assert calls == [] and seq.seq_id not in runner.embedding_cache
+        return
     reference_ids = torch.tensor(tokens).masked_fill(torch.tensor(tokens) >= 126, 0)
     reference = torch.nn.functional.embedding(reference_ids, weight)
     for start, end in [(0, 3), (3, 7), (7, 10)]:
