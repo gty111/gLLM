@@ -54,7 +54,7 @@ def test_default_budget_survives_cache_progress_and_preemption():
 @pytest.mark.parametrize("requested,expected", [(None, 2), (1, 1), (2, 2)])
 def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expected):
     from gllm.disagg.lm_manager import DisaggCoordinator, DisaggEvents, _PendingSeq
-    from gllm.layers.rotary_embedding import MRotaryEmbedding
+    from gllm.multimodal.mixin import MmMixin
     from gllm.runtime.model_runner import ModelRunner
 
     seq = make_seq([1, 126, 2], requested, context=8)
@@ -66,16 +66,21 @@ def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expect
     coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
     coordinator.image_token_id = 126
     coordinator.video_token_id = 127
-    coordinator.mr = SimpleNamespace(model=SimpleNamespace(
-        config=None, get_mm_placeholder_token_ids=lambda: [126, 127],
+    mr = coordinator.mr = SimpleNamespace(uses_mrope=True, model=SimpleNamespace(
+        config=SimpleNamespace(
+            image_token_id=126, video_token_id=127,
+            vision_config=SimpleNamespace(spatial_merge_size=1)),
+        get_mm_placeholder_token_ids=lambda: [126, 127],
     ))
+    mr._mm_set_mrope = lambda *args: MmMixin._mm_set_mrope(mr, *args)
     monkeypatch.setattr(ModelRunner, "_splice_mm_pad_ids", lambda *args: args[0])
-    monkeypatch.setattr(MRotaryEmbedding, "get_input_positions", lambda **kwargs: (None, 0))
     events = DisaggEvents()
     coordinator._admit_meta_complete(pending, events)
     assert seq.token_ids == [1, 126, 126, 126, 126, 2]
     assert seq.raw_prompt_len == 6
     assert seq.output_len == expected
+    # The image is a 2x2 grid at offset 1; text after it resumes at 3.
+    assert seq.mrope_table.tolist() == [[1, 1, 2, 2, 0]] and seq.mrope_delta == -2
     assert len(events.admits) == 1
 
 

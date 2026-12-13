@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from gllm.disagg.runner_mixin import DisaggSeqState
+from gllm.multimodal import mrope
 from gllm.runtime.model_runner import EmbeddingInfo
 from gllm.runtime.sequence import GenerationSequence
 from staged_rows import staged
@@ -37,9 +38,7 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, u
         torch.testing.assert_close(ctx['mrope_positions'], positions)
         info = runner.embedding_cache[seq.seq_id]
         assert info.multimodal_embeddings is None
-        assert info.prompt_positions is None
         assert info.is_multimodal_cpu is None
-        assert info.mrope_position_delta == 0
     assert [len(x) for x in calls] == [3, 4, 3]
 
     # A fresh request can begin after a prefix-cache hit without embedding
@@ -73,11 +72,12 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
     decode.prompt_len = 2
     decode.computed_token_num = 2
     decode.to_compute_token_num = 1
-    runner.embedding_cache[1] = EmbeddingInfo(mrope_position_delta=5)
+    decode.mrope_delta = 5
     text = GenerationSequence(2, [20, 21, 22, 23, 24], [], output_len=8)
     text.computed_token_num = 2
     text.to_compute_token_num = 2
-    media = GenerationSequence(3, [30, 31, 32, 33], [], output_len=8, mm_contents={'image': ['unused'], 'video': []})
+    media = GenerationSequence(3, [30, 126, 126, 33], [], output_len=8, mm_contents={'image': ['unused'], 'video': []})
+    runner._mm_set_mrope(media, torch.tensor([[1, 1, 2]]), None)
     media.computed_token_num = 1
     media.to_compute_token_num = 2
     image_embeddings = weight[30:34].clone()
@@ -85,8 +85,6 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
     runner.embedding_cache[3] = EmbeddingInfo(
         multimodal_embeddings=torch.cat([image_embeddings[1:3], deepstack[0, 1:3]], dim=1),
         is_multimodal_cpu=torch.tensor([False, True, True, False]),
-        prompt_positions=torch.arange(40, 44).expand(3, -1),
-        mrope_position_delta=40,
     )
     cleared, written = [], []
     runner.model._clear_deepstack_input_embeds = lambda n: cleared.append(n)
@@ -95,8 +93,10 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
     assert output.shape == (5, 4)  # First row is the existing decode placeholder.
     torch.testing.assert_close(output[1:3], weight[22:24])
     torch.testing.assert_close(output[3:], image_embeddings[1:3])
-    torch.testing.assert_close(positions, torch.tensor([7, 2, 3, 41, 42]).expand(3, -1))
-    assert [x.tolist() for x in calls] == [[22, 23], [31, 32]]
+    # The image is one row of two tokens at prompt offset 1.
+    want = torch.tensor([[7, 2, 3, 1, 1], [7, 2, 3, 1, 1], [7, 2, 3, 1, 2]])
+    torch.testing.assert_close(positions, want)
+    assert [x.tolist() for x in calls] == [[22, 23], [126, 126]]
     assert runner.embedding_cache[3].multimodal_embeddings.shape == (2, 8)
     assert cleared == [5]
     assert len(written) == 1 and written[0][1] == 3
@@ -173,11 +173,11 @@ def test_disaggregated_visual_features_expand_with_ready_prefix(make_mm_runner):
         num_items=2, item_span=[(2, 4), (6, 8)], item_modality=['image', 'image'],
         item_ready=[True, False],
         image_grid_thw=None, video_grid_thw=None, input_ids_cpu=torch.tensor(tokens),
-        is_multimodal_cpu=mask, prompt_positions=torch.arange(20, 29).expand(3, -1),
-        mrope_position_delta=20, prompt_len=len(tokens),
+        is_multimodal_cpu=mask, prompt_len=len(tokens),
         item_rows=[2, 0], item_pages=[[2], [0]],
     )
     runner.disagg_register(seq.seq_id, state)
+    runner._mm_set_mrope(seq, torch.tensor([[1, 1, 2]]), torch.tensor([[1, 1, 2]]))
     expected = weight[torch.tensor(tokens).masked_fill(mask, 0)].clone()
     expected[mask] = features
     for start, end in [(0, 3), (3, 6), (6, 9)]:
@@ -187,7 +187,7 @@ def test_disaggregated_visual_features_expand_with_ready_prefix(make_mm_runner):
         seq.to_compute_token_num = end - start
         output, positions = runner.mm_prepare_inputs([seq], **staged([seq]))
         torch.testing.assert_close(output, expected[start:end])
-        torch.testing.assert_close(positions, torch.arange(start + 20, end + 20).expand(3, -1))
+        torch.testing.assert_close(positions, torch.from_numpy(mrope.span_positions(seq.mrope_table, start, end)))
         if end < len(tokens):
             info = runner.embedding_cache[seq.seq_id]
             assert info.coverage_len == 6

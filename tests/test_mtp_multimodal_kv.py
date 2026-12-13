@@ -22,7 +22,6 @@ def install_visual(runner, seq):
     features = torch.arange(40, dtype=torch.float32).reshape(5, 8) + 1000
     runner.embedding_cache[seq.seq_id] = EmbeddingInfo(
         multimodal_embeddings=features, is_multimodal_cpu=mask,
-        prompt_positions=torch.arange(8), mrope_position_delta=0,
     )
     return mask, features
 

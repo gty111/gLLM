@@ -19,8 +19,9 @@ def staged(seqs, num_decodes=0):
         samples.append(int(finishes))
         nxt.append(-1 if finishes else s.token_ids[end])
     qsl = torch.tensor([0, *np.cumsum(qlen).tolist()])
+    delta = np.array([int(getattr(s, "mrope_delta", 0) or 0) for s in seqs], dtype=np.int64)
     rows = StagedRows(ctx, qlen, torch.tensor(ids, dtype=torch.long), qsl,
-                      np.array(samples), np.array(nxt))
+                      np.array(samples), np.array(nxt), delta)
     return {"num_decodes": num_decodes, "rows": rows}
 
 

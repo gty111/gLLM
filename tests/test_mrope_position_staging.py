@@ -1,36 +1,25 @@
 import torch
 
 
-def test_decode_positions_match_per_seq_reference():
+def test_decode_positions_add_each_rows_delta():
     from types import SimpleNamespace
 
     from gllm.layers.rotary_embedding import MRotaryEmbedding
     from gllm.multimodal.mixin import MmMixin
 
-    seqs = [
-        SimpleNamespace(seq_id=i, computed_token_num=c, seq_len=c + n, to_compute_token_num=n)
-        for i, (c, n) in enumerate([(5, 1), (17, 4), (0, 2), (9, 4)])
-    ]
-    # seq 2 is a runtime dummy with no embedding-cache entry.
-    cache = {0: SimpleNamespace(mrope_position_delta=-3),
-             1: SimpleNamespace(mrope_position_delta=0),
-             3: SimpleNamespace(mrope_position_delta=40)}
-    owner = SimpleNamespace(uses_mrope=True, embedding_cache=cache)
-    ctx = [s.computed_token_num for s in seqs]
-    qlen = [s.to_compute_token_num for s in seqs]
-    got, n = MmMixin._mm_decode_positions(owner, seqs, ctx, qlen)
+    ctx, qlen, delta = [5, 17, 0, 9], [1, 4, 2, 4], [-3, 0, 0, 40]
+    owner = SimpleNamespace(uses_mrope=True)
+    got, n = MmMixin._mm_decode_positions(owner, ctx, qlen, delta)
     want = torch.cat([
-        torch.tensor(MRotaryEmbedding.get_next_input_positions(
-            cache[s.seq_id].mrope_position_delta if s.seq_id in cache else 0,
-            s.computed_token_num, s.seq_len))
-        for s in seqs
+        torch.tensor(MRotaryEmbedding.get_next_input_positions(d, c, c + q))
+        for c, q, d in zip(ctx, qlen, delta)
     ], dim=1)
     assert n == 11
     assert got.dtype == torch.int64 and torch.equal(got, want)
 
     owner.uses_mrope = False
-    got, _ = MmMixin._mm_decode_positions(owner, seqs, ctx, qlen)
-    assert torch.equal(got, torch.cat([torch.arange(s.computed_token_num, s.seq_len) for s in seqs]))
+    got, _ = MmMixin._mm_decode_positions(owner, ctx, qlen, delta)
+    assert torch.equal(got, torch.cat([torch.arange(c, c + q) for c, q in zip(ctx, qlen)]))
 
 
 def test_staged_partition_ignores_records_and_counts_verify_rows():
@@ -56,15 +45,21 @@ def test_staged_partition_ignores_records_and_counts_verify_rows():
 def test_prefill_positions_continue_past_the_prompt_grid():
     """Output tokens prefilled again after a preemption continue the text
     positions with the prompt's rotary offset."""
-    from gllm.multimodal.mixin import MmMixin
+    import numpy as np
 
-    grid = torch.tensor([[0, 1, 2, 2, 3], [0, 1, 1, 2, 3], [0, 1, 2, 3, 3]])
-    got = MmMixin._mm_span_positions(grid, -1, 3, 8)
-    want = torch.cat([grid[:, 3:], (torch.arange(5, 8) - 1).expand(3, -1)], dim=1)
-    assert torch.equal(got, want)
-    assert torch.equal(MmMixin._mm_span_positions(grid, -1, 1, 4), grid[:, 1:4])
-    assert torch.equal(MmMixin._mm_span_positions(torch.arange(5), None, 6, 8),
-                       torch.arange(6, 8))
+    from gllm.multimodal import mrope
+
+    # text(0) | image 2x2 at [1, 5) | text(5)
+    tokens = [1, 9, 9, 9, 9, 2]
+    table, delta = mrope.segments(tokens, [[1, 4, 4]], [], image_token_id=9,
+                                  video_token_id=8, spatial_merge_size=2)
+    assert delta == -2
+    full = mrope.span_positions(table, 0, 9)
+    assert full.tolist() == [[0, 1, 1, 1, 1, 3, 4, 5, 6],
+                             [0, 1, 1, 2, 2, 3, 4, 5, 6],
+                             [0, 1, 2, 1, 2, 3, 4, 5, 6]]
+    assert np.array_equal(full[:, 6:], np.arange(6, 9) + delta + np.zeros((3, 1), dtype=np.int64))
+    assert np.array_equal(mrope.span_positions(table, 2, 7), full[:, 2:7])
 
 
 def test_prebuilt_input_embeds_verify_rows_as_decode_rows(monkeypatch):

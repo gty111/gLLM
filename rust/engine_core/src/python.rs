@@ -171,7 +171,7 @@ impl EngineCore {
     }
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, prompt_logprobs=false, sampling=(1.0, 1.0, 1)))]
+        *, hash_prompt=None, prompt_logprobs=false, sampling=(1.0, 1.0, 1), mrope_delta=0))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -183,8 +183,9 @@ impl EngineCore {
         hash_prompt: Option<Vec<i64>>,
         prompt_logprobs: bool,
         sampling: (f32, f32, i32),
+        mrope_delta: i64,
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, prompt_logprobs, sampling, mrope_delta: 0 };
+        let extras = Extras { hash_prompt, prompt_logprobs, sampling, mrope_delta };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -251,12 +252,6 @@ impl EngineCore {
     /// on an idle core. Returns the number of pages dropped.
     fn drop_cached_contents(&mut self) -> PyResult<usize> {
         self.core.drop_cached_contents().map_err(err)
-    }
-
-    /// Set a live request's multimodal rotary offset, which every later row
-    /// of it stages; false when the core no longer holds it.
-    fn set_mrope_delta(&mut self, seq_id: u64, delta: i64) -> bool {
-        self.core.set_mrope_delta(seq_id, delta)
     }
 
     /// Request slots released since the last plan; see `BatchPlan.released`.

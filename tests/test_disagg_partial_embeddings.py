@@ -68,8 +68,6 @@ def _state(pages=([0], [1, 2])):
         video_grid_thw=None,
         input_ids_cpu=torch.arange(20),
         is_multimodal_cpu=mask,
-        prompt_positions=torch.zeros(3, 20, dtype=torch.long),
-        mrope_position_delta=torch.zeros(1),
         prompt_len=20,
         item_rows=[0, 0],
         item_pages=[list(p) for p in pages],
@@ -95,8 +93,9 @@ def test_collect_reads_ready_rows_in_place():
     works = []
     runner = SimpleNamespace(
         embedding_cache={}, _disagg_ready_len=DisaggMixin._disagg_ready_len,
-        _mm_span_positions=MmMixin._mm_span_positions,
+        uses_mrope=False,
     )
+    runner._mm_positions = lambda seq, start, end: MmMixin._mm_positions(runner, seq, start, end)
     span = {"seq": SimpleNamespace(seq_id=0), "start": 0, "end": 13, "ids": None,
             "finishes": False}
     DisaggMixin._mm_disagg_collect(runner, span, st, works, [])

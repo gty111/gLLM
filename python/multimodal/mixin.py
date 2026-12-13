@@ -17,15 +17,13 @@ from transformers.image_utils import load_images
 from transformers.video_utils import load_video
 
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
-from gllm.layers.rotary_embedding import MRotaryEmbedding
+from gllm.multimodal import mrope
 from gllm.multimodal.batching import pack_media_items, split_media_items
 from gllm.runtime.sequence import GenerationSequence
 
 
 @dataclass
 class EmbeddingInfo:
-    prompt_positions: torch.Tensor = None
-    mrope_position_delta: torch.Tensor = None
     # Only encoded visual rows are retained between prefill chunks. Text and
     # deepstack embeddings are materialized for the scheduled span each time.
     multimodal_embeddings: Optional[torch.Tensor] = None
@@ -228,7 +226,7 @@ class MmMixin:
         if num_decodes:
             # Decode tokens: positions only; embed is deferred to fixup.
             decode_positions, num_decode_tokens = self._mm_decode_positions(
-                seqs[:num_decodes], rows.ctx[:num_decodes], rows.qlen[:num_decodes],
+                rows.ctx[:num_decodes], rows.qlen[:num_decodes], rows.delta[:num_decodes],
             )
             batch_positions.append(decode_positions)
 
@@ -309,26 +307,9 @@ class MmMixin:
                         seq, mm_input, image_grid_thw, video_grid_thw,
                         is_multimodal_cpu)
 
-                if self.uses_mrope:
-                    prompt_positions, mrope_position_delta = (
-                        MRotaryEmbedding.get_input_positions(
-                            input_tokens=seq.token_ids,
-                            hf_config=self.model.config,
-                            image_grid_thw=image_grid_thw,
-                            video_grid_thw=video_grid_thw,
-                            second_per_grid_ts=None,
-                        )
-                    )
-                    batch_positions.append(self._mm_span_positions(
-                        prompt_positions, mrope_position_delta, start, end))
-                else:
-                    # Kimi: plain 1-D positions over the full prompt. Stored in
-                    # EmbeddingInfo so decode can extrapolate; ``mrope_position
-                    # _delta`` is unused (decode uses ``torch.arange``).
-                    prompt_positions = torch.arange(len(seq.token_ids), device="cpu")
-                    mrope_position_delta = None
-                    batch_positions.append(
-                        self._mm_span_positions(prompt_positions, None, start, end))
+                if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
+                    self._mm_set_mrope(seq, image_grid_thw, video_grid_thw)
+                batch_positions.append(self._mm_positions(seq, start, end))
 
                 prefill_works.append(
                     {
@@ -338,18 +319,12 @@ class MmMixin:
                         "is_multimodal_cpu": is_multimodal_cpu,
                         "mm_input": mm_input,
                         "mm_embeddings": mm_embeddings,
-                        "prompt_positions": prompt_positions,
-                        "mrope_position_delta": mrope_position_delta,
                         "mm_bundle_key": mm_bundle_key,
                     }
                 )
             else:
                 embedding_info = self.embedding_cache[seq.seq_id]
-                batch_positions.append(self._mm_span_positions(
-                    embedding_info.prompt_positions,
-                    embedding_info.mrope_position_delta if self.uses_mrope else None,
-                    start, end,
-                ))
+                batch_positions.append(self._mm_positions(seq, start, end))
                 prefill_works.append(
                     {**span, "kind": "cached", "embedding_info": embedding_info}
                 )
@@ -380,26 +355,18 @@ class MmMixin:
             for seq in seqs[num_decodes:]
         )
 
-    def _mm_decode_positions(self, seqs: List[GenerationSequence], ctx, qlen):
-        """Positions for a block of decode rows, staged with cached context
-        ``ctx`` and ``qlen`` query tokens each, built in one pass.
+    def _mm_decode_positions(self, ctx, qlen, delta):
+        """Positions of decode rows with ``ctx`` cached and ``qlen`` query
+        tokens each, built in one pass.
 
-        mrope (Qwen-VL) extrapolates from the prefill-time
-        ``mrope_position_delta`` in the embedding cache; every one of the three
-        rows is the text position plus that delta. A runtime dummy seq (e.g.
-        DP idle-group padding) never passed admission and has no cache entry;
-        its output rows are discarded, so delta 0 is fine. Kimi uses plain
-        positions, discarded by the caller, and must not touch the embedding
-        cache: a text-only prompt may never have created an entry.
+        mrope (Qwen-VL) rows are the text position plus the request's rotary
+        offset ``delta``, which the engine core stages per row, on all three
+        components. Kimi uses plain positions, discarded by the caller.
         """
         starts = np.asarray(ctx, dtype=np.int64).copy()
         counts = np.asarray(qlen, dtype=np.int64)
         if self.uses_mrope:
-            cache = self.embedding_cache
-            for i, seq in enumerate(seqs):
-                info = cache.get(seq.seq_id)
-                if info is not None:
-                    starts[i] += info.mrope_position_delta
+            starts += np.asarray(delta, dtype=np.int64)
         total = int(counts.sum())
         # positions[t] = start[row(t)] + (t - first token of row(t))
         offsets = np.cumsum(counts) - counts
@@ -409,20 +376,30 @@ class MmMixin:
             positions = positions.unsqueeze(0).expand(3, -1)
         return positions, total
 
-    @staticmethod
-    def _mm_span_positions(prompt_positions, delta, start, end):
-        """Positions ``[start, end)`` from the prompt's grid. Past the grid
-        (output tokens prefilled again after a preemption) the text positions
-        continue with the prompt's rotary offset."""
-        n = prompt_positions.shape[-1]
-        if end <= n:
-            return prompt_positions[..., start:end]
-        tail = torch.arange(max(start, n), end, device="cpu") + int(delta or 0)
-        if prompt_positions.dim() == 2:
-            tail = tail.unsqueeze(0).expand(prompt_positions.shape[0], -1)
-        if start >= n:
-            return tail
-        return torch.cat((prompt_positions[..., start:], tail), dim=-1)
+    def _mm_set_mrope(self, seq, image_grid_thw, video_grid_thw) -> None:
+        """Give ``seq`` its prompt's rotary segment table and offset."""
+        config = self.model.config
+        vision = config.vision_config
+
+        def grids(thw):
+            return [] if thw is None else [list(map(int, g)) for g in thw.tolist()]
+
+        seq.mrope_table, seq.mrope_delta = mrope.segments(
+            seq.token_ids, grids(image_grid_thw), grids(video_grid_thw),
+            image_token_id=config.image_token_id, video_token_id=config.video_token_id,
+            spatial_merge_size=vision.spatial_merge_size,
+            tokens_per_second=getattr(vision, "tokens_per_second", 1.0),
+        )
+
+    def _mm_positions(self, seq, start: int, end: int) -> torch.Tensor:
+        """Positions ``[start, end)`` of ``seq``: from its rotary segment
+        table for mrope (``[3, n]``), else plain (Kimi)."""
+        if not self.uses_mrope:
+            return torch.arange(start, end, device="cpu")
+        vision = self.model.config.vision_config
+        return torch.from_numpy(mrope.span_positions(
+            seq.mrope_table, start, end,
+            tokens_per_second=getattr(vision, "tokens_per_second", 1.0)))
 
     def _mm_placeholder_ids(self) -> torch.Tensor:
         """The model's media placeholder ids, on the device."""
@@ -551,12 +528,6 @@ class MmMixin:
         input_ids_cpu = torch.tensor(seq.token_ids[start:end], device="cpu")
         return input_ids_cpu, self._mm_placeholder_mask(input_ids_cpu)
 
-    def take_mrope_deltas(self) -> list:
-        """``(seq_id, delta)`` of every request whose multimodal rotary
-        offset became known since the last call."""
-        deltas, self._new_mrope_deltas = self._new_mrope_deltas, []
-        return deltas
-
     def _mm_precompute_hash(self, seq: GenerationSequence) -> None:
         """Pre-build ``seq.hash_token_ids`` before the engine core's prefix
         cache lookup, so distinct multimodal items don't collide on the
@@ -589,6 +560,8 @@ class MmMixin:
         mm_bundle_key = self._mm_item_hashes(
             seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu)
 
+        if self.uses_mrope:
+            self._mm_set_mrope(seq, image_grid_thw, video_grid_thw)
         seq._mm_precomputed = {
             "mm_input": mm_input,
             "image_grid_thw": image_grid_thw,
@@ -858,7 +831,7 @@ class MmMixin:
                 # Text takes the same embedding path, without encoded media.
                 input_ids_cpu = work["input_ids_cpu"]
                 mask_cpu = work["is_multimodal_cpu"]
-                embedding_info = EmbeddingInfo(mrope_position_delta=0)
+                embedding_info = EmbeddingInfo()
                 self.embedding_cache[seq.seq_id] = embedding_info
             else:
                 if work["kind"] == "uncached":
@@ -895,16 +868,11 @@ class MmMixin:
                             f"Expected {expected} visual embedding rows, got {actual}"
                         )
                     embedding_info = EmbeddingInfo(
-                        prompt_positions=work["prompt_positions"],
-                        mrope_position_delta=work["mrope_position_delta"],
                         multimodal_embeddings=visual_rows,
                         is_multimodal_cpu=mask,
                         coverage_len=work.get("coverage_len"),
                     )
                     self.embedding_cache[seq.seq_id] = embedding_info
-                    delta = work["mrope_position_delta"]
-                    if self.uses_mrope and delta:
-                        self._new_mrope_deltas.append((seq.seq_id, int(delta)))
                 else:
                     embedding_info = work["embedding_info"]
 

@@ -218,14 +218,6 @@ impl Core {
         self.by_seq.get(&seq_id).map(|&r| self.rq(r))
     }
 
-    pub fn set_mrope_delta(&mut self, seq_id: u64, delta: i64) -> bool {
-        let Some(&r) = self.by_seq.get(&seq_id) else {
-            return false;
-        };
-        self.rq_mut(r).extras.mrope_delta = delta;
-        true
-    }
-
     pub fn add_request(
         &mut self,
         seq_id: u64,

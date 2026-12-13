@@ -285,6 +285,7 @@ class CoreWorker(Worker):
                 hash_prompt=hash_prompt,
                 prompt_logprobs=bool(seq.prompt_logprobs_enabled),
                 sampling=sampling,
+                mrope_delta=int(getattr(seq, "mrope_delta", 0) or 0),
             )
 
     def _ready_for_memory_cmd(self) -> bool:
@@ -398,10 +399,6 @@ class CoreWorker(Worker):
             set_dp_forward_counts(None)
 
     def _publish(self) -> None:
-        if self.model_runner.use_mm:
-            # Later rows of these requests stage their rotary offset.
-            for seq_id, delta in self.model_runner.take_mrope_deltas():
-                self.core.set_mrope_delta(seq_id, delta)
         # Slots released after the last launch: no plan may carry them soon.
         self._release(self.core.take_released(), between_plans=True)
         self._send_frees()

@@ -86,8 +86,9 @@ class PrebuiltCpuMetadataMaterializer:
 
 class StagedRows(NamedTuple):
     """Per row of a staged step: cached context, query length, input ids
-    (``ids[qsl[i]:qsl[i + 1]]``), whether it samples, and the token after a
-    prefill chunk that stops short of its prompt end (else -1)."""
+    (``ids[qsl[i]:qsl[i + 1]]``), whether it samples, the token after a
+    prefill chunk that stops short of its prompt end (else -1), and the
+    request's multimodal rotary offset."""
 
     ctx: np.ndarray
     qlen: np.ndarray
@@ -95,6 +96,7 @@ class StagedRows(NamedTuple):
     qsl: torch.Tensor
     samples: np.ndarray
     next: np.ndarray
+    delta: np.ndarray
 
     def span(self, i: int):
         """Row ``i``'s ``(start, end, ids)``."""
@@ -364,7 +366,8 @@ class InputData:
     def staged_rows(self) -> "StagedRows":
         """The staged rows, which describe a step without its records."""
         return StagedRows(self.row_ctx_cpu, self.row_qlen_cpu, self.tokens_cpu,
-                          self.query_start_loc_cpu, self.row_samples_cpu, self.row_next_cpu)
+                          self.query_start_loc_cpu, self.row_samples_cpu, self.row_next_cpu,
+                          self.row_meta_cpu[:, RowField.DELTA])
 
     def num_decode_rows(self) -> int:
         """Leading rows whose prompt is computed (decode or verify rows)."""
