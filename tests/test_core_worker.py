@@ -49,10 +49,6 @@ def _stage_rows(seqs, plan, first=0):
         ctx, qlen, start = meta[i, :3].tolist()
         seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
         seq.to_compute_tokens = ids[start:start + qlen]
-        if i >= plan.num_decode:
-            # A preempted request's prompt grows to its whole history.
-            end = ctx + qlen
-            seq.prompt_len = end if samples[i] else max(seq.prompt_len, end + 1)
         _SAMPLES[seq.seq_id] = bool(samples[i])
 
 
@@ -70,15 +66,13 @@ class _InputData:
         assert plan.staged and plan.num_rows == len(seqs)
         self.memory_manager._device_page_tables.bind(seqs, plan)
         _stage_rows(seqs, plan)
+        if num_decodes is None:
+            # A later pipeline stage: the plan says which rows decode.
+            num_decodes = plan.num_decode
         state = None if plan.state is None else plan.state[:, 0].tolist()
         self._stage(seqs, num_decodes, plan.view("snapshot").tolist(), state)
 
     def _stage(self, seqs, num_decodes, snapshots, state_blocks):
-        if num_decodes is None:
-            # A later pipeline stage: the records' progress says which rows decode.
-            num_decodes = sum(1 for s in seqs if s.computed_prompt)
-        assert all(s.computed_prompt for s in seqs[:num_decodes])
-        assert not any(s.computed_prompt for s in seqs[num_decodes:])
         self.seqs = list(seqs)
         # Each row's committed state block, as the plan names it.
         self.state_blocks = state_blocks
@@ -426,7 +420,7 @@ class _Runner:
     def create_dummy_seqs(self, size):
         seqs = [GenerationSequence(i, [1, 2], [], output_len=1) for i in range(size)]
         for seq in seqs:
-            seq.prompt_len = seq.computed_token_num = seq.to_compute_token_num = 1
+            seq.computed_token_num = seq.to_compute_token_num = 1
         return seqs
 
     def run_batch_async(self, dp_padded_size=None):

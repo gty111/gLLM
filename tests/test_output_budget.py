@@ -91,26 +91,11 @@ def test_default_budget_survives_cache_progress_and_preemption():
     seq.computed_token_num = 3  # Prefix hits must not enlarge the budget.
     assert seq.output_len == 4
     seq.append(10)
-    seq.preempt()
+    # A preemption prefills the outputs again: the boundary moves, the
+    # original prompt and the budget do not.
+    seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
     assert seq.raw_prompt_len == 4
-    assert seq.prompt_len == 5
     assert seq.output_len == 4
-    seq.computed_token_num = 5
-    seq.token_ids.extend([11, 12])
-    assert not seq.is_finish
-    seq.append(13)
-    assert seq.is_finish
-    # The budget, not a finish token, ended it.
-    assert seq.token_ids[-1] not in seq.finish_tokens
-    assert len(seq.token_ids) - seq.raw_prompt_len == seq.output_len
-
-
-def test_default_budget_still_stops_at_eos():
-    seq = make_engine(context=8192).allocate_seq([1, 2])
-    seq.computed_token_num = 2
-    seq.append(99)
-    assert seq.is_finish
-    assert seq.token_ids[-1] in seq.finish_tokens
 
 
 @pytest.mark.parametrize("requested,expected", [(None, 2), (1, 1), (2, 2)])

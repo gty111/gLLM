@@ -231,10 +231,6 @@ class FollowerSeq:
     def seq_len(self) -> int:
         return self.computed_token_num + self.to_compute_token_num
 
-    @property
-    def computed_prompt(self) -> bool:
-        return self.computed_token_num >= self.prompt_len
-
     def __len__(self) -> int:
         if self.token_ids is not None:
             return len(self.token_ids)

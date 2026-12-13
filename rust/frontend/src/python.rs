@@ -15,7 +15,7 @@ use vllm_text::Prompt;
 use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
 
 use crate::chat_input;
-use crate::reasoning::{self, END, Guard, START};
+use crate::reasoning::{END, Guard, START};
 
 fn value_error(error: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(error.to_string())
@@ -28,20 +28,6 @@ fn decode_python(
 ) -> PyResult<String> {
     let tokens = PyList::new(decode.py(), ids.iter().copied())?;
     decode.call((tokens,), Some(kwargs))?.extract()
-}
-
-#[pyfunction]
-fn decode_delta(
-    tokenizer: &Bound<'_, PyAny>,
-    context: Vec<u32>,
-    pending: Vec<u32>,
-) -> PyResult<Option<String>> {
-    let decode = tokenizer.getattr("decode")?;
-    let kwargs = PyDict::new(tokenizer.py());
-    kwargs.set_item("skip_special_tokens", true)?;
-    reasoning::decode_delta(&context, &pending, &mut |ids| {
-        decode_python(&decode, &kwargs, ids)
-    })
 }
 
 #[pyclass(module = "gllm._offline_tokenizer", skip_from_py_object)]
@@ -218,7 +204,6 @@ fn render_deepseek(py: Python<'_>, variant: &str, input: &str) -> PyResult<Strin
 fn _offline_tokenizer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OfflineTokenizer>()?;
     module.add_class::<ReasoningGuard>()?;
-    module.add_function(wrap_pyfunction!(decode_delta, module)?)?;
     module.add_function(wrap_pyfunction!(render_deepseek, module)?)?;
     Ok(())
 }

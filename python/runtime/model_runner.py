@@ -1069,7 +1069,6 @@ class ModelRunner(
             GenerationSequence(idx, [1, 2], [], output_len=1) for idx in range(size)
         ]
         for seq in seqs:
-            seq.prompt_len = 1
             seq.computed_token_num = 1
             seq.to_compute_token_num = 1
         return seqs
@@ -1229,14 +1228,7 @@ class ModelRunner(
                     plan.sparse_attention_metadata = None
 
     def check_decode_batch(self):
-        data = self.input_data
-        if getattr(data, "row_meta_cpu", None) is not None:
-            # Staged by the engine core: its partition is authoritative, and a
-            # request's record need not follow its progress.
-            return data.num_prefills == 0
-        # Since the scheduler put prefill seqs at the end
-        # we only check the last seq
-        return data.seqs[-1].computed_prompt
+        return self.input_data.num_prefills == 0
 
     @staticmethod
     def _build_logprob_rows(seqs, logprobs):
@@ -1306,8 +1298,6 @@ class ModelRunner(
         )
         for i, seq in enumerate(seqs):
             if not getattr(seq, "prompt_logprobs_enabled", False):
-                continue
-            if seq.computed_prompt:
                 continue
             c0 = seq.computed_token_num
             prompt_len = seq.raw_prompt_len

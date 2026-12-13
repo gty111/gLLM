@@ -19,6 +19,14 @@ SCHEMA = {
 }
 
 
+
+def _preempt(s):
+    """The record as a preemption leaves it: the whole history is
+    prefilled again from scratch."""
+    s.computed_token_num = s.to_compute_token_num = 0
+    s.to_compute_tokens = None
+    s.prompt_len = len(s.token_ids)
+
 def fmt(schema=SCHEMA, strict=True):
     return {"type": "json_schema", "json_schema": {
         "name": "answer", "schema": schema, "strict": strict,
@@ -427,7 +435,7 @@ def test_reprefill_recovers_committed_history_after_chunk_copy(backend, follower
     for token in prefix:
         emit(backend, [s], [token])
         s.token_ids.append(token)
-    s.preempt()
+    _preempt(s)
     s.to_compute_token_num = chunk_end
     if follower:
         assert follow(s) is None
@@ -501,7 +509,7 @@ def test_reprefill_same_object_discards_uncommitted_feedback(backend):
         s.token_ids.append(token)
     emit(backend, [s], [ord('2')])  # overlap sample not committed by scheduler
     previous_state = backend.states[s]
-    s.preempt()
+    _preempt(s)
     s.to_compute_token_num = s.prompt_len
     emit(backend, [s], [ord('}')])
     assert backend.states[s] is previous_state

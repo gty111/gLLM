@@ -124,16 +124,6 @@ def test_detokenizer_window_does_not_grow_with_output():
     assert not guard.allows_eos
 
 
-def test_offline_stream_waits_for_complete_utf8():
-    sequence = GenerationSequence(0, [ord("a")], [], 4)
-    tokenizer = ByteTokenizer()
-    sequence.append(0xC3)
-    assert sequence.detokenize_inc(tokenizer) == ""
-    sequence.append(0xA9)
-    assert sequence.detokenize_inc(tokenizer) == "\u00e9"
-    assert sequence.detokenize_inc(tokenizer) == ""
-
-
 @pytest.mark.skipif(not os.environ.get('GLLM_TEST_QWEN_TOKENIZER'), reason='Checkpoint tokenizer unavailable')
 def test_checkpoint_guard_tracks_literal_and_native_boundaries():
     from transformers import AutoTokenizer

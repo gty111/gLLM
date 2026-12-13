@@ -16,7 +16,9 @@ def test_decode_positions_match_per_seq_reference():
              1: SimpleNamespace(mrope_position_delta=0),
              3: SimpleNamespace(mrope_position_delta=40)}
     owner = SimpleNamespace(uses_mrope=True, embedding_cache=cache)
-    got, n = MmMixin._mm_decode_positions(owner, seqs)
+    ctx = [s.computed_token_num for s in seqs]
+    qlen = [s.to_compute_token_num for s in seqs]
+    got, n = MmMixin._mm_decode_positions(owner, seqs, ctx, qlen)
     want = torch.cat([
         torch.tensor(MRotaryEmbedding.get_next_input_positions(
             cache[s.seq_id].mrope_position_delta if s.seq_id in cache else 0,
@@ -27,7 +29,7 @@ def test_decode_positions_match_per_seq_reference():
     assert got.dtype == torch.int64 and torch.equal(got, want)
 
     owner.uses_mrope = False
-    got, _ = MmMixin._mm_decode_positions(owner, seqs)
+    got, _ = MmMixin._mm_decode_positions(owner, seqs, ctx, qlen)
     assert torch.equal(got, torch.cat([torch.arange(s.computed_token_num, s.seq_len) for s in seqs]))
 
 
@@ -40,7 +42,7 @@ def test_staged_partition_ignores_records_and_counts_verify_rows():
 
     from gllm.runtime.input_data import InputData
 
-    stale = SimpleNamespace(computed_prompt=False, computed_token_num=0, seq_len=0)
+    stale = SimpleNamespace(computed_token_num=0, seq_len=0)
     data = SimpleNamespace(
         row_meta_cpu=object(), seqs=[stale] * 3, num_decodes=0, num_mtp_verify_rows=2,
         query_start_loc_cpu=torch.tensor([0, 4, 8, 13]),

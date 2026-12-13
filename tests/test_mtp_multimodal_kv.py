@@ -6,6 +6,7 @@ import torch
 
 from gllm.runtime.model_runner import EmbeddingInfo
 from gllm.runtime.sequence import GenerationSequence
+from staged_rows import staged
 
 
 def image_seq(sid=2):
@@ -35,7 +36,7 @@ def test_shifted_visual_span_and_final_chunk_release(make_mm_runner, start, end)
     seq = image_seq()
     mask, features = install_visual(runner, seq)
     seq.computed_token_num, seq.to_compute_token_num = start, end - start
-    runner.mm_prepare_inputs([seq])
+    runner.mm_prepare_inputs([seq], **staged([seq]))
     chunk_start, chunk_end, indices, values = runner._mtp_prefill_visual[seq.seq_id]
     assert (chunk_start, chunk_end) == (start, end)
     full = weight[torch.tensor(seq.token_ids)].clone()
@@ -62,7 +63,7 @@ def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
     decode.computed_token_num = decode.prompt_len
     data = SimpleNamespace(seqs=[decode, media], query_start_loc_cpu=torch.tensor([0, 4, 6]),
                            tokens=torch.zeros(6, dtype=torch.long))
-    # The rows as a host-built step stages them: from the records.
+    # The rows as the step stages them.
     data.num_decode_rows = lambda: 1
     data.row_span = lambda i: (data.seqs[i].computed_token_num, data.seqs[i].seq_len)
     indices, values = runner._mtp_shifted_visual_inputs(data)

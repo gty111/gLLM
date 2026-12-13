@@ -17,7 +17,7 @@ def test_follower_history_takes_only_new_tokens():
     mirror.advance(32, 32, list(range(42, 74)))
     mirror.advance(64, 1, [-1])
     assert mirror.token_ids == list(range(10, 74)) + [-1]
-    assert mirror.seq_len == 65 and mirror.computed_prompt
+    assert mirror.seq_len == 65
 
 
 def test_follower_without_history():

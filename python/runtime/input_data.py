@@ -101,14 +101,11 @@ class StagedRows(NamedTuple):
         start = int(self.ctx[i])
         return start, start + int(self.qlen[i]), self.ids[int(self.qsl[i]):int(self.qsl[i + 1])]
 
-    def finishes_prompt(self, i: int) -> Optional[bool]:
-        """Whether prefill row ``i`` reaches its prompt end; None for a step
-        built on the host, whose rows carry neither flag."""
-        if self.samples[i]:
-            return True
-        if self.next[i] >= 0:
-            return False
-        return None
+    def finishes_prompt(self, i: int) -> bool:
+        """Whether prefill row ``i`` reaches its prompt end: it samples, or
+        no next prompt token follows it (a step built on the host covers
+        whole prompts and carries neither flag)."""
+        return bool(self.samples[i]) or self.next[i] < 0
 
 
 class InputData:
@@ -268,7 +265,7 @@ class InputData:
         self.needs_repetition_penalty = self.repetition_penalty is not None
 
     def stage_sequences(
-        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
+        self, seqs: List[GenerationSequence], *, num_decodes: int = 0,
         num_mtp_verify_rows: int = 0, lead=None, layout: Optional[RowLayout] = None,
         stream: Optional[torch.cuda.Stream] = None,
     ):
@@ -280,19 +277,16 @@ class InputData:
         ``computed_token_num`` cached ones: ``to_compute_tokens`` when set,
         else the sequence's own. ``lead = (ctx, ids)`` instead gives the
         first ``len(ctx)`` rows' cached context and token ids, for the
-        speculative rows a sequence does not describe; the leading
-        ``num_mtp_verify_rows`` rows are verify rows. The step's input and
+        speculative rows a sequence does not describe. The leading
+        ``num_decodes`` rows are decode rows, or the leading
+        ``num_mtp_verify_rows`` rows verify rows. The step's input and
         page-table growth are uploaded on ``stream`` (the current stream by
         default), which must order them before the forward."""
         n = len(seqs)
-        if num_mtp_verify_rows:
-            if num_decodes not in (None, 0) or not 0 < num_mtp_verify_rows <= n:
-                raise ValueError("verify rows lead a batch without decode rows")
-            num_decodes = 0
-        elif num_decodes is None:
-            num_decodes = 0
-            while num_decodes < n and seqs[num_decodes].computed_prompt:
-                num_decodes += 1
+        if num_mtp_verify_rows and (num_decodes or not 0 < num_mtp_verify_rows <= n):
+            raise ValueError("verify rows lead a batch without decode rows")
+        if not 0 <= num_decodes <= n:
+            raise ValueError("decode rows outside the batch")
         lead_ctx, lead_ids = lead if lead is not None else ((), ())
         num_lead = len(lead_ctx)
         if len(lead_ids) != num_lead or num_lead > n:
@@ -324,8 +318,6 @@ class InputData:
                     "to_compute": s.to_compute_token_num,
                     "seq_len": s.seq_len,
                     "prompt_len": s.prompt_len,
-                    "computed_prompt": s.computed_prompt,
-                    "mtp_pending": getattr(s, "_mtp_async_pending", False),
                     "tail": s.token_ids[-6:],
                 }
                 for s in seqs[num_lead:]
@@ -409,21 +401,12 @@ class InputData:
 
     def num_decode_rows(self) -> int:
         """Leading rows whose prompt is computed (decode or verify rows)."""
-        if getattr(self, "row_meta_cpu", None) is not None:
-            return max(self.num_decodes, self.num_mtp_verify_rows)
-        seqs = self.seqs
-        k = 0
-        while k < len(seqs) and seqs[k].computed_prompt:
-            k += 1
-        return k
+        return max(self.num_decodes, self.num_mtp_verify_rows)
 
     def row_span(self, i: int):
         """Row ``i``'s ``(start, end)`` token positions."""
-        if getattr(self, "row_meta_cpu", None) is not None:
-            start = int(self.row_ctx_cpu[i])
-            return start, start + int(self.row_qlen_cpu[i])
-        seq = self.seqs[i]
-        return seq.computed_token_num, seq.seq_len
+        start = int(self.row_ctx_cpu[i])
+        return start, start + int(self.row_qlen_cpu[i])
 
     def num_leading_decode_tokens(self) -> int:
         """Tokens of the leading rows whose prompt is computed: the rows a
@@ -599,7 +582,7 @@ class InputData:
             self._set_mla_metadata()
 
     def stage_and_set_input(
-        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
+        self, seqs: List[GenerationSequence], *, num_decodes: int = 0,
         num_mtp_verify_rows: int = 0, lead=None, layout: Optional[RowLayout] = None,
     ):
         """:meth:`stage_sequences` into this input's buffers."""

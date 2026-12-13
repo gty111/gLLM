@@ -916,56 +916,18 @@ class MtpMixin:
     def _create_dummy_verify_seqs(self, nd: int, qlen: int, ctx: int = 1):
         """Build ``nd`` dummy MTP-verify seqs (each: ``ctx`` cached + ``qlen`` new).
 
-        Each seq references the memory manager's dummy page (all KV reads/writes
-        land there harmlessly) and has ``computed_token_num=ctx`` /
-        ``to_compute_token_num=qlen``, so staging them as verify rows builds
-        the exact uniform 1+k shape the captured graph expects.
+        Host staging puts every dummy row on the page table's dummy row and
+        its state on the padding block 0, so all KV reads and writes land
+        there harmlessly; staged as verify rows they build the uniform 1+k
+        shape the captured graph expects.
         """
-        # Host staging puts every dummy row on the page table's dummy row and
-        # its state on the padding block 0, with a real verify batch's 1+k
-        # columns.
-        # Dummy seq ids are offset high to avoid the common case of colliding
-        # with a live request id, but correctness does NOT rely on that: we only
-        # seed an embedding-cache stub when the id is currently ABSENT, remember
-        # exactly which ids we inserted (``self._dummy_verify_cache_ids``), and
-        # ``_drop_dummy_verify_cache`` removes only those after the forward. So a
-        # dummy id can safely overlap a real one -- we never clobber or delete a
-        # genuine entry.
-        base_id = 1_000_000
-        seeded_ids = []
         seqs = []
         for i in range(nd):
-            sid = base_id + i
-            s = GenerationSequence(sid, [1] * (ctx + qlen), [], output_len=1)
-            # ``prompt_len = ctx`` => computed_prompt True => the seq is
-            # decode-classified in the VL mm-prep path (reads a position-delta
-            # stub from embedding_cache instead of trying to build image
-            # embeddings for a text-only dummy). Staging them as verify rows
-            # still forces the verify (prefill-with-context) attention shape.
-            s.prompt_len = ctx
+            s = GenerationSequence(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
             s.computed_token_num = ctx
             s.to_compute_token_num = qlen
-            # Seed a minimal embedding-cache stub so the VL mrope decode branch
-            # (``mm_prepare_inputs``) finds a position delta for this dummy --
-            # but ONLY if this id isn't already a live entry (never clobber).
-            if self.use_mm and self.uses_mrope and sid not in self.embedding_cache:
-                from gllm.multimodal.mixin import EmbeddingInfo
-
-                self.embedding_cache[sid] = EmbeddingInfo(
-                    mrope_position_delta=torch.zeros(1, dtype=torch.long, device="cuda"),
-                )
-                seeded_ids.append(sid)
             seqs.append(s)
-        self._dummy_verify_cache_ids = seeded_ids
         return seqs
-
-    def _drop_dummy_verify_cache(self) -> None:
-        """Remove the embedding-cache stubs seeded by the last
-        ``_create_dummy_verify_seqs`` so they never leak / shadow a real seq id
-        allocated later."""
-        for sid in getattr(self, "_dummy_verify_cache_ids", ()):
-            self.embedding_cache.pop(sid, None)
-        self._dummy_verify_cache_ids = []
 
     def _verify_capture_sizes(self) -> List[int]:
         """Decode buckets that get a verify graph.
@@ -1033,10 +995,8 @@ class MtpMixin:
                         self.forward()
                         self._capture_verify_head_kv(bucket, qlen)
                     graphs[bucket] = graph
-                self._drop_dummy_verify_cache()
         finally:
             self.input_data.qsa_verify_direct_prefix = False
-            self._drop_dummy_verify_cache()
 
     def _capture_verify_head_kv(self, bucket: int, qlen: int) -> None:
         """Fold the drafter's KV write for this verify batch into its graph."""

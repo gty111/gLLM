@@ -4,6 +4,7 @@ import torch
 from gllm.disagg.runner_mixin import DisaggSeqState
 from gllm.runtime.model_runner import EmbeddingInfo
 from gllm.runtime.sequence import GenerationSequence
+from staged_rows import staged
 
 
 @pytest.mark.parametrize(('uses_mrope', 'tuple_output'), [(False, False), (True, True)])
@@ -19,7 +20,7 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, u
     for start, end in [(0, 3), (3, 7), (7, 10)]:
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
-        ctx = runner._mm_prepare_cpu([seq])
+        ctx = runner._mm_prepare_cpu([seq], **staged([seq]))
         assert ctx['prefill_works'][0]['input_ids_cpu'].tolist() == tokens[start:end]
         output = runner._mm_prepare_gpu(ctx)
         torch.testing.assert_close(output, reference[start:end])
@@ -39,20 +40,21 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, u
     runner.embedding_cache.clear()
     seq.computed_token_num = 7
     seq.to_compute_token_num = 3
-    output, _ = runner.mm_prepare_inputs([seq])
+    output, _ = runner.mm_prepare_inputs([seq], **staged([seq]))
     torch.testing.assert_close(output, reference[7:])
     seq.token_ids.append(20)
     seq.computed_token_num = seq.prompt_len
     seq.to_compute_token_num = 1
-    decode = runner._mm_prepare_cpu([seq])
+    decode = runner._mm_prepare_cpu([seq], **staged([seq], 1))
     assert decode['prefill_works'] == []
     expected = torch.tensor([10])
     if uses_mrope:
         expected = expected.expand(3, -1)
     torch.testing.assert_close(decode['mrope_positions'], expected)
-    seq.preempt()
+    # Preempted: the whole history is prefilled again.
+    seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
     seq.to_compute_token_num = 2
-    output, _ = runner.mm_prepare_inputs([seq])
+    output, _ = runner.mm_prepare_inputs([seq], **staged([seq]))
     torch.testing.assert_close(output, reference[:2])
 
 
@@ -82,7 +84,7 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
     cleared, written = [], []
     runner.model._clear_deepstack_input_embeds = lambda n: cleared.append(n)
     runner.model._set_deepstack_input_embeds = lambda chunk, offset: written.append((chunk.clone(), offset))
-    output, positions = runner.mm_prepare_inputs([decode, text, media])
+    output, positions = runner.mm_prepare_inputs([decode, text, media], **staged([decode, text, media], 1))
     assert output.shape == (5, 4)  # First row is the existing decode placeholder.
     torch.testing.assert_close(output[1:3], weight[22:24])
     torch.testing.assert_close(output[3:], image_embeddings[1:3])
@@ -124,7 +126,7 @@ def test_visual_chunks_cross_images_prefix_hits_and_preemption(make_mm_runner, p
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
         written.clear()
-        output, positions = runner.mm_prepare_inputs([seq])
+        output, positions = runner.mm_prepare_inputs([seq], **staged([seq]))
         torch.testing.assert_close(output, expected[start:end])
         torch.testing.assert_close(positions, torch.arange(start, end))
         if mask[start:end].any():
@@ -139,9 +141,10 @@ def test_visual_chunks_cross_images_prefix_hits_and_preemption(make_mm_runner, p
             assert info.is_multimodal_cpu is None
     assert len(encode_calls) == 1
     assert [len(ids) for ids in calls] == [end - start for start, end in spans]
-    seq.preempt()
+    # Preempted: the whole history is prefilled again.
+    seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
     seq.to_compute_token_num = 3
-    output, _ = runner.mm_prepare_inputs([seq])
+    output, _ = runner.mm_prepare_inputs([seq], **staged([seq]))
     torch.testing.assert_close(output, expected[:3])
     assert len(encode_calls) == 2
 
@@ -175,7 +178,7 @@ def test_disaggregated_visual_features_expand_with_ready_prefix(make_mm_runner):
             runner.disagg_mark_ready(seq.seq_id, 1, 2, True)
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
-        output, positions = runner.mm_prepare_inputs([seq])
+        output, positions = runner.mm_prepare_inputs([seq], **staged([seq]))
         torch.testing.assert_close(output, expected[start:end])
         torch.testing.assert_close(positions, torch.arange(start + 20, end + 20).expand(3, -1))
         if end < len(tokens):

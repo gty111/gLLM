@@ -1134,7 +1134,6 @@ class DisaggCoordinator:
         # both the raw length and the dynamic prefill boundary together.
         seq.raw_prompt_len = len(expanded)
         seq.prompt_len = len(expanded)
-        seq.cur_length = seq.prompt_len
         seq._mm_precomputed = None
 
         # 7) Build the gate state (ordered = image-then-video). Spans for ordered

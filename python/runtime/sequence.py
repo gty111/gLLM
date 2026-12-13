@@ -55,12 +55,11 @@ class GenerationSequence:
         self.structured_output = structured_output
         self.token_ids: List[int] = token_ids
         # ``raw_prompt_len`` is the *original* prompt length, fixed for the
-        # whole lifetime of the request. ``prompt_len`` is the dynamic prefill
-        # boundary used to distinguish prefill vs decode (see
-        # ``computed_prompt``); it starts equal to ``raw_prompt_len`` but is
-        # bumped to ``len(token_ids)`` on preempt because the already-generated
-        # tokens must be re-prefilled from scratch. Always use
-        # ``raw_prompt_len`` for output-length / usage accounting.
+        # whole lifetime of the request. ``prompt_len`` is the prefill
+        # boundary: it starts equal to ``raw_prompt_len``, and the worker
+        # moves a tracked record's past the outputs prefilled again after a
+        # preemption. Always use ``raw_prompt_len`` for output-length / usage
+        # accounting.
         self.raw_prompt_len = len(token_ids)
         self.prompt_len = len(token_ids)
         self.prompt = ""
@@ -71,7 +70,6 @@ class GenerationSequence:
         # lengths before constructing a sequence. Profiling callers pass an
         # explicit budget as well; there is no context-independent fallback.
         self.output_len = output_len
-        self.cur_length = self.prompt_len
         self.temperature = temperature
         self.top_p = top_p
         # Normalize once so ordinary and speculative sampling agree: zero
@@ -105,14 +103,9 @@ class GenerationSequence:
         # used for prefix cache and chunked prefill
         self.computed_token_num = 0
         self.to_compute_token_num = 0
-        self.is_abort = False
         self.mm_contents = mm_contents
         # used to remove redundant token_ids
         self.to_compute_tokens = None
-        # True only between overlap-MTP's optimistic fixed-width reservation
-        # and its variable-width accept finalize.  Prefix-cache allocation must
-        # not hash the temporary ``-1`` token placeholders in that interval.
-        self._mtp_async_pending: bool = False
         # Persistent per-seq slot in the repetition-penalty mask pool
         # (``MemoryManager._rep_pool``). ``None`` means no slot yet / the seq
         # has ``repetition_penalty == 1.0`` and needs none. ``rep_filled`` is
@@ -136,42 +129,6 @@ class GenerationSequence:
 
     def append(self, token_id):
         self.token_ids.append(token_id)
-
-    def detokenize_inc(self, tokenizer) -> str:
-        from gllm._offline_tokenizer import decode_delta
-
-        delta = decode_delta(
-            tokenizer,
-            self[self.cur_length - 1 : self.cur_length + 1],
-            self[self.cur_length :],
-        )
-        if delta is None:
-            return ""
-        self.cur_length = len(self)
-        return delta
-
-    @property
-    def is_finish(self):
-        return self.computed_prompt and (
-            (not self.ignore_eos and self[-1] in self.finish_tokens)
-            or len(self) - self.raw_prompt_len >= self.output_len
-        )
-
-    def preempt(self):
-        self.computed_token_num = 0
-        self.to_compute_token_num = 0
-        self.to_compute_tokens = None
-        # Preemption recomputes the seq from scratch, so every token currently
-        # in ``token_ids`` (original prompt + already-generated tokens) must be
-        # re-prefilled. Bump the prefill boundary accordingly so
-        # ``computed_prompt`` correctly reports prefill (not decode) until the
-        # recompute catches up. ``raw_prompt_len`` stays untouched.
-        self.prompt_len = len(self.token_ids)
-        self._mtp_async_pending = False
-
-    @property
-    def computed_prompt(self):
-        return self.computed_token_num >= self.prompt_len
 
     @property
     def seq_len(self):

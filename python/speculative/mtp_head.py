@@ -578,7 +578,7 @@ class MtpHeadDrafter(Drafter):
             def reset_inputs():
                 # A chain run advances positions / slots / lengths in place;
                 # restart every warm-up and capture from the dummy batch.
-                self.input.stage_and_set_input(seqs)
+                self.input.stage_and_set_input(seqs, num_decodes=bucket)
                 self._d_tok[:bucket].zero_()
                 self._d_hidden[:bucket].zero_()
 

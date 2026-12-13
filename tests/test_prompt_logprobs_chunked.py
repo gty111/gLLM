@@ -25,7 +25,6 @@ def _seq(seq_id, token_ids, top):
         token_ids=list(token_ids),
         raw_prompt_len=len(token_ids),
         computed_token_num=0,
-        computed_prompt=False,
         prompt_logprobs_enabled=True,
         num_prompt_logprobs=top,
         prompt_logprobs_data=None,
