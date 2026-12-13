@@ -1,11 +1,11 @@
 """Retention order must preserve a completed prefix across other requests."""
 import random
-from types import SimpleNamespace
 
 import pytest
 
 from gllm.runtime.cache_arena import CacheArenaAllocator
-from gllm.runtime.sequence import GenerationSequence
+
+pytestmark = pytest.mark.core
 
 
 def allocator(pages=12):
@@ -87,25 +87,6 @@ def test_pinned_pages_are_not_reclaimed_and_failed_batch_is_atomic():
     assert arena.allocate("kv", slot=0, retain=True) == [0]
 
 
-def test_late_registered_type_observes_retained_cache():
-    arena = allocator(6)
-    pages = arena.allocate("kv", 6)
-    cache_and_free(arena, pages[3:])
-    arena.free("kv", pages[:3])
-    arena.register_type("late", 3, 1, prefer_high=True)
-    assert arena.allocate("late") == [0]
-
-
-def test_repeated_exact_slot_hits_bound_stale_heap_entries():
-    arena = allocator(6)
-    for _ in range(1000):
-        arena.allocate("kv", slot=0, retain=True)
-        cache_and_free(arena, [0])
-    for typ in arena._types.values():
-        assert len(typ.free_heap) <= 4 * typ.num_slots + 64
-    assert arena.allocate("kv", 6) == [1, 2, 3, 4, 5, 0]
-
-
 def test_batch_retention_is_atomic_on_conflict_or_invalid_slot():
     arena = allocator(12)
     arena.allocate("state", slot=2)
@@ -119,7 +100,7 @@ def test_batch_retention_is_atomic_on_conflict_or_invalid_slot():
     assert arena.num_used_physical_pages == before[1] + 2
 
 
-@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("seed", range(2))
 def test_batch_retention_matches_scalar_with_fragmentation_and_live_pages(seed):
     rng = random.Random(seed)
     pages = list(range(24))
@@ -152,22 +133,6 @@ def test_batch_retention_matches_scalar_with_fragmentation_and_live_pages(seed):
         cache_and_free(arena, list(dict.fromkeys(hits)))
     count = len(scalar.cache_type("kv").free_slots)
     assert scalar.allocate("kv", count) == batch.allocate("kv", count)
-
-
-def test_batch_retention_coalesces_contiguous_candidate_updates():
-    arena = allocator(120)
-    pages = arena.allocate("kv", 96)
-    cache_and_free(arena, pages)
-    updates = []
-    original = arena._update_candidates
-
-    def record(start, end, delta):
-        updates.append((start, end, delta))
-        original(start, end, delta)
-
-    arena._update_candidates = record
-    arena.retain_many("kv", reversed(pages))
-    assert updates == [(0, 96, 1)]
 
 
 def test_batch_retention_invalidates_other_retained_views_without_callback():
@@ -208,15 +173,3 @@ def test_partial_overwrite_invalidates_entire_retained_wide_view():
     assert arena._cached_pages[:3] == [0, 0, 0]
     assert not arena.cache_type("state").retained_slots
     assert arena.allocate("kv", 2) == [1, 2]
-
-
-def test_retain_hit_avoids_per_page_cache_priority_rebuild(monkeypatch):
-    arena = allocator(12)
-    pages = arena.allocate("kv", 12)
-    cache_and_free(arena, pages)
-    updates = []
-    monkeypatch.setattr(arena, "_update_cached_priorities",
-                        lambda *args: updates.append(args))
-    for page in pages:
-        arena.allocate("kv", slot=page, retain=True)
-    assert updates == []

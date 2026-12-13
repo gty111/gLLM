@@ -6,6 +6,8 @@ from gllm.distributed.comm import IPCPackage
 from gllm.runtime.sequence import GenerationSequence
 from gllm.structured_output import StructuredOutput
 
+pytestmark = pytest.mark.core
+
 
 def _seq(**kw):
     seq = GenerationSequence(

@@ -1,7 +1,11 @@
+import pytest
+
 from gllm.tokenizers.chat_messages import (
     normalize_chat_template_messages,
     normalize_chat_template_tool_arguments,
 )
+
+pytestmark = pytest.mark.core
 
 
 def test_openai_tool_argument_json_is_decoded_for_chat_templates():

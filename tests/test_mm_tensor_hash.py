@@ -5,6 +5,8 @@ import torch
 
 from gllm.multimodal.mixin import _hash_tensor_bytes
 
+pytestmark = pytest.mark.core
+
 
 def _digest_before(t):
     """The digest as computed before bfloat16 support, for dtypes numpy knows."""

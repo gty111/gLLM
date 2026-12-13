@@ -58,8 +58,10 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--gpu-memory-util",
         type=float,
-        help="Additional upper bound for KV cache as a fraction of post-profile "
-             "free GPU memory. Default: automatic sizing on CUDA.",
+        help="Share of the GPU memory free before the weights load that the "
+             "engine may use in all (weights, activations, CUDA graphs and KV "
+             "cache); the rest is left to other processes. Default: the cache "
+             "takes whatever the measured runtime headroom leaves.",
         default=None,
     )
     p.add_argument(

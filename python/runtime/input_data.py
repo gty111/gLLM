@@ -1,30 +1,59 @@
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
 import numpy as np
 import torch
 
-from gllm.distributed.parallel_state import get_pp_size
 from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
 from gllm.runtime.input_kernels import ROW_W, RowField, derive_token_metadata
-from gllm.runtime.device_page_table import REC_ATTR, shared_device_page_tables
+from gllm.runtime.core_plan import encode_rows, shared_host_plan_staging
+from gllm.runtime.device_page_table import shared_device_page_tables
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.sequence import GenerationSequence
-from gllm.utils import async_tensor_h2d, cdiv, round_down
+from gllm.utils import cdiv, round_down
 
 
-@dataclass(frozen=True)
-class CpuInputMetadataMaterializer:
-    """Build ordinary pinned-CPU metadata for one forward."""
+def sampling_params(seq, vocab_size: int):
+    """``(temperature, top_p, top_k)`` of ``seq`` as ordinary sampling reads
+    them: temperature 1 when at most 1e-5, top-k 1 for temperature 0 and
+    the vocabulary size for -1."""
+    temperature = seq.temperature
+    return (
+        float(temperature) if temperature > 1e-5 else 1.0,
+        float(seq.top_p),
+        1 if temperature == 0 else (seq.top_k if seq.top_k != -1 else vocab_size),
+    )
 
-    seqs: List[GenerationSequence]
-    materialization = MetadataMaterialization.CPU
 
-    def materialize_buffers(
-        self, input_data: "InputData", plan: ForwardMetadataPlan
-    ) -> None:
-        input_data._materialize_cpu_metadata(self.seqs, plan)
+def pack_sampling(seqs, vocab_size: int) -> np.ndarray:
+    """``int32 [3, n]`` as a staged step packs it: temperature and top-p
+    (``f32`` bits), then top-k."""
+    n = len(seqs)
+    sampling = np.empty((3, n), dtype=np.int32)
+    values = [sampling_params(seq, vocab_size) for seq in seqs]
+    sampling[0].view(np.float32)[:] = [v[0] for v in values]
+    sampling[1].view(np.float32)[:] = [v[1] for v in values]
+    sampling[2] = [v[2] for v in values]
+    return sampling
+
+
+class RowLayout(NamedTuple):
+    """Where a host-built step's rows live: each row's device page-table
+    row and page count, and its recurrent-state blocks (``[n, w]``, or
+    ``None`` without recurrent state)."""
+
+    table: np.ndarray
+    pages: np.ndarray
+    state: Optional[np.ndarray] = None
+
+    @classmethod
+    def of_plan(cls, plan, n: Optional[int] = None) -> "RowLayout":
+        """The first ``n`` rows (all by default) of an engine-core plan."""
+        meta = plan.meta[:n]
+        state = plan.state
+        return cls(meta[:, RowField.TABLE], meta[:, RowField.PAGES],
+                   None if state is None else state[:n])
 
 
 @dataclass(frozen=True)
@@ -122,9 +151,6 @@ class InputData:
             self.page_tables = shared_device_page_tables(
                 memory_manager, max_running_seqs, self.max_num_block, device
             )
-            self._row_meta_dev = torch.zeros(
-                (max_running_seqs, ROW_W), dtype=torch.int64, device=device
-            )
 
             if self.use_recurrent_state:
                 # Per-seq recurrent working-slot id, indexed by the row in the
@@ -195,79 +221,180 @@ class InputData:
                     max_running_seqs + 1, dtype=torch.int32, device=device
                 )
 
-    def prepare_sample(self):
-        staged = getattr(self, "staged_dev", None)
-        if staged is not None:
-            self._prepare_staged_sample(staged.sampling)
-            return
-        self.temperature = async_tensor_h2d(
-            [seq.temperature if seq.temperature > 1e-5 else 1 for seq in self.seqs],
-            self.memory_manager.dtype,
-            "cuda",
-            True,
-        )
-        self.top_p = async_tensor_h2d(
-            [seq.top_p for seq in self.seqs], self.memory_manager.dtype, "cuda", True
-        )
-        self.top_k = async_tensor_h2d(
-            [
-                1 if seq.temperature == 0 else (
-                    seq.top_k if seq.top_k != -1 else self.memory_manager.vocab_size
-                )
-                for seq in self.seqs
-            ],
-            torch.int32,
-            "cuda",
-            True,
-        )
-        # Build the per-seq ``[batch, vocab]`` repetition-penalty mask via the
-        # persistent, incrementally-updated pool on the memory manager (see
-        # ``MemoryManager.build_repetition_penalty_mask`` -- O(batch) per step
-        # instead of rebuilding each seq's whole token history every step).
-        self.repetition_penalty = self.memory_manager.build_repetition_penalty_mask(
-            self.seqs
-        )
-        self.needs_repetition_penalty = self.repetition_penalty is not None
-
-    def _prepare_staged_sample(self, sampling: torch.Tensor) -> None:
-        """Sampling inputs the engine core packed per row, already on the
-        device: temperature and top-p (f32 bits), then top-k (i32), each a
-        run of ``batch``."""
-        n = len(self.seqs)
-        self.temperature = sampling[:n].view(torch.float32).to(self.memory_manager.dtype)
-        self.top_p = sampling[n:2 * n].view(torch.float32).to(self.memory_manager.dtype)
-        self.top_k = sampling[2 * n:3 * n]
+    def prepare_sample(self, first_row: int = 0):
+        """Sampling inputs of ``seqs``, the staged rows from ``first_row``
+        on (a mixed speculative step samples only its prefill rows): the
+        step packed temperature and top-p (f32 bits), then top-k (i32),
+        each a run of its rows."""
+        sampling = self.staged_dev.sampling
+        rows = sampling.shape[0] // 3
+        lo, hi = first_row, first_row + len(self.seqs)
+        if hi > rows:
+            raise RuntimeError(f"sampling rows {lo}..{hi} of a {rows}-row step")
+        dtype = self.memory_manager.dtype
+        self.temperature = sampling[lo:hi].view(torch.float32).to(dtype)
+        self.top_p = sampling[rows + lo:rows + hi].view(torch.float32).to(dtype)
+        self.top_k = sampling[2 * rows + lo:2 * rows + hi]
+        # The per-seq ``[batch, vocab]`` repetition-penalty mask, from the
+        # memory manager's incrementally updated pool.
         self.repetition_penalty = self.memory_manager.build_repetition_penalty_mask(self.seqs)
         self.needs_repetition_penalty = self.repetition_penalty is not None
 
-    def cal_input(
-        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None
+    def stage_sequences(
+        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
+        num_mtp_verify_rows: int = 0, lead=None, layout: Optional[RowLayout] = None,
+        stream: Optional[torch.cuda.Stream] = None,
     ):
-        """Plan and materialize the ordinary pinned-CPU metadata phase."""
-        plan = ForwardMetadataPlan.from_sequences(seqs, num_decodes=num_decodes)
-        plan.materialize(self, CpuInputMetadataMaterializer(seqs))
+        """Materialize ``seqs`` as a staged step built on the host, for the
+        forwards the engine core does not plan: warmup and graph capture,
+        eager speculative forwards and DP fillers.
+
+        Each row computes ``to_compute_token_num`` tokens after its
+        ``computed_token_num`` cached ones: ``to_compute_tokens`` when set,
+        else the sequence's own. ``lead = (ctx, ids)`` instead gives the
+        first ``len(ctx)`` rows' cached context and token ids, for the
+        speculative rows a sequence does not describe; the leading
+        ``num_mtp_verify_rows`` rows are verify rows. The step's input and
+        page-table growth are uploaded on ``stream`` (the current stream by
+        default), which must order them before the forward."""
+        n = len(seqs)
+        if num_mtp_verify_rows:
+            if num_decodes not in (None, 0) or not 0 < num_mtp_verify_rows <= n:
+                raise ValueError("verify rows lead a batch without decode rows")
+            num_decodes = 0
+        elif num_decodes is None:
+            num_decodes = 0
+            while num_decodes < n and seqs[num_decodes].computed_prompt:
+                num_decodes += 1
+        lead_ctx, lead_ids = lead if lead is not None else ((), ())
+        num_lead = len(lead_ctx)
+        if len(lead_ids) != num_lead or num_lead > n:
+            raise ValueError("leading rows do not fit the batch")
+        mm = self.memory_manager
+        meta = np.zeros((n, ROW_W), dtype=np.int64)
+        ids: List[int] = []
+        for i in range(num_lead):
+            meta[i, RowField.CTX] = lead_ctx[i]
+            meta[i, RowField.QLEN] = len(lead_ids[i])
+            ids.extend(lead_ids[i])
+        num_positions = len(ids)
+        for i in range(num_lead, n):
+            seq = seqs[i]
+            computed = seq.computed_token_num
+            meta[i, RowField.CTX] = computed
+            meta[i, RowField.QLEN] = seq.to_compute_token_num
+            ids.extend(
+                seq[computed:seq.seq_len] if seq.to_compute_tokens is None
+                else seq.to_compute_tokens
+            )
+            num_positions += seq.seq_len - computed
+        if len(ids) != num_positions or int(meta[:, RowField.QLEN].sum()) != num_positions:
+            rows = [
+                {
+                    "seq_id": s.seq_id,
+                    "tokens": len(s.token_ids),
+                    "computed": s.computed_token_num,
+                    "to_compute": s.to_compute_token_num,
+                    "seq_len": s.seq_len,
+                    "prompt_len": s.prompt_len,
+                    "computed_prompt": s.computed_prompt,
+                    "mtp_pending": getattr(s, "_mtp_async_pending", False),
+                    "tail": s.token_ids[-6:],
+                }
+                for s in seqs[num_lead:]
+            ]
+            raise RuntimeError(
+                "input token/position shape mismatch: "
+                f"tokens={len(ids)} positions={num_positions} rows={rows}"
+            )
+        stream = torch.cuda.current_stream() if stream is None else stream
+        tables = mm._device_page_tables
+        if layout is None:
+            layout = self._dummy_layout(meta)
+        if len(layout.table) != n:
+            raise ValueError(f"row layout of {len(layout.table)} rows, batch of {n}")
+        meta[:, RowField.TABLE] = layout.table
+        meta[:, RowField.PAGES] = layout.pages
+        staging = shared_host_plan_staging(mm, tables.table.device)
+        plan = staging.load(encode_rows(
+            meta, np.asarray(ids, dtype=np.int64), pack_sampling(seqs, mm.vocab_size),
+            state=layout.state))
+        step = staging.upload(plan, stream)
+        self.cal_input_staged(
+            seqs, plan, step, num_decodes=num_decodes,
+            num_mtp_verify_rows=num_mtp_verify_rows,
+        )
+
+    def _dummy_layout(self, meta) -> RowLayout:
+        """Rows of a step no request owns (warmup, graph capture, padding):
+        every row reads and writes KV through the page table's dummy row,
+        which maps the reserved dummy page, and keeps its state on the
+        padding block 0."""
+        tables = self.memory_manager._device_page_tables
+        dummy_page = self.memory_manager.dummy_page
+        if dummy_page is not None:
+            tables.set_dummy_page(dummy_page)
+        n = meta.shape[0]
+        end = meta[:, RowField.CTX] + meta[:, RowField.QLEN]
+        page_size = self.memory_manager.page_size
+        pages = np.minimum(np.maximum(-(-end // page_size), 1), tables.table.shape[1])
+        return RowLayout(np.full(n, tables.dummy_row, dtype=np.int64), pages,
+                         self._host_state(n))
+
+    def state_width(self) -> int:
+        """Recurrent-state blocks per row: the committed block, plus one per
+        draft token with speculative decoding; 0 without recurrent state."""
+        if self.use_ssm_cache:
+            return 1 + (getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
+        return 1 if self.use_recurrent_state else 0
+
+    def _host_state(self, n: int) -> Optional[np.ndarray]:
+        """State blocks of a step built on the host (warmup, graph capture,
+        padding): every row on the padding block 0, which no request owns.
+        ``None`` without recurrent state."""
+        width = self.state_width()
+        return np.zeros((n, width), dtype=np.int64) if width else None
 
     def cal_input_staged(
-        self, seqs: List[GenerationSequence], step, device, *, num_decodes: int
+        self, seqs: List[GenerationSequence], step, device, *, num_decodes: int,
+        num_mtp_verify_rows: int = 0,
     ):
         """Materialize a step from the engine core's packed input
         (:class:`~gllm.runtime.core_plan.Plan`), whose device section is
         already uploaded (``device``, a ``DeviceStep``) and whose table
-        writes are already applied."""
+        writes are already applied.
+
+        A verify step's leading ``num_mtp_verify_rows`` rows hold the
+        predecessor's upper-bound context and placeholder ids; the caller
+        patches them on the device before the forward."""
         plan = ForwardMetadataPlan(
             materialization=MetadataMaterialization.CPU,
             query_lens=step.meta[:, RowField.QLEN].tolist(),
             num_decodes=num_decodes,
+            num_mtp_verify_rows=num_mtp_verify_rows,
         )
         plan.materialize(self, StagedInputMaterializer(seqs, step, device))
+
+    def staged_rows(self):
+        """Each row's cached context and query length, as staged."""
+        return self.row_ctx_cpu, self.row_qlen_cpu
+
+    def num_leading_decode_tokens(self) -> int:
+        """Tokens of the leading rows whose prompt is computed: the rows a
+        VL forward embeds as text after the multimodal pass."""
+        seqs = self.seqs
+        k = 0
+        while k < len(seqs) and seqs[k].computed_prompt:
+            k += 1
+        return int(self.query_start_loc_cpu[k])
 
     def _materialize_staged(self, seqs, step, device, plan) -> None:
         n = len(seqs)
         meta = step.meta
         self.seqs = seqs
         self.embedding_size = 0
-        self.num_mtp_verify_rows = 0
-        self.is_mtp_verify = False
+        self.num_mtp_verify_rows = plan.num_mtp_verify_rows
+        self.is_mtp_verify = 0 < plan.num_mtp_verify_rows == n
         self.num_decodes = plan.num_decodes
         self.num_decode_tokens = plan.num_decodes
         self.num_prefills = n - plan.num_decodes
@@ -288,230 +415,65 @@ class InputData:
         self.max_query_len = int(qlen.max())
         self.row_ctx_cpu = ctx
         self.row_qlen_cpu = qlen
-        self.row_table_cpu = meta[:, RowField.TABLE].astype(np.int32)
-        # The core owns the rows: no epoch to revalidate against.
-        self.row_table_epoch = None
+        # Each row's request slot and whether it samples (a host-built step
+        # names no requests and samples no row).
+        self.row_req_cpu = step.view("req")
+        self.row_samples_cpu = step.view("samples")
+        # The token after a row that runs short of its prompt end, else -1.
+        self.row_next_cpu = step.view("next")
         pages = meta[:, RowField.PAGES].astype(np.int32)
         self.row_pages_cpu = pages
         self.block_table_cols = max(1, int(pages.max()))
+        state = step.state
         if self.use_recurrent_state:
-            self._cal_recurrent_state_metadata(seqs)
+            if state is None:
+                raise RuntimeError("a staged step of a recurrent model carries no state blocks")
+            # Each row's committed state block, which the engine core names.
+            self.recurrent_state_slot_per_seq_cpu = torch.from_numpy(
+                state[:, 0].astype(np.int32))
         if self.use_ssm_cache:
-            self._cal_ssm_metadata(seqs, num_decodes=plan.num_decodes)
+            self._cal_ssm_metadata(
+                seqs, ctx, qlen, state, step.view("snapshot"),
+                step.view("snapshot_end"))
         if self.use_mla:
-            self._cal_mla_metadata(seqs)
-
-    def _materialize_cpu_metadata(
-        self,
-        seqs: List[GenerationSequence],
-        plan: ForwardMetadataPlan,
-    ):
-        assert len(seqs) != 0
-        self.seqs = seqs
-        self.embedding_size = 0
-        self.row_meta_cpu = None
-        self.staged_dev = None
-        # Keep legacy model/scheduler accessors as a projection of the plan;
-        # they must never independently re-classify the same rows.
-        self.num_mtp_verify_rows = plan.num_mtp_verify_rows
-        self.is_mtp_verify = (
-            plan.num_mtp_verify_rows == plan.batch_size
-            and plan.num_mtp_verify_rows > 0
-        )
-        self.num_decodes = plan.num_decodes
-        self.num_decode_tokens = plan.num_decodes
-        self.num_prefills = plan.batch_size - plan.num_decodes
-
-        # One pass over the rows; per-token positions / KV slots and the
-        # block table are derived on the device from these per-row facts
-        # (``_derive_device_metadata``). The same pass finds each row's
-        # device page-table row and queues the pages it gained: an inline
-        # ``DevicePageTables.sync`` (same fast path, ``row_for`` otherwise),
-        # kept inline so the batch is walked once.
-        n = len(seqs)
-        tokens: List[int] = []
-        ctx_l: List[int] = []
-        seq_len_l: List[int] = []
-        qlen_l: List[int] = []
-        table_rows: List[int] = []
-        page_counts: List[int] = []
-        tables = getattr(self.memory_manager, "_device_page_tables", None)
-        if tables is not None:
-            tables.begin()
-            owner = tables.owner
-            row_for = tables.row_for
-        for seq in seqs:
-            computed = seq.computed_token_num
-            seq_len = seq.seq_len
-            ctx_l.append(computed)
-            seq_len_l.append(seq_len)
-            qlen_l.append(seq.to_compute_token_num)
-            tokens.extend(
-                seq[computed:seq_len]
-                if seq.to_compute_tokens is None
-                else seq.to_compute_tokens
-            )
-            pt = seq.page_table
-            pages = len(pt)
-            page_counts.append(pages)
-            if tables is not None:
-                rec = getattr(seq, REC_ATTR, None)
-                if (
-                    rec is not None and rec[1] is pt and rec[2] == pages
-                    and owner[rec[0]] is rec
-                ):
-                    table_rows.append(rec[0])
-                else:
-                    table_rows.append(row_for(seq, pt, pages, table_rows))
-        # Pinned so the H2D in ``copy_to_input_buffer`` stays asynchronous.
-        self.tokens_cpu = torch.tensor(tokens, dtype=torch.long, device="cpu", pin_memory=True)
-        self.mrope_positions_cpu = None
-        ctx = np.array(ctx_l, dtype=np.int32)
-        seq_lens_np = np.array(seq_len_l, dtype=np.int32)
-        qlen = np.array(qlen_l, dtype=np.int32)
-        qsl = torch.empty(n + 1, dtype=torch.int32, device="cpu", pin_memory=True)
-        qsl_np = qsl.numpy()
-        qsl_np[0] = 0
-        np.cumsum(qlen, out=qsl_np[1:])
-        self.seq_lens_cpu = torch.from_numpy(seq_lens_np)
-        self.max_seq_len = int(seq_lens_np.max())
-        self.query_start_loc_cpu = qsl
-        self.max_query_len = int(qlen.max())
-        self.row_ctx_cpu = ctx
-        self.row_qlen_cpu = qlen
-        self.block_table_cols = max(1, max(page_counts))
-        if tables is not None:
-            rows_np = np.array(table_rows, dtype=np.int32)
-            tables.end(rows_np)
-            self.row_table_cpu = rows_np
-            self.row_table_epoch = tables.epoch
-        else:
-            self.row_table_cpu = None
-        self.row_pages_cpu = np.array(page_counts, dtype=np.int32)
-        num_positions = int(seq_lens_np.sum(dtype=np.int64) - ctx.sum(dtype=np.int64))
-        if self.tokens_cpu.shape[0] != num_positions or (
-            int(qsl_np[-1]) != num_positions
-        ):
-            rows = [
-                {
-                    "seq_id": s.seq_id,
-                    "tokens": len(s.token_ids),
-                    "computed": s.computed_token_num,
-                    "to_compute": s.to_compute_token_num,
-                    "seq_len": s.seq_len,
-                    "prompt_len": s.prompt_len,
-                    "computed_prompt": s.computed_prompt,
-                    "mtp_pending": getattr(s, "_mtp_async_pending", False),
-                    "tail": s.token_ids[-6:],
-                }
-                for s in seqs
-            ]
-            raise RuntimeError(
-                "input token/position shape mismatch: "
-                f"tokens={tuple(self.tokens_cpu.shape)} "
-                f"positions={num_positions} rows={rows}"
-            )
-
-        if self.use_recurrent_state:
-            self._cal_recurrent_state_metadata(seqs)
-
-        if self.use_ssm_cache:
-            self._cal_ssm_metadata(seqs, num_decodes=plan.num_decodes)
-
-        if self.use_mla:
-            self._cal_mla_metadata(seqs)
-
-    def _cal_recurrent_state_metadata(self, seqs: List[GenerationSequence]):
-        """Build the per-seq recurrent working-slot ids for this batch.
-
-        ``recurrent_state_slot_per_seq[i]`` = ``seqs[i].recurrent_state_slot``,
-        or 0 (the dummy slot) if the seq somehow has none, which should never
-        happen because the scheduler allocates one before this method is
-        called. Shared by GDN/Mamba and DeepSeek-V4.
-        """
-        slots = np.asarray(
-            [seq.recurrent_state_slot or 0 for seq in seqs], dtype=np.int32
-        )
-        self.recurrent_state_slot_per_seq_cpu = torch.as_tensor(
-            slots, device="cpu"
-        ).pin_memory()
+            self._cal_mla_metadata()
 
     def _cal_ssm_metadata(
-        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None
+        self, seqs: List[GenerationSequence], ctx, qlen, state=None,
+        snapshots=None, snapshot_ends=None,
     ):
-        """Build the GDN-only initial-state flag + snapshot target.
+        """Build the GDN-only initial-state flag + snapshot target from each
+        row's cached context ``ctx`` and query length ``qlen``, and with
+        speculative decoding the rows' ``state`` blocks as the verify block
+        table.
 
-        * ``has_initial_state_per_seq[i]`` = True when ``computed_token_num >
-          0``. This covers both chunked-prefill continuation and prefix-cache
+        * ``has_initial_state_per_seq[i]`` = True when the row has cached
+          context. This covers both chunked-prefill continuation and prefix-cache
           hits whose snapshot the plan's state ops already copied into the
           working slot.
-        * ``ssm_snapshot_write_slot_per_seq[i]`` = snapshot arena slot id to
-          which the GDN layer should copy this seq's working state at the
-          end of this forward, or -1 if no snapshot is wanted. Populated
-          only for prefill rows whose chunk ends exactly on a page boundary
-          and for which the segment's ``reserve_ssm_snapshot`` hook (the
-          engine core's plan, with prefix caching on) returns a block.
+        * ``ssm_snapshot_write_slot_per_seq[i]`` = snapshot block that
+          receives the row's working state at the end of this forward, or
+          -1. ``snapshots`` holds the engine core's choice per row (prefill
+          rows only, with prefix caching on) and ``snapshot_ends`` the
+          sequence length whose state it captures: the row end, or a point
+          inside the row (a chunk checkpoint).
         """
         bs = len(seqs)
-        has_init = np.empty(bs, dtype=np.bool_)
+        has_init = np.asarray(ctx) > 0
         snap_targets = np.full(bs, -1, dtype=np.int32)
-        snapshot_candidates = []
-        snapshot_pending = []
         checkpoint_rows = []
         self.ssm_chunk_checkpoints = None
-
-        # The engine core installs ``reserve_ssm_snapshot`` on the segment
-        # when prefix caching is on. The segment itself is created lazily by
-        # :meth:`MemoryManager.init`, so during the pre-init profile run
-        # there may be none yet — fall back to ``None`` (no snapshots).
-        segment = getattr(self.memory_manager, "segment", None)
-        reserve = getattr(segment, "reserve_ssm_snapshot", None)
-        page_size = self.memory_manager.page_size
-
-        for i, seq in enumerate(seqs):
-            has_init[i] = seq.computed_token_num > 0
-            # Snapshot timing: prefill chunk landing on a page boundary. The
-            # state block is reserved HERE, lazily, and only for boundaries on
-            # the coarse ``ssm_snapshot_stride`` grid. Entries are borrowed
-            # dynamically from the shared arena and can later be reclaimed
-            # under KV/working-state pressure. Decode rows
-            # skip this branch since ``computed_prompt`` flips True before any
-            # decode token is emitted (see GenerationSequence), and ``reserve`` is None for
-            # non-prefix-cache runs.
-            # Honor the same partition as attention/MM when eager MTP
-            # temporarily shifts a completed request inside its prompt.
-            is_decode = seq.computed_prompt if num_decodes is None else i < num_decodes
-            if reserve is None or is_decode:
-                continue
-            end_tokens = seq.computed_token_num + seq.to_compute_token_num
-            snapshot_end = getattr(seq, "_ssm_snapshot_end", None) or end_tokens
-            if snapshot_end == 0 or snapshot_end % page_size != 0:
-                continue
-            page_idx = (snapshot_end // page_size) - 1
-            if page_idx < 0 or page_idx >= len(seq.page_table):
-                continue
-            page_num = seq.page_table[page_idx]
-            offset = snapshot_end - seq.computed_token_num if snapshot_end < end_tokens else 0
-            if get_pp_size() == 1:
-                # Overlap scheduling prebuilds CPU metadata for a future batch.
-                # That batch may subsequently be compacted or discarded after
-                # the preceding async completion retires some rows. Reserving a
-                # snapshot here would therefore publish storage for a forward
-                # that might never launch. Keep only the allocation-free intent;
-                # ``copy_to_input_buffer`` materializes it immediately before
-                # H2D, after the prefetched batch is known to be executable.
-                snapshot_candidates.append((i, page_num, snapshot_end, offset))
-            else:
-                # PP followers need the driver's slot assignment in the
-                # scheduling payload, so retain the synchronous preparation
-                # protocol until PP supports overlap scheduling.
-                snap_slot = reserve(page_num, snapshot_end)
-                if snap_slot is not None:
-                    if offset:
-                        checkpoint_rows.append((i, offset, snap_slot))
-                    else:
-                        snap_targets[i] = snap_slot
-                    snapshot_pending.append((page_num, snap_slot))
+        if snapshots is not None and len(snapshots):
+            for i in np.flatnonzero(np.asarray(snapshots) >= 0).tolist():
+                end = int(ctx[i] + qlen[i])
+                point = int(snapshot_ends[i])
+                if not ctx[i] < point <= end:
+                    raise RuntimeError(
+                        f"row {i} snapshots at {point}, outside ({ctx[i]}, {end}]")
+                if point < end:
+                    checkpoint_rows.append((i, point - int(ctx[i]), int(snapshots[i])))
+                else:
+                    snap_targets[i] = snapshots[i]
 
         self.has_initial_state_per_seq_cpu = torch.as_tensor(
             has_init, device="cpu"
@@ -526,35 +488,17 @@ class InputData:
             0, dtype=torch.long, device="cpu", pin_memory=True
         )
         self._ssm_snapshot_valid_rows = ()
-        self._ssm_snapshot_candidates = tuple(snapshot_candidates)
-        self._ssm_snapshot_writes_pending = tuple(snapshot_pending)
         self._ssm_checkpoint_rows = tuple(checkpoint_rows)
 
-        # Spec-decode 2D block table plus accepted count for hybrid MTP.
-        # Built only when at least one seq carries a ``ssm_block_table`` (MTP on).
-        # ``ssm_block_table_2d[i]`` = the seq's ``1+k`` state block ids; the GDN
-        # verify kernel writes each verify token's post-state to its column and
-        # reads the resume state from column ``num_accepted-1``. Non-MTP runs
-        # leave these ``None`` and keep the scalar ``recurrent_state_slot_per_seq``.
-        bt0 = next((s.ssm_block_table for s in seqs if s.ssm_block_table), None)
-        if bt0 is not None:
-            width = len(bt0)
-            bt2d = np.zeros((len(seqs), width), dtype=np.int32)
-            nacc = np.ones(len(seqs), dtype=np.int32)
-            for i, seq in enumerate(seqs):
-                if seq.ssm_block_table is not None:
-                    bt2d[i, :] = seq.ssm_block_table
-                    nacc[i] = seq.ssm_num_accepted
-                else:
-                    # Shouldn't happen in a homogeneous MTP batch; fall back to
-                    # the scalar slot in column 0 so the kernel still resolves.
-                    bt2d[i, 0] = seq.recurrent_state_slot or 0
-            self.ssm_block_table_2d_cpu = torch.as_tensor(
-                bt2d, device="cpu"
-            ).pin_memory()
-            self.ssm_num_accepted_cpu = torch.as_tensor(
-                nacc, device="cpu"
-            ).pin_memory()
+        # Spec-decode 2D block table for hybrid MTP: each row's ``1+k`` state
+        # blocks, which the engine core keeps with the committed state first.
+        # The GDN verify kernel writes each verify token's post-state to its
+        # column and reads the resume state from column ``num_accepted-1``
+        # (1 for a staged row). Without speculation the scalar
+        # ``recurrent_state_slot_per_seq`` is all there is.
+        if state is not None and state.shape[1] > 1:
+            self.ssm_block_table_2d_cpu = torch.from_numpy(state.astype(np.int32))
+            self.ssm_num_accepted_cpu = torch.ones(len(seqs), dtype=torch.int32)
         else:
             self.ssm_block_table_2d_cpu = None
             self.ssm_num_accepted_cpu = None
@@ -563,13 +507,8 @@ class InputData:
         self._query_start_loc_view = None
         assert self.use_buffer
         self._materialize_ssm_snapshot_targets()
-        staged = getattr(self, "staged_dev", None)
-        if staged is not None:
-            self.tokens[: staged.ids.shape[0]].copy_(staged.ids)
-        else:
-            self.tokens[: self.tokens_cpu.shape[0]].copy_(
-                self.tokens_cpu, non_blocking=True
-            )
+        staged = self.staged_dev
+        self.tokens[: staged.ids.shape[0]].copy_(staged.ids)
         self._derive_device_metadata()
         num_tokens = self.tokens_cpu.shape[0]
         if (
@@ -583,18 +522,11 @@ class InputData:
             self.mrope_positions[:, :num_tokens].copy_(
                 self.positions[:num_tokens].expand(3, -1)
             )
-        if staged is not None:
-            self.query_start_loc[: staged.query_start.shape[0]].copy_(staged.query_start)
-        else:
-            self.query_start_loc[: self.query_start_loc_cpu.shape[0]].copy_(
-                self.query_start_loc_cpu, non_blocking=True
-            )
+        self.query_start_loc[: staged.query_start.shape[0]].copy_(staged.query_start)
 
         if self.use_recurrent_state:
-            n_seqs = self.recurrent_state_slot_per_seq_cpu.shape[0]
-            self.recurrent_state_slot_per_seq[:n_seqs].copy_(
-                self.recurrent_state_slot_per_seq_cpu, non_blocking=True
-            )
+            n_seqs = staged.state.shape[0]
+            self.recurrent_state_slot_per_seq[:n_seqs].copy_(staged.state[:, 0])
 
         if self.use_ssm_cache:
             n_seqs = self.has_initial_state_per_seq_cpu.shape[0]
@@ -618,49 +550,28 @@ class InputData:
             bt2d_cpu = getattr(self, "ssm_block_table_2d_cpu", None)
             if bt2d_cpu is not None and hasattr(self, "ssm_block_table_2d"):
                 r, w = bt2d_cpu.shape
-                self.ssm_block_table_2d[:r, :w].copy_(bt2d_cpu, non_blocking=True)
-                self.ssm_num_accepted[: bt2d_cpu.shape[0]].copy_(
-                    self.ssm_num_accepted_cpu, non_blocking=True
-                )
+                self.ssm_block_table_2d[:r, :w].copy_(staged.state)
+                self.ssm_num_accepted[:r].fill_(1)
 
         if self.use_mla:
             self._set_mla_metadata()
 
-    def cal_and_set_input(
-        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None
+    def stage_and_set_input(
+        self, seqs: List[GenerationSequence], *, num_decodes: Optional[int] = None,
+        num_mtp_verify_rows: int = 0, lead=None, layout: Optional[RowLayout] = None,
     ):
-        if num_decodes is None:
-            self.cal_input(seqs)
-        else:
-            self.cal_input(seqs, num_decodes=num_decodes)
+        """:meth:`stage_sequences` into this input's buffers."""
+        self.stage_sequences(
+            seqs, num_decodes=num_decodes,
+            num_mtp_verify_rows=num_mtp_verify_rows, lead=lead, layout=layout,
+        )
         self.copy_to_input_buffer()
 
     def _derive_device_metadata(self) -> None:
         """Positions, KV slots, seq lens and block table from per-row facts."""
         num_rows = len(self.seqs)
-        tables = self.page_tables
-        staged = getattr(self, "staged_dev", None)
-        if staged is not None:
-            # Staged by the engine core, which owns the table rows; its
-            # writes are applied already.
-            tables.flush()
-            meta_dev = staged.meta
-        else:
-            table_rows = self.row_table_cpu
-            if table_rows is None or self.row_table_epoch != tables.epoch:
-                # No rows yet, or a row was recycled since ``cal_input``.
-                table_rows, _ = tables.sync(self.seqs)
-            else:
-                tables.flush()
-            meta = torch.zeros((num_rows, ROW_W), dtype=torch.int64, device="cpu", pin_memory=True)
-            meta_np = meta.numpy()
-            meta_np[:, RowField.CTX] = self.row_ctx_cpu
-            meta_np[:, RowField.QLEN] = self.row_qlen_cpu
-            meta_np[:, RowField.START] = self.query_start_loc_cpu.numpy()[:-1]
-            meta_np[:, RowField.TABLE] = table_rows
-            meta_np[:, RowField.PAGES] = self.row_pages_cpu
-            meta_dev = self._row_meta_dev[:num_rows]
-            meta_dev.copy_(meta, non_blocking=True)
+        # The step's table writes were applied when it was uploaded.
+        meta_dev = self.staged_dev.meta
         derive_token_metadata(
             meta_dev,
             self.page_tables.table,
@@ -675,36 +586,12 @@ class InputData:
         )
 
     def _materialize_ssm_snapshot_targets(self) -> None:
-        """Reserve snapshot slots only for a batch that will really launch.
-
-        CPU metadata may live speculatively in the overlap worker. Allocation
-        and cache-validity are stateful, so they cannot happen during that
-        speculative phase. This method runs at the H2D boundary: no scheduler
-        allocation can interleave before the model forward is enqueued.
-        """
-        candidates = getattr(self, "_ssm_snapshot_candidates", ())
+        """Upload the step's chunk checkpoints and snapshot copy indices."""
         self.ssm_chunk_checkpoints = None
         if not self.use_ssm_cache:
             return
-        inside = list(getattr(self, "_ssm_checkpoint_rows", ()))
+        inside = getattr(self, "_ssm_checkpoint_rows", ())
         targets = self.ssm_snapshot_write_slot_per_seq_cpu
-        if candidates:
-            segment = getattr(self.memory_manager, "segment", None)
-            reserve = getattr(segment, "reserve_ssm_snapshot", None)
-            if reserve is not None:
-                pending = []
-                for row, page_num, end_tokens, offset in candidates:
-                    slot = reserve(page_num, end_tokens)
-                    if slot is None:
-                        continue
-                    if offset:
-                        inside.append((row, offset, slot))
-                    else:
-                        targets[row] = slot
-                    pending.append((page_num, slot))
-                self._ssm_snapshot_writes_pending = tuple(pending)
-            self._ssm_snapshot_candidates = ()
-
         if inside:
             metadata = torch.full(
                 (targets.numel(), 2), -1, dtype=torch.int32,
@@ -737,22 +624,6 @@ class InputData:
             dst_idx.copy_(targets.index_select(0, valid_rows))
         self.ssm_snapshot_src_idx_cpu = src_idx
         self.ssm_snapshot_dst_idx_cpu = dst_idx
-
-    def mark_ssm_snapshot_writes_enqueued(self) -> None:
-        """Publish snapshot validity after the GDN copy has been enqueued."""
-        pending = getattr(self, "_ssm_snapshot_writes_pending", ())
-        if not pending:
-            return
-        segment = getattr(self.memory_manager, "segment", None)
-        if segment is None:
-            self._ssm_snapshot_writes_pending = ()
-            return
-        for page_num, slot in pending:
-            # A mapping mismatch means arena pressure reclaimed the intent
-            # before launch. Never publish a different tenant as this page's
-            # recurrent state.
-            segment.publish_ssm_snapshot(page_num, slot)
-        self._ssm_snapshot_writes_pending = ()
 
     def mark_gpu_buffer_shapes(
         self,
@@ -831,9 +702,7 @@ class InputData:
         for name, tensor in shapes.items():
             setattr(self, name, tensor)
         self.block_table_cols = self.max_num_block
-        self._ssm_snapshot_candidates = ()
         self._ssm_checkpoint_rows = ()
-        self._ssm_snapshot_writes_pending = ()
         self._ssm_snapshot_valid_rows = ()
         self.ssm_chunk_checkpoints = None
         self.seqs = seqs
@@ -895,8 +764,9 @@ class InputData:
         "mrope_positions_cpu",
         "row_ctx_cpu",
         "row_qlen_cpu",
-        "row_table_cpu",
-        "row_table_epoch",
+        "row_req_cpu",
+        "row_samples_cpu",
+        "row_next_cpu",
         "row_pages_cpu",
         "block_table_cols",
         "max_seq_len",
@@ -923,9 +793,9 @@ class InputData:
         "ssm_snapshot_src_idx_cpu",
         "ssm_snapshot_dst_idx_cpu",
         "_ssm_snapshot_valid_rows",
-        "_ssm_snapshot_candidates",
         "_ssm_checkpoint_rows",
-        "_ssm_snapshot_writes_pending",
+        "ssm_block_table_2d_cpu",
+        "ssm_num_accepted_cpu",
     )
     _PREBUILT_MLA_ATTRS = (
         "num_actual_tokens",
@@ -991,29 +861,8 @@ class InputData:
                 self.mrope_positions_cpu, non_blocking=True
             )
 
-    def _cal_seq_lens(self, seqs: List[GenerationSequence]):
-        seq_lens = [seq.seq_len for seq in seqs]
-        return max(seq_lens), torch.tensor(
-            seq_lens, dtype=torch.int32, device="cpu", pin_memory=True
-        )
-
     def get_seq_lens(self):
         return self.seq_lens[: self.seq_lens_cpu.shape[0]]
-
-    def _cal_query_start_loc(self, seqs: List[GenerationSequence]):
-        query_lens = [0] + [seq.to_compute_token_num for seq in seqs]
-        # Materialize directly into a pinned tensor so downstream non_blocking
-        # H2D doesn't have to fall back to a synchronous staging copy. We
-        # write the cumulative sum straight into the pinned buffer's numpy
-        # view to avoid the prior intermediate ``np.cumsum`` allocation +
-        # ``torch.from_numpy`` + ``copy_`` round-trip. ``device="cpu"`` is
-        # required because ``ModelLoader`` sets the default torch device to
-        # CUDA, and ``pin_memory=True`` is only legal on dense CPU tensors.
-        out = torch.empty(
-            len(query_lens), dtype=torch.int32, device="cpu", pin_memory=True
-        )
-        np.cumsum(query_lens, dtype=np.int32, out=out.numpy())
-        return max(query_lens), out
 
     def get_query_start_loc(self):
         cached = getattr(self, "_query_start_loc_view", None)
@@ -1102,15 +951,14 @@ class InputData:
     def get_slot_mapping(self):
         return self.slot_mapping[: self.tokens_cpu.shape[0]]
 
-    def _cal_mla_metadata(self, seqs: List[GenerationSequence]):
+    def _cal_mla_metadata(self):
         self.num_actual_tokens = self.tokens_cpu.shape[0]
 
         query_seq_lens = self.query_start_loc_cpu[1:] - self.query_start_loc_cpu[:-1]
         num_computed_tokens = self.seq_lens_cpu - query_seq_lens
 
         if self.num_decodes > 0:
-            decode_seqs = seqs[: self.num_decode_tokens]
-            _, self.decode_seq_lens_cpu = self._cal_seq_lens(decode_seqs)
+            self.decode_seq_lens_cpu = self.seq_lens_cpu[: self.num_decodes].pin_memory()
             decode_query_lens = (
                 self.query_start_loc_cpu[1 : self.num_decodes + 1]
                 - self.query_start_loc_cpu[: self.num_decodes]
@@ -1118,9 +966,10 @@ class InputData:
             self.decode_max_query_len = int(decode_query_lens.max().item())
 
         if self.num_prefills > 0:
-            prefill_seqs = seqs[self.num_decode_tokens :]
-            self.prefill_max_query_len, self.prefill_query_start_loc_cpu = (
-                self._cal_query_start_loc(prefill_seqs)
+            prefill_qsl = self.query_start_loc_cpu[self.num_decode_tokens :]
+            self.prefill_query_start_loc_cpu = (prefill_qsl - prefill_qsl[0]).pin_memory()
+            self.prefill_max_query_len = int(
+                self.row_qlen_cpu[self.num_decode_tokens :].max()
             )
 
             context_lens = num_computed_tokens[self.num_decode_tokens :]

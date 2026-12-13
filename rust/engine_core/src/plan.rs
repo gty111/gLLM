@@ -24,6 +24,14 @@ pub struct BatchPlan {
     /// Each row's request sampling inputs (with rows): temperature and
     /// top-p as `f32` bits, top-k.
     pub sampling: Vec<(u32, u32, i32)>,
+    /// Each row's multimodal rotary position offset (with rows).
+    pub mrope_delta: Vec<i64>,
+    /// Recurrent-state blocks a row's request holds (with rows; 0 without
+    /// recurrent state), and each row's blocks, packed by row. The first
+    /// holds the request's committed state; a verify step writes its
+    /// token `t`'s state into block `t`.
+    pub state_width: usize,
+    pub row_state: Vec<u32>,
     /// Device page-table writes before the step: `table[row][col] = page`.
     pub table_row: Vec<u32>,
     pub table_col: Vec<u32>,
@@ -37,25 +45,21 @@ pub struct BatchPlan {
     pub device_input: Vec<bool>,
     /// The row produces an output token.
     pub samples: Vec<bool>,
+    /// Per row: the token after its query when the row samples nothing (a
+    /// prefill chunk short of the prompt end), else -1.
+    pub next: Vec<i32>,
     /// Host-known input tokens, packed by row.
     pub tokens: Vec<i32>,
     /// Requests seen for the first time: `(req, seq_id)`.
     pub admitted: Vec<(u32, u64)>,
-    /// Page-table changes to apply before the step reads page tables.
-    pub page_reset: Vec<u32>,
-    pub page_req: Vec<u32>,
-    pub page_offset: Vec<u32>,
-    pub page_count: Vec<u32>,
-    pub pages: Vec<u32>,
-    /// Recurrent state. Requests whose working blocks changed: `state_req[i]`
-    /// now owns the `state_blocks` run `i`, every run the same length.
-    pub state_req: Vec<u32>,
-    pub state_blocks: Vec<u32>,
     /// Applied in order before the forward.
     pub state_ops: Vec<StateOp>,
-    /// Per row: snapshot block that receives the row's final state, or -1.
-    /// Empty without recurrent state.
+    /// Per row: snapshot block that receives the row's state at token
+    /// `snapshot_end[i]`, or -1. Empty without recurrent state.
     pub snapshot: Vec<i32>,
+    /// Per row: the sequence length whose state the snapshot captures (the
+    /// row end, or a grid point inside the row); 0 without a snapshot.
+    pub snapshot_end: Vec<u32>,
     /// Request slots whose pages were released; the slot may be reused by a
     /// later `admitted` entry.
     pub released: Vec<u32>,
@@ -141,38 +145,49 @@ impl Output {
 }
 
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
-pub const PLAN_HEADER: usize = 20;
+pub const PLAN_HEADER: usize = 16;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 1;
+pub const PLAN_VERSION: i64 = 5;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
     ///
     /// Header (`PLAN_HEADER` words): version, step, num_decode,
     /// decode_width, chain, rows, host tokens, staged (0/1), staged ids,
-    /// table writes, admitted, page resets, page deltas, pages, state
-    /// requests, state blocks, state ops, snapshots, released, table rows.
+    /// table writes, admitted, state ops,
+    /// snapshots, released, table rows, state width.
     ///
     /// Then the device section, one contiguous run the runner uploads as
     /// is: the table writes (`rows, cols, pages`), each row's
     /// `last_token` slot (`req + 1`), and for a staged step the row meta
-    /// (`ctx, qlen, start, table row, pages, 0, 0, 0` per row), the input
+    /// (`ctx, qlen, start, table row, pages, 0, mrope delta, 0` per row), the input
     /// ids (`-(req + 1)` names `last_token[req]`), the query start
     /// offsets, and the sampling inputs (temperature and top-p as `f32`,
-    /// top-k as `i32`, each a run of rows, packed two to a word).
+    /// top-k as `i32`, each a run of rows, packed two to a word), then
+    /// each row's `state width` recurrent-state blocks.
     ///
-    /// Then the host section: req, row, ctx, qlen, device_input, samples,
-    /// tokens, admitted `(req, seq_id)` pairs, page_reset, page_req,
-    /// page_offset, page_count, pages, state_req, state_blocks, state ops
-    /// `(src, dst)` (`src` -1 for a reset), snapshot, released.
+    /// A step is staged when the core names device page-table rows.
+    /// A verify row's ids are `-(req + 1)` and `width - 1` zeros: the
+    /// runner replaces them with the anchor token and the drafts, and its
+    /// `ctx` with the accepted length, on the device.
+    ///
+    /// Then the host section: req, row, ctx, qlen, device_input, samples, next,
+    /// tokens, admitted `(req, seq_id)` pairs, state ops
+    /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released.
     pub fn encode(&self) -> Vec<u8> {
         let n = self.req.len();
-        let staged = !self.row.is_empty() && self.decode_width == 1;
-        let num_ids: usize = if staged {
-            (0..n).map(|i| if self.device_input[i] { 1 } else { self.qlen[i] as usize }).sum()
-        } else {
-            0
+        let verify = if self.decode_width > 1 { self.num_decode } else { 0 };
+        let staged = !self.row.is_empty();
+        let ids_of = |i: usize| -> usize {
+            if i < verify {
+                self.decode_width
+            } else if self.device_input[i] {
+                1
+            } else {
+                self.qlen[i] as usize
+            }
         };
+        let num_ids: usize = if staged { (0..n).map(ids_of).sum() } else { 0 };
         let mut w: Vec<i64> = Vec::with_capacity(PLAN_HEADER + 24 * n + self.tokens.len() + 2 * num_ids);
         w.extend_from_slice(&[
             PLAN_VERSION,
@@ -186,15 +201,11 @@ impl BatchPlan {
             num_ids as i64,
             self.table_row.len() as i64,
             self.admitted.len() as i64,
-            self.page_reset.len() as i64,
-            self.page_req.len() as i64,
-            self.pages.len() as i64,
-            self.state_req.len() as i64,
-            self.state_blocks.len() as i64,
             self.state_ops.len() as i64,
             self.snapshot.len() as i64,
             self.released.len() as i64,
             self.row.len() as i64,
+            if staged { self.state_width as i64 } else { 0 },
         ]);
         debug_assert_eq!(w.len(), PLAN_HEADER);
         // Device section.
@@ -208,13 +219,16 @@ impl BatchPlan {
                 let qlen = self.qlen[i] as i64;
                 w.extend_from_slice(&[
                     self.ctx[i] as i64, qlen, start, self.row[i] as i64,
-                    self.row_pages[i] as i64, 0, 0, 0,
+                    self.row_pages[i] as i64, 0, self.mrope_delta[i], 0,
                 ]);
                 start += qlen;
             }
             let mut at = 0usize;
             for i in 0..n {
-                if self.device_input[i] {
+                if i < verify {
+                    w.push(-(self.req[i] as i64 + 1));
+                    w.extend(std::iter::repeat(0).take(self.decode_width - 1));
+                } else if self.device_input[i] {
                     w.push(-(self.req[i] as i64 + 1));
                 } else {
                     let q = self.qlen[i] as usize;
@@ -236,6 +250,8 @@ impl BatchPlan {
                 halves.push(0);
             }
             w.extend(halves.chunks(2).map(|p| ((p[1] as u64) << 32 | p[0] as u64) as i64));
+            debug_assert_eq!(self.row_state.len(), n * self.state_width);
+            w.extend(self.row_state.iter().map(|&b| b as i64));
         }
         // Host section.
         w.extend(self.req.iter().map(|&x| x as i64));
@@ -244,17 +260,11 @@ impl BatchPlan {
         w.extend(self.qlen.iter().map(|&x| x as i64));
         w.extend(self.device_input.iter().map(|&x| x as i64));
         w.extend(self.samples.iter().map(|&x| x as i64));
+        w.extend(self.next.iter().map(|&x| x as i64));
         w.extend(self.tokens.iter().map(|&x| x as i64));
         for &(req, seq_id) in &self.admitted {
             w.extend_from_slice(&[req as i64, seq_id as i64]);
         }
-        w.extend(self.page_reset.iter().map(|&x| x as i64));
-        w.extend(self.page_req.iter().map(|&x| x as i64));
-        w.extend(self.page_offset.iter().map(|&x| x as i64));
-        w.extend(self.page_count.iter().map(|&x| x as i64));
-        w.extend(self.pages.iter().map(|&x| x as i64));
-        w.extend(self.state_req.iter().map(|&x| x as i64));
-        w.extend(self.state_blocks.iter().map(|&x| x as i64));
         for op in &self.state_ops {
             match *op {
                 StateOp::Reset(dst) => w.extend_from_slice(&[-1, dst as i64]),
@@ -262,6 +272,8 @@ impl BatchPlan {
             }
         }
         w.extend(self.snapshot.iter().map(|&x| x as i64));
+        debug_assert_eq!(self.snapshot_end.len(), self.snapshot.len());
+        w.extend(self.snapshot_end.iter().map(|&x| x as i64));
         w.extend(self.released.iter().map(|&x| x as i64));
         let mut out = Vec::with_capacity(8 * w.len());
         for x in w {

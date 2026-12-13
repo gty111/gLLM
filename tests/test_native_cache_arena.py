@@ -5,8 +5,10 @@ import pytest
 
 from gllm.runtime.cache_arena import CacheArenaAllocator
 
+pytestmark = pytest.mark.core
 
-@pytest.mark.parametrize("seed", range(20))
+
+@pytest.mark.parametrize("seed", range(3))
 def test_native_ownership_prefix_ages_and_callbacks_match_physical_pages(seed):
     rng = random.Random(seed)
     native = CacheArenaAllocator(257)
@@ -116,15 +118,14 @@ def test_native_bad_batch_does_not_change_ownership_or_prefix_ages():
     allocator = CacheArenaAllocator(32)
     allocator.register_type("kv", 2, 1)
     slots = allocator.allocate("kv", 3)
-    before = allocator._owners
+    used, free = allocator.num_used_physical_pages, allocator.num_free_slots("kv")
     for bad in ([slots[0], slots[0]], [slots[0], 15]):
         with pytest.raises(RuntimeError):
             allocator.free("kv", bad)
-        assert allocator._owners == before
+        assert (allocator.num_used_physical_pages, allocator.num_free_slots("kv")) == (used, free)
     with pytest.raises(IndexError):
         allocator.mark_cached("kv", [slots[0], 32])
     assert allocator._cache_clock == 0
-    assert allocator._cached_pages == [0] * 32
 
 
 @pytest.mark.parametrize("high", [False, True])

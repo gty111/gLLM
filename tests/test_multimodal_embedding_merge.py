@@ -4,7 +4,7 @@ import torch
 from gllm.models.utils import _merge_multimodal_embeddings
 
 
-@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA'))])
+@pytest.mark.parametrize('device', [pytest.param('cpu', marks=pytest.mark.core), pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA'))])
 @torch.inference_mode()
 def test_merge_preserves_rows_dtype_and_nested_embedding_order(device):
     backing = torch.arange(12 * 16, dtype=torch.float32, device=device).reshape(12, 16)
@@ -21,6 +21,7 @@ def test_merge_preserves_rows_dtype_and_nested_embedding_order(device):
     torch.testing.assert_close(backing[:, 1::2], torch.arange(12 * 16, device=device).reshape(12, 16)[:, 1::2].float())
 
 
+@pytest.mark.core
 @torch.inference_mode()
 def test_merge_empty_and_mismatched_placeholders():
     embeddings = torch.ones(5, 4)

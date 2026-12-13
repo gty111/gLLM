@@ -3,6 +3,8 @@ import torch
 
 from gllm.layers.moe.topk import deepseek_v4_topk
 
+pytestmark = pytest.mark.core
+
 
 def _reference_route(
     logits,

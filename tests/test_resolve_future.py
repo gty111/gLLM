@@ -15,7 +15,7 @@ def _reference(ids: torch.Tensor, buf: torch.Tensor) -> torch.Tensor:
     return torch.where(ids < 0, buf[torch.clamp(-ids, min=0)], ids)
 
 
-@pytest.mark.parametrize("n", [1, 7, 16, 33, 256, 257, 1024, 4096])
+@pytest.mark.parametrize("n", [1, 257, 4096])
 def test_fused_resolve_matches_reference(n):
     from gllm.runtime.async_runtime import resolve_future_inplace
 

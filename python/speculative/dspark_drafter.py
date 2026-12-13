@@ -18,6 +18,7 @@ operations:
 
 import torch
 
+from gllm.runtime.input_kernels import RowField
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
 
 
@@ -210,22 +211,21 @@ class DSparkDrafter(Drafter):
         if bucket is not None:
             # Stages anchor/context/page tables once; the verify graph of the
             # same bucket reuses this staging (memoized per step and bucket).
-            gp = r._mtp_gpu_prep_batch(decode_seqs, req.ctx_lens, req.x1_tokens, bucket)
-            if gp is not None:
-                if not sampled:
-                    graphs[bucket].replay()
-                    return DraftResult(drafts_gpu=self._drafts[:nd])
-                self._temp[:nd, 0].copy_(temps.squeeze(1))
-                self._topk[:nd].copy_(top_ks)
-                self._topp[:nd].copy_(top_ps)
-                if bucket > nd:  # padded rows: neutral, discarded parameters
-                    self._temp[nd:bucket].fill_(1.0)
-                    self._topk[nd:bucket].fill_(1)
-                    self._topp[nd:bucket].fill_(1.0)
+            r._mtp_gpu_prep_batch(decode_seqs, req.x1_tokens, bucket)
+            if not sampled:
                 graphs[bucket].replay()
-                return DraftResult(drafts_gpu=self._sampled_drafts[:nd], q=r._q_sparse(
-                    self._qv[:nd].clone(), self._qi[:nd].clone(), self._qd[:nd].clone(),
-                ))
+                return DraftResult(drafts_gpu=self._drafts[:nd])
+            self._temp[:nd, 0].copy_(temps.squeeze(1))
+            self._topk[:nd].copy_(top_ks)
+            self._topp[:nd].copy_(top_ps)
+            if bucket > nd:  # padded rows: neutral, discarded parameters
+                self._temp[nd:bucket].fill_(1.0)
+                self._topk[nd:bucket].fill_(1)
+                self._topp[nd:bucket].fill_(1.0)
+            graphs[bucket].replay()
+            return DraftResult(drafts_gpu=self._sampled_drafts[:nd], q=r._q_sparse(
+                self._qv[:nd].clone(), self._qi[:nd].clone(), self._qd[:nd].clone(),
+            ))
         async_state = r._mtp_async_state
         if (
             req.x1_is_gpu and async_state is not None
@@ -236,12 +236,13 @@ class DSparkDrafter(Drafter):
             context_lens = torch.tensor(
                 req.ctx_lens, dtype=torch.int32
             ).to(dev, non_blocking=True)
-        # Block table straight from the shared device page tables.
-        tables = r.input_data.page_tables
-        rows, counts = tables.sync(decode_seqs)
-        block_table = torch.empty((nd, int(counts.max())), dtype=torch.int32, device=dev)
-        tables.gather_block_table(
-            torch.from_numpy(rows).to(dev), torch.from_numpy(counts).to(dev), block_table
+        # Block table straight from the shared device page tables, at the
+        # rows and page counts the step's plan names (already on the device).
+        plan, step = r._mtp_staged(nd)
+        width = int(plan.meta[:nd, RowField.PAGES].max())
+        block_table = torch.empty((nd, width), dtype=torch.int32, device=dev)
+        r.input_data.page_tables.gather_block_table(
+            step.meta[:nd, RowField.TABLE], step.meta[:nd, RowField.PAGES], block_table
         )
         anchors = req.x1_gpu[:nd]
         if not sampled:

@@ -9,6 +9,8 @@ import gllm.structured_output as so
 from gllm._offline_tokenizer import ReasoningGuard
 from gllm.runtime.sequence import GenerationSequence
 
+pytestmark = pytest.mark.core
+
 
 class ByteTokenizer:
     markers = {"<eos>": 256, "<think>": 257, "</think>": 258}

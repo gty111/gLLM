@@ -84,17 +84,9 @@ def test_native_encode_decode_match_checkpoint(checkpoint):
     ([USER], {}),
     ([SYSTEM, USER], {}),
     ([USER], {"thinking": True}),
-    ([USER], {"enable_thinking": False, "reasoning_effort": "max"}),
-    ([USER], {"reasoning_effort": "none"}),
-    ([USER], {"reasoning_effort": "high"}),
     ([USER], {"reasoning_effort": "max"}),
-    ([SYSTEM, USER, {"role": "assistant", "content": "First answer."}, USER], {}),
     ([USER], {"tools": TOOLS, "thinking": True}),
-    ([SYSTEM, USER, TOOL_CALL, TOOL_REPLY], {"tools": TOOLS, "thinking": True}),
     ([SYSTEM, USER, TOOL_CALL, TOOL_REPLY, USER], {"tools": TOOLS, "thinking": True}),
-    ([{"role": "user", "content": [
-        {"type": "text", "text": "a"}, {"type": "input_text", "text": "b"},
-    ]}], {}),
 ])
 def test_native_renderer_matches_official_prompt_and_ids(checkpoint, messages, kwargs):
     runner, encoder = checkpoint

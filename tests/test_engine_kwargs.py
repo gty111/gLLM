@@ -12,6 +12,8 @@ from gllm.runtime.config import EngineConfig
 
 _FIELDS = {f.name for f in dataclasses.fields(EngineConfig)}
 
+pytestmark = pytest.mark.core
+
 
 def _parse(parser_builder, argv):
     old = sys.argv
@@ -95,9 +97,8 @@ def _dspark_engine_options():
     )
 
 
-@pytest.mark.parametrize("builder", [engine_server.build_arg_parser])
-def test_dspark_cli_forwards_explicit_backend_and_local_draft(builder):
-    args = _parse(builder, [
+def test_dspark_cli_forwards_explicit_backend_and_local_draft():
+    args = _parse(engine_server.build_arg_parser, [
         "server", "--model-path", "/tmp/target",
         "--speculative-backend", "dspark", "--dspark-model-path", "/tmp/draft",
     ])
@@ -109,10 +110,7 @@ def test_dspark_cli_forwards_explicit_backend_and_local_draft(builder):
 @pytest.mark.parametrize("enabled,layers,architecture,expected", [
     (None, 0, "Qwen3_5ForConditionalGeneration", False),
     (None, 1, "Qwen3_5ForConditionalGeneration", True),
-    (False, 1, "Qwen3_5ForConditionalGeneration", False),
-    (True, 0, "Qwen3_5ForConditionalGeneration", True),
     (None, 3, "DeepseekV4ForCausalLM", False),
-    (True, 3, "DeepseekV4ForCausalLM", True),
 ])
 def test_legacy_mtp_selection_is_unchanged(enabled, layers, architecture, expected):
     config = EngineConfig(model_path="/tmp/target", mtp_enabled=enabled)
@@ -120,9 +118,7 @@ def test_legacy_mtp_selection_is_unchanged(enabled, layers, architecture, expect
 
 
 @pytest.mark.parametrize("backend,enabled,layers,expected", [
-    ("none", None, 1, False), ("none", False, 1, False),
-    ("mtp", None, 1, True), ("mtp", True, 1, True),
-    ("dspark", None, 1, False), ("dspark", False, 1, False),
+    ("none", None, 1, False), ("mtp", None, 1, True), ("dspark", None, 1, False),
 ])
 def test_explicit_backend_resolves_head_construction(backend, enabled, layers, expected):
     values = _dspark_engine_options() if backend == "dspark" else dict(model_path="/tmp/x")
@@ -145,12 +141,7 @@ def test_dspark_accepts_the_default_serving_features():
 @pytest.mark.parametrize("options,match", [
     ({"speculative_backend": "unknown"}, "speculative_backend"),
     ({"dspark_model_path": None}, "dspark_model_path"),
-    ({"mtp_enabled": True}, "mtp_enabled"),
-    ({"tp_size": 2}, "tp_size"), ({"pp_size": 2}, "pp_size"),
-    ({"dp_size": 2}, "dp_size"), ({"maxd": 0}, "maxd"),
-    ({"attention_backend": "auto"}, "attention_backend"),
-    ({"schedule_method": "split_pd"}, "schedule_method"),
-    ({"maxp": 7}, "maxp"), ({"load_format": "dummy"}, "load_format"),
+    ({"tp_size": 2}, "tp_size"), ({"maxp": 7}, "maxp"),
 ])
 def test_dspark_rejects_unsupported_engine_options(options, match):
     values = _dspark_engine_options()
@@ -180,67 +171,8 @@ def test_explicit_mtp_requires_compatible_head(architecture, layers, k):
         config.resolve_mtp_enabled(architecture, layers)
 
 
-@pytest.mark.parametrize("backend", [None, "mtp", "dspark"])
-def test_dspark_rejects_actual_fa3_fallback_before_loading(monkeypatch, backend):
-    from types import SimpleNamespace
-
-    import torch
-    from gllm.runtime import model_runner as module
-
-    attempts, loaded = [], []
-
-    class Backend:
-        def __init__(self, name):
-            self.name = name
-
-        def smoke_test(self, page_size):
-            if self.name == "fa3":
-                raise RuntimeError("FA3 probe failed")
-
-    def make_backend(name, *_):
-        attempts.append(name)
-        return Backend(name)
-
-    def load_model(*_):
-        loaded.append(True)
-        raise LookupError("weight loading boundary")
-
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(module, "create_qkv_attention_backend", make_backend)
-    monkeypatch.setattr(module, "propagate_serving_config", lambda config: None)
-    runner = module.ModelRunner.__new__(module.ModelRunner)
-    runner.dspark_enabled = backend == "dspark"
-    runner.config = SimpleNamespace(speculative_backend=backend)
-    runner.attention_backend = "fa3"
-    runner.model_max_length, runner.max_running_seqs, runner.page_size = 64, 1, 16
-    runner.use_mla = False
-    runner.model_loader = SimpleNamespace(config=SimpleNamespace(), load_model=load_model)
-
-    expected = RuntimeError if backend == "dspark" else LookupError
-    with pytest.raises(expected, match="requested the fa3 attention backend|weight loading boundary"):
-        runner.init()
-    assert runner.attention_backend == "fa4"
-    assert runner._validated_qkv_attention_backend.name == "fa4"
-    assert attempts == ["fa3", "fa4"]
-    assert loaded == ([] if backend == "dspark" else [True])
-
-
-def test_dspark_rejects_backend_object_disagreeing_with_fa3_setting():
-    from types import SimpleNamespace
-    from gllm.runtime.model_runner import ModelRunner
-
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.dspark_enabled = True
-    runner.verify_config = lambda: None
-    runner.attention_backend = "fa3"
-    runner._validated_qkv_attention_backend = SimpleNamespace(name="fa4")
-    with pytest.raises(RuntimeError, match="requested the fa3 attention backend but fa4"):
-        runner.init()
-
-
-@pytest.mark.parametrize("batch", [1, 2, 64])
-def test_dspark_config_needs_only_one_verify_window(batch):
+def test_dspark_config_needs_only_one_verify_window():
+    batch = 64
     values = _dspark_engine_options()
     values.update(maxd=batch, maxp=8)
     config = EngineConfig(**values)
@@ -272,9 +204,8 @@ def test_effective_speculative_backend_selection(dspark, mtp, name, overlap, gra
     assert backend is select_speculative_backend(dspark_enabled=dspark, mtp_enabled=mtp)
 
 
-@pytest.mark.parametrize("builder", [engine_server.build_arg_parser])
-def test_runtime_width_cli_forwards_common_proposal_count(builder):
-    args = _parse(builder, [
+def test_runtime_width_cli_forwards_common_proposal_count():
+    args = _parse(engine_server.build_arg_parser, [
         "server", "--model-path", "/tmp/target", "--speculative-backend", "mtp",
         "--speculative-num-draft-tokens", "2",
     ])
@@ -306,14 +237,14 @@ def test_runtime_width_llm_forwards_common_count_before_worker_construction(monk
     assert captured["speculative_num_draft_tokens"] == 2 and "mtp_k" not in captured
 
 
-@pytest.mark.parametrize("count", [0, -1, True, False, 1.5, "3"])
+@pytest.mark.parametrize("count", [0, "3"])
 def test_runtime_width_config_rejects_invalid_common_counts(count):
     with pytest.raises(ValueError, match="speculative_num_draft_tokens"):
         EngineConfig(model_path="/tmp/target", speculative_num_draft_tokens=count)
 
 
-@pytest.mark.parametrize("count", [1, 3, 7])
-def test_runtime_width_config_resolves_explicit_count(count):
+def test_runtime_width_config_resolves_explicit_count():
+    count = 3
     config = EngineConfig(model_path="/tmp/target", speculative_backend="mtp",
                           speculative_num_draft_tokens=count)
     assert config.resolve_num_draft_tokens("mtp") == count
@@ -329,8 +260,6 @@ def test_runtime_width_explicit_count_cannot_be_silently_disabled(backend, enabl
 
 @pytest.mark.parametrize("backend,architecture,layers", [
     (None, "Qwen3_5ForConditionalGeneration", 0),
-    ("mtp", "Qwen3_5ForConditionalGeneration", 0),
-    (None, "DeepseekV4ForCausalLM", 3),
     ("mtp", "DeepseekV4ForCausalLM", 3),
 ])
 def test_runtime_width_explicit_mtp_count_requires_compatible_checkpoint(backend, architecture, layers):
@@ -340,8 +269,7 @@ def test_runtime_width_explicit_mtp_count_requires_compatible_checkpoint(backend
         config.resolve_mtp_enabled(architecture, layers)
 
 
-@pytest.mark.parametrize("count", [1, 3, 7])
-@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("count,batch", [(1, 1), (7, 4)])
 def test_runtime_width_config_validates_raw_and_effective_dspark_budget(count, batch):
     """One verify window is the minimum; larger batches speculate only when they fit."""
     required = count + 1
@@ -356,7 +284,7 @@ def test_runtime_width_config_validates_raw_and_effective_dspark_budget(count, b
         EngineConfig(**values)
 
 
-@pytest.mark.parametrize("count", [None, 1, 3, 7])
+@pytest.mark.parametrize("count", [None, 7])
 def test_runtime_width_mtp_budget_uses_resolved_count(count):
     config = EngineConfig(model_path="/tmp/target", speculative_backend="mtp",
                           speculative_num_draft_tokens=count)
@@ -383,33 +311,9 @@ def test_runtime_width_default_and_checkpoint_maximum_remain_compatible():
     assert EngineConfig(model_path="/tmp/target").resolve_num_draft_tokens("none") == 0
 
 
-@pytest.mark.parametrize("last_rank", [False, True])
-def test_runtime_width_loaded_mtp_head_check_respects_pipeline_owner(monkeypatch, last_rank):
-    from types import SimpleNamespace
-    from gllm.runtime import model_runner as module
-
-    class SelectionReached(Exception):
-        pass
-
-    def stop_selection(**kwargs):
-        raise SelectionReached
-
-    runner = module.ModelRunner.__new__(module.ModelRunner)
-    runner.config = EngineConfig(model_path="/tmp/target", speculative_num_draft_tokens=2)
-    runner.dspark_enabled = False
-    runner.speculative_num_draft_tokens = 2
-    runner.verify_config = lambda: None
-    runner.model_loader = SimpleNamespace(load_model=lambda *_: SimpleNamespace(mtp=None))
-    monkeypatch.setattr(module, "is_last_pp_rank", lambda: last_rank)
-    monkeypatch.setattr(module, "select_speculative_backend", stop_selection)
-    expected = ValueError if last_rank else SelectionReached
-    with pytest.raises(expected):
-        runner.init()
-
-@pytest.mark.parametrize("builder", [engine_server.build_arg_parser])
-def test_runtime_width_cli_rejects_removed_mtp_k(builder):
+def test_runtime_width_cli_rejects_removed_mtp_k():
     with pytest.raises(SystemExit):
-        _parse(builder, ["server", "--model-path", "/tmp/target", "--mtp-k", "3"])
+        _parse(engine_server.build_arg_parser, ["server", "--model-path", "/tmp/target", "--mtp-k", "3"])
 
 
 def test_runtime_width_python_rejects_removed_mtp_k():

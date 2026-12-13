@@ -242,6 +242,12 @@ class CacheArena:
         self.allocator = CacheArenaAllocator(committed_bytes // physical_page_bytes)
         self._registered_caches: Dict[str, RegisteredCache] = {}
 
+    @property
+    def mapped(self) -> torch.Tensor:
+        """The backing's mapped prefix, which holds every page; the rest of
+        the reserved range has no memory behind it."""
+        return self.backing[: self.allocator.num_physical_pages * self.physical_page_bytes]
+
     def expand_startup_capacity(self, committed_bytes: int) -> None:
         """Publish a larger mapped prefix before requests can enter the arena."""
         pages = committed_bytes // self.physical_page_bytes

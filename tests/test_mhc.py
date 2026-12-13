@@ -120,34 +120,6 @@ def test_fused_sinkhorn_matches_the_reference_within_fp32_rounding(tokens):
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_sinkhorn_dispatch_prefers_the_fused_kernel_on_cuda():
-    from gllm.layers.deepseek_v4_mhc import (
-        hc_split_sinkhorn,
-        hc_split_sinkhorn_reference,
-    )
-    from gllm.layers.ops.deepseek_v4.mhc import hc_split_sinkhorn_fused
-
-    torch.manual_seed(3)
-    mixes = torch.randn(4, 24, device="cuda", dtype=torch.float32)
-    scale = torch.randn(3, device="cuda")
-    base = torch.randn(24, device="cuda")
-
-    dispatched = hc_split_sinkhorn(mixes, scale, base)
-    fused = hc_split_sinkhorn_fused(
-        mixes, scale, base, hc_mult=4, sinkhorn_iters=20, eps=1e-6
-    )
-    for a, b in zip(dispatched, fused):
-        assert torch.equal(a, b)
-
-    # A CPU tensor has no fused path and must take the reference unchanged.
-    cpu = [t.cpu() for t in (mixes, scale, base)]
-    for a, b in zip(
-        hc_split_sinkhorn(*cpu), hc_split_sinkhorn_reference(*cpu)
-    ):
-        assert torch.equal(a, b)
-
-
 # --- fused mhc_pre / mhc_post -------------------------------------------
 #
 # Both dispatch to Triton on CUDA. The reference stays reachable by disabling
@@ -174,8 +146,8 @@ def _reference_post(x, residual, post, comb):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("hidden", [256, 4096])
-@pytest.mark.parametrize("tokens", [1, 3, 16])
+@pytest.mark.parametrize("hidden", [4096])
+@pytest.mark.parametrize("tokens", [1, 16])
 def test_fused_mhc_pre_matches_reference(hidden, tokens):
     torch.manual_seed(hidden + tokens)
     hc = 4

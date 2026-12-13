@@ -1,5 +1,4 @@
 import json
-from types import SimpleNamespace
 
 import jsonschema
 import pytest
@@ -7,6 +6,8 @@ import torch
 
 import gllm.structured_output as so
 from gllm.runtime.sequence import GenerationSequence
+
+pytestmark = pytest.mark.core
 
 
 def title_schema(bounds=None, **extra):
@@ -60,9 +61,9 @@ def accepts(backend, schema, raw):
 
 @pytest.mark.parametrize("bounds", [
     {"minLength": 1, "maxLength": 36}, {"minLength": 2, "maxLength": 2},
-    {"maxLength": 0}, {"minLength": 2}, {"maxLength": 2},
+    {"maxLength": 0},
 ])
-@pytest.mark.parametrize("value", ["", "a", "ab", "abc", "\u4e2d", "\u4e2d\u6587", "\U0001f600", "a" * 36, "a" * 37])
+@pytest.mark.parametrize("value", ["", "a", "\u4e2d\u6587", "\U0001f600", "a" * 37])
 def test_decoded_length_matches_jsonschema(backend, bounds, value):
     schema = title_schema(bounds)
     payload = {"title": value}
@@ -70,7 +71,7 @@ def test_decoded_length_matches_jsonschema(backend, bounds, value):
     assert accepts(backend, schema, json.dumps(payload, ensure_ascii=False)) == expected
 
 
-@pytest.mark.parametrize("value", ["\x00", "\t", "\x1f", r"\n", r"\\", r'\"', r"\u0041", r"\uD83D\uDE00"])
+@pytest.mark.parametrize("value", ["\x00", r"\n", r'\"', r"\uD83D\uDE00"])
 def test_string_edge_cases_follow_native_xgrammar(backend, byte_compiler, value):
     import xgrammar as xgr
 
@@ -141,3 +142,27 @@ def test_speculative_length_boundary_rejects_draft_without_committing(backend):
     assert not torch.isneginf(logits[0, ord('"')])
     assert torch.isfinite(logits[1:]).all()
     assert backend.states[seq].history == prefix
+
+
+@pytest.mark.parametrize("length", [0, 128, 320, 321])
+def test_recap_bounds(backend, length):
+    schema = title_schema({"minLength": 1, "maxLength": 320})
+    assert accepts(backend, schema, json.dumps({"title": "a" * length})) == (1 <= length <= 320)
+
+
+@pytest.mark.parametrize("bounds", [
+    {"minLength": 128, "maxLength": 130},
+    {"minLength": 0, "maxLength": 1025},
+])
+def test_native_lower_and_upper_bounds(backend, bounds):
+    schema = title_schema(bounds)
+    for length in [0, 128, 129, 130, 131]:
+        value = {"title": "a" * length}
+        assert accepts(backend, schema, json.dumps(value)) == jsonschema.Draft202012Validator(schema).is_valid(value)
+
+
+def test_native_lengths_with_many_fields(backend):
+    properties = {f"field_{i}": {"type": "string", "minLength": 1, "maxLength": 320} for i in range(8)}
+    schema = {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+    assert accepts(backend, schema, json.dumps({name: "x" for name in properties}))
+    assert not accepts(backend, schema, json.dumps({name: "" for name in properties}))

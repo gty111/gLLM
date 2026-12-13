@@ -16,16 +16,19 @@ A decode row's first input is the request's previous sample, which only the
 device holds: it is staged as ``-(req + 1)`` and resolved from
 :class:`~gllm.runtime.async_runtime.LastTokens`, which the sampler writes by
 the step's ``req`` column. A speculative step keeps its acceptance on the
-device for its successor; when it is collected, each row's last committed
-token is written back to ``LastTokens`` for a plain step that may follow.
+device for its successor, and scatters each row's last committed token into
+``LastTokens`` on the device for a plain step that may follow.
 
 Runner records are the frontend's ``GenerationSequence`` objects. They keep
 what the model needs per request (sampling parameters, structured-output and
-repetition-penalty state, prompt logprobs); their progress fields are
-overwritten from each plan and never decide anything. The speculative
-runner reads their ``token_ids``, which follow one discipline: launching a sampling row appends placeholders (the verify window for a
-speculative row, else one), and collecting it replaces the oldest ones with
-the committed tokens.
+repetition-penalty state, prompt logprobs). Only a request that uses one of
+those (or a configuration that reads records, such as multimodal input or
+pipelines) has its record kept in step: its progress fields are overwritten
+from each plan, and its ``token_ids`` follow one discipline: launching a
+sampling row appends placeholders (the verify window for a speculative row,
+else one), and collecting it replaces the oldest ones with the committed
+tokens. A speculative step reads its rows' progress from the plan and their
+last committed tokens from the runner's draft inputs.
 
 Every PP-0 TP rank runs its own core on the same inputs, so the ranks of a
 stage stay in lockstep; only the frontend poller sends output.
@@ -57,8 +60,9 @@ from gllm.distributed.parallel_state import (
     set_dp_forward_counts,
 )
 from gllm.runtime.async_runtime import LastTokens
-from gllm.runtime.core_plan import PlanStaging
-from gllm.runtime.input_data import InputData
+from gllm.runtime.core_plan import DeviceStep, PlanStaging
+from gllm.runtime.input_data import InputData, sampling_params
+from gllm.runtime.input_kernels import RowField
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.runtime.sequence import GenerationSequence
 from gllm.scheduling.distributed import (
@@ -161,7 +165,6 @@ class CoreWorker(Worker):
             alignments = [None] * torch.distributed.get_world_size()
             torch.distributed.all_gather_object(alignments, alignment)
             alignment = lcm(*alignments) if all(alignments) else 0
-        self._in_chunk_snapshots = bool(alignment)
         if ssm or mm.dsv4_state_segment is not None:
             state_cache = arena.cache("ssm_state" if ssm else "dsv4_state")
             self._state_segment = mm.ssm_segment if ssm else mm.dsv4_state_segment
@@ -172,11 +175,6 @@ class CoreWorker(Worker):
                 snapshot_alignment=alignment,
             )
         # Snapshot blocks come from the plan; the runner only writes them.
-        self._snapshot_by_page: Optional[dict] = None
-        if hybrid and self.model_runner.enable_prefix_caching:
-            self._snapshot_by_page = {}
-            mm.segment.reserve_ssm_snapshot = self._reserve_snapshot
-            mm.segment.publish_ssm_snapshot = lambda page, slot: None
         return hybrid
 
     def _init_role_state(self):
@@ -196,7 +194,7 @@ class CoreWorker(Worker):
         hybrid = self._init_state(mm)
         pp = get_pp_size()
         # The core names each running request's device page-table row.
-        tables = getattr(getattr(mr, "input_data", None), "page_tables", None)
+        tables = mr.input_data.page_tables
         # Pipelines and DP attention never speculate.
         spec_k = (mr.speculative_num_draft_tokens
                   if mr.mtp_enabled and pp == 1 and not self._dp else 0)
@@ -219,21 +217,16 @@ class CoreWorker(Worker):
             collect_lag=mr.overlap_depth,
             spec_k=spec_k,
             spec_max_batch=max(int(getattr(mr, "_mtp_max_batch", 0)), 0),
-            table_rows=tables.capacity if tables is not None else 0,
+            table_rows=tables.capacity,
             **hybrid,
         )
-        if tables is not None:
-            tables.bind_core()
         self._page_tables = tables
         # The runner reads a request's record (progress, token history) only
         # through the paths below. Without them a plain step's input is staged
         # by the core, so most records are left alone between steps.
         self._records_on_demand = (
-            tables is not None and spec_k == 0 and not mr.mtp_enabled and pp == 1
-            and not self._dp and not hybrid and not mr.use_mm
-            and self.disagg_config is None
+            pp == 1 and not self._dp and not mr.use_mm and self.disagg_config is None
         )
-        self._seal_arena(mm)
         # Later stages follow the plans.
         self._pipelined = pp > 1
         # Released between plans: the later stages learn of them by seq_id.
@@ -255,25 +248,6 @@ class CoreWorker(Worker):
         # Pinned and device copies of the plans in flight.
         self._staging = PlanStaging(mr.forward_stream.device)
         self._log_time = 0.0
-
-    @staticmethod
-    def _seal_arena(mm) -> None:
-        """From here on the core owns every arena page and state block.
-
-        A runner-side allocation would hand out memory the core also owns, so
-        it fails loudly instead (for example a verify window the core did not
-        reserve).
-        """
-        def owned_by_core(*args, **kwargs):
-            raise RuntimeError("the engine core owns the cache arena; the runner may not allocate")
-
-        mm.segment.allocate = owned_by_core
-        for seg in (mm.ssm_segment, mm.dsv4_state_segment):
-            if seg is None:
-                continue
-            for name in ("allocate_block", "allocate_block_table", "allocate_snapshot"):
-                if hasattr(seg, name):
-                    setattr(seg, name, owned_by_core)
 
     # ---- encoder disaggregation -----------------------------------------
 
@@ -324,12 +298,7 @@ class CoreWorker(Worker):
             # only in their images never share pages.
             mr._mm_precompute_hash(seq)
             hash_prompt = getattr(seq, "hash_token_ids", None)
-            greedy = seq.temperature == 0
-            sampling = (
-                float(seq.temperature) if seq.temperature > 1e-5 else 1.0,
-                float(seq.top_p),
-                1 if greedy else (seq.top_k if seq.top_k != -1 else mr.memory_manager.vocab_size),
-            )
+            sampling = sampling_params(seq, mr.memory_manager.vocab_size)
             # The core converts the id sequences itself (any integer type);
             # a Python-level copy here cost ~40 us per 1k prompt tokens.
             self.core.add_request(
@@ -454,6 +423,10 @@ class CoreWorker(Worker):
             set_dp_forward_counts(None)
 
     def _publish(self) -> None:
+        if self.model_runner.use_mm:
+            # Later rows of these requests stage their rotary offset.
+            for seq_id, delta in self.model_runner.take_mrope_deltas():
+                self.core.set_mrope_delta(seq_id, delta)
         # Slots released after the last launch: no plan may carry them soon.
         self._release(self.core.take_released(), between_plans=True)
         self._send_frees()
@@ -509,6 +482,10 @@ class CoreWorker(Worker):
         )
         if self.model_runner.enable_prefix_caching:
             line += " cache_hit_rate: %5.2f %%" % (100.0 * hit / max(looked_up, 1))
+        if self.model_runner.mtp_enabled:
+            launched, leaves, waited = core.spec_stats
+            line += " spec_steps: %d spec_exits: %d exit_wait_ms: %.1f" % (
+                launched, leaves, waited / 1000.0)
         logger.info(line)
 
     # ---- runner protocol (called by EngineCore.tick) ---------------------
@@ -522,49 +499,20 @@ class CoreWorker(Worker):
             if between_plans and self._pipelined:
                 # A plan's own releases reach the later stages with it.
                 self._follower_frees.append(seq.seq_id)
-            mr.free_follower_state(seq.seq_id)
+            mr.free_follower_state(seq.seq_id, req)
             mr.memory_manager.free_rep_slot(seq)
+            # A speculative completion materializes no state for it.
             seq._core_req = None
-            # Skipped when a speculative completion materializes its state.
-            seq._overlap_freed = True
-            seq.recurrent_state_slot = None
-            seq.ssm_block_table = None
 
     def _apply(self, plan) -> None:
         self._release(plan["released"])
+        mr = self.model_runner
         for req, seq_id in plan["admitted"]:
             seq = self._waiting[seq_id]
             seq._core_req = req
-            seq.page_table = []
             self._by_req[req] = seq
-        for req in plan["page_reset"]:
-            # A new list: device page-table rows are keyed on its identity.
-            seq = self._by_req[req]
-            seq.page_table = []
-            # Later stages rebuild their page tables from scratch.
-            seq._cache_epoch += 1
-        at = 0
-        pages = plan["pages"]
-        for req, offset, count in zip(plan["page_req"], plan["page_offset"], plan["page_count"]):
-            table = self._by_req[req].page_table
-            if len(table) != offset:
-                raise RuntimeError(f"page delta for req {req} at {offset}, table has {len(table)}")
-            table.extend(pages[at:at + count])
-            at += count
-        reqs, blocks = plan["state_req"], plan["state_blocks"]
-        if reqs:
-            width = len(blocks) // len(reqs)
-            for i, req in enumerate(reqs):
-                seq = self._by_req[req]
-                run = blocks[i * width:(i + 1) * width]
-                seq.recurrent_state_slot = run[0]
-                if width > 1:
-                    seq.ssm_block_table = list(run)
-                    seq.ssm_num_accepted = 1
-        writes = plan.table_writes
-        if writes is not None and not plan.staged:
-            # A staged step uploads its writes with the rest of its input.
-            self._page_tables.stage_core_writes(writes)
+            if mr.mtp_enabled:
+                mr._mtp_seeds.admit(req, seq.repetition_penalty)
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 
@@ -589,34 +537,6 @@ class CoreWorker(Worker):
             if resets:
                 seg.reset_blocks(resets)
 
-    def _reserve_snapshot(self, page: int, n_tokens: int):
-        return self._snapshot_by_page.pop(page, None)
-
-    def _expect_snapshots(self, seqs, snapshots) -> None:
-        """The blocks the step's input staging will reserve, by page."""
-        if self._snapshot_by_page is None:
-            return
-        mm = self.model_runner.memory_manager
-        page_size = mm.page_size
-        self._snapshot_by_page = {}
-        for seq, block in zip(seqs, snapshots or ()):
-            if self._in_chunk_snapshots:
-                seq._ssm_snapshot_end = None
-            if block >= 0:
-                end = seq.seq_len
-                if self._in_chunk_snapshots:
-                    # The plan chose either the row end or its last grid point.
-                    stride = mm.ssm_snapshot_stride * page_size
-                    end = end // stride * stride
-                    seq._ssm_snapshot_end = end
-                self._snapshot_by_page[seq.page_table[end // page_size - 1]] = block
-
-    def _check_snapshots_taken(self, step) -> None:
-        if self._snapshot_by_page:
-            raise RuntimeError(
-                f"step {step} took no snapshot at pages {sorted(self._snapshot_by_page)}"
-            )
-
     def launch(self, data) -> None:
         plan = self._staging.load(data)
         self._apply(plan)
@@ -628,17 +548,17 @@ class CoreWorker(Worker):
         speculative = width > 1
         by_req = self._by_req
         seqs = [by_req[req] for req in reqs]
-        if self._records_on_demand and not any(seq._tracked for seq in seqs):
+        if self._records_on_demand and not speculative and not any(seq._tracked for seq in seqs):
             # The staged input carries every row; the records stay as admitted.
             entry = self._launch_plain(plan, seqs, num_decode, reqs)
             self._launched.append(entry)
             return
         tokens = plan.view("tokens")
         page_size = self.model_runner.memory_manager.page_size
+        pages = plan.meta[:, RowField.PAGES].tolist()
         at = 0
-        rows = plan["row"] or [None] * len(reqs)
-        for i, (seq, req, row, ctx, qlen, device_input, samples) in enumerate(zip(
-            seqs, reqs, rows, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
+        for i, (seq, req, ctx, qlen, device_input, samples) in enumerate(zip(
+            seqs, reqs, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
             plan.view("device_input").tolist(), plan.view("samples").tolist(),
         )):
             if not seq._tracked:
@@ -646,7 +566,6 @@ class CoreWorker(Worker):
                 if not device_input:
                     at += qlen
                 continue
-            seq._table_row = row
             seq.computed_token_num = ctx
             if speculative and i < num_decode:
                 # The runner reads the verify context from the placeholders:
@@ -656,7 +575,7 @@ class CoreWorker(Worker):
                         f"verify row of req {req} at {ctx}, width {qlen}: "
                         f"record holds {len(seq.token_ids)} tokens"
                     )
-                if len(seq.page_table) * page_size < ctx + width:
+                if pages[i] * page_size < ctx + width:
                     raise RuntimeError(f"verify window of req {req} has no pages")
                 seq.to_compute_token_num = 1
                 seq.to_compute_tokens = None
@@ -674,19 +593,28 @@ class CoreWorker(Worker):
             if i >= num_decode:
                 end = ctx + qlen
                 seq.prompt_len = end if samples else max(seq.prompt_len, end + 1)
-        # Only prefill rows take snapshots: their ``seq_len`` is ctx + qlen.
-        self._expect_snapshots(seqs, plan["snapshot"])
         if speculative:
             entry = self._launch_speculative(plan, seqs, num_decode)
         else:
             entry = self._launch_plain(plan, seqs, num_decode, reqs)
-        self._check_snapshots_taken(plan.step)
         for i, seq in enumerate(seqs):
             if entry.samples[i] and seq._tracked:
                 n = width if speculative and i < num_decode else 1
                 seq.token_ids.extend([-1] * n)
                 seq._placeholders.append(n)
         self._launched.append(entry)
+
+    def _upload(self, plan) -> DeviceStep:
+        """Copy the step's device input on the forward stream, in one copy,
+        and apply its page-table writes."""
+        if not plan.staged:
+            raise RuntimeError(f"step {plan.step} has no staged input")
+        stream = self.model_runner.forward_stream
+        step = self._staging.upload(plan, stream)
+        if step.writes is not None:
+            with torch.cuda.stream(stream):
+                self._page_tables.apply_device_writes(step.writes)
+        return step
 
     def _launch_plain(self, plan, seqs, num_decode, reqs) -> _Launched:
         mr = self.model_runner
@@ -703,19 +631,9 @@ class CoreWorker(Worker):
             counts, padded = self._dp_join(
                 int(plan.view("qlen").sum()), num_decode == len(seqs))
             self._retire_dummies(mr.overlap_depth)
-        if plan.staged:
-            # The step's whole device input in one copy.
-            step = self._staging.upload(plan, mr.forward_stream)
-            if step.writes is not None:
-                with torch.cuda.stream(mr.forward_stream):
-                    self._page_tables.apply_device_writes(step.writes)
-            input_data.cal_input_staged(seqs, plan, step, num_decodes=num_decode)
-            mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
-        elif self._records_on_demand:
-            raise RuntimeError(f"step {plan.step} has no staged input")
-        else:
-            input_data.cal_input(seqs, num_decodes=num_decode)
-            mr.future_map.set_rows(reqs, mr.forward_stream)
+        step = self._upload(plan)
+        input_data.cal_input_staged(seqs, plan, step, num_decodes=num_decode)
+        mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
         mr.prepare_input_cpu(input_data)
         if self._pipelined:
             self._send_plan(plan, seqs, counts, padded)
@@ -765,6 +683,7 @@ class CoreWorker(Worker):
         forward_stream = mr.forward_stream
         with torch.cuda.stream(forward_stream):
             forward_stream.wait_stream(default_stream)
+            mr._mtp_staged_step = (plan, self._upload(plan))
             if plan["chain"]:
                 mr.mtp_async_remap(decode)
             if prefill:
@@ -772,6 +691,9 @@ class CoreWorker(Worker):
             else:
                 mr.prepare_input_mtp(decode)
                 completion = mr.step_once_mtp_async()
+            # A plain step that follows reads each row's last committed token.
+            mr.mtp_publish_last_tokens({s.seq_id: s._core_req for s in seqs})
+            mr._mtp_staged_step = None
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
             completion=completion, decode=decode,
@@ -784,6 +706,7 @@ class CoreWorker(Worker):
         if entry.completion is None:
             return self._collect_plain(entry)
         rows = self._collect_speculative(entry)
+        self._note_committed(entry, [row[-1] if row else None for row in rows])
         prompt = self._prompt_logprobs(entry)
         # The runner's token history (repetition penalty, grammar rebuild
         # after preemption, the verify context) follows every sample; the
@@ -793,6 +716,8 @@ class CoreWorker(Worker):
                 continue
             if not row:
                 raise RuntimeError(f"step {step} committed nothing for request {seq.seq_id}")
+            if not seq._tracked:
+                continue
             n = seq._placeholders.popleft()
             at = seq._committed
             if seq.token_ids[at:at + n] != [-1] * n:
@@ -806,6 +731,7 @@ class CoreWorker(Worker):
         entry.copy_done.synchronize()
         mr = self.model_runner
         tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].tolist()
+        self._note_committed(entry, tokens)
         # One token per sampling row; see ``collect``.
         for seq, token, samples in zip(entry.seqs, tokens, entry.samples):
             if not (samples and seq._tracked):
@@ -826,6 +752,19 @@ class CoreWorker(Worker):
         if logprobs is None and not prompt:
             return tokens
         return tokens, logprobs or [], prompt
+
+    def _note_committed(self, entry: _Launched, last) -> None:
+        """Keep each sampling row's last committed token for a speculative
+        step that starts from the host."""
+        mr = self.model_runner
+        if not mr.mtp_enabled:
+            return
+        reqs, tokens = [], []
+        for seq, token, samples in zip(entry.seqs, last, entry.samples):
+            if samples and token is not None and seq._core_req is not None:
+                reqs.append(seq._core_req)
+                tokens.append(token)
+        mr._mtp_seeds.commit(reqs, tokens)
 
     def _logprob_rows(self, entry: _Launched):
         """Per row, the sampled token's logprobs for a request that asked."""
@@ -890,22 +829,14 @@ class CoreWorker(Worker):
         output_ids = getattr(entry.completion, "output_seq_ids", ())
         if output_ids and tuple(s.seq_id for s in entry.seqs) != tuple(output_ids):
             raise RuntimeError(f"speculative step {entry.step} completed other requests")
-        rows = [[int(t) for t in committed[i]] if s else [] for i, s in enumerate(entry.samples)]
-        # A plain step reads its device input from ``LastTokens``.
-        reqs, last = [], []
-        for seq, row in zip(entry.seqs, rows):
-            if row and seq._core_req is not None and seq.seq_id not in newer:
-                reqs.append(seq._core_req)
-                last.append(row[-1])
-        if reqs:
-            mr.future_map.write(reqs, last, mr.forward_stream)
-        return rows
+        return [[int(t) for t in committed[i]] if s else [] for i, s in enumerate(entry.samples)]
 
-    def speculate(self, seq_ids) -> bool:
+    def speculate(self, seq_ids, ctx) -> bool:
         mr = self.model_runner
         seqs = [self._waiting[i] for i in seq_ids]
         return bool(
-            mr.mtp_sampling_compatible(seqs) and mr.mtp_begin_iter(len(seqs), seqs=seqs)
+            mr.mtp_sampling_compatible(seqs)
+            and mr.mtp_begin_iter(len(seqs), seqs=seqs, ctx=ctx)
         )
 
     def can_chain(self, seq_ids) -> bool:
@@ -921,10 +852,7 @@ class CoreWorker(Worker):
             mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
         )
         # Rows of the device page table are the first stage's core's.
-        tables = getattr(getattr(mr, "input_data", None), "page_tables", None)
-        if tables is not None:
-            tables.bind_core()
-        self._page_tables = tables
+        self._page_tables = mr.input_data.page_tables
         self._by_req: Dict[int, object] = {}
         self._staging = PlanStaging(mr.forward_stream.device)
         # Launched steps, kept until the sampled tokens are copied out.
@@ -972,40 +900,16 @@ class CoreWorker(Worker):
             seq = self.follower_store.get(seq_id)
             seq._req = req
             by_req[req] = seq
-        for req in plan.view("page_reset").tolist():
-            by_req[req].page_table = []
-        at = 0
-        pages = plan.view("pages").tolist()
-        for req, offset, count in zip(plan.view("page_req").tolist(),
-                                      plan.view("page_offset").tolist(),
-                                      plan.view("page_count").tolist()):
-            table = by_req[req].page_table
-            if len(table) != offset:
-                raise RuntimeError(f"page delta for req {req} at {offset}, table has {len(table)}")
-            table.extend(pages[at:at + count])
-            at += count
-        reqs, blocks = plan["state_req"], plan["state_blocks"]
-        if reqs:
-            width = len(blocks) // len(reqs)
-            for i, req in enumerate(reqs):
-                seq = by_req[req]
-                run = blocks[i * width:(i + 1) * width]
-                seq.recurrent_state_slot = run[0]
-                if width > 1:
-                    seq.ssm_block_table = list(run)
-                    seq.ssm_num_accepted = 1
         reqs = plan.view("req").tolist()
         seqs = [by_req[req] for req in reqs]
         histories = payload.histories or {}
         tokens = plan.view("tokens")
         num_decode = plan.num_decode
-        rows = plan["row"] or [None] * len(reqs)
         at = 0
-        for i, (seq, req, row, ctx, qlen, device_input, samples) in enumerate(zip(
-            seqs, reqs, rows, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
+        for i, (seq, req, ctx, qlen, device_input, samples) in enumerate(zip(
+            seqs, reqs, plan.view("ctx").tolist(), plan.view("qlen").tolist(),
             plan.view("device_input").tolist(), plan.view("samples").tolist(),
         )):
-            seq._table_row = row
             if device_input:
                 inputs = [-(req + 1)]
             else:
@@ -1027,22 +931,10 @@ class CoreWorker(Worker):
             memory_manager=mr.memory_manager,
             max_seq_length=mr.model_max_length,
         )
-        self._expect_snapshots(seqs, plan["snapshot"])
         reqs = plan.view("req").tolist()
-        if plan.staged:
-            step = self._staging.upload(plan, mr.forward_stream)
-            if step.writes is not None:
-                with torch.cuda.stream(mr.forward_stream):
-                    self._page_tables.apply_device_writes(step.writes)
-            input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
-            mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
-        else:
-            writes = plan.table_writes
-            if writes is not None:
-                self._page_tables.stage_core_writes(writes)
-            input_data.cal_input(seqs, num_decodes=plan.num_decode)
-            mr.future_map.set_rows(reqs, mr.forward_stream)
-        self._check_snapshots_taken(plan.step)
+        step = self._upload(plan)
+        input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
+        mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
         if payload.mrope_positions is not None:
             input_data.set_mrope_position(payload.mrope_positions)
         return input_data

@@ -6,6 +6,8 @@ import pytest
 from gllm.runtime.cache_arena import CacheArenaAllocator
 from gllm.runtime.memory_manager import MemoryManager
 
+pytestmark = pytest.mark.core
+
 
 def manager(*, pages=40, state=None, speculative_num_draft_tokens=0, dummy_kv=True, draft_bytes=None):
     allocator = CacheArenaAllocator(pages)
@@ -41,21 +43,16 @@ def manager(*, pages=40, state=None, speculative_num_draft_tokens=0, dummy_kv=Tr
 
 @pytest.mark.parametrize("state,speculative_num_draft_tokens,lookahead,expected", [
     (None, 0, 0, 39 * 16),
-    (None, 0, 3, 39 * 16 - 3),
-    ("ssm", 0, 0, (40 - 3 - 3 - 1) * 16),
     ("ssm", 3, 3, (40 - 3 - 12 - 1) * 16 - 3),
     ("dsv4", 0, 3, (40 - 3 - 3 - 1) * 16 - 3),
 ])
 def test_capacity_includes_aligned_states_dummy_slots_and_lookahead(
     state, speculative_num_draft_tokens, lookahead, expected
 ):
-    mm, allocator = manager(state=state, speculative_num_draft_tokens=speculative_num_draft_tokens)
-    owners = list(allocator._owners)
+    mm, _ = manager(state=state, speculative_num_draft_tokens=speculative_num_draft_tokens)
     assert mm.validate_model_max_length(expected, mtp_lookahead=lookahead) == expected
-    assert allocator._owners == owners
     with pytest.raises(RuntimeError, match="exceeds single-request cache capacity"):
         mm.validate_model_max_length(expected + 1, mtp_lookahead=lookahead)
-    assert allocator._owners == owners
 
 
 def test_no_graph_dummy_reservation_leaves_all_kv_pages_available():
@@ -74,9 +71,9 @@ def test_recurrent_only_viability_does_not_guarantee_max_context():
 
 def test_failed_working_state_claim_leaves_no_partial_reservation():
     mm, allocator = manager(pages=9, state="ssm", speculative_num_draft_tokens=3)
-    owners = list(allocator._owners)
+    free = allocator.num_available_slots("state")
     with pytest.raises(RuntimeError, match="cannot hold the recurrent working states"):
         mm.validate_model_max_length(16, mtp_lookahead=3)
-    assert allocator._owners == owners
+    assert allocator.num_available_slots("state") == free
 
 

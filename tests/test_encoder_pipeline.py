@@ -14,6 +14,8 @@ from gllm.engine.encoder_pipeline import (
     video_segment_rows,
 )
 
+pytestmark = pytest.mark.core
+
 
 def _staging(rows, feat=4, per_page=2):
     backing = torch.zeros(rows * feat * 4, dtype=torch.uint8)

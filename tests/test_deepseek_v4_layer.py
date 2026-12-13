@@ -1,51 +1,9 @@
-"""DeepSeek-V4 paged-attention internals that do not depend on the deleted
-token-at-a-time numerical oracle: the per-forward decode-index memo, the
-masked scatter commit, and the fused RoPE kernel.
+"""DeepSeek-V4 paged-attention kernels: the masked scatter commit and the
+fused RoPE kernel.
 """
-
-from types import SimpleNamespace
 
 import pytest
 import torch
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_decode_index_cache_is_invalidated_per_forward():
-    """The per-forward memo must never serve one batch's indices to another.
-
-    The decode path caches index tensors that depend on the batch's positions.
-    They are keyed on the metadata object, which is rebuilt every forward; a
-    stale hit would be a silent wrong answer rather than a crash.
-    """
-    from gllm.layers.attention.sparse.deepseek import DEEPSEEK_V4_BACKEND
-
-    def memo(holder):
-        return DEEPSEEK_V4_BACKEND.forward_memo(holder).values
-
-    first = SimpleNamespace(a=1)
-    holder = SimpleNamespace(metadata=first)
-
-    cache = memo(holder)
-    cache["probe"] = "first-batch"
-    assert memo(holder) is cache, "same forward reuses"
-
-    # A new forward installs a new metadata object; the memo must reset.
-    holder.metadata = SimpleNamespace(a=2)
-    fresh = memo(holder)
-    assert fresh is not cache
-    assert "probe" not in fresh
-
-    # Identity, not equality: a distinct object that compares equal is still a
-    # new forward.
-    holder.metadata = SimpleNamespace(a=2)
-    assert memo(holder) is not fresh
-
-    # A prepared forward serves its own memo while the batch is unchanged.
-    plan = SimpleNamespace(sparse_attention_metadata=None)
-    holder.forward_metadata_plan = plan
-    plan.sparse_attention_metadata = DEEPSEEK_V4_BACKEND.prepare_metadata(holder, plan)
-    assert DEEPSEEK_V4_BACKEND.forward_memo(holder) is plan.sparse_attention_metadata
-    holder.metadata = SimpleNamespace(a=3)
-    assert DEEPSEEK_V4_BACKEND.forward_memo(holder) is not plan.sparse_attention_metadata
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

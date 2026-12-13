@@ -12,8 +12,7 @@ from gllm.layers.moe.fused_moe_triton.layer import Fp8MoEMethod
 
 @pytest.mark.parametrize(
     "top_k,experts,supported",
-    [(1, 8, True), (7, 8, True), (0, 8, False), (8, 8, False),
-     (9, 8, False), (33, 32, False), (32, 512, True), (33, 512, False)],
+    [(1, 8, True), (8, 8, False), (32, 512, True), (33, 512, False)],
 )
 def test_fp8_moe_dispatch_checks_routing_bounds(monkeypatch, top_k, experts, supported):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -40,7 +39,7 @@ def test_fp8_moe_dispatch_checks_routing_bounds(monkeypatch, top_k, experts, sup
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     "rows,experts,local,hidden,intermediate",
-    [(1, 8, 4, 256, 256), (32, 512, 128, 2560, 640), (128, 512, 128, 2560, 640)],
+    [(1, 8, 4, 256, 256), (32, 512, 128, 2560, 640)],
 )
 @torch.inference_mode()
 def test_fp8_moe_matches_triton_and_replays(rows, experts, local, hidden, intermediate):

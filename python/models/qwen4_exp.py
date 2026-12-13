@@ -638,8 +638,6 @@ class Qwen4ExpModel(nn.Module):
     def _finish_states(self, input_data, streams):
         checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
         if not self.parsed.ple_layer_ids:
-            if checkpoints is not None:
-                input_data.mark_ssm_snapshot_writes_enqueued()
             return streams
         segment = input_data.memory_manager.ssm_segment
         slots, context = _ple_context(input_data, self.parsed)
@@ -666,14 +664,10 @@ class Qwen4ExpModel(nn.Module):
             targets = input_data.get_ssm_snapshot_write_slot_per_seq()
             for state in segment.auxiliary_states.values():
                 copy_slot_snapshots(state, slots, targets)
-            input_data.mark_ssm_snapshot_writes_enqueued()
         elif segment is not None and indices is not None:
             src, dst = indices
             for state in segment.auxiliary_states.values():
                 copy_slot_snapshots(state, src, dst)
-            input_data.mark_ssm_snapshot_writes_enqueued()
-        elif checkpoints is not None:
-            input_data.mark_ssm_snapshot_writes_enqueued()
         return streams
 
 

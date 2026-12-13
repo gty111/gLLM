@@ -29,6 +29,7 @@ def _make_mm_runner(uses_mrope, tuple_output):
     runner.hidden_size = 4
     runner.input_hidden_states = torch.empty((32, 4))
     runner.embedding_cache = {}
+    runner._new_mrope_deltas = []
     runner._init_disagg_state()
     weight = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4)
     calls = []
@@ -60,3 +61,33 @@ def make_seq():
 @pytest.fixture
 def make_mm_runner():
     return _make_mm_runner
+
+
+# ---- test tiers ----------------------------------------------------------
+# ``pytest`` on the whole suite (no paths, or only directories) runs the
+# ``core`` tests: fast checks of the engine's main contracts. ``--full``
+# runs everything; naming test files or ids runs those in full, and an
+# explicit ``-m`` expression wins over both.
+
+
+def pytest_addoption(parser):
+    parser.addoption("--full", action="store_true",
+                     help="run every test, not only the core set")
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "core: part of the default fast test set")
+
+
+def pytest_collection_modifyitems(config, items):
+    import os
+
+    if config.getoption("--full") or config.getoption("-m"):
+        return
+    if any(os.path.isfile(a.split("::")[0]) for a in config.args):
+        return
+    keep = [item for item in items if item.get_closest_marker("core")]
+    dropped = [item for item in items if not item.get_closest_marker("core")]
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = keep

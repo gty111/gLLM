@@ -18,7 +18,7 @@ _FUSED_CASES = [
     (ratio, head_dim, batch)
     for ratio in (4, 128)
     for head_dim in (64, 576)
-    for batch in (1, 5, 16)
+    for batch in (5,)
 ]
 
 

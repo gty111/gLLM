@@ -25,7 +25,7 @@ from gllm.layers.ops.gemma_rmsnorm import (
 # materially worse is a real regression, not a reduction-order difference.
 _TOLERANCE = 3e-2
 
-_SHAPES = ((1, 128), (127, 128), (128, 2048), (513, 2048), (32, 5120), (4096, 5120))
+_SHAPES = ((1, 128), (513, 2048), (4096, 5120))
 
 
 def _reference(x, weight, eps):

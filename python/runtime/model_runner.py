@@ -1,5 +1,4 @@
 import gc
-import os
 import time
 from contextlib import nullcontext as _nullcontext
 from typing import Dict, List, Optional, Tuple, Union
@@ -78,6 +77,7 @@ from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.backend import select_speculative_backend
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
 from gllm.speculative.staging import MtpStagingBuffers
+from gllm.speculative.relay import DraftSeeds
 from gllm.tokenizers.mixin import TokenizerMixin
 
 # Upper bound on the float32 logprob matrix materialized per LM-head call when
@@ -321,6 +321,9 @@ class ModelRunner(
 
         # embedding cache: seq_id => embedding
         self.embedding_cache: Dict[int, EmbeddingInfo] = {}
+        # ``(seq_id, mrope delta)`` learned since the worker last handed them
+        # to the engine core, which stages each request's delta in its rows.
+        self._new_mrope_deltas: List[tuple] = []
 
         self._init_disagg_state()
 
@@ -593,6 +596,8 @@ class ModelRunner(
         sleep_mode = getattr(self.config, "sleep_mode", False)
         if sleep_mode:
             SleepAllocator.get()  # turns the releasable pools on
+        # ``gpu_memory_util`` is a share of the memory free before the weights.
+        free_before_load = torch.cuda.mem_get_info()[0]
         # Everything allocated while loading (parameters, buffers, derived
         # weight layouts) lands in the releasable ``weights`` pool when sleep
         # mode is on; a no-op context otherwise.
@@ -693,11 +698,6 @@ class ModelRunner(
         kv_num_layers = getattr(self.model, "num_kv_layers", self.model.num_layers)
         if isinstance(self._drafter, DSparkDrafter):
             kv_num_layers += self._drafter.num_kv_layers
-        # Disaggregated peers register the entire backing buffer for RDMA.
-        auto_cache = torch.version.cuda is not None and self.config.disagg_config is None
-        if not auto_cache and self.gpu_memory_util is None:
-            self.gpu_memory_util = 0.9
-            logger.info("Automatic CUDA cache arena unavailable; using gpu-memory-util=0.9")
         self.memory_manager = MemoryManager(
             gpu_memory_util=self.gpu_memory_util,
             num_layers=kv_num_layers,
@@ -738,6 +738,10 @@ class ModelRunner(
             ),
         )
         self.memory_manager.requires_mrope_buffer = getattr(self.model, "requires_mrope_buffer", False)
+        if self.gpu_memory_util is not None:
+            # Default (None): no share is set aside; the measured runtime
+            # headroom alone bounds the cache.
+            self.memory_manager.keep_free = int(free_before_load * (1 - self.gpu_memory_util))
         self.input_data = InputData(
             max_running_seqs=self.max_running_seqs,
             max_seq_length=self.model_max_length,
@@ -815,8 +819,8 @@ class ModelRunner(
         # Fused MTP is the only MTP execution mode: one target forward (verify)
         # per step. Every target forward that samples a seq's next token also
         # keeps the hidden state that predicted it; that hidden seeds the next
-        # draft. ``_mtp_relay`` maps seq_id -> (ctx:int, seed_hidden:tensor[H]),
-        # valid while position ``ctx`` holds the seq's single uncached token.
+        # draft. ``_mtp_seeds`` keeps it per engine-core request slot, with the
+        # context ``ctx`` whose single uncached token it predicts.
         # Piecewise graphs split a dynamic forward at model-declared
         # Attention/SSM boundaries. ``auto`` (None) preserves the historical
         # behavior by enabling them only for MTP mixed forwards; explicit True
@@ -882,7 +886,11 @@ class ModelRunner(
                 piecewise_capture_limit,
                 piecewise_capture_sizes,
             )
-        self._mtp_relay: Dict[int, tuple] = {}
+        self._mtp_seeds = DraftSeeds(
+            self.max_running_seqs, self.output_hidden_states.device,
+            self.output_hidden_states.shape[-1] if self.mtp_enabled else 0,
+            self.output_hidden_states.dtype,
+        )
         # Set only while the worker launches a greedy MTP step.  The accept
         # path publishes its fixed-width result into this GPU/pinned-host ring
         # instead of synchronizing on ``Tensor.cpu()`` in the launch call.
@@ -917,18 +925,14 @@ class ModelRunner(
         # the per-step Python rebuild of the
         # draft / verify input arrays with persistent pinned staging + a few
         # vectorized CUDA ops writing straight into the static graph buffers.
-        # ``GLLM_MTP_GPUPREP=0`` falls back to the CPU builders (``cal_input``).
         self._mtp_gpu_prep = None
-        self._mtp_gpu_prep_on = (
-            self.mtp_enabled and os.environ.get("GLLM_MTP_GPUPREP", "1") == "1"
-        )
         # Persistent pinned/device staging for the per-seq sampling params (see
         # ``_mtp_sample_params``); lazily allocated on first use.
         self._sp_host_f = None
         self._sp_host_k = None
         self._sp_dev_f = None
         self._sp_dev_k = None
-        if self._mtp_gpu_prep_on:
+        if self.mtp_enabled:
             self._mtp_gpu_prep = MtpGpuPrep(
                 max_bs=max(self.max_running_seqs, 1),
                 page_tables=self.input_data.page_tables,
@@ -977,29 +981,17 @@ class ModelRunner(
         # Bumped once per ``_mtp_decode`` so the GPU prep can memoize its
         # per-step staging across the draft and verify phases.
         self._mtp_prep_epoch = 0
-        if auto_cache:
-            torch.cuda.reset_peak_memory_stats()
-            allocated_before = torch.cuda.memory_allocated()
-            reserved_before = torch.cuda.memory_reserved()
-        self.profile_run()
-        warmup_pages = 1
-        if auto_cache:
-            transient_peak = torch.cuda.max_memory_allocated() - allocated_before
-            reserve_growth = torch.cuda.max_memory_reserved() - reserved_before
-            warmup_pages += sum(
-                len(seq.page_table)
-                for seq in self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
-            )
-            if self._full_cuda_graph_on:
-                warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
-            torch.cuda.reset_peak_memory_stats()
-        self.memory_manager.init(
-            reserve_dummy_page=self._full_cuda_graph_on, auto_cache=auto_cache,
-            warmup_kv_pages=warmup_pages,
+        # The arena reserves its whole address range but maps only the pages
+        # the warmup forwards touch; the rest is mapped once their peak is
+        # known (``finalize_auto_capacity``).
+        warmup_pages = 1 + sum(
+            -(-seq.seq_len // self.page_size)
+            for seq in self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
         )
+        if self._full_cuda_graph_on:
+            warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
+        self.memory_manager.init(reserve_dummy_page=True, warmup_kv_pages=warmup_pages)
         lookahead = self.speculative_num_draft_tokens if self.mtp_enabled else 0
-        if not auto_cache:
-            self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
         if isinstance(self._drafter, DSparkDrafter):
             self._drafter.bind_kv(self.memory_manager.segment)
 
@@ -1007,21 +999,20 @@ class ModelRunner(
         prepare_fused_allreduce_norm(
             self.hidden_size, self.output_hidden_states.dtype
         )
+        # The peak forward (and graph capture) measures the runtime headroom
+        # the rest of the arena must leave.
+        # Peaks are taken above what stays resident (graph pools included),
+        # which the free memory seen afterwards already accounts for.
+        torch.cuda.reset_peak_memory_stats()
         if self._full_cuda_graph_on or self._piecewise_runner is not None:
             self.capture_graph()
-        elif auto_cache:
-            # The first profile skips attention because there are no cache views yet.
+        else:
             with self.flashinfer_autotune():
                 self.profile_run()
-        if auto_cache:
-            transient_peak = max(
-                transient_peak, torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated(),
-            )
-            reserve_growth = max(
-                reserve_growth, torch.cuda.max_memory_reserved() - torch.cuda.memory_reserved(),
-            )
-            self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
-            self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
+        transient_peak = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
+        reserve_growth = torch.cuda.max_memory_reserved() - torch.cuda.memory_reserved()
+        self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
+        self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
 
     def prepare_input_embeddings(self, hidden_states=None):
         if hidden_states is not None:
@@ -1031,30 +1022,36 @@ class ModelRunner(
 
     def prepare_input(
         self, seqs: List[GenerationSequence] = None, input_data: InputData = None,
-        *, num_decodes: Optional[int] = None,
+        *, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
+        lead=None, layout=None,
     ):
+        """Stage ``seqs`` (see :meth:`InputData.stage_sequences` for the
+        partition, ``lead`` rows and row ``layout``) or install a prebuilt
+        input."""
         # An explicit partition is only for caller-owned sequence metadata.
         # Prebuilt inputs already carry their own immutable partition.
-        if input_data is not None and num_decodes is not None:
+        if input_data is not None and (
+            num_decodes is not None or num_mtp_verify_rows or lead is not None
+            or layout is not None
+        ):
             raise ValueError("prebuilt input already owns its decode partition")
         if input_data is not None:
             self.input_data.set_input_from_prebuilt(input_data)
         else:
             assert seqs is not None
-            if num_decodes is None:
-                self.input_data.cal_and_set_input(seqs)
-            else:
-                self.input_data.cal_and_set_input(seqs, num_decodes=num_decodes)
+            self.input_data.stage_and_set_input(
+                seqs, num_decodes=num_decodes,
+                num_mtp_verify_rows=num_mtp_verify_rows, lead=lead, layout=layout,
+            )
         if self.use_mm and is_first_pp_rank():
-            if num_decodes is None:
-                input_embeddings, mrope_positions = self.mm_prepare_inputs(
-                    self.input_data.seqs
-                )
-            else:
-                input_embeddings, mrope_positions = self.mm_prepare_inputs(
-                    self.input_data.seqs, num_decodes=num_decodes
-                )
-            # Kimi keeps the plain 1-D positions set by ``cal_and_set_input``
+            # Verify rows embed and position like decode rows.
+            if num_mtp_verify_rows:
+                num_decodes = num_mtp_verify_rows
+            input_embeddings, mrope_positions = self.mm_prepare_inputs(
+                self.input_data.seqs, num_decodes=num_decodes,
+                rows=self.input_data.staged_rows(),
+            )
+            # Kimi keeps the plain 1-D positions set by ``stage_and_set_input``
             # above; only the Qwen-VL family overrides with 3-D mrope.
             if self.uses_mrope:
                 self.input_data.set_mrope_position(mrope_positions)
@@ -1063,21 +1060,17 @@ class ModelRunner(
     def create_dummy_seqs(self, size):
         """Dummy 1-token decode seqs (graph capture / bucket padding).
 
-        Every row writes its dummy KV to the reserved ``dummy_page`` when the
-        arena has one, which is what ``pad_for_cuda_graph`` does for the
-        decode-graph padding. Pages ``0..size-1`` are not safe targets: at
-        runtime they belong to live sequences, and at init they are
-        unallocated pages of the shared cache arena, whose frames other caches
-        (such as SSM state) may own. A draft-graph warm-up that wrote there
-        made later hybrid-model verifies return NaN. Without a reserved page
-        the rows fall back to ``page_table = [seq_id]``.
+        Host staging puts every row on the page table's dummy row, so its
+        dummy KV goes to the reserved ``dummy_page``, as ``pad_for_cuda_graph``
+        does for the decode-graph padding. Any other page is unsafe: at
+        runtime it belongs to a live sequence, and at init it is an
+        unallocated page of the shared cache arena, whose frames other caches
+        (such as SSM state) may own.
         """
-        page = self.memory_manager.dummy_page
         seqs = [
             GenerationSequence(idx, [1, 2], [], output_len=1) for idx in range(size)
         ]
         for seq in seqs:
-            seq.page_table.append(seq.seq_id if page is None else page)
             seq.prompt_len = 1
             seq.computed_token_num = 1
             seq.to_compute_token_num = 1
@@ -1100,8 +1093,8 @@ class ModelRunner(
 
         Attention is skipped during profiling (the KV segment is only built in
         ``MemoryManager.init`` afterwards -- see ``QKVAttention.forward`` /
-        ``MLAAttention.forward``), so the page-table / slot indices below are
-        only used to build ``input_data`` and never dereference a real cache.
+        ``MLAAttention.forward``), so the rows' page-table and slot indices
+        never dereference a real cache.
         """
         total_tokens = max(1, int(total_tokens))
         # Cap each dummy sequence at the context window so RoPE positions stay
@@ -1109,7 +1102,6 @@ class ModelRunner(
         # token count, not how it is split across sequences).
         per_seq = max(1, min(total_tokens, self.model_max_length))
         seqs = []
-        next_page = 0
         remaining = total_tokens
         idx = 0
         while remaining > 0:
@@ -1118,9 +1110,6 @@ class ModelRunner(
             seq.prompt_len = length
             seq.computed_token_num = 0
             seq.to_compute_token_num = length
-            num_pages = (length + self.page_size - 1) // self.page_size
-            seq.page_table.extend(range(next_page, next_page + num_pages))
-            next_page += num_pages
             seqs.append(seq)
             remaining -= length
             idx += 1
@@ -1159,7 +1148,7 @@ class ModelRunner(
         on return so all that lazy init has completed).
         """
         seqs = self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
-        self.input_data.cal_and_set_input(seqs)
+        self.input_data.stage_and_set_input(seqs)
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         if self.uses_mrope:
             self.input_data.set_mrope_position(
@@ -1193,11 +1182,7 @@ class ModelRunner(
         if is_first_pp_rank() and self.use_mm:
             # See ``_fixup_vl_decode_embeddings`` for why this is required
             # without overlap scheduling.
-            num_decode_tokens = sum(
-                s.to_compute_token_num
-                for s in self.input_data.seqs
-                if s.computed_prompt
-            )
+            num_decode_tokens = self.input_data.num_leading_decode_tokens()
             self._fixup_vl_decode_embeddings(num_decode_tokens)
             output = self.model(
                 self.input_data,
@@ -1394,23 +1379,10 @@ class ModelRunner(
             and self.mtp_speculate_batch(self.input_data.num_decodes)
             and self.check_decode_batch()
             and self.mtp_sampling_compatible(self.input_data.seqs)
-            and self.mtp_context_compatible(self.input_data.seqs)
-            and self.mtp_relay_ready(self.input_data.seqs)
         ):
             seqs = self.input_data.seqs[: self.input_data.num_decodes]
             if seqs:
-                async_state = self._mtp_async_state
-                if (
-                    self._mtp_async_publish
-                    and async_state is not None
-                    and async_state.matches([s.seq_id for s in seqs])
-                ):
-                    # True chained MTP: predecessor acceptance, relay token,
-                    # hidden state and real context length stay on the GPU.
-                    x1 = async_state.relay_tokens[: len(seqs)]
-                    hidden = async_state.relay_hidden[: len(seqs)]
-                else:
-                    x1, hidden = self._mtp_relay_inputs(seqs)
+                x1, hidden = self._mtp_step_inputs(seqs, self._mtp_async_publish)
                 # Fused bypasses the sampler/logprobs block below. x1 is the
                 # already-emitted uncached token; ``_mtp_decode`` emits the
                 # accepted drafts plus the new bonus.
@@ -1422,8 +1394,6 @@ class ModelRunner(
             # so the captured global ``dp_size * bucket`` MoE batch matches.
             num_real_tokens = self.input_data.pad_for_cuda_graph(dp_padded_size)
             self.size_to_graph[dp_padded_size].replay()
-            if self.input_data.use_ssm_cache:
-                self.input_data.mark_ssm_snapshot_writes_enqueued()
             num_cal_tokens = num_real_tokens
         elif is_dp_attn():
             # DP+EP eager path (prefill / mixed, or bucket miss): plain forward.
@@ -1442,8 +1412,6 @@ class ModelRunner(
                 # replay the pre-captured graph.
                 num_real_tokens = self.input_data.pad_for_cuda_graph(padded_size)
                 self.size_to_graph[padded_size].replay()
-                if self.input_data.use_ssm_cache:
-                    self.input_data.mark_ssm_snapshot_writes_enqueued()
                 # After replay, use only the real-token slice for logits.
                 num_cal_tokens = num_real_tokens
             else:
@@ -1510,15 +1478,17 @@ class ModelRunner(
             self.output_residual[:num_cal_tokens],
         )
 
-    def free_follower_state(self, seq_id: int) -> None:
+    def free_follower_state(self, seq_id: int, req: Optional[int] = None) -> None:
         """Drop a released request's per-seq runner state; pages and state
         blocks belong to the engine core.
 
-        Releases the MTP relay hidden and, for VL on the first PP rank, the
-        ``embedding_cache`` row (otherwise each finished VL request leaks a
-        multimodal-embedding tensor).
+        Drops the draft seed of the request's slot ``req`` (when it held
+        one) and, for VL on the first PP rank, the ``embedding_cache`` row
+        (otherwise each finished VL request leaks a multimodal-embedding
+        tensor).
         """
-        self._mtp_relay.pop(seq_id, None)
+        if req is not None and self.mtp_enabled:
+            self._mtp_seeds.release(req)
         if self.use_mm and is_first_pp_rank():
             self.embedding_cache.pop(seq_id, None)
             self._disagg_free(seq_id)
@@ -1680,7 +1650,9 @@ class OverlapModelRunner(ModelRunner):
                 "prepare_input_cpu called twice without an intervening "
                 "prepare_input_gpu"
             )
-            self._pending_mm_ctx = self._mm_prepare_cpu(self.input_data.seqs)
+            self._pending_mm_ctx = self._mm_prepare_cpu(
+                self.input_data.seqs, rows=self.input_data.staged_rows()
+            )
         else:
             self._pending_mm_ctx = None
 
@@ -1713,8 +1685,6 @@ class OverlapModelRunner(ModelRunner):
             # the captured global ``dp_size * bucket`` MoE batch matches.
             num_cal_tokens = self.input_data.pad_for_cuda_graph(dp_padded_size)
             self.size_to_graph[dp_padded_size].replay()
-            if self.input_data.use_ssm_cache:
-                self.input_data.mark_ssm_snapshot_writes_enqueued()
         elif is_dp_attn():
             # DP+EP eager path (prefill / mixed / bucket miss): the driver
             # already made the per-group decision, so never fall into the
@@ -1728,8 +1698,6 @@ class OverlapModelRunner(ModelRunner):
             if padded_size is not None and padded_size in self.size_to_graph:
                 num_cal_tokens = self.input_data.pad_for_cuda_graph(padded_size)
                 self.size_to_graph[padded_size].replay()
-                if self.input_data.use_ssm_cache:
-                    self.input_data.mark_ssm_snapshot_writes_enqueued()
             else:
                 if not self._run_generic_piecewise_forward(num_cal_tokens):
                     self.forward()
@@ -1815,10 +1783,8 @@ class OverlapModelRunner(ModelRunner):
             # last GPU work and this batch's forward, so on a text model it
             # was pure bubble.
             if self.use_mm:
-                num_decode_tokens = sum(
-                    s.to_compute_token_num
-                    for s in self.input_data.seqs
-                    if s.computed_prompt
+                num_decode_tokens = (
+                    self.input_data.num_leading_decode_tokens()
                 )
                 self._fixup_vl_decode_embeddings(num_decode_tokens)
 

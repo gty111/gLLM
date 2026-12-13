@@ -663,8 +663,6 @@ mid-step `drafts.tolist()` folded into the single end-of-step packed D2H
 `prepare_input_mtp_fused`, which skip the scheduler-side decode prep that a fused
 step would only overwrite.
 
-Env vars: `GLLM_MTP_GPUPREP=0` reverts to the CPU builders (both paths are kept).
-
 Result at nd=64 greedy: host prep 4.3 ms → 1.3 ms, step 12.4 → 8.3 ms, decode
 throughput **8.8k → 10.9k tok/s** (nd=20: 3.1k → 4.5k). Token streams are
 bit-identical to the CPU-prep path.

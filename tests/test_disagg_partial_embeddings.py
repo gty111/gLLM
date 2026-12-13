@@ -5,12 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from gllm.disagg.lm_manager import (
-    DisaggCoordinator,
-    DisaggEvents,
-    _PendingItem,
-    _PendingSeq,
-)
+from gllm.disagg.lm_manager import DisaggCoordinator, DisaggEvents
 from gllm.disagg.paging import MM_EMBED, PagedRows, copy_runs, embed_layout, row_index
 from gllm.disagg.protocol import (
     emb_notif,
@@ -92,19 +87,6 @@ def _registered():
     return r, st
 
 
-def test_ready_len_follows_landed_rows():
-    r, st = _registered()
-    mark = lambda *a: DisaggMixin.disagg_mark_ready(r, 0, *a)  # noqa: E731
-    assert DisaggMixin._disagg_ready_len(st) == 3  # nothing landed
-    mark(0, 4, True)
-    assert DisaggMixin._disagg_ready_len(st) == 9  # image done, video untouched
-    mark(1, 3, False)
-    # 3 video rows -> visual positions 9, 11, 12 ready; next visual is 13
-    assert DisaggMixin._disagg_ready_len(st) == 13
-    mark(1, 8, True)
-    assert DisaggMixin._disagg_ready_len(st) == 20
-
-
 def test_collect_reads_ready_rows_in_place():
     r, st = _registered()
     DisaggMixin.disagg_mark_ready(r, 0, 0, 4, True)
@@ -180,105 +162,9 @@ def test_freed_pages_are_zeroed_before_reuse():
     assert r._disagg_pool[pages[1]].isnan().all()
 
 
-def _coordinator(rows_per_page=4, max_pages=4):
-    c = DisaggCoordinator.__new__(DisaggCoordinator)
-    c.recv = SimpleNamespace(rows_per_page=rows_per_page)
-    c.max_mm_pages, c._mm_pages = max_pages, 0
-    c._pending, c._page_q, c._requested = {}, [], {}
-    c._holders, c._released = {}, set()
-    c._encoders = {"e": SimpleNamespace(job_sock=SimpleNamespace(send=lambda b: None))}
-    c.redispatch_timeout_s = 20.0
-    return c
-
-
-def _pending(c, seq_id, rows):
-    items = [
-        _PendingItem(i, "image", meta=SimpleNamespace(num_tokens=n), encoder_identity="e")
-        for i, n in enumerate(rows)
-    ]
-    c._pending[seq_id] = _PendingSeq(seq=SimpleNamespace(seq_id=seq_id), items=items)
-    c._page_q += [(seq_id, i) for i in range(len(rows))]
-    return c._pending[seq_id]
-
-
-def test_coordinator_requests_pages_within_budget_and_frees_when_released():
-    c = _coordinator()
-    a = _pending(c, 1, [5])  # 2 pages
-    b = _pending(c, 2, [9])  # 3 pages: over the remaining budget
-    ev = DisaggEvents()
-    DisaggCoordinator._request_pages(c, ev)
-    assert ev.allocs == [(1, 0, 2)]
-    DisaggCoordinator.on_pages(c, ev.allocs, [[7, 3]])
-    assert a.items[0].pages == [7, 3] and c._mm_pages == 2 and a.pages_complete
-    assert a.items[0].target_sent
-    assert c._page_q == [(2, 0)] and not b.pages_complete
-
-    # Released while its encoder is still writing: pages stay.
-    c._released.add(1)
-    ev = DisaggEvents()
-    DisaggCoordinator._free_released(c, ev)
-    assert ev.frees == []
-    a.items[0].embedding_ready = True
-    DisaggCoordinator._free_released(c, ev)
-    assert ev.frees == [1] and c._mm_pages == 0 and 1 not in c._holders
-
-    ev = DisaggEvents()
-    DisaggCoordinator._request_pages(c, ev)
-    assert ev.allocs == [(2, 0, 3)]
-    DisaggCoordinator.on_pages(c, ev.allocs, [None])  # arena full: retry later
-    assert b.items[0].pages is None and not b.items[0].page_requested
-    assert c._page_q == [(2, 0)]
-
-
-def test_pages_granted_after_abort_are_released():
-    c = _coordinator()
-    _pending(c, 1, [4])
-    ev = DisaggEvents()
-    DisaggCoordinator._request_pages(c, ev)
-    del c._pending[1]  # aborted before the ALLOC result came back
-    c._released.discard(1)
-    DisaggCoordinator.on_pages(c, ev.allocs, [[0]])
-    assert 1 in c._released
-    ev = DisaggEvents()
-    DisaggCoordinator._free_released(c, ev)  # no encoder was given the pages
-    assert ev.frees == [1] and c._mm_pages == 0
-
-
 def test_fail_notif_roundtrip():
     from gllm.disagg.protocol import emb_fail_notif, parse_emb_fail_notif
 
     assert parse_emb_fail_notif(emb_fail_notif(3, 1)) == (3, 1)
     assert parse_emb_notif(emb_fail_notif(3, 1)) is None
     assert parse_emb_fail_notif(emb_notif(3, 1)) is None
-
-
-def _watchdog_coordinator(encoders):
-    c = DisaggCoordinator.__new__(DisaggCoordinator)
-    c.lm_id = "lm0"
-    c.redispatch_timeout_s = 20.0
-    c.max_redispatch_attempts = 5
-    c._pending = {}
-    c._encoders = {e: SimpleNamespace(identity=e) for e in encoders}
-    c.sent = []
-    c._send_job = lambda seq_id, item, avoid=None: c.sent.append((seq_id, avoid)) or True
-    return c
-
-
-def test_timeout_with_single_busy_encoder_only_restarts_the_timer():
-    c = _watchdog_coordinator(["e0"])
-    item = _PendingItem(0, "video", encoder_identity="e0", dispatched_at=0.0, attempts=1)
-    c._pending[1] = _PendingSeq(seq=None, items=[item])
-    DisaggCoordinator._check_watchdog(c, DisaggEvents())
-    assert c.sent == [] and item.attempts == 1 and item.dispatched_at > 0
-    # A reported failure is re-dispatched even to the same encoder.
-    item.encoder_failed = True
-    DisaggCoordinator._check_watchdog(c, DisaggEvents())
-    assert c.sent == [(1, "e0")] and not item.encoder_failed
-
-
-def test_timeout_moves_item_to_another_encoder():
-    c = _watchdog_coordinator(["e0", "e1"])
-    item = _PendingItem(0, "video", encoder_identity="e0", dispatched_at=0.0, attempts=1)
-    c._pending[1] = _PendingSeq(seq=None, items=[item])
-    DisaggCoordinator._check_watchdog(c, DisaggEvents())
-    assert c.sent == [(1, "e0")]

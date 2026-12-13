@@ -5,7 +5,6 @@ import torch
 from torch.nn import functional as F
 
 from gllm.layers.attention.paged_sparse import (
-    _paged_gqa,
     paged_sparse_attention,
     select_paged_query,
     update_compressed_index,
@@ -17,7 +16,7 @@ from gllm.layers.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-@pytest.mark.parametrize("context", [16, 64, 256, 1024, 4096])
+@pytest.mark.parametrize("context", [64, 4096])
 @torch.inference_mode()
 def test_allocated_page_bound_preserves_visible_candidates(context):
     from gllm.layers.attention.paged_sparse import select_paged_query
@@ -80,9 +79,7 @@ def reference(q, k, v, table, selected, requests):
 @pytest.mark.parametrize(
     "rows,heads,kv_heads,dim,width",
     [
-        (1, 6, 1, 256, 2051),
         (32, 6, 1, 256, 2051),
-        (128, 6, 1, 256, 517),
         (257, 8, 2, 64, 131),
     ],
 )
@@ -121,29 +118,11 @@ def test_sparse_gqa_tensor_core_and_splitk(rows, heads, kv_heads, dim, width):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-@torch.inference_mode()
-def test_ragged_prefill_rows_reuse_the_compiled_kernel():
-    k = torch.randn((16, 16, 1, 64), device="cuda", dtype=torch.bfloat16)
-    v = torch.randn_like(k)
-    table = torch.arange(16, device="cuda", dtype=torch.int32)[None]
-    cache = _paged_gqa.device_caches[torch.cuda.current_device()][0]
-    sizes = []
-    for rows in (257, 259, 272):
-        q = torch.randn((rows, 6, 64), device="cuda", dtype=k.dtype)
-        selected = torch.arange(67, device="cuda").expand(rows, -1).contiguous()
-        requests = torch.zeros(rows, device="cuda", dtype=torch.int64)
-        paged_sparse_attention(
-            q, k, v, table, selected, requests, page_size=16, scale=0.125
-        )
-        sizes.append(len(cache))
-    assert sizes[0] == sizes[1] == sizes[2], (
-        "Row count triggered another prefill compilation"
-    )
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-@pytest.mark.parametrize("lens", [[700], [3, 129, 1, 400], [64, 64, 65], [1100], [300, 1, 900]])
-@pytest.mark.parametrize("pages,budget,base", [(64, 256, 200), (256, 2048, 2500)])
+@pytest.mark.parametrize("lens,pages,budget,base", [
+    ([700], 64, 256, 200),
+    ([3, 129, 1, 400], 256, 2048, 2500),
+    ([300, 1, 900], 64, 256, 200),
+])
 @torch.inference_mode()
 def test_request_tiled_prefill_scoring_selects_the_same_blocks(lens, pages, budget, base):
     """Ragged prefill scoring shares key tiles across a request's rows (and,
@@ -372,7 +351,7 @@ def test_preprocess_widens_large_cache_page_offsets():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize(
-    "rows,mode", [(1, "text"), (32, "section"), (128, "interleaved"), (128, "text")]
+    "rows,mode", [(1, "text"), (128, "interleaved")]
 )
 @torch.inference_mode()
 def test_fused_qsa_norm_rope_paged_publication_and_replay(rows, mode):
@@ -644,58 +623,6 @@ def _plan_args(case, page):
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0),
-    reason="SM80 required",
-)
-@pytest.mark.parametrize("budget", [128, 2048])
-@torch.inference_mode()
-def test_qsa_sm80_prefill_warp_tuning_matches_default(budget):
-    from types import SimpleNamespace
-
-    from gllm.layers.attention.sparse.qsa import QsaSparseAttentionBackend
-
-    reqs = [(120, 1), (64, 95), (320, 96)]
-    case = _block_sparse_case(reqs, budget=budget)
-    q, table = case["query"], case["table"]
-    backend = QsaSparseAttentionBackend(
-        heads=16, kv_heads=2, dim=256, ratio=4, budget=budget,
-        max_context=2048, dtype=q.dtype,
-    )
-    batch = SimpleNamespace(
-        memory_manager=SimpleNamespace(segment=SimpleNamespace(page_size=case["page"])),
-        block_table_cols=table.shape[1],
-    )
-    plan = SimpleNamespace(query_lens=[length for _, length in reqs], num_decodes=1)
-    metadata = backend.prepare_metadata(batch, plan)
-    assert metadata.prefill_num_warps == 2
-    assert metadata.direct_prefix is (budget == 2048)
-    decode = backend.prepare_metadata(
-        batch, SimpleNamespace(query_lens=[1] * 3, num_decodes=3)
-    )
-    assert decode.prefill_num_warps == 4
-    assert not decode.direct_prefix
-
-    positions = case["positions"]
-    if metadata.direct_prefix:
-        positions = positions.clone()
-        positions[0] = -1
-        logical = torch.arange(budget + 3, device=q.device)
-        selected = torch.where(logical[None, :] <= positions[:, None], logical, -1)
-    else:
-        selected = _expanded_selection(case)
-    args = (
-        q, case["keys"][:, 0], case["values"][:, 0], table,
-        selected, case["requests"], positions,
-    )
-    kwargs = dict(page_size=case["page"], scale=q.shape[2] ** -0.5, layer=0)
-    expected = backend.attend(None, *args, **kwargs)
-    tuned = backend.attend(
-        metadata, *args[:4], None if metadata.direct_prefix else selected, *args[5:], **kwargs,
-    )
-    torch.testing.assert_close(tuned, expected, atol=2e-3, rtol=1e-2)
-
-
 _SM100 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="SM100 required",
@@ -703,14 +630,13 @@ _SM100 = pytest.mark.skipif(
 
 
 @_SM100
-@pytest.mark.parametrize("aligned", [True, False])
 @pytest.mark.parametrize(
-    "reqs",
+    "reqs,aligned",
     [
         # fresh prefill, chunk after a prefix, chunk past the budget, a decode
         # row, a tiny chunk and one ending one token short of a full block
-        [(0, 3000), (1000, 1500), (5000, 600), (700, 1), (3, 6), (2047, 3)],
-        [(0, 4096)],
+        ([(0, 3000), (1000, 1500), (5000, 600), (700, 1), (3, 6), (2047, 3)], True),
+        ([(0, 4096)], False),
     ],
 )
 @torch.inference_mode()

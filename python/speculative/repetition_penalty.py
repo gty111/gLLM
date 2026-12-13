@@ -82,8 +82,9 @@ class SpeculativeRepetitionPenalty:
     values: torch.Tensor
 
     @classmethod
-    def prepare(cls, manager, seqs):
-        if not any(getattr(s, "repetition_penalty", 1.0) != 1.0 for s in seqs):
+    def prepare(cls, manager, seqs, penalties):
+        """``penalties`` holds each row's repetition penalty (host array)."""
+        if not (penalties != 1.0).any():
             return None
         # The existing pool seeds the prompt once and consumes only new CPU
         # tokens afterwards. GPU commits below cover async accepted tokens even
@@ -96,7 +97,7 @@ class SpeculativeRepetitionPenalty:
             torch.int64, history.device, True,
         )
         values = async_tensor_h2d(
-            [s.repetition_penalty for s in seqs], history.dtype, history.device, True,
+            penalties.tolist(), history.dtype, history.device, True,
         )
         return cls(manager, history, slots, values)
 

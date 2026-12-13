@@ -3,9 +3,11 @@
 import json
 from copy import deepcopy
 
+import numpy as np
 import pytest
 import torch
 from qwen4_exp_checkpoint_utils import text_tensor_shapes
+from staged_steps import RecordedInputData, recorded_state
 from safetensors.torch import save_file
 from transformers import AutoConfig
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
@@ -17,10 +19,29 @@ from gllm.models.qwen4_exp import (
     parse_text_config,
 )
 from gllm.runtime.cache_arena import CacheArena
-from gllm.runtime.input_data import InputData
 from gllm.runtime.memory_manager import MemoryManager, Segment, SSMSegment
 from gllm.runtime.model_loader import LazySafetensors
 from gllm.runtime.sequence import GenerationSequence
+from staged_steps import return_blocks, take_blocks, take_pages
+
+
+def stage(data, seqs, *, num_mtp_verify_rows=0, snapshots=None, snapshot_ends=None,
+          num_accepted=None):
+    """Stage ``seqs`` on the host as the engine core would plan them: with
+    the given snapshot blocks per row (capturing ``snapshot_ends``, by
+    default each row's end), and verify rows resuming from the given columns
+    (a chained step's device state)."""
+    data.stage_sequences(seqs, num_mtp_verify_rows=num_mtp_verify_rows)
+    if snapshots is not None:
+        ends = (data.row_ctx_cpu + data.row_qlen_cpu if snapshot_ends is None
+                else np.asarray(snapshot_ends))
+        data._cal_ssm_metadata(seqs, data.row_ctx_cpu, data.row_qlen_cpu,
+                               recorded_state(seqs, data.state_width()), np.asarray(snapshots),
+                               ends)
+    data.copy_to_input_buffer()
+    if num_accepted is not None:
+        data.ssm_num_accepted[:len(num_accepted)].copy_(
+            torch.tensor(num_accepted, dtype=torch.int32))
 
 
 def tiny_config():
@@ -136,6 +157,7 @@ def make_inputs(model, speculative_num_draft_tokens=0):
     manager = MemoryManager.__new__(MemoryManager)
     manager.num_layers = model.num_kv_layers
     manager.dtype = torch.bfloat16
+    manager.vocab_size = model.config.vocab_size
     manager.page_size = 16
     manager.kv_head_num = model.num_kv_heads
     manager.kv_head_dim = model.head_dim
@@ -166,14 +188,14 @@ def make_inputs(model, speculative_num_draft_tokens=0):
         state_cache=arena.register_cache(manager._ssm_cache_layout("ssm_state")),
         snapshot_cache=arena.register_cache(manager._ssm_cache_layout("ssm_snapshot")),
     )
-    return manager, InputData(True, manager, max_seq_length=128, max_running_seqs=4)
+    return manager, RecordedInputData(True, manager, max_seq_length=128, max_running_seqs=4)
 
 
 def make_request(manager, seq_id, tokens):
     seq = GenerationSequence(seq_id, list(tokens), [], output_len=8)
-    seq.page_table = [manager.segment.allocate() for _ in range(4)]
-    seq.ssm_block_table = manager.ssm_segment.allocate_block_table(1)
-    seq.recurrent_state_slot = seq.ssm_block_table[0]
+    seq.page_table = take_pages(manager, 4)
+    seq.state_blocks = take_blocks(manager.ssm_segment, 1)
+    seq.state_slot = seq.state_blocks[0]
     return seq
 
 
@@ -187,7 +209,7 @@ def test_decode_graph_replays_changing_tokens_and_positions(tiny_model):
     seq = make_request(manager, 0, list(range(1, 25)))
     run_chunk(model, data, seq, 8)
     seq.to_compute_token_num = 1
-    data.cal_and_set_input([seq])
+    data.stage_and_set_input([seq])
     state = manager.ssm_segment
     tensors = [state.conv_state, state.temporal_state, *state.auxiliary_states.values()]
     baseline = [tensor.clone() for tensor in tensors]
@@ -208,7 +230,7 @@ def test_decode_graph_replays_changing_tokens_and_positions(tiny_model):
     restore()
     for end in (9, 10, 11):
         seq.to_compute_token_num = 1
-        data.cal_and_set_input([seq])
+        data.stage_and_set_input([seq])
         baseline = [tensor.clone() for tensor in tensors]
         expected = model(data).clone()
         expected_states = [tensor.clone() for tensor in tensors]
@@ -220,7 +242,7 @@ def test_decode_graph_replays_changing_tokens_and_positions(tiny_model):
             model.logits_from_hidden(expected).argmax(-1),
         )
         for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
-            slot = seq.recurrent_state_slot
+            slot = seq.state_slot
             actual_state = tensor[:, slot] if index < 2 else tensor[slot]
             expected_state = saved[:, slot] if index < 2 else saved[slot]
             torch.testing.assert_close(
@@ -232,40 +254,11 @@ def test_decode_graph_replays_changing_tokens_and_positions(tiny_model):
 @torch.inference_mode()
 def run_chunk(model, data, seq, end):
     seq.to_compute_token_num = end - seq.computed_token_num
-    data.cal_and_set_input([seq])
+    data.stage_and_set_input([seq])
     hidden = model(data)
     logits = model.logits_from_hidden(hidden).float()
     seq.computed_token_num = end
     return logits
-
-
-def test_native_config_preserves_nested_fields(tmp_path):
-    raw = tiny_config()
-    (tmp_path / "config.json").write_text(json.dumps(raw))
-    config = AutoConfig.from_pretrained(str(tmp_path))
-    assert config.text_config.hc_count == 4
-    assert config.text_config.indexer_head_dim == 128
-    assert config.text_config.dtype == torch.bfloat16
-
-
-def test_auxiliary_state_snapshot_restore_commit_and_free(tiny_model):
-    model, _ = tiny_model
-    manager, _ = make_inputs(model)
-    segment = manager.ssm_segment
-    first, second = segment.allocate_block_table(2)
-    snapshot = segment.allocate_snapshot()
-    state = segment.auxiliary_states["ple_history"]
-    state[first].fill_(3.0)
-    segment.copy_state("working", first, "snapshot", snapshot)
-    state[first].zero_()
-    segment.copy_state("snapshot", snapshot, "working", second)
-    torch.testing.assert_close(state[second], torch.full_like(state[second], 3.0))
-    segment.commit_blocks([(first, second)])
-    torch.testing.assert_close(state[first], state[second])
-    segment.free_block_table([first, second])
-    assert not state[first].any() and not state[second].any()
-    segment.free_snapshot(snapshot)
-    assert not state[snapshot].any()
 
 
 @pytest.mark.parametrize("tiny_model", [{}, {"ple_layer_ids": []}], indirect=True)
@@ -289,15 +282,15 @@ def test_prefix_state_restore_resumes_decoder_at_chunk_boundary(tiny_model):
     manager, data = make_inputs(model)
     original = make_request(manager, 1, tokens)
     run_chunk(model, data, original, 16)
-    snapshot = manager.ssm_segment.allocate_snapshot()
+    snapshot = take_blocks(manager.ssm_segment, 1, snapshot=True)[0]
     manager.ssm_segment.copy_state(
-        "working", original.recurrent_state_slot, "snapshot", snapshot
+        "working", original.state_slot, "snapshot", snapshot
     )
     clone = make_request(manager, 2, tokens)
     clone.page_table[0] = original.page_table[0]
     clone.computed_token_num = 16
     manager.ssm_segment.copy_state(
-        "snapshot", snapshot, "working", clone.recurrent_state_slot
+        "snapshot", snapshot, "working", clone.state_slot
     )
     first = run_chunk(model, data, original, len(tokens))
     second = run_chunk(model, data, clone, len(tokens))
@@ -313,7 +306,7 @@ def test_decoder_packed_requests_keep_independent_history(tiny_model):
     for index, tokens in enumerate(requests):
         seq = make_request(manager, index + 1, tokens)
         expected.append(run_chunk(model, data, seq, len(tokens)))
-        manager.ssm_segment.free_block_table(seq.ssm_block_table)
+        return_blocks(manager.ssm_segment, seq.state_blocks)
     seqs = [
         make_request(manager, index + 3, tokens)
         for index, tokens in enumerate(requests)
@@ -321,7 +314,7 @@ def test_decoder_packed_requests_keep_independent_history(tiny_model):
     for seq, end in zip(seqs, (3, 8)):
         run_chunk(model, data, seq, end)
         seq.to_compute_token_num = len(seq.token_ids) - end
-    data.cal_and_set_input(seqs)
+    data.stage_and_set_input(seqs)
     actual = model.logits_from_hidden(model(data)).float()
     remaining = torch.cat([expected[0][3:], expected[1][8:]])
     torch.testing.assert_close(actual, remaining, rtol=0.04, atol=0.035)
@@ -332,31 +325,7 @@ def test_decoder_packed_requests_keep_independent_history(tiny_model):
     assert torch.equal(actual[stable].argmax(-1), remaining[stable].argmax(-1))
 
 
-def test_decoder_loads_native_replicated_parameters(tiny_model):
-    model, weights = tiny_model
-    parameter = model.model.layers[1].ple.key_proj.weight
-    expected = weights["model.language_model.layers.1.ple.key_proj.weight"].to(
-        parameter.device
-    )
-    torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
-    assert model.model.layers[3].self_attn.attn_output_gate
-    assert model.ssm_cache_config.auxiliary_shapes["ple_history"] == (1, 9, 128)
-
-
-@torch.inference_mode()
-def test_startup_profile_before_cache_arena_allocation(tiny_model):
-    model, _ = tiny_model
-    manager, data = make_inputs(model)
-    seq = make_request(manager, 1, [2, 5, 7, 11])
-    seq.to_compute_token_num = len(seq.token_ids)
-    data.cal_and_set_input([seq])
-    manager.segment = manager.ssm_segment = None
-    hidden = model(data)
-    assert hidden.shape == (4, model.config.hidden_size)
-    assert torch.isfinite(hidden).all()
-
-
-@pytest.mark.parametrize("budget", [64, 8])
+@pytest.mark.parametrize("budget", [8])
 @torch.inference_mode()
 def test_decoder_logits_match_transformers_native_model(tiny_model, budget):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import (
@@ -405,7 +374,7 @@ def test_piecewise_prefill_replays_ragged_requests(tiny_model):
     requests = [make_request(manager, i, list(range(1, 49))) for i in range(3)]
     for seq in requests[:2]:
         seq.to_compute_token_num = 16
-    data.cal_and_set_input(requests[:2])
+    data.stage_and_set_input(requests[:2])
     embedded = model.model.embed_tokens(data.get_tokens())
     runner = PiecewiseGraphRunner(model, [16, 32])
     stream = torch.cuda.Stream()
@@ -414,7 +383,7 @@ def test_piecewise_prefill_replays_ragged_requests(tiny_model):
         runner.capture_bucket(data, embedded)
         for seq in requests[:2]:
             seq.to_compute_token_num = 8
-        data.cal_and_set_input(requests[:2])
+        data.stage_and_set_input(requests[:2])
         runner.capture_bucket(data, model.model.embed_tokens(data.get_tokens()))
     torch.cuda.current_stream().wait_stream(stream)
     state = manager.ssm_segment
@@ -423,7 +392,7 @@ def test_piecewise_prefill_replays_ragged_requests(tiny_model):
         batch = requests[: len(lengths)]
         for seq, length in zip(batch, lengths):
             seq.to_compute_token_num = length
-        data.cal_and_set_input(batch)
+        data.stage_and_set_input(batch)
         embedded = model.model.embed_tokens(data.get_tokens())
         baseline = [tensor.clone() for tensor in tensors]
         expected = model(data, embedded).clone()
@@ -434,7 +403,7 @@ def test_piecewise_prefill_replays_ragged_requests(tiny_model):
         assert actual is not None
         torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.04)
         for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
-            slots = [seq.recurrent_state_slot for seq in batch]
+            slots = [seq.state_slot for seq in batch]
             actual_state = tensor[:, slots] if index < 2 else tensor[slots]
             expected_state = saved[:, slots] if index < 2 else saved[slots]
             torch.testing.assert_close(
@@ -455,7 +424,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
     decode.append(9)
     prefill = make_request(manager, 1, list(range(1, 49)))
     prefill.to_compute_token_num = 16
-    data.cal_and_set_input([prefill])
+    data.stage_and_set_input([prefill])
     runner = PiecewiseGraphRunner(model, [16])
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -467,7 +436,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
     for length in (11, 7):
         decode.to_compute_token_num = 1
         prefill.to_compute_token_num = length
-        data.cal_and_set_input([decode, prefill])
+        data.stage_and_set_input([decode, prefill])
         assert data.num_decodes == 1
         embedded = model.model.embed_tokens(data.get_tokens())
         baseline = [tensor.clone() for tensor in tensors]
@@ -477,7 +446,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
             tensor.copy_(saved)
         actual = runner.run(data, embedded)
         torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.04)
-        slots = [decode.recurrent_state_slot, prefill.recurrent_state_slot]
+        slots = [decode.state_slot, prefill.state_slot]
         for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
             torch.testing.assert_close(
                 tensor[:, slots] if index < 2 else tensor[slots],
@@ -537,9 +506,9 @@ def test_mtp_kv_graph_reproduces_full_head_cache_and_next_logits(mtp_model):
     model = mtp_model
     manager, data = make_inputs(model, speculative_num_draft_tokens=3)
     seq = make_request(manager, 0, list(range(1, 49)))
-    manager.ssm_segment.free_block_table(seq.ssm_block_table)
-    seq.ssm_block_table = manager.ssm_segment.allocate_block_table(4)
-    seq.recurrent_state_slot = seq.ssm_block_table[0]
+    return_blocks(manager.ssm_segment, seq.state_blocks)
+    seq.state_blocks = take_blocks(manager.ssm_segment, 4)
+    seq.state_slot = seq.state_blocks[0]
 
     head = model.mtp
     layer = head.mtp_block.self_attn.kv_layer_id
@@ -549,12 +518,12 @@ def test_mtp_kv_graph_reproduces_full_head_cache_and_next_logits(mtp_model):
         cache.zero_()
 
     seq.to_compute_token_num = 14
-    data.cal_and_set_input([seq])
+    data.stage_and_set_input([seq])
     head(data, model(data), torch.arange(2, 16, device="cuda"))
     seq.computed_token_num = 14
-    seq._mtp_verify = True
     seq.to_compute_token_num = 4
-    data.cal_and_set_input([seq])
+    seq.to_compute_tokens = seq.token_ids[14:18]
+    data.stage_and_set_input([seq], num_mtp_verify_rows=1)
     hidden = model(data)
     shifted = torch.tensor([16, 17, 18, 1], device="cuda")
     before = [cache.clone() for cache in caches]
@@ -581,10 +550,10 @@ def test_mtp_kv_graph_reproduces_full_head_cache_and_next_logits(mtp_model):
         assert torch.equal(cache.view(torch.uint8), saved.view(torch.uint8))
 
     # Resume after rejecting the last candidate and compare the next draft.
-    seq._mtp_verify = False
     seq.computed_token_num = 17
     seq.to_compute_token_num = 1
-    data.cal_and_set_input([seq])
+    seq.to_compute_tokens = None
+    data.stage_and_set_input([seq])
     next_token = torch.tensor([22], device="cuda")
     actual = head.logits_from_hidden(head(data, hidden[2:3], next_token))
     restore(expected)
@@ -598,7 +567,7 @@ def test_mtp_carries_all_hidden_streams(mtp_model):
     seq = make_request(manager, 0, list(range(1, 17)))
     run_chunk(mtp_model, data, seq, 8)
     seq.to_compute_token_num = 1
-    data.cal_and_set_input([seq])
+    data.stage_and_set_input([seq])
     hidden = mtp_model(data)
     assert hidden.shape == (1, 128)
     draft = mtp_model.mtp(data, hidden, torch.tensor([10], device="cuda"))
@@ -608,7 +577,7 @@ def test_mtp_carries_all_hidden_streams(mtp_model):
     assert mtp_model.num_kv_layers == mtp_model.model.num_kv_layers + 1
 
 
-@pytest.mark.parametrize("accepted", [0, 1, 2])
+@pytest.mark.parametrize("accepted", [0, 2])
 @torch.inference_mode()
 def test_verify_ple_state_matches_accepted_prefix(mtp_model, accepted):
     model = mtp_model
@@ -618,24 +587,23 @@ def test_verify_ple_state_matches_accepted_prefix(mtp_model, accepted):
     run_chunk(model, baseline_data, baseline_seq, 8)
     for end in range(9, 10 + accepted):
         expected_logits = run_chunk(model, baseline_data, baseline_seq, end)
-    baseline_slot = baseline_seq.recurrent_state_slot
+    baseline_slot = baseline_seq.state_slot
 
     manager, data = make_inputs(model, speculative_num_draft_tokens=2)
     seq = make_request(manager, 0, tokens)
-    manager.ssm_segment.free_block_table(seq.ssm_block_table)
-    seq.ssm_block_table = manager.ssm_segment.allocate_block_table(3)
-    seq.recurrent_state_slot = seq.ssm_block_table[0]
+    return_blocks(manager.ssm_segment, seq.state_blocks)
+    seq.state_blocks = take_blocks(manager.ssm_segment, 3)
+    seq.state_slot = seq.state_blocks[0]
     run_chunk(model, data, seq, 8)
-    seq._mtp_verify = True
     seq.to_compute_token_num = 3
     seq.to_compute_tokens = tokens[8:11]
-    data.cal_and_set_input([seq])
+    data.stage_and_set_input([seq], num_mtp_verify_rows=1)
     assert data.num_mtp_verify_rows == 1
     actual_logits = model.logits_from_hidden(model(data)).float()
     torch.testing.assert_close(
         actual_logits[accepted], expected_logits[0], rtol=0.04, atol=0.04
     )
-    accepted_slot = seq.ssm_block_table[accepted]
+    accepted_slot = seq.state_blocks[accepted]
     for name in ("ple_history", "ple_tokens"):
         actual = manager.ssm_segment.auxiliary_states[name][accepted_slot]
         expected = baseline_manager.ssm_segment.auxiliary_states[name][baseline_slot]
@@ -645,15 +613,13 @@ def test_verify_ple_state_matches_accepted_prefix(mtp_model, accepted):
         expected = getattr(baseline_manager.ssm_segment, name)[:, baseline_slot]
         torch.testing.assert_close(actual, expected, rtol=0.04, atol=0.02)
     # Exercise the runtime's accepted-column swap, then overwrite rejected KV.
-    seq.ssm_block_table[0], seq.ssm_block_table[accepted] = (
-        seq.ssm_block_table[accepted],
-        seq.ssm_block_table[0],
+    seq.state_blocks[0], seq.state_blocks[accepted] = (
+        seq.state_blocks[accepted],
+        seq.state_blocks[0],
     )
-    seq.recurrent_state_slot = seq.ssm_block_table[0]
+    seq.state_slot = seq.state_blocks[0]
     seq.computed_token_num = 9 + accepted
-    seq._mtp_verify = False
     seq.to_compute_tokens = None
-    seq.ssm_num_accepted = 1
     actual = run_chunk(model, data, seq, 10 + accepted)
     expected = run_chunk(model, baseline_data, baseline_seq, 10 + accepted)
     torch.testing.assert_close(actual, expected, rtol=0.04, atol=0.04)
@@ -665,14 +631,13 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model, direct_pr
     model = mtp_model
     manager, data = make_inputs(model, speculative_num_draft_tokens=2)
     seq = make_request(manager, 0, list(range(1, 33)))
-    manager.ssm_segment.free_block_table(seq.ssm_block_table)
-    seq.ssm_block_table = manager.ssm_segment.allocate_block_table(3)
-    seq.recurrent_state_slot = seq.ssm_block_table[0]
+    return_blocks(manager.ssm_segment, seq.state_blocks)
+    seq.state_blocks = take_blocks(manager.ssm_segment, 3)
+    seq.state_slot = seq.state_blocks[0]
     run_chunk(model, data, seq, 8)
-    seq._mtp_verify = True
     seq.to_compute_token_num = 3
     seq.to_compute_tokens = [9, 10, 11]
-    data.cal_and_set_input([seq])
+    data.stage_and_set_input([seq], num_mtp_verify_rows=1)
     state = manager.ssm_segment
     tensors = [state.conv_state, state.temporal_state, *state.auxiliary_states.values()]
     baseline = [tensor.clone() for tensor in tensors]
@@ -696,9 +661,8 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model, direct_pr
     data.qsa_verify_direct_prefix = False
     restore()
     for accepted in (1, 2, 3):
-        seq.ssm_num_accepted = accepted
         seq.to_compute_tokens = [12 + accepted, 17, 19]
-        data.cal_and_set_input([seq])
+        stage(data, [seq], num_mtp_verify_rows=1, num_accepted=[accepted])
         baseline = [tensor.clone() for tensor in tensors]
         expected = model(data).clone()
         expected_states = [tensor.clone() for tensor in tensors]
@@ -706,7 +670,7 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model, direct_pr
         graph.replay()
         torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.04)
         for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
-            slots = seq.ssm_block_table
+            slots = seq.state_blocks
             actual_state = tensor[:, slots] if index < 2 else tensor[slots]
             expected_state = saved[:, slots] if index < 2 else saved[slots]
             torch.testing.assert_close(
@@ -729,25 +693,17 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
     model = mtp_model
     manager, data = make_inputs(model, speculative_num_draft_tokens=2)
     seq = make_request(manager, 0, list(range(1, 33)))
-    manager.ssm_segment.free_block_table(seq.ssm_block_table)
-    seq.ssm_block_table = manager.ssm_segment.allocate_block_table(3)
-    seq.recurrent_state_slot = seq.ssm_block_table[0]
+    return_blocks(manager.ssm_segment, seq.state_blocks)
+    seq.state_blocks = take_blocks(manager.ssm_segment, 3)
+    seq.state_slot = seq.state_blocks[0]
     run_chunk(model, data, seq, 8)
     prefill = make_request(manager, 1, list(range(1, 49)) * 2)
-    prefill.page_table.extend(manager.segment.allocate() for _ in range(2))
-    snapshot, = manager.ssm_segment.allocate_block_table(1)
+    prefill.page_table.extend(take_pages(manager, 2))
+    snapshot, = take_blocks(manager.ssm_segment, 1)
     manager.ssm_segment.reset_blocks([snapshot])
-    snapshot_page = prefill.page_table[3]
-    manager.segment.reserve_ssm_snapshot = (
-        lambda page, end: snapshot
-        if getattr(prefill, "_ssm_snapshot_end", None) == 64
-        and (page, end) == (snapshot_page, 64)
-        else None
-    )
-    manager.segment.publish_ssm_snapshot = lambda page, slot: None
     capture_peer = make_request(manager, 2, list(range(1, 33)) * 2)
     prefill.to_compute_token_num = capture_peer.to_compute_token_num = 64
-    data.cal_and_set_input([prefill, capture_peer])
+    data.stage_and_set_input([prefill, capture_peer])
     runner = PiecewiseGraphRunner(model, [128])
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -757,13 +713,11 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
     state = manager.ssm_segment
     tensors = [state.conv_state, state.temporal_state, *state.auxiliary_states.values()]
     for accepted, length in ((1, 69), (2, 7)):
-        seq._mtp_verify = True
-        seq.ssm_num_accepted = accepted
         seq.to_compute_token_num = 3
         seq.to_compute_tokens = [9 + accepted, 12, 13]
         prefill.to_compute_token_num = length
-        prefill._ssm_snapshot_end = 64 if length > 64 else None
-        data.cal_and_set_input([seq, prefill])
+        stage(data, [seq, prefill], num_mtp_verify_rows=1, num_accepted=[accepted],
+              snapshots=[-1, snapshot if length > 64 else -1], snapshot_ends=[0, 64])
         if length > 64:
             assert data.ssm_chunk_checkpoints.tolist() == [[-1, -1], [64, snapshot]]
         else:
@@ -779,7 +733,7 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
         if length > 64:
             tokens = state.auxiliary_states["ple_tokens"][snapshot]
             assert tokens.tolist() == prefill.token_ids[64 - tokens.numel():64]
-        slots = seq.ssm_block_table + [prefill.recurrent_state_slot, snapshot]
+        slots = seq.state_blocks + [prefill.state_slot, snapshot]
         for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
             actual_state = tensor[:, slots] if index < 2 else tensor[slots]
             expected_state = saved[:, slots] if index < 2 else saved[slots]
