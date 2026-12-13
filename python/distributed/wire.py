@@ -50,6 +50,13 @@ class MediaItem(msgspec.Struct, array_like=True):
     hash: Optional[bytes] = None
 
 
+class Mrope(msgspec.Struct, array_like=True):
+    """A prompt's multimodal rotary segment table (``[items, 5]`` flattened
+    row-major, see ``multimodal/mrope.py``) and offset."""
+    table: List[int]
+    delta: int
+
+
 class Request(msgspec.Struct, array_like=True):
     seq_id: int
     token_ids: List[int]
@@ -75,6 +82,8 @@ class Request(msgspec.Struct, array_like=True):
     # The prompt as the prefix cache keys it (media positions carry ids
     # derived from their item's digest), from the front end.
     hash_token_ids: Optional[List[int]] = None
+    # Models with multimodal rotary positions: computed by the front end.
+    mrope: Optional[Mrope] = None
 
 
 class Control(msgspec.Struct, array_like=True):
@@ -279,6 +288,11 @@ def seq_from_request(req: Request) -> GenerationSequence:
         [(item.modality, item.ref) for item in req.disagg_items] if req.disagg_items else None
     )
     seq.hash_token_ids = req.hash_token_ids
+    if req.mrope is not None:
+        import numpy as np
+
+        seq.mrope_table = np.array(req.mrope.table, dtype=np.int64).reshape(-1, 5)
+        seq.mrope_delta = req.mrope.delta
     seq.mm_item_hashes = (
         [item.hash for item in req.media]
         if req.media and all(item.hash for item in req.media) else None

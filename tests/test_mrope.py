@@ -57,3 +57,31 @@ def test_missing_placeholder_is_an_error():
     with pytest.raises(ValueError):
         mrope.segments([1, 2], [[1, 2, 2]], [], image_token_id=IMG, video_token_id=VID,
                        spatial_merge_size=2)
+
+
+def test_front_end_table_matches_the_worker():
+    """The Rust front end computes the same table and offset the worker would."""
+    native = pytest.importorskip("gllm._offline_tokenizer")
+    for tps in (1.0, 2.0, 0.5):
+        rng = random.Random(100 + int(tps * 10))
+        for _ in range(200):
+            tokens, images, videos = _prompt(rng)
+            kw = dict(image_token_id=IMG, video_token_id=VID, spatial_merge_size=2,
+                      tokens_per_second=tps)
+            table, delta = mrope.segments(tokens, images, videos, **kw)
+            got_table, got_delta = native.mrope_segments(tokens, images, videos, **kw)
+            assert got_table == table.reshape(-1).tolist() and got_delta == delta
+
+
+def test_request_carries_the_front_end_table():
+    import msgspec
+
+    from gllm.distributed.wire import Mrope, Request, seq_from_request
+
+    req = Request(7, [1, 9, 9, 9, 9, 2], [0], 4, 4, 64, False, 1.0, 1.0, 1, 1.0,
+                  mrope=Mrope([1, 1, 2, 2, 0], -2))
+    req = msgspec.msgpack.decode(msgspec.msgpack.encode(req), type=Request)
+    seq = seq_from_request(req)
+    assert seq.mrope_table.tolist() == [[1, 1, 2, 2, 0]] and seq.mrope_delta == -2
+    plain = seq_from_request(Request(8, [1, 2], [0], 4, 4, 64, False, 1.0, 1.0, 1, 1.0))
+    assert getattr(plain, "mrope_table", None) is None

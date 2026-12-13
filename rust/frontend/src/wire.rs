@@ -65,6 +65,8 @@ pub struct Request {
     /// The prompt as the prefix cache keys it: each media item's embedded
     /// positions carry an id derived from the item's digest.
     pub hash_token_ids: Option<Vec<u32>>,
+    /// The prompt's multimodal rotary segment table and offset.
+    pub mrope: Option<crate::mrope::Mrope>,
 }
 
 #[derive(Debug, Clone, Serialize)]

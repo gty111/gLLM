@@ -560,7 +560,7 @@ class MmMixin:
         mm_bundle_key = self._mm_item_hashes(
             seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu)
 
-        if self.uses_mrope:
+        if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
             self._mm_set_mrope(seq, image_grid_thw, video_grid_thw)
         seq._mm_precomputed = {
             "mm_input": mm_input,

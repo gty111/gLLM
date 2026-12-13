@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use crate::arena::{MediaArena, Range};
 use crate::launcher::Launcher;
+use crate::mrope::{self, MropeSpec};
 use crate::sleep::{MemoryCommand, SleepCtl};
 
 /// How long a request waits for room in a full media arena.
@@ -139,6 +140,10 @@ pub struct EngineReady {
     /// placeholder per media item, and items travel as raw references.
     #[serde(default)]
     pub disagg_lm: bool,
+    /// Present for models with multimodal rotary positions: the front end
+    /// computes each media prompt's segment table.
+    #[serde(default)]
+    pub mrope: Option<MropeSpec>,
 }
 
 fn one() -> u32 {
@@ -176,6 +181,7 @@ pub struct GllmLlm {
     health: watch::Receiver<bool>,
     readiness: watch::Receiver<bool>,
     tokenizer: Option<DynTokenizer>,
+    mrope: Option<MropeSpec>,
 }
 
 /// Worker-side sequence ids, handed out like the engine's `IDAllocator`: fresh
@@ -264,6 +270,7 @@ impl GllmLlm {
             health,
             readiness,
             tokenizer,
+            mrope: ready.mrope.filter(|_| !ready.disagg_lm),
         })
     }
 
@@ -357,6 +364,7 @@ impl GllmLlm {
                 disagg_items: disagg_items(sp.extra_args.as_ref())?,
                 media_tensors: None,
                 hash_token_ids: None,
+                mrope: None,
             },
             sp.eos_token_id,
         ))
@@ -366,6 +374,13 @@ impl GllmLlm {
     async fn stage_media(&self, request: &GenerateRequest, out: &mut wire::Request) -> vllm_llm::Result<Vec<Range>> {
         let Some(features) = &request.mm_features else { return Ok(Vec::new()) };
         let (items, merged) = merge_media(features)?;
+        if let Some(spec) = &self.mrope {
+            let grids = |name| grid_rows(&merged, name);
+            out.mrope = Some(
+                mrope::segments(&out.token_ids, &grids("image_grid_thw")?, &grids("video_grid_thw")?, spec)
+                    .map_err(|message| vllm_llm::Error::InvalidMultimodalInput { message })?,
+            );
+        }
         let mut ranges = Vec::new();
         let mut tensors = Vec::with_capacity(merged.len());
         for (mut tensor, chunks) in merged {
@@ -928,6 +943,23 @@ fn splice_media_id(out: &mut [u32], offset: usize, length: usize, mask: Option<&
             *slot = id;
         }
     }
+}
+
+/// The `[t, h, w]` rows of a merged grid tensor (none when absent).
+fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result<Vec<[i64; 3]>> {
+    let Some((tensor, chunks)) = merged.iter().find(|(t, _)| t.name == name) else { return Ok(Vec::new()) };
+    let invalid = || vllm_llm::Error::InvalidMultimodalInput { message: format!("media field `{name}` is not an int64 [n, 3] tensor") };
+    if tensor.dtype != "int64" || tensor.shape.len() != 2 || tensor.shape[1] != 3 {
+        return Err(invalid());
+    }
+    let values: Vec<i64> = chunks
+        .iter()
+        .flat_map(|c| c.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b)))
+        .collect();
+    if values.len() != tensor.shape[0] * 3 {
+        return Err(invalid());
+    }
+    Ok(values.as_chunks::<3>().0.to_vec())
 }
 
 fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::MediaItem>, Vec<MergedTensor>)> {

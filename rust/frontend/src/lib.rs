@@ -2,6 +2,7 @@ pub mod arena;
 pub mod backend;
 pub mod http;
 pub mod launcher;
+pub mod mrope;
 pub mod render;
 pub mod server;
 pub mod sleep;

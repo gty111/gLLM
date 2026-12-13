@@ -149,6 +149,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _mrope_spec(model_runner):
+    if not getattr(model_runner, "uses_mrope", False):
+        return None
+    config = model_runner.model.config
+    vision = config.vision_config
+    return {
+        "image_token_id": int(config.image_token_id),
+        "video_token_id": int(config.video_token_id),
+        "spatial_merge_size": int(vision.spatial_merge_size),
+        "tokens_per_second": float(getattr(vision, "tokens_per_second", 1.0)),
+    }
+
+
 def ready_info(config, model_runner, ipc_prefix: str) -> dict:
     """The ``GLLM_READY`` payload the front end configures itself from."""
     gen = model_runner.model_loader.generation_config
@@ -170,6 +183,9 @@ def ready_info(config, model_runner, ipc_prefix: str) -> dict:
         # Sleep level 2 stops and restarts the workers, so the front end must
         # own every one of them.
         "full_sleep": bool(config.supports_full_sleep),
+        # Models with multimodal rotary positions: the front end computes each
+        # media prompt's segment table from these.
+        "mrope": _mrope_spec(model_runner),
         # Sampling defaults the front end applies when a request leaves them unset.
         "defaults": {
             "temperature": gen.temperature,

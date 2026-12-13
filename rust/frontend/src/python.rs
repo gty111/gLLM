@@ -200,11 +200,31 @@ fn render_deepseek(py: Python<'_>, variant: &str, input: &str) -> PyResult<Strin
     })
 }
 
+/// The front end's multimodal rotary segment table (flattened) and offset,
+/// for checking against the worker's.
+#[pyfunction]
+#[pyo3(signature = (tokens, images, videos, *, image_token_id, video_token_id, spatial_merge_size, tokens_per_second=1.0))]
+#[allow(clippy::too_many_arguments)]
+fn mrope_segments(
+    tokens: Vec<u32>,
+    images: Vec<[i64; 3]>,
+    videos: Vec<[i64; 3]>,
+    image_token_id: u32,
+    video_token_id: u32,
+    spatial_merge_size: i64,
+    tokens_per_second: f64,
+) -> PyResult<(Vec<i64>, i64)> {
+    let spec = crate::mrope::MropeSpec { image_token_id, video_token_id, spatial_merge_size, tokens_per_second };
+    let m = crate::mrope::segments(&tokens, &images, &videos, &spec).map_err(value_error)?;
+    Ok((m.table, m.delta))
+}
+
 #[pymodule]
 fn _offline_tokenizer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OfflineTokenizer>()?;
     module.add_class::<crate::python_engine::Engine>()?;
     module.add_class::<ReasoningGuard>()?;
     module.add_function(wrap_pyfunction!(render_deepseek, module)?)?;
+    module.add_function(wrap_pyfunction!(mrope_segments, module)?)?;
     Ok(())
 }
