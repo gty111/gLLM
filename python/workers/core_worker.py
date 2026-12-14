@@ -109,21 +109,6 @@ class _Frontdoor:
         self._worker.log = bool(log)
 
 
-class _CorePages:
-    """Encoder-embedding pages claimed from the core's arena, which owns
-    every page the KV cache could otherwise use."""
-
-    def __init__(self, core, group: int):
-        self._core = core
-        self._group = group
-
-    def allocate(self, name, count):
-        return self._core.allocate_pages(self._group, int(count))
-
-    def free(self, name, pages):
-        self._core.free_pages(self._group, [int(p) for p in pages])
-
-
 class CoreWorker(Worker):
     """Worker whose scheduling decisions come from the Rust engine core.
 
@@ -261,14 +246,36 @@ class CoreWorker(Worker):
 
     def _maybe_init_disagg(self):
         Worker._maybe_init_disagg(self)
-        if self._disagg_recv is None:
+        recv = self._disagg_recv
+        if recv is None:
             return
-        from gllm.disagg.paging import MM_EMBED
+        # Encoder embeddings land in media slots the core claims.
+        arena = self.model_runner.memory_manager.cache_arena
+        self.core.register_mm(recv.page_stride // arena.physical_page_bytes, recv.rows_per_page)
+        if self._disagg_coord is not None:
+            self._disagg_coord.media_slots = self.core.media_slots
 
-        mr = self.model_runner
-        arena = mr.memory_manager.cache_arena
-        span = arena.cache(MM_EMBED).slot_bytes // arena.physical_page_bytes
-        mr.disagg_page_owner = _CorePages(self.core, self.core.register_pages(span))
+    def _disagg_claim(self, allocs) -> list:
+        """Claim media slots for ``(seq_id, item_idx, count)`` in order; once
+        one fails the rest are skipped, so large items are not starved."""
+        out = []
+        for seq_id, _, count in allocs:
+            got = None if out and out[-1] is None else self.core.claim_media(seq_id, count)
+            if got is None:
+                out.append(None)
+                continue
+            slots, zero, ops = got
+            # What the next plan would run before its forward may cover the
+            # slots: run it now, before the encoder may write.
+            if zero:
+                self.model_runner.mm_zero_slots(zero)
+            self._run_state_ops(ops)
+            out.append(list(slots))
+        return out
+
+    def _disagg_unpin(self, seq_ids) -> None:
+        for seq_id in seq_ids:
+            self.core.unpin(seq_id)
 
     def _apply_disagg_events(self, events) -> None:
         Worker._apply_disagg_events(self, events)

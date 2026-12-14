@@ -201,27 +201,34 @@ impl EngineCore {
         self.core.set_prefill_limit(seq_id, limit);
     }
 
-    /// Register an arena group the runner claims directly (`span` pages per
-    /// slot); returns its id for `allocate_pages` / `free_pages`.
-    fn register_pages(&mut self, span: usize) -> PyResult<usize> {
-        self.core.kv.register_extra(span).map_err(err)
-    }
-
     /// Register the group whose slots hold prompts' encoded media rows,
     /// `rows` per slot of `span` pages; the core claims and releases them
-    /// for requests with media and names them in the plans. Returns its id
-    /// for `allocate_pages` / `free_pages`.
-    fn register_mm(&mut self, span: usize, rows: usize) -> PyResult<usize> {
+    /// for requests with media and names them in the plans.
+    fn register_mm(&mut self, span: usize, rows: usize) -> PyResult<()> {
         self.core.kv.register_mm(span, rows).map_err(err)
     }
 
-    /// `count` slots of a registered group, or `None` when the arena is full.
-    fn allocate_pages(&mut self, group: usize, count: usize) -> PyResult<Option<Vec<u32>>> {
-        self.core.kv.alloc_extra(group, count).map_err(err)
+    /// `count` media slots for request `seq_id` before its admission, for an
+    /// encoder to fill, with the media slots to zero and the state commands
+    /// `(src, dst)` to run, in that order, before it writes; `None` when the
+    /// arena is full. The request stays pinned until `unpin`.
+    #[allow(clippy::type_complexity)]
+    fn claim_media(
+        &mut self,
+        seq_id: u64,
+        count: usize,
+    ) -> PyResult<Option<(Vec<u32>, Vec<u32>, Vec<(i64, u32)>)>> {
+        self.core.kv.claim_media(seq_id, count).map_err(err)
     }
 
-    fn free_pages(&mut self, group: usize, slots: Vec<u32>) -> PyResult<()> {
-        self.core.kv.free_extra(group, slots).map_err(err)
+    /// No encoder writes request `seq_id`'s media slots any more.
+    fn unpin(&mut self, seq_id: u64) -> PyResult<()> {
+        self.core.kv.unpin(seq_id).map_err(err)
+    }
+
+    /// Media slots held now.
+    fn media_slots(&self) -> usize {
+        self.core.kv.mm_held()
     }
 
     fn add_aborts(&mut self, ids: Vec<u64>) {

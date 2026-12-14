@@ -5,19 +5,19 @@
 admitted before all their embeddings arrived -- which the LM disagg manager
 updates, the scheduler reads for gate B and the multimodal embed path consumes.
 
-The embeddings themselves stay where the encoder wrote them: in ``mm_embed``
-pages of this rank's model cache arena. Prefill gathers the rows it needs
-straight from those pages; the pages are released (through the coordinator's
-fanned-out events, so every TP rank frees in the same iteration) once the seq's
-prefill no longer needs them.
+The embeddings themselves stay where the encoder wrote them: in media slots
+of this rank's model cache arena, which the engine core claims through the
+coordinator's fanned-out events (identically on every TP rank) and releases
+once the request's prompt is computed. Prefill gathers the rows it needs
+straight from those slots.
 """
 
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from attr import Factory, dataclass
 
-from gllm.disagg.paging import MM_EMBED, PagedRows, row_index
+from gllm.disagg.paging import PagedRows, row_index
 from gllm.runtime.sequence import GenerationSequence
 
 
@@ -68,20 +68,6 @@ class DisaggMixin:
         # cache arena (set by the LM disagg receiver).
         self._disagg_pool: Optional[torch.Tensor] = None
         self._disagg_rows_per_page = 0
-        # seq_id -> item_idx (prompt order) -> pages, from allocation to free.
-        self._disagg_pages: Dict[int, Dict[int, List[int]]] = {}
-        # Freed pages waiting for in-flight GPU reads: (event, pages).
-        self._disagg_quarantine: List[Tuple[torch.cuda.Event, List[int]]] = []
-        # TP0: told when a registered seq stops needing its embeddings.
-        self._disagg_on_release: Optional[Callable[[int], None]] = None
-        # Who hands out ``mm_embed`` pages: the cache arena's allocator, or
-        # the engine core when it owns the arena (``allocate(name, n)`` /
-        # ``free(name, pages)``).
-        self.disagg_page_owner = None
-
-    def _disagg_allocator(self):
-        owner = getattr(self, "disagg_page_owner", None)
-        return owner or self.memory_manager.cache_arena.allocator
 
     def disagg_attach_pool(self, pool: torch.Tensor, rows_per_page: int) -> None:
         self._disagg_pool = pool
@@ -89,8 +75,7 @@ class DisaggMixin:
 
     def _disagg_free(self, seq_id: int) -> None:
         """Drop a seq's disagg state (prefill done, freed, or aborted)."""
-        if self.disagg_embeds.pop(seq_id, None) is not None and self._disagg_on_release:
-            self._disagg_on_release(seq_id)
+        self.disagg_embeds.pop(seq_id, None)
 
     def disagg_register(self, seq_id: int, state: DisaggSeqState) -> None:
         """Register a disagg seq for overlapped, readiness-gated prefill.
@@ -127,61 +112,6 @@ class DisaggMixin:
         st.item_rows[ordered_idx] = rows_end
         if final:
             st.item_ready[ordered_idx] = True
-
-    # ------------------------------------------------------------------
-    # mm_embed pages (applied identically on every TP rank)
-    # ------------------------------------------------------------------
-    def disagg_alloc_pages(
-        self, requests: List[Tuple[int, int, int]]
-    ) -> List[Optional[List[int]]]:
-        """Allocate ``(seq_id, item_idx, num_pages)`` in order; once one fails
-        the rest are skipped, so large items are not starved. Reclaims
-        prefix-cache pages as needed."""
-        allocator = DisaggMixin._disagg_allocator(self)
-        out: List[Optional[List[int]]] = []
-        blocked = False
-        for seq_id, item_idx, n in requests:
-            pages = None if blocked else allocator.allocate(MM_EMBED, n)
-            if pages is None:
-                blocked = True
-            else:
-                self._disagg_pages.setdefault(seq_id, {})[item_idx] = pages
-            out.append(pages)
-        return out
-
-    def disagg_free_pages(self, seq_ids: List[int]) -> None:
-        """Release a seq's pages once the GPU work queued so far (which may
-        still gather from them) has run; see :meth:`disagg_tick`."""
-        pages = [
-            p for sid in seq_ids for item in self._disagg_pages.pop(sid, {}).values()
-            for p in item
-        ]
-        if pages:
-            event = torch.cuda.Event()
-            event.record(getattr(self, "forward_stream", None) or torch.cuda.current_stream())
-            self._disagg_quarantine.append((event, pages))
-
-    def disagg_tick(self) -> None:
-        """Return quarantined pages to the arena. Runs once per iteration on
-        every TP rank before that iteration's events, so the arena changes in
-        lockstep across ranks. Pages are quarantined at least one iteration,
-        long enough that the forward recorded after their last read has
-        normally finished (the wait below is then free)."""
-        if not self._disagg_quarantine:
-            return
-        allocator = DisaggMixin._disagg_allocator(self)
-        pool = getattr(self, "_disagg_pool", None)
-        stream = getattr(self, "forward_stream", None) or torch.cuda.current_stream()
-        for event, pages in self._disagg_quarantine:
-            event.synchronize()
-            if pool is not None:
-                # The pages may come back as KV pages, whose unwritten slots
-                # must not hold bytes that read as NaN.
-                with torch.cuda.stream(stream):
-                    index = torch.tensor(pages, dtype=torch.long).to(pool.device)
-                    pool.index_fill_(0, index, 0)
-            allocator.free(MM_EMBED, pages)
-        self._disagg_quarantine = []
 
     def disagg_prefill_limit(self, seq: GenerationSequence) -> Optional[int]:
         """Gate-B upper bound: the largest token position this

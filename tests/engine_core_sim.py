@@ -383,10 +383,12 @@ class Embedder:
         out = []
         for pos, tok in enumerate(tokens, start):
             if pos < len(spec.prompt) and spec.prompt[pos] == PAD:
-                if read is not None:
+                if limit is not None and pos >= limit:
+                    tok = MISSING
+                elif read is not None:
                     tok = read(spec.prompt[:pos].count(PAD))
                 else:
-                    tok = MISSING if limit is not None and pos >= limit else spec.hash_prompt[pos]
+                    tok = spec.hash_prompt[pos]
             out.append(tok)
         return out
 
@@ -539,6 +541,18 @@ class RustDriver:
             self.core.register_mm(MM_SPAN, mm_rows_per_slot)
         self.mm_slots: Dict[int, List[int]] = {}
         self.mm_claims = 0
+        # Encoder disaggregation: requests waiting for media slots, their
+        # gates and aborts meanwhile, the slots an encoder filled, and when
+        # each request is unpinned.
+        self.now = 0
+        self.claim_q: List[Spec] = []
+        self.held_gates: Dict[int, list] = {}
+        self.held_aborts: set = set()
+        self.media: Dict[int, List[int]] = {}
+        self.unpin_at: Dict[int, Optional[int]] = {}
+        # Slots an empty arena holds; a request needing more keeps its
+        # images off the slots (the coordinator would refuse it).
+        self.mm_capacity = self.core.num_free_pages() // MM_SPAN
         self.gpu = Gpu()
         self.policy = Policy()
         self.trace = Trace()
@@ -725,9 +739,15 @@ class RustDriver:
     def _media_reader(self, r):
         """How row ``r`` reads image row ``j``: from its media slots, when the
         core manages them."""
-        if not self.mm_per_slot or self.embed.specs[self.seq_of[r]].gates:
+        if not self.mm_per_slot:
             return None
-        slots = self.mm_slots.get(r)
+        sid = self.seq_of[r]
+        if self.embed.specs[sid].gates:
+            if sid not in self.media:
+                return None
+            slots = self.media[sid]
+        else:
+            slots = self.mm_slots.get(r)
         if slots is None:
             return lambda j: MISSING
         return lambda j: self.gpu.read_mm(slots, j, self.mm_per_slot)[0]
@@ -759,7 +779,62 @@ class RustDriver:
 
     # ---- driver ----
 
+    def _encode_remote(self, admits, aborts, gates):
+        """Encoder disaggregation: a request with gates is admitted once the
+        core claimed its media slots, which the encoder fills at once; its
+        gates and aborts wait for that. It is unpinned a few ticks after its
+        last gate lifted."""
+        def remote(s):
+            rows = sum(t == PAD for t in s.prompt)
+            return s.gates and rows and -(-rows // self.mm_per_slot) <= self.mm_capacity
+
+        held = {s.seq_id for s in self.claim_q}
+        queue = self.claim_q + [s for s in admits if remote(s)]
+        admits = [s for s in admits if not remote(s)]
+        held |= {s.seq_id for s in queue}
+        out = []
+        for sid, limit in gates:
+            if sid in held:
+                self.held_gates.setdefault(sid, []).append(limit)
+            else:
+                out.append((sid, limit))
+                if limit is None and sid in self.unpin_at:
+                    self.unpin_at[sid] = self.now + 1 + sid % 3
+        self.held_aborts |= {sid for sid in aborts if sid in held}
+        aborts = [sid for sid in aborts if sid not in held]
+        self.claim_q = []
+        for s in queue:
+            rows = [h for t, h in zip(s.prompt, s.hash_prompt) if t == PAD]
+            count = -(-len(rows) // self.mm_per_slot)
+            got = None if self.claim_q else self.core.claim_media(s.seq_id, count)
+            if got is None:
+                self.claim_q.append(s)
+                continue
+            slots, zero, ops = got
+            # What the next plan would run before its forward, then the write.
+            self.gpu.zero_mm(zero)
+            self.gpu.apply_ops(tuple(tuple(op) for op in ops))
+            self.gpu.write_mm(slots, rows, self.mm_per_slot)
+            self.media[s.seq_id] = list(slots)
+            admits.append(s)
+            limits = self.held_gates.pop(s.seq_id, [])
+            out += [(s.seq_id, limit) for limit in limits]
+            self.unpin_at[s.seq_id] = self.now + 1 + s.seq_id % 3 if None in limits else None
+            if s.seq_id in self.held_aborts:
+                self.held_aborts.discard(s.seq_id)
+                aborts.append(s.seq_id)
+        return admits, aborts, out
+
+    def _unpin(self):
+        for sid, at in list(self.unpin_at.items()):
+            if at is not None and at <= self.now:
+                del self.unpin_at[sid]
+                self.core.unpin(sid)
+
     def tick(self, admits, aborts, gates=()):
+        self.now += 1
+        if self.mm_per_slot:
+            admits, aborts, gates = self._encode_remote(admits, aborts, gates)
         self.embed.admit(admits, gates)
         for s in admits:
             self.core.add_request(s.seq_id, list(s.prompt), [EOS], s.output_len, False,
@@ -775,6 +850,7 @@ class RustDriver:
             self.core.set_prefill_limit(sid, limit)
         if aborts:
             self.core.add_aborts(aborts)
+        self._unpin()
         self.core.tick(self)
         self.core.check()
         for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
@@ -785,7 +861,8 @@ class RustDriver:
             self.dropped.add(sid)
 
     def idle(self):
-        idle = self.core.idle() and self.core.num_live_requests() == 0
+        idle = (self.core.idle() and self.core.num_live_requests() == 0
+                and not self.claim_q and not self.unpin_at)
         if idle:
             # Every request ended admitted or was reported dropped.
             assert self.added == self.admitted_ever | self.dropped, "request neither admitted nor dropped"

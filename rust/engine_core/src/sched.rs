@@ -252,7 +252,8 @@ impl Core {
         if extras.hash_prompt.as_ref().is_some_and(|ids| ids.len() != tokens.len()) {
             bail!("request {seq_id}: hash ids do not cover the prompt");
         }
-        let req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
+        let mut req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
+        self.kv.attach_media(&mut req);
         let r = match self.free_slots.pop() {
             Some(r) => {
                 self.reqs[r as usize] = Some(req);
@@ -1389,7 +1390,7 @@ impl Core {
                 req.mm_fresh = false;
                 plan.mm_alloc.push((r, req.mm_slots.clone()));
             }
-            if !device && ctx + qlen >= req.prompt_len && !req.mm_slots.is_empty() {
+            if !device && ctx + qlen >= req.prompt_len && !req.mm_slots.is_empty() && !req.mm_remote {
                 // The prompt is computed by this step, the last to read them.
                 read_mm.push(r);
             }

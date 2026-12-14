@@ -128,9 +128,12 @@ pub struct Request {
     /// Arena slots holding the prompt's encoded media rows, in row order,
     /// from the prefill that first needs them until the prompt is computed
     /// or the request retires; kept across a preemption. `mm_fresh` until a
-    /// plan has told the runner to encode into them.
+    /// plan has told the runner to encode into them. `mm_remote` slots an
+    /// encoder filled before admission stay until the request retires: a
+    /// recompute after a preemption cannot encode them again.
     pub mm_slots: Vec<u32>,
     pub mm_fresh: bool,
+    pub mm_remote: bool,
 }
 
 impl Request {
@@ -177,6 +180,7 @@ impl Request {
             prefill_limit: None,
             mm_slots: Vec::new(),
             mm_fresh: false,
+            mm_remote: false,
         }
     }
 

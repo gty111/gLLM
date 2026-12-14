@@ -1,12 +1,12 @@
 """Encoder-disaggregation embeddings in cache-arena pages: streamed readiness,
 in-place reads, page allocation / release."""
+import time
 from types import SimpleNamespace
 
-import pytest
 import torch
 
-from gllm.disagg.lm_manager import DisaggCoordinator, DisaggEvents
-from gllm.disagg.paging import MM_EMBED, PagedRows, copy_runs, embed_layout, row_index
+from gllm.disagg.lm_manager import DisaggCoordinator, DisaggEvents, _PendingItem, _PendingSeq
+from gllm.disagg.paging import PagedRows, copy_runs, row_index
 from gllm.disagg.protocol import (
     emb_notif,
     emb_partial_notif,
@@ -15,7 +15,6 @@ from gllm.disagg.protocol import (
 )
 from gllm.disagg.runner_mixin import DisaggMixin, DisaggSeqState
 from gllm.multimodal.mixin import MmMixin
-from gllm.runtime.cache_arena import CacheArena
 
 
 def test_partial_notif_roundtrip_and_disjoint_from_full():
@@ -131,37 +130,47 @@ def test_emit_ready_streams_row_ranges():
     assert emit() == []
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA events")
-def test_pages_alloc_in_order_and_free_after_tick():
-    arena = CacheArena(torch.zeros(4 * 64, dtype=torch.uint8, device="cuda"), 64)
-    arena.register_cache(embed_layout(MM_EMBED, 4, torch.float32, 4))
-    r = _runner()
-    r.memory_manager = SimpleNamespace(cache_arena=arena)
-    got = DisaggMixin.disagg_alloc_pages(r, [(1, 0, 2), (2, 0, 3), (3, 0, 1)])
-    # The second request does not fit; the third is skipped behind it.
-    assert len(got[0]) == 2 and got[1] is None and got[2] is None
-    assert arena.allocator.num_free_slots(MM_EMBED) == 2
-    DisaggMixin.disagg_free_pages(r, [1])
-    assert arena.allocator.num_free_slots(MM_EMBED) == 2  # quarantined
-    DisaggMixin.disagg_tick(r)
-    assert arena.allocator.num_free_slots(MM_EMBED) == 4 and r._disagg_pages == {}
+def _unpin_coordinator(timeout=20.0):
+    coord = DisaggCoordinator.__new__(DisaggCoordinator)
+    coord._writing, coord._aborted = {}, set()
+    coord.redispatch_timeout_s = timeout
+    return coord
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA events")
-def test_freed_pages_are_zeroed_before_reuse():
-    """Freed embedding pages may come back as KV pages: no stale rows."""
-    arena = CacheArena(torch.zeros(4 * 64, dtype=torch.uint8, device="cuda"), 64)
-    cache = arena.register_cache(embed_layout(MM_EMBED, 4, torch.float32, 4))
-    r = _runner()
-    r.memory_manager = SimpleNamespace(cache_arena=arena)
-    r._disagg_pool = cache.tensor("rows")
-    pages = DisaggMixin.disagg_alloc_pages(r, [(1, 0, 2), (2, 0, 1)])
-    r._disagg_pool.fill_(float("nan"))
-    DisaggMixin.disagg_free_pages(r, [1])
-    DisaggMixin.disagg_tick(r)
-    torch.cuda.synchronize()
-    assert (r._disagg_pool[pages[0]] == 0).all()
-    assert r._disagg_pool[pages[1]].isnan().all()
+def _writing_seq(admitted, *items):
+    ps = _PendingSeq(seq=SimpleNamespace(seq_id=1), items=list(items), admitted=admitted)
+    return ps
+
+
+def test_unpin_waits_for_admission_and_every_item():
+    """An admitted seq is unpinned once every item landed; one not yet
+    admitted keeps its claims pinned even when its rows are all in."""
+    coord = _unpin_coordinator()
+    done = _PendingItem(0, "image", pages=[3], target_sent=True, embedding_ready=True)
+    late = _PendingItem(1, "image", pages=[4], target_sent=True)
+    coord._writing[1] = _writing_seq(False, done)
+    coord._writing[2] = _writing_seq(True, done, late)
+    events = DisaggEvents()
+    coord._unpin_settled(events)
+    assert events.unpins == [] and set(coord._writing) == {1, 2}
+    coord._writing[1].admitted = True
+    late.embedding_ready = True
+    coord._unpin_settled(events)
+    assert events.unpins == [1, 2] and coord._writing == {}
+
+
+def test_aborted_seq_unpins_once_no_encoder_writes():
+    coord = _unpin_coordinator(timeout=20.0)
+    item = _PendingItem(0, "image", pages=[3], target_sent=True)
+    item.dispatched_at = time.monotonic()
+    coord._writing[5] = _writing_seq(False, item)
+    coord._aborted.add(5)
+    events = DisaggEvents()
+    coord._unpin_settled(events)
+    assert events.unpins == []  # the encoder may still be writing
+    item.dispatched_at -= 30.0  # the writer timed out
+    coord._unpin_settled(events)
+    assert events.unpins == [5] and not coord._writing and not coord._aborted
 
 
 def test_fail_notif_roundtrip():

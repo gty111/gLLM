@@ -364,3 +364,29 @@ def test_media_rows_live_in_core_slots(pages, prefix, state, spec_k, per_slot, d
     _check_oracle(trace, specs)
     assert driver.mm_claims > 0
     assert driver.num_free_pages() == free
+
+
+def test_encoder_slots_wait_for_unpin():
+    """Slots claimed for an encoder before admission: a request never
+    admitted gives them back at unpin; an admitted one holds them until it
+    retires and is unpinned, in either order. Released slots come back with
+    the next claim, to be zeroed before its encoder writes."""
+    kw = dict(pages=40, prefix=False, method="chunked_prefill", mm_rows_per_slot=4)
+    free = RustDriver(**kw).num_free_pages()
+    driver = RustDriver(**kw)
+    core = driver.core
+    slots, zero, ops = core.claim_media(7, 3)
+    assert len(slots) == 3 and zero == [] and core.media_slots() == 3
+    core.unpin(7)
+    assert core.media_slots() == 0
+    held, zero, _ = core.claim_media(8, 2)
+    assert sorted(zero) == sorted(slots)
+    run(driver, [Spec(8, list(range(3, 40)), 3, 0)])
+    assert core.media_slots() == 2  # retired, still pinned
+    core.check()
+    core.unpin(8)
+    assert core.media_slots() == 0
+    core.check()
+    assert driver.num_free_pages() == free
+    _, zero, _ = core.claim_media(9, 1)
+    assert sorted(zero) == sorted(held)

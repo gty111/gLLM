@@ -389,11 +389,22 @@ outputs to the frontend as `IPCPackage`s.
 - DP attention: see "Multi-rank consistency". With pipeline stages, a
   filler step travels to the later stages like a plan, carrying the agreed
   counts and graph bucket, so DP and PP combine with overlap scheduling.
-- Encoder disaggregation: embedding pages come out of the core's arena
-  (`register_pages`, `allocate_pages`, `free_pages`), so they compete with KV
-  pages exactly as before. Each admission and embedding arrival updates the
-  request's prefill bound (`set_prefill_limit`). Freed embedding pages are
-  zeroed before they can come back as KV pages.
+- Media rows: a prompt's encoded image and video rows live in arena slots of
+  one group (`register_mm`), which compete with KV pages. For a local encoder
+  the core claims them when the prefill first needs them, a plan names them
+  (`mm_alloc`) for the runner to encode into, and the plan that computes the
+  prompt is their last reader. Released slots are zeroed by the next plan
+  (`mm_zero`) before anything else lands on their pages.
+- Encoder disaggregation: the coordinator's fanned-out events claim slots
+  before admission (`claim_media`), identically on every TP rank; admission
+  hands them to the request, which keeps them until it retires (a recompute
+  cannot encode them again). The request stays pinned until no encoder writes
+  them (`unpin`): slots it releases meanwhile wait. A claim also hands over
+  the next plan's pending zeroes and state commands, which may cover the
+  slots; the runner runs them at once, and TP0 sends the encoder its target
+  only after an event recorded behind the next step has passed. Each
+  admission and embedding arrival updates the request's prefill bound
+  (`set_prefill_limit`).
 
 ## Verification
 

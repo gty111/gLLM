@@ -39,7 +39,7 @@ import os
 import pickle
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 from logger import logger
@@ -83,6 +83,12 @@ class _PendingItem:
     # ALLOC event was applied; ``page_requested`` while that is in flight.
     pages: Optional[List[int]] = None
     page_requested: bool = False
+    # The pages may have been read or zeroed by work queued before the claim:
+    # the encoder gets them once ``gate`` (recorded a poll after the claim,
+    # behind every rank's next step) has passed.
+    claim_poll: int = 0
+    gate: Optional[torch.cuda.Event] = None
+    gate_open: bool = False
     target_sent: bool = False  # an encoder may be writing the pages
     # Phase 8 failure handling: the raw item content is retained
     # so the watchdog can RE-DISPATCH the EncoderJob to another replica if the
@@ -164,27 +170,28 @@ class DisaggEvents:
     # (expanded ``GenerationSequence``, freshly-built :class:`DisaggSeqState`):
     # register the state + add the seq to the scheduler.
     admits: List[Tuple[object, DisaggSeqState]] = field(default_factory=list)
-    # (seq_id, item_idx, num_pages): allocate ``mm_embed`` arena pages, in
-    # order; once one fails the rest fail too (identically on every rank).
+    # (seq_id, item_idx, num_pages): claim media slots from the engine core,
+    # in order; once one fails the rest fail too (identically on every rank).
     allocs: List[Tuple[int, int, int]] = field(default_factory=list)
     # (seq_id, ordered_idx, row_start, row_end, final): rows
     # ``[row_start, row_end)`` of the item have landed in its pages. Whole
     # items arrive as one ``(0, num_tokens, True)`` event; segment-streamed
     # items as several.
     emb_ready: List[Tuple[int, int, int, int, bool]] = field(default_factory=list)
-    # seq_ids whose pages are no longer read or written: free them.
-    frees: List[int] = field(default_factory=list)
+    # seq_ids whose pages no encoder writes any more: the core releases them
+    # once the request no longer reads them (or at once if never admitted).
+    unpins: List[int] = field(default_factory=list)
     # seq_ids to abort: an *already-admitted* seq whose encode failed
     # unrecoverably (watchdog gave up). Fanned out so every column drops it from
     # its scheduler in the same iteration (model_runner.free reclaims the page /
-    # SSM slot + disagg state); its pages follow as a later ``frees`` entry.
+    # SSM slot + disagg state); its pages follow a later ``unpins`` entry.
     # Pre-admission give-ups never reach a scheduler, so they are not listed
     # here.
     aborts: List[int] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         return bool(
-            self.admits or self.allocs or self.emb_ready or self.frees or self.aborts
+            self.admits or self.allocs or self.emb_ready or self.unpins or self.aborts
         )
 
 
@@ -328,7 +335,9 @@ class DisaggCoordinator:
         # Embedding pages may take at most this share of the arena, so seqs
         # waiting on their encoders cannot starve running seqs' KV cache.
         self.max_mm_pages = max(1, int(recv.num_pages * MM_PAGE_FRACTION))
-        self._mm_pages = 0  # pages currently held by embeddings
+        # Media slots the engine core holds now (set by the worker).
+        self.media_slots: Callable[[], int] = lambda: 0
+        self._polls = 0
 
         # Phase 6 intra-request encode/prefill overlap. When on,
         # a seq is admitted as soon as all meta arrive and prefill advances
@@ -376,10 +385,10 @@ class DisaggCoordinator:
         # Items with meta waiting for pages, FIFO: (seq_id, item_idx).
         self._page_q: List[Tuple[int, int]] = []
         self._requested: Dict[Tuple[int, int], _PendingSeq] = {}  # ALLOC in flight
-        # Seqs holding pages, until the pages are freed; and the ones whose
-        # consumer is done (prefill finished, freed or aborted).
-        self._holders: Dict[int, _PendingSeq] = {}
-        self._released: set = set()
+        # Seqs whose pages the core keeps pinned, until no encoder writes
+        # them; and the aborted ones among them.
+        self._writing: Dict[int, _PendingSeq] = {}
+        self._aborted: set = set()
         # meta/notif that arrived before the seq was registered (rare race).
         self._orphan_meta: List[MmItemMeta] = []
         # Hard cap on the orphan buffer so stale metas (e.g. for aborted seqs
@@ -405,9 +414,6 @@ class DisaggCoordinator:
         # watch encoders. We do NOT block on encoders: text-only requests serve
         # immediately, and mm requests queue in the admission queue until a
         # replica connects (any start order).
-        # The model runner reports seqs whose prefill no longer needs their
-        # embeddings; their pages are freed on the next poll.
-        self.mr._disagg_on_release = self._released.add
         self.disc = make_discovery(self.discovery_endpoint)
         self._publish()
         logger.info(
@@ -538,7 +544,7 @@ class DisaggCoordinator:
         logger.debug(
             f"[lm-disagg {self.lm_id}] submit seq={seq.seq_id} "
             f"items={len(seq.mm_items)} (live encoders={len(self._encoders)}, "
-            f"embedding pages={self._mm_pages}/{self.max_mm_pages})"
+            f"embedding pages={self.media_slots()}/{self.max_mm_pages})"
         )
 
     def _pick_encoder(self, avoid: Optional[str] = None) -> Optional[_EncoderConn]:
@@ -577,7 +583,7 @@ class DisaggCoordinator:
             lm_agent_names=list(self.rank_agent_names),
         )
         conn.job_sock.send(pickle.dumps(job))
-        if item.pages is not None:
+        if item.gate_open:
             conn.job_sock.send(pickle.dumps(EmbTarget(seq_id, item.item_idx, item.pages)))
             item.target_sent = True
         item.encoder_identity = conn.identity
@@ -727,7 +733,7 @@ class DisaggCoordinator:
     def _request_pages(self, events: DisaggEvents) -> None:
         """Ask every rank to allocate pages for queued items (FIFO, within the
         embedding share of the arena)."""
-        budget = self.max_mm_pages - self._mm_pages
+        budget = self.max_mm_pages - self.media_slots()
         still: List[Tuple[int, int]] = []
         blocked = False
         for seq_id, item_idx in self._page_q:
@@ -752,53 +758,75 @@ class DisaggCoordinator:
     def on_pages(
         self, requests: List[Tuple[int, int, int]], results: List[Optional[List[int]]]
     ) -> None:
-        """TP0, after every rank applied this iteration's ALLOC events: send
-        the page targets; failed requests are retried on a later poll."""
+        """TP0, after every rank's core claimed this iteration's slots; failed
+        requests are retried on a later poll. The pages go to the encoder in
+        :meth:`_send_targets`."""
         for (seq_id, item_idx, _), pages in zip(requests, results):
             ps = self._requested.pop((seq_id, item_idx))
             item = ps.items[item_idx]
             item.page_requested = False
             if pages is None:
+                if seq_id not in self._pending and seq_id not in self._writing:
+                    self._aborted.discard(seq_id)
                 continue
             item.pages = pages
-            self._mm_pages += len(pages)
-            self._holders[seq_id] = ps
-            if seq_id not in self._pending:
-                self._released.add(seq_id)  # aborted meanwhile: free next poll
-                continue
-            self._page_q.remove((seq_id, item_idx))
-            # Waiting for pages is not encoder silence.
-            item.dispatched_at = time.monotonic()
-            conn = self._encoders.get(item.encoder_identity or "")
-            if conn is not None:
-                conn.job_sock.send(pickle.dumps(EmbTarget(seq_id, item_idx, pages)))
-                item.target_sent = True
+            item.claim_poll = self._polls
+            self._writing[seq_id] = ps
+            if seq_id in self._pending:
+                self._page_q.remove((seq_id, item_idx))
 
-    def _free_released(self, events: DisaggEvents) -> None:
-        """Free the pages of seqs whose consumer is done, once no encoder can
-        still be writing them (final notif seen, or the writer timed out)."""
-        if not self._released:
-            return
+    def _send_targets(self) -> None:
+        """Send claimed pages to their encoders. A claim's slots may have been
+        read by the step in flight, or zeroed by an earlier plan; the gate is
+        recorded on the next poll, behind the step every rank queued after
+        applying the claim, so all of that has run once it passes."""
         now = time.monotonic()
-        for seq_id in list(self._released):
-            ps = self._holders.get(seq_id)
-            if ps is None:
-                self._released.discard(seq_id)
-                continue
-            if any(
-                it.page_requested
-                or (
-                    it.target_sent
-                    and not it.embedding_ready
-                    and now - it.dispatched_at < self.redispatch_timeout_s
+        for seq_id, ps in self._pending.items():
+            for item in ps.items:
+                if item.pages is None or item.target_sent:
+                    continue
+                if not item.gate_open:
+                    if item.gate is None:
+                        if item.claim_poll == self._polls:
+                            continue
+                        item.gate = torch.cuda.Event()
+                        item.gate.record(self.mr.forward_stream)
+                    if not item.gate.query():
+                        continue
+                    item.gate, item.gate_open = None, True
+                conn = self._encoders.get(item.encoder_identity or "")
+                if conn is None:
+                    continue
+                conn.job_sock.send(pickle.dumps(EmbTarget(seq_id, item.item_idx, item.pages)))
+                item.target_sent = True
+                # Waiting for pages is not encoder silence.
+                item.dispatched_at = now
+
+    def _unpin_settled(self, events: DisaggEvents) -> None:
+        """Unpin the pages of admitted seqs once every item landed, and of
+        aborted ones once no encoder can still be writing them (final notif
+        seen, or the writer timed out)."""
+        now = time.monotonic()
+        for seq_id, ps in list(self._writing.items()):
+            if seq_id in self._aborted:
+                writing = any(
+                    it.page_requested
+                    or (
+                        it.target_sent
+                        and not it.embedding_ready
+                        and now - it.dispatched_at < self.redispatch_timeout_s
+                    )
+                    for it in ps.items
                 )
-                for it in ps.items
-            ):
+            elif ps.admitted:
+                writing = not ps.all_embeddings_ready
+            else:
                 continue
-            events.frees.append(seq_id)
-            self._mm_pages -= sum(len(it.pages) for it in ps.items if it.pages)
-            del self._holders[seq_id]
-            self._released.discard(seq_id)
+            if writing:
+                continue
+            events.unpins.append(seq_id)
+            del self._writing[seq_id]
+            self._aborted.discard(seq_id)
 
     def _drain_notifs(self) -> None:
         """Mark items whose (single, TP0) completion notification has arrived.
@@ -826,7 +854,7 @@ class DisaggCoordinator:
                 seq_id, item_idx = parsed
                 # A seq aborted mid-write still holds its pages until the
                 # writer finishes: track the notif there too.
-                ps = self._pending.get(seq_id) or self._holders.get(seq_id)
+                ps = self._pending.get(seq_id) or self._writing.get(seq_id)
                 if ps is None:
                     continue
                 # Ignore stray/malformed notifs whose item_idx is out of range.
@@ -868,7 +896,7 @@ class DisaggCoordinator:
                 if item.done:
                     continue
                 orphaned = item.encoder_identity is None
-                waiting_pages = item.meta is not None and item.pages is None
+                waiting_pages = item.meta is not None and not item.target_sent
                 timed_out = (
                     not waiting_pages
                     and (now - item.dispatched_at) > self.redispatch_timeout_s
@@ -928,13 +956,14 @@ class DisaggCoordinator:
         every column's scheduler, so its page / SSM slot / disagg state are
         reclaimed by the fanned-out ``events.aborts`` (each rank's
         ``add_abort_ids`` -> ``model_runner.free``). Its embedding pages are
-        freed by a later ``frees`` event once no encoder is writing them.
+        unpinned by a later event once no encoder is writing them.
         Idempotent.
         """
         ps = self._pending.pop(seq_id, None)
         if ps is None:
             return
-        self._released.add(seq_id)
+        if any(it.pages is not None or it.page_requested for it in ps.items):
+            self._aborted.add(seq_id)
         if ps.admitted and events is not None:
             events.aborts.append(seq_id)
         self._try_dispatch()
@@ -956,7 +985,7 @@ class DisaggCoordinator:
 
     def _apply_partial_notif(self, seq_id: int, item_idx: int, rows: int) -> None:
         """Rows ``[0, rows)`` of a segment-streamed item have landed."""
-        ps = self._pending.get(seq_id) or self._holders.get(seq_id)
+        ps = self._pending.get(seq_id) or self._writing.get(seq_id)
         if ps is None or not 0 <= item_idx < len(ps.items):
             return
         item = ps.items[item_idx]
@@ -970,6 +999,7 @@ class DisaggCoordinator:
     def poll(self) -> DisaggEvents:
         """Drive the control plane one step; return this iteration's events."""
         events = DisaggEvents()
+        self._polls += 1
         self._drain_discovery()
         self._try_dispatch()
         self._drain_meta()
@@ -978,8 +1008,9 @@ class DisaggCoordinator:
         for seq_id in dict.fromkeys(self._too_large):
             self._abort_pending(seq_id, events)
         self._too_large = []
-        self._free_released(events)
+        self._unpin_settled(events)
         self._request_pages(events)
+        self._send_targets()
 
         freed_any = False
         for seq_id, ps in list(self._pending.items()):
@@ -1014,7 +1045,8 @@ class DisaggCoordinator:
                 self._emit_ready(ps, events)
             if ps.admitted and all(it.emitted_final for it in ps.items):
                 # All embeddings landed; the seq now lives in the scheduler /
-                # model runner of every column (its pages in ``_holders``).
+                # model runner of every column (its pages in ``_writing``
+                # until unpinned).
                 logger.debug(
                     f"[lm-disagg {self.lm_id}] seq={seq_id} all {ps.num_items} "
                     f"embeddings emitted; releasing tracking"
