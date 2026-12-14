@@ -51,6 +51,31 @@ def _check_oracle(trace, specs, *, aborted=()):
             assert got == want, spec.seq_id
 
 
+def test_prefetched_verify_fills_prefill_at_launch():
+    requests = [
+        Spec(1, [91, 92, 93, 94], 48, 0),
+        Spec(2, list(range(100, 112)), 8, 2),
+        Spec(3, list(range(200, 500)), 8, 2),
+    ]
+    driver = RustDriver(
+        pages=500, prefix=True, method="chunked_prefill", state=2,
+        spec_k=3, snapshot_alignment=8, maxp=64,
+    )
+    driver.policy.speculate = lambda seq_ids: bool(seq_ids)
+    free = driver.num_free_pages()
+    trace = run(driver, requests)
+    mixed = next(rows for rows, _ in trace.plans if any(row[0] == 2 for row in rows))
+    assert [row[0] for row in mixed] == [1, 2, 3]
+    assert mixed[0][4] and mixed[0][2] == 4
+    assert mixed[1][1:3] == (0, 12)
+    assert mixed[2][1:3] == (0, 48)
+    assert all(len({row[0] for row in rows}) == len(rows) for rows, _ in trace.plans)
+    _check_oracle(trace, requests)
+    assert trace.finished == {1, 2, 3}
+    assert not trace.errors
+    assert driver.num_free_pages() == free
+
+
 def _blocks_as_sets(plan):
     """A recorded plan with each row's state blocks as a set: the core
     moves a verify's committed block first, which the recorded scheduler
