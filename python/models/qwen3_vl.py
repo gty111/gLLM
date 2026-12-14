@@ -479,6 +479,10 @@ class Qwen3LLMForCausalLM(Qwen3ForCausalLM):
                 self.lm_head.tie_weights(self.model.embed_tokens)
 
 class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
+    # Prompts put a timestamp before each temporal frame group of a video, so
+    # each group takes its own rotary positions (see ``multimodal/mrope.py``).
+    mrope_per_frame_video = True
+
 
     def __init__(self, config, language_model_type=Qwen3LLMForCausalLM):
         super().__init__()

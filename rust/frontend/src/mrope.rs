@@ -16,6 +16,10 @@ pub struct MropeSpec {
     pub spatial_merge_size: i64,
     #[serde(default = "one")]
     pub tokens_per_second: f64,
+    /// The prompt puts a timestamp before each temporal frame group of a
+    /// video, so every group is an item of its own (`t` 1).
+    #[serde(default)]
+    pub per_frame_video: bool,
 }
 
 fn one() -> f64 {
@@ -38,6 +42,13 @@ pub const SEGMENT_W: usize = 5;
 /// The next item is the earlier of the next image and the next video
 /// placeholder; it spans `t * h * w` merged tokens from there.
 pub fn segments(tokens: &[u32], images: &[[i64; 3]], videos: &[[i64; 3]], spec: &MropeSpec) -> Result<Mrope, String> {
+    let frames: Vec<[i64; 3]>;
+    let videos = if spec.per_frame_video {
+        frames = videos.iter().flat_map(|&[t, h, w]| std::iter::repeat_n([1, h, w], t.max(0) as usize)).collect();
+        &frames[..]
+    } else {
+        videos
+    };
     let at = |id: u32| tokens.iter().enumerate().filter(|&(_, &t)| t == id).map(|(p, _)| p as i64).collect::<Vec<_>>();
     let (image_at, video_at) = (at(spec.image_token_id), at(spec.video_token_id));
     let next = |positions: &[i64], start: i64| {
@@ -80,7 +91,7 @@ mod tests {
     use super::*;
 
     fn spec() -> MropeSpec {
-        MropeSpec { image_token_id: 9, video_token_id: 8, spatial_merge_size: 2, tokens_per_second: 1.0 }
+        MropeSpec { image_token_id: 9, video_token_id: 8, spatial_merge_size: 2, tokens_per_second: 1.0, per_frame_video: false }
     }
 
     #[test]
@@ -101,6 +112,18 @@ mod tests {
         // video base 1, top 1 + max(2, 0, 1) = 3; text at 5 -> 4; image base
         // 5, top 5; text at 7 -> 6: delta 6 + 1 - 8.
         assert_eq!(got.delta, -1);
+    }
+
+    #[test]
+    fn timestamped_frame_groups_are_items_of_their_own() {
+        // <t0> | frame 0 (1x2) | <t1> | frame 1 (1x2) | text
+        let tokens = [5, 8, 8, 6, 8, 8, 2];
+        let mut s = spec();
+        s.per_frame_video = true;
+        let got = segments(&tokens, &[], &[[2, 2, 4]], &s).unwrap();
+        assert_eq!(got.table, vec![1, 1, 1, 2, 1, 4, 1, 1, 2, 1]);
+        // frame 0 at 1..2 (top 2), <t1> at 3, frame 1 base 4 (top 5), text 6.
+        assert_eq!(got.delta, 0);
     }
 
     #[test]

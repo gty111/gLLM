@@ -158,7 +158,8 @@ def _mrope_spec(model_runner):
         "image_token_id": int(config.image_token_id),
         "video_token_id": int(config.video_token_id),
         "spatial_merge_size": int(vision.spatial_merge_size),
-        "tokens_per_second": float(getattr(vision, "tokens_per_second", 1.0)),
+        "tokens_per_second": float(getattr(vision, "tokens_per_second", None) or 1.0),
+        "per_frame_video": bool(getattr(model_runner.model, "mrope_per_frame_video", False)),
     }
 
 

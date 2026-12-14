@@ -203,7 +203,7 @@ fn render_deepseek(py: Python<'_>, variant: &str, input: &str) -> PyResult<Strin
 /// The front end's multimodal rotary segment table (flattened) and offset,
 /// for checking against the worker's.
 #[pyfunction]
-#[pyo3(signature = (tokens, images, videos, *, image_token_id, video_token_id, spatial_merge_size, tokens_per_second=1.0))]
+#[pyo3(signature = (tokens, images, videos, *, image_token_id, video_token_id, spatial_merge_size, tokens_per_second=1.0, per_frame_video=false))]
 #[allow(clippy::too_many_arguments)]
 fn mrope_segments(
     tokens: Vec<u32>,
@@ -213,8 +213,9 @@ fn mrope_segments(
     video_token_id: u32,
     spatial_merge_size: i64,
     tokens_per_second: f64,
+    per_frame_video: bool,
 ) -> PyResult<(Vec<i64>, i64)> {
-    let spec = crate::mrope::MropeSpec { image_token_id, video_token_id, spatial_merge_size, tokens_per_second };
+    let spec = crate::mrope::MropeSpec { image_token_id, video_token_id, spatial_merge_size, tokens_per_second, per_frame_video };
     let m = crate::mrope::segments(&tokens, &images, &videos, &spec).map_err(value_error)?;
     Ok((m.table, m.delta))
 }

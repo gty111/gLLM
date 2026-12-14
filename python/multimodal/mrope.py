@@ -25,15 +25,22 @@ def segments(
     video_token_id: int,
     spatial_merge_size: int,
     tokens_per_second: float = 1.0,
+    per_frame_video: bool = False,
 ) -> Tuple[np.ndarray, int]:
     """``(table, delta)`` for a prompt: the ``[items, SEGMENT_W]`` table and
     the rotary offset of the positions after the prompt.
+
+    ``per_frame_video``: the prompt puts a timestamp before each temporal
+    frame group of a video, so every group is an item of its own (``t`` 1)
+    at its own placeholder run.
 
     Items are placed as the processor expands them: the next item is the
     earlier of the next image and the next video placeholder, and it spans
     ``t * h * w`` merged tokens from there.
     """
     tokens = list(tokens)
+    if per_frame_video:
+        video_grids = [[1, h, w] for t, h, w in video_grids for _ in range(int(t))]
     n = len(tokens)
     images = [p for p, tok in enumerate(tokens) if tok == image_token_id]
     videos = [p for p, tok in enumerate(tokens) if tok == video_token_id]

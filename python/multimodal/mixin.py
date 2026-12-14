@@ -388,7 +388,8 @@ class MmMixin:
             seq.token_ids, grids(image_grid_thw), grids(video_grid_thw),
             image_token_id=config.image_token_id, video_token_id=config.video_token_id,
             spatial_merge_size=vision.spatial_merge_size,
-            tokens_per_second=getattr(vision, "tokens_per_second", 1.0),
+            tokens_per_second=(getattr(vision, "tokens_per_second", None) or 1.0),
+            per_frame_video=getattr(self.model, "mrope_per_frame_video", False),
         )
 
     def _mm_positions(self, seq, start: int, end: int) -> torch.Tensor:
@@ -399,7 +400,7 @@ class MmMixin:
         vision = self.model.config.vision_config
         return torch.from_numpy(mrope.span_positions(
             seq.mrope_table, start, end,
-            tokens_per_second=getattr(vision, "tokens_per_second", 1.0)))
+            tokens_per_second=(getattr(vision, "tokens_per_second", None) or 1.0)))
 
     def _mm_placeholder_ids(self) -> torch.Tensor:
         """The model's media placeholder ids, on the device."""
