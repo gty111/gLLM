@@ -233,8 +233,6 @@ class CoreWorker(Worker):
         )
         self._waiting: Dict[int, GenerationSequence] = {}
         self._by_req: Dict[int, GenerationSequence] = {}
-        # Retired before the core named a slot for them.
-        self._unplaced: List[int] = []
         # Released since the last publish.
         self._released: List[int] = []
         self._launched: deque = deque()
@@ -415,40 +413,21 @@ class CoreWorker(Worker):
         # frontend retires a finished request at its first entry and drops any
         # later one in the same package.
         packages = []
-        for data, free_ids in self.core.take_output_packages():
+        for data, _ in self.core.take_output_packages():
             packages.append(data)
-            self._forget(free_ids)
         for seq_id in self._released:
             self._waiting.pop(seq_id, None)
         self._released.clear()
-        # A request retired before it was ever scheduled has no slot to
-        # release; drop its record once the core no longer knows it.
-        if self._unplaced:
-            kept = []
-            for seq_id in self._unplaced:
-                seq = self._waiting.get(seq_id)
-                if seq is None or getattr(seq, "_core_req", None) is not None:
-                    continue
-                if self.core.request_state(seq_id) is None:
-                    del self._waiting[seq_id]
-                    # Embeddings received for it, if any.
-                    self.model_runner.free_follower_state(seq_id)
-                else:
-                    kept.append(seq_id)
-            self._unplaced = kept
+        # Requests the core forgot before any plan admitted them.
+        for seq_id in self.core.take_dropped():
+            del self._waiting[seq_id]
+            # Embeddings received for it, if any.
+            self.model_runner.free_follower_state(seq_id)
         if self._polls_frontend():
             for data in packages:
                 self.comm.send_output_bytes(data)
         if self.log and self._polls_frontend() and time.time() - self._log_time > 1:
             self._log_stats()
-
-    def _forget(self, free_ids) -> None:
-        """Requests the core retired before it placed them are dropped once
-        the core no longer knows them."""
-        for seq_id in free_ids:
-            seq = self._waiting.get(seq_id)
-            if seq is not None and getattr(seq, "_core_req", None) is None:
-                self._unplaced.append(seq_id)
 
     def _log_stats(self) -> None:
         self._log_time = time.time()

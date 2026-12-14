@@ -261,6 +261,12 @@ impl EngineCore {
         self.core.take_released()
     }
 
+    /// Requests forgotten without a plan ever admitting them; see
+    /// `Core::take_dropped`.
+    fn take_dropped(&mut self) -> Vec<u64> {
+        self.core.take_dropped()
+    }
+
     fn idle(&self) -> bool {
         self.core.idle()
     }

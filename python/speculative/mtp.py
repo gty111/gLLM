@@ -173,7 +173,7 @@ class MtpMixin:
             # Predecessor acceptance, relay token, hidden state and real
             # context length stay on the GPU.
             return state.relay_tokens[: len(seqs)], state.relay_hidden[: len(seqs)]
-        reqs = [s._core_req for s in seqs]
+        reqs = self._mtp_staged(len(seqs))[0].view("req")[: len(seqs)].tolist()
         rows = self._mtp_staged_rows(len(seqs))
         ready = self._mtp_seeds.ready(reqs, rows[:, RowField.CTX])
         if not ready.all():
@@ -1805,7 +1805,7 @@ class MtpMixin:
         # from this batch keep their seeds: each names the context it belongs
         # to, so a stale one can never be mistaken for a hit.
         self._mtp_seeds.record(
-            [s._core_req for s in decode_seqs],
+            self._mtp_staged(nd)[0].view("req")[:nd].tolist(),
             [ctx_lens[i] + 1 + na_cpu[i] for i in range(nd)],
             bonus_hidden_all,
         )

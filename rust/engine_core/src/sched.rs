@@ -138,6 +138,9 @@ pub struct Core {
     pending_frees: Vec<u32>,
     next_step: u64,
     released: Vec<u32>,
+    /// Requests forgotten without ever being admitted to the runner (no
+    /// plan named their slot), until the runner takes them.
+    dropped: Vec<u64>,
     /// Snapshots written by the step being launched: `(page, block)`.
     captures: Vec<(u32, u32)>,
     outbox: Vec<Output>,
@@ -204,6 +207,7 @@ impl Core {
             pending_frees: Vec::new(),
             next_step: 0,
             released: Vec::new(),
+            dropped: Vec::new(),
             captures: Vec::new(),
             outbox: Vec::new(),
         })
@@ -293,6 +297,12 @@ impl Core {
         std::mem::take(&mut self.released)
     }
 
+    /// Requests the core forgot without a plan ever admitting them (aborted
+    /// or failed while waiting): no later plan names them.
+    pub fn take_dropped(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.dropped)
+    }
+
     pub fn num_launched(&self) -> usize {
         self.in_flight.len() + self.spec_flight.len()
     }
@@ -375,6 +385,8 @@ impl Core {
             // The runner only knows slots a plan has admitted.
             if req.sent_epoch.is_some() {
                 self.released.push(r);
+            } else {
+                self.dropped.push(req.seq_id);
             }
         }
         Ok(())

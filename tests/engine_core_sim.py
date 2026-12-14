@@ -493,6 +493,10 @@ class RustDriver:
         # the most rows ever held at once (rows never go past it).
         self.penalty_rows: Dict[int, int] = {}
         self.penalty_peak = 0
+        # Requests added, ever admitted to a slot, and dropped unadmitted.
+        self.added: set = set()
+        self.admitted_ever: set = set()
+        self.dropped: set = set()
         # Requests that report sampled-token logprobs; requests that want
         # prompt logprobs, and those whose prompt logprobs the core received.
         self.logprobs = set(logprobs)
@@ -510,7 +514,9 @@ class RustDriver:
             self.penalty_rows.pop(r, None)
         for r, sid in plan["admitted"]:
             assert r not in self.seq_of, "slot reused before release"
+            assert sid not in self.dropped, "a dropped request admitted"
             self.seq_of[r] = sid
+            self.admitted_ever.add(sid)
 
     def _check_staging(self, plan):
         """Each row's device page-table row holds every page the row names,
@@ -661,6 +667,7 @@ class RustDriver:
                                   repetition_penalty=penalty_of(s.seq_id))
             if s.prompt_logprobs:
                 self.wants_prompt.add(s.seq_id)
+            self.added.add(s.seq_id)
         for sid, limit in gates:
             self.core.set_prefill_limit(sid, limit)
         if aborts:
@@ -669,9 +676,17 @@ class RustDriver:
         self.core.check()
         for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
             self.trace.record(seq_ids, tokens, free_ids, dict(errors))
+        # A request is dropped once, and only if no plan ever admitted it.
+        for sid in self.core.take_dropped():
+            assert sid not in self.admitted_ever and sid not in self.dropped, "dropped request"
+            self.dropped.add(sid)
 
     def idle(self):
-        return self.core.idle() and self.core.num_live_requests() == 0
+        idle = self.core.idle() and self.core.num_live_requests() == 0
+        if idle:
+            # Every request ended admitted or was reported dropped.
+            assert self.added == self.admitted_ever | self.dropped, "request neither admitted nor dropped"
+        return idle
 
     def num_free_pages(self):
         return self.core.num_free_pages()
