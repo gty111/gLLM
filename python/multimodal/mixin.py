@@ -208,6 +208,34 @@ class MmMixin:
             return int(self.hidden_size)
         return int(out * (1 + len(getattr(vision, "deepstack_visual_indexes", None) or [])))
 
+    @torch.inference_mode()
+    def mm_profile_encoder(self) -> Optional[int]:
+        """Run the largest encoder call a step can launch, for the cache
+        arena's runtime headroom: images at the processor's pixel bound, as
+        many as one call packs (``max_num_batched_tokens`` rows) or one when
+        a single image is larger. Returns the rows encoded; ``None`` when
+        there is no image processor to build the inputs."""
+        from PIL import Image
+
+        processor = self.image_processor
+        if processor is None:
+            return None
+        max_pixels = getattr(processor, "max_pixels", None) or (processor.size or {}).get("longest_edge")
+        if not max_pixels:
+            return None
+        side = int(max_pixels ** 0.5)
+        image = Image.new("RGB", (side, side), (127, 127, 127))
+        describe = getattr(self.model, "multimodal_batch_layout", None)
+        count = 1
+        if describe is not None:
+            one = dict(processor(images=[image], return_tensors="pt"))
+            rows = sum(sum(layout.costs) for layout in describe(one))
+            count = max(1, self.max_num_batched_tokens // max(rows, 1))
+        mm_input = dict(processor(images=[image] * count, return_tensors="pt"))
+        out = self.model.embed_multimodal(**mm_input)
+        torch.cuda.synchronize()
+        return sum(int(e.shape[0]) for e in out or ())
+
     def mm_attach_arena(self):
         """Register the cache arena's media-row slots (once) and return the
         cache. Encoded media rows live there, in pages shared with the KV
