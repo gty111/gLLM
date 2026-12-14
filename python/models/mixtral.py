@@ -7,6 +7,7 @@ from gllm.distributed.parallel_state import (
     get_ep_rank,
     get_ep_size,
     is_dp_attn,
+    is_use_ep,
 )
 from gllm.runtime.input_data import InputData
 from gllm.layers.layernorm import RMSNorm
@@ -27,16 +28,14 @@ class MixtralMoE(nn.Module):
         super().__init__()
 
         self.hidden_size = config.hidden_size
+        self.use_dp_ep = is_dp_attn() and is_use_ep()
         self.experts = FusedMoE(
             num_experts=config.num_local_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=self.hidden_size,
             intermediate_size=config.intermediate_size,
-            # Under DP attention the routed output is summed over the EP group
-            # (``ep_all_reduce`` in the DP path), so the FusedMoE must emit
-            # partials (``reduce_results=False``); the non-DP path keeps its
-            # internal TP reduce.
-            reduce_results=not is_dp_attn(),
+            # Only the DP+EP path supplies its own stage-wide reduction.
+            reduce_results=not self.use_dp_ep,
             renormalize=True,
         )
         self.gate = nn.Linear(
@@ -50,7 +49,7 @@ class MixtralMoE(nn.Module):
         # NOTE: hidden_states can have either 1D or 2D shape.
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, self.hidden_size)
-        if is_dp_attn():
+        if self.use_dp_ep:
             # Mixtral has no shared expert -> the DP+EP routed core is the whole
             # block (attention already ran data-parallel; experts are EP-sharded).
             num_tokens = hidden_states.shape[0]

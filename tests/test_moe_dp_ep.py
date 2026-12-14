@@ -1,0 +1,145 @@
+"""Check MoE dispatch, reduction ownership and expert loading without a GPU."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from gllm.distributed import parallel_state as ps
+from gllm.layers.fused_allreduce_norm import defer_reduce, link_fused_reduces
+from gllm.layers.moe import determine_expert_map
+from gllm.models import deepseek_v2, mixtral, qwen2_moe
+from gllm.models.weight_utils import load_fused_w13_per_expert, load_w2_per_expert
+
+pytestmark = pytest.mark.core
+
+
+class _Experts(nn.Module):
+    def __init__(self, *, reduce_results, **kwargs):
+        super().__init__()
+        self.reduce_results = reduce_results
+
+    def forward(self, hidden_states, router_logits):
+        return hidden_states
+
+
+@pytest.mark.parametrize(
+    "module,block",
+    [
+        (qwen2_moe, qwen2_moe.Qwen2MoeSparseMoeBlock),
+        (deepseek_v2, deepseek_v2.DeepseekV2MOE),
+        (mixtral, mixtral.MixtralMoE),
+    ],
+)
+@pytest.mark.parametrize("dp", [1, 2])
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("ep", [False, True])
+def test_moe_dispatch_and_reduce_owner(monkeypatch, module, block, dp, tp, ep):
+    monkeypatch.setattr(ps, "_DP_SIZE", dp)
+    monkeypatch.setattr(ps, "_TP_SIZE", tp)
+    monkeypatch.setattr(ps, "_USE_EP", ep)
+    monkeypatch.setattr(module, "FusedMoE", _Experts)
+
+    def gate(*args, **kwargs):
+        return nn.Identity()
+
+    if module is deepseek_v2:
+        monkeypatch.setattr(module, "ReplicatedLinear", gate)
+    else:
+        monkeypatch.setattr(module, "nn", SimpleNamespace(Linear=gate))
+
+    def routed(experts, gate, hidden_states, num_tokens):
+        assert not experts.reduce_results
+        return hidden_states * 3  # Distinguish the stage-wide path from local TP.
+
+    monkeypatch.setattr(module, "dp_ep_moe_routed", routed)
+    config = SimpleNamespace(
+        hidden_size=4,
+        num_experts=8,
+        num_local_experts=8,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=8,
+        intermediate_size=8,
+        n_shared_experts=None,
+        routed_scaling_factor=1.0,
+        topk_method="greedy",
+        scoring_func="softmax",
+        norm_topk_prob=True,
+        n_group=1,
+        topk_group=1,
+    )
+    moe = block(config)
+    stage_reduce = dp > 1 and ep
+    if module is mixtral:
+        # Mixtral performs the local reduction inside FusedMoE.
+        assert moe.experts.reduce_results is (not stage_reduce)
+    else:
+        # Qwen and DeepSeek can pass a local TP partial to the next norm.
+        pending = tp > 1 and not stage_reduce
+        deferred = defer_reduce(moe)
+        assert deferred is pending
+        layers = [SimpleNamespace(_fuse_mlp=deferred), SimpleNamespace()]
+        link_fused_reduces(layers)
+        assert layers[1]._fuse_input is pending
+        assert link_fused_reduces(layers[:1]) is pending
+
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    torch.testing.assert_close(moe(x), x * (3 if stage_reduce else 1))
+
+
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_dp_ep_topology_and_tp_expert_loading(monkeypatch, ep, tp_rank):
+    # init_dp_ep updates module globals. Restore them even if an assertion fails.
+    for name, value in list(vars(ps).items()):
+        if name.startswith("_") and name.isupper():
+            monkeypatch.setattr(ps, name, value)
+    monkeypatch.setattr(ps, "_EP_GROUP", object())
+    monkeypatch.setattr(
+        ps,
+        "dist",
+        SimpleNamespace(init_process_group=lambda **kw: None, new_group=tuple),
+    )
+    ps.init_dp_ep(
+        pp_size=2,
+        dp_size=2,
+        tp_size=2,
+        pp_rank=1,
+        dp_rank=1,
+        tp_rank=tp_rank,
+        use_ep=ep,
+        local_rank=tp_rank,
+        master_addr="localhost",
+        master_port=12345,
+    )
+    assert ps.get_tp_group() == (6, 7)
+    assert ps.get_dp_group() == (4 + tp_rank, 6 + tp_rank)
+    if ep:
+        assert (ps.get_ep_size(), ps.get_ep_rank()) == (4, 2 + tp_rank)
+        assert ps.get_ep_group() == (4, 5, 6, 7)
+        return
+
+    assert (ps.get_ep_size(), ps.get_ep_rank()) == (1, 0)
+    assert ps.get_ep_group() is None
+    count, mapping = determine_expert_map(ps.get_ep_size(), ps.get_ep_rank(), 8)
+    assert count == 8 and mapping is None
+
+    # Every expert must load the TP rank's slice of each projection.
+    gate = torch.arange(count * 4 * 2, dtype=torch.float32).view(count, 4, 2)
+    up, down = gate + 100, gate.transpose(1, 2) + 200
+    weights = {
+        f"{i}.{name}": src[i]
+        for name, src in (("gate", gate), ("up", up), ("down", down))
+        for i in range(count)
+    }
+    w13 = torch.full((count, 4, 2), torch.nan)
+    w2 = torch.full((count, 2, 2), torch.nan)
+    load_fused_w13_per_expert(
+        w13, weights, lambda i: f"{i}.gate", lambda i: f"{i}.up", mapping, count
+    )
+    load_w2_per_expert(w2, weights, lambda i: f"{i}.down", mapping, count)
+    part = slice(tp_rank * 2, (tp_rank + 1) * 2)
+    torch.testing.assert_close(w13, torch.cat([gate[:, part], up[:, part]], dim=1))
+    torch.testing.assert_close(w2, down[:, :, part])
