@@ -111,6 +111,9 @@ class Output(msgspec.Struct, array_like=True):
     errors: Dict[int, str] = {}
     control_ack: Optional[Dict[str, Any]] = None
     error_codes: Dict[int, str] = {}  # absent: the request exceeds cache capacity
+    # Prompt tokens read from / newly written to the prefix cache, sent with
+    # a request's first token.
+    prompt_cache: Dict[int, Tuple[int, int]] = {}
 
 
 _encoder = msgspec.msgpack.Encoder()
@@ -355,6 +358,7 @@ def encode_output(pkg) -> bytes:
         getattr(pkg, "request_errors", None) or {},
         pkg.control_ack,
         getattr(pkg, "request_error_codes", None) or {},
+        getattr(pkg, "prompt_cache", None) or {},
     ))
 
 
@@ -371,4 +375,5 @@ def decode_output(data: bytes):
     pkg.request_errors = msg.errors
     pkg.control_ack = msg.control_ack
     pkg.request_error_codes = msg.error_codes
+    pkg.prompt_cache = msg.prompt_cache
     return pkg

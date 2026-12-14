@@ -127,10 +127,30 @@ pub struct Output {
     /// Error code per `errors` entry; absent means a cache-capacity error.
     #[serde(default)]
     pub error_codes: HashMap<u32, String>,
+    /// Prompt tokens read from and newly written to the prefix cache, with
+    /// a request's first token.
+    #[serde(default)]
+    pub prompt_cache: HashMap<u32, (usize, usize)>,
 }
 
 impl Output {
     pub fn decode(data: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
         rmp_serde::from_slice(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_cache_usage_is_optional() {
+        // Eight empty fields, as an older worker sends them.
+        let old = [0x98, 0x90, 0x90, 0x90, 0x80, 0x90, 0x80, 0xc0, 0x80];
+        assert!(Output::decode(&old).unwrap().prompt_cache.is_empty());
+        let mut new = old.to_vec();
+        new[0] = 0x99;
+        new.extend([0x81, 0x07, 0x92, 0x20, 0xcd, 0x01, 0x2c]);
+        assert_eq!(Output::decode(&new).unwrap().prompt_cache[&7], (32, 300));
     }
 }

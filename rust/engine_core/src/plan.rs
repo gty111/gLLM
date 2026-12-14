@@ -148,6 +148,9 @@ pub struct Output {
     pub logprobs: Vec<Option<LogprobRow>>,
     /// Whole-prompt logprobs, each sent with the request's first token.
     pub prompt_logprobs: Vec<(u64, Vec<PromptLogprob>)>,
+    /// Per request, prompt tokens read from and newly written to the prefix
+    /// cache, each sent with the request's first token.
+    pub prompt_cache: Vec<(u64, u32, u32)>,
 }
 
 impl Output {
@@ -167,6 +170,12 @@ impl Output {
         }
         self.seq_ids.push(seq_id);
         self.tokens.push(tokens);
+    }
+
+    pub fn push_prompt_cache(&mut self, seq_id: u64, usage: Option<(u32, u32)>) {
+        if let Some((cached, created)) = usage {
+            self.prompt_cache.push((seq_id, cached, created));
+        }
     }
 
     pub fn is_empty(&self) -> bool {
