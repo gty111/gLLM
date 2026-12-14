@@ -1177,8 +1177,13 @@ class MemoryManager:
         torch.cuda.empty_cache()
         free_mem = self.usable_free()
         initial_bytes = arena.allocator.num_physical_pages * arena.physical_page_bytes
-        margin = max(1 << 30, 3 * transient_peak // 4)
-        headroom = max(transient_peak, reserve_growth) + margin
+        # ``reserve_growth`` is the allocator's footprint for the peak forward,
+        # fragmentation included; the margin on the live peak covers the
+        # fragmentation other batch shapes may add.
+        headroom = max(
+            reserve_growth + (1 << 30),
+            transient_peak + max(1 << 30, 3 * transient_peak // 4),
+        )
         # Allow for driver allocation granularity at the end of the mapping.
         candidate_slots = 0
         if free_mem >= headroom:
