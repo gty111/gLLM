@@ -169,7 +169,7 @@ class MtpMixin:
         device when it continues the step in flight, else the committed
         tokens and recorded seeds."""
         state = self._mtp_async_state
-        if async_publish and state is not None and state.matches([s.seq_id for s in seqs]):
+        if async_publish and state is not None and self._mtp_chained():
             # Predecessor acceptance, relay token, hidden state and real
             # context length stay on the GPU.
             return state.relay_tokens[: len(seqs)], state.relay_hidden[: len(seqs)]
@@ -240,7 +240,7 @@ class MtpMixin:
         return bool(
             n
             and state is not None
-            and state.can_remap([s.seq_id for s in seqs])
+            and state.batch_size > 0
             and self._mtp_verify_graph
             and self._drafter.has_graph(n, sampled=sampled, sparse=sparse)
             and any(b >= n for b in self._verify_size_to_graph)
@@ -260,7 +260,12 @@ class MtpMixin:
         state = self._mtp_async_state
         if state is None:
             raise RuntimeError("MTP async state is not installed")
-        return state.remap([s.seq_id for s in seqs])
+        # The engine core names each row's row in the predecessor's state.
+        rows = self._mtp_staged_step[0].view("prev_row")[: len(seqs)].tolist()
+        remapped = state.remap(rows)
+        if state.seq_ids != tuple(s.seq_id for s in seqs):
+            raise RuntimeError("the engine core's MTP cohort rows name other requests")
+        return remapped
 
     def _record_mtp_metrics(self, nd: int, k: int, n_accepted: list) -> None:
         """Accumulate MTP acceptance stats and periodically log them (TP0 only).
@@ -410,6 +415,13 @@ class MtpMixin:
         if float(top_ps.min().item()) < 1.0:
             probs = top_p_renorm_prob(probs, top_ps)
         return probs
+
+    def _mtp_chained(self) -> bool:
+        """Whether this speculative step continues the one in flight on the
+        device, which the engine core decides and has remapped the state
+        for."""
+        staged = self._mtp_staged_step
+        return staged is not None and bool(staged[0].chain)
 
     def _mtp_staged(self, nd: int):
         """This step's staged ``(plan, DeviceStep)``, which the worker sets
@@ -1085,9 +1097,7 @@ class MtpMixin:
         async_state = None
         if torch.is_tensor(x1):
             candidate = self._mtp_async_state
-            if candidate is not None and candidate.matches(
-                [s.seq_id for s in decode_seqs]
-            ):
+            if candidate is not None and self._mtp_chained():
                 async_state = candidate
         nd = len(decode_seqs)
         plan, device = self._mtp_staged(nd)
@@ -1713,7 +1723,7 @@ class MtpMixin:
                     device=dev,
                 )
                 self._mtp_async_state = state
-            if not state.matches(seq_ids):
+            if not (self._mtp_chained() and state.seq_ids == seq_ids):
                 if any(state._busy):
                     raise RuntimeError(
                         "MTP async cohort changed before pending completion was collected"

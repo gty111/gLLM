@@ -573,6 +573,15 @@ class RustDriver:
                 assert row <= self.penalty_peak, "pool rows not compact"
         # Logprobs: as the request asked; prompt logprobs only until the core
         # received them; a speculative step reports none.
+        # A chained speculative step names each verify row's row in the
+        # device state of its predecessor; no other row names one.
+        prev = plan["prev_row"]
+        cohort = list(self.gpu.cohort)
+        for i, r in enumerate(plan["req"]):
+            if plan["chain"] and i < verify:
+                assert prev[i] == cohort.index(self.seq_of[r]), "prev row"
+            else:
+                assert prev[i] == -1, "prev row outside a chained verify"
         tops, prompt_tops = plan["logprobs"], plan["prompt_logprobs"]
         for i, r in enumerate(plan["req"]):
             sid = self.seq_of[r]

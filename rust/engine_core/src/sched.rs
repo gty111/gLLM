@@ -61,6 +61,10 @@ struct Launched {
     /// may still read; released when this step completes.
     release_after: Vec<u32>,
     snapshots: Vec<(u32, u32)>,
+    /// A speculative step's requests whose state the device keeps for a
+    /// chained successor, in the device's order: the verify rows, then the
+    /// prefill rows that sample their first token.
+    cohort: Vec<u32>,
 }
 
 /// Executes plans. Calls come from the thread that ticks the core.
@@ -1312,6 +1316,7 @@ impl Core {
             plan.next.push(if samples { -1 } else { req.tokens[ctx + qlen] });
             plan.logprobs.push(req.extras.logprobs);
             plan.prompt_logprobs.push(if req.owes_prompt_logprobs() { req.extras.prompt_logprobs } else { -1 });
+            plan.prev_row.push(-1);
         }
         if self.kv.has_state() {
             plan.snapshot = vec![-1; rows.len()];
@@ -1402,7 +1407,7 @@ impl Core {
             }
         }
         let release_after = std::mem::take(&mut self.pending_frees);
-        self.in_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots });
+        self.in_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots, cohort: Vec::new() });
         Ok(())
     }
 
@@ -1511,8 +1516,13 @@ impl Core {
         let mut verify = self.verify_rows(ids);
         let decode_ids: Vec<u64> =
             self.running.front().unwrap().rows[..verify].iter().map(|r| r.seq_id).collect();
+        // The successor continues on the device only if every verify row
+        // has device state from the step in flight.
+        let members = self.spec_flight.front().is_some_and(|prev| {
+            self.running.front().unwrap().rows[..verify].iter().all(|r| prev.cohort.contains(&r.req))
+        });
         let has_prev = !self.spec_flight.is_empty();
-        let chain = has_prev && rn.can_chain(&decode_ids)?;
+        let chain = has_prev && rn.can_chain(&decode_ids)? && members;
         if has_prev && !chain {
             self.drain_spec(rn)?;
             self.refresh_prefetched();
@@ -1526,7 +1536,18 @@ impl Core {
         }
         let rows = self.running.front().unwrap().rows.clone();
         let step = self.next_step();
-        let plan = self.make_plan(step, &rows, verify, width, chain)?;
+        let mut plan = self.make_plan(step, &rows, verify, width, chain)?;
+        if chain {
+            // Each verify row's row in the device state of the step in flight.
+            let prev = &self.spec_flight.front().unwrap().cohort;
+            for (i, row) in rows[..verify].iter().enumerate() {
+                plan.prev_row[i] = prev.iter().position(|&r| r == row.req).unwrap() as i32;
+            }
+        }
+        let cohort: Vec<u32> = (0..rows.len())
+            .filter(|&i| i < verify || plan.samples[i])
+            .map(|i| plan.req[i])
+            .collect();
         self.spec_stats.0 += 1;
         let snapshots = self.enqueue(&plan, rn)?;
         self.note_launched(&rows)?;
@@ -1538,7 +1559,7 @@ impl Core {
         let batch = self.running.pop_front().unwrap();
         let deferred = self.spec_deferred(&batch.rows, verify, width);
         debug_assert!(snapshots.is_empty(), "pipelines do not speculate");
-        self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots });
+        self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots, cohort });
         self.build(rn)
     }
 

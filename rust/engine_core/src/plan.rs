@@ -63,6 +63,9 @@ pub struct BatchPlan {
     /// still owed (-1: none).
     pub logprobs: Vec<i32>,
     pub prompt_logprobs: Vec<i32>,
+    /// Per row of a chained speculative step: the verify row's row in the
+    /// device state the step in flight leaves (-1 elsewhere).
+    pub prev_row: Vec<i32>,
     /// Host-known input tokens, packed by row.
     pub tokens: Vec<i32>,
     /// Requests seen for the first time: `(req, seq_id)`.
@@ -162,7 +165,7 @@ impl Output {
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
 pub const PLAN_HEADER: usize = 16;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 9;
+pub const PLAN_VERSION: i64 = 10;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -193,7 +196,7 @@ impl BatchPlan {
     /// `ctx` with the accepted length, on the device.
     ///
     /// Then the host section: req, row, ctx, qlen, device_input, samples, next,
-    /// logprobs, prompt logprobs, tokens, admitted `(req, seq_id)` pairs, state ops
+    /// logprobs, prompt logprobs, prev row, tokens, admitted `(req, seq_id)` pairs, state ops
     /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released.
     pub fn encode(&self) -> Vec<u8> {
         let n = self.req.len();
@@ -297,6 +300,7 @@ impl BatchPlan {
         w.extend(self.next.iter().map(|&x| x as i64));
         w.extend(self.logprobs.iter().map(|&x| x as i64));
         w.extend(self.prompt_logprobs.iter().map(|&x| x as i64));
+        w.extend(self.prev_row.iter().map(|&x| x as i64));
         w.extend(self.tokens.iter().map(|&x| x as i64));
         for &(req, seq_id) in &self.admitted {
             w.extend_from_slice(&[req as i64, seq_id as i64]);

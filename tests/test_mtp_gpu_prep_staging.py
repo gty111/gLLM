@@ -210,3 +210,24 @@ def test_publish_matches_reference(greedy, k):
     assert torch.equal(state.relay_hidden[:n], ref_hidden)
     if greedy:
         assert state.num_accepted[:n].tolist() == na.tolist()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_remap_takes_the_rows_the_core_names():
+    """Successor row ``i`` takes live row ``rows[i]``; an identical cohort
+    moves nothing; rows outside the live cohort are refused."""
+    dev = torch.device("cuda")
+    state = MtpAsyncBatchState(max_batch_size=8, k=2, hidden_size=4,
+                               hidden_dtype=torch.float32, device=dev)
+    hidden = torch.arange(12, dtype=torch.float32, device=dev).view(3, 4)
+    state.install((7, 8, 9), torch.tensor([10, 11, 12], device=dev),
+                  torch.tensor([70, 80, 90], device=dev), hidden)
+    assert state.remap([0, 1, 2]) is False
+    assert state.remap([2, 0]) is True
+    assert state.seq_ids == (9, 7) and state.batch_size == 2
+    assert state.relay_tokens[:2].tolist() == [90, 70]
+    assert state.context_lens[:2].tolist() == [12, 10]
+    torch.testing.assert_close(state.relay_hidden[:2], hidden[[2, 0]])
+    for bad in ([2], [0, 0], []):
+        with pytest.raises(ValueError):
+            state.remap(bad)
