@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from math import lcm
 from typing import Dict, List, Optional
 
+import numpy as np
 import torch
 from logger import logger
 
@@ -80,6 +81,11 @@ class _Launched:
     lp_k: Optional[int]
     seqs: list
     samples: list
+    # Per row: request slot, and top-token counts of its logprobs and
+    # prompt logprobs (-1: none), from the plan.
+    reqs: list
+    logprobs: list
+    prompt_logprobs: list
     # Keeps the staged CPU input alive until the forward stream consumed it.
     input_data: object = None
     # A speculative step: its device completion and decode rows.
@@ -283,7 +289,9 @@ class CoreWorker(Worker):
                 int(seq.output_len),
                 bool(seq.ignore_eos),
                 hash_prompt=hash_prompt,
-                prompt_logprobs=bool(seq.prompt_logprobs_enabled),
+                logprobs=int(seq.num_top_logprobs) if seq.logprobs_enabled else -1,
+                prompt_logprobs=(
+                    int(seq.num_prompt_logprobs) if seq.prompt_logprobs_enabled else -1),
                 sampling=sampling,
                 repetition_penalty=float(getattr(seq, "repetition_penalty", 1.0)),
                 mrope_delta=int(getattr(seq, "mrope_delta", 0) or 0),
@@ -564,7 +572,7 @@ class CoreWorker(Worker):
         copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, counts, padded)
         return _Launched(
             plan.step, copy_done, batch_size, buf_idx, lp_k, seqs,
-            plan.view("samples").tolist(), input_data,
+            plan.view("samples").tolist(), *self._row_logprobs(plan), input_data,
         )
 
     def _send_plan(self, plan, dp_counts=None, dp_padded_size=None) -> None:
@@ -613,7 +621,7 @@ class CoreWorker(Worker):
             mr._mtp_staged_step = None
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
-            completion=completion, decode=decode,
+            *self._row_logprobs(plan), completion=completion, decode=decode,
         )
 
     def collect(self, step: int):
@@ -661,6 +669,11 @@ class CoreWorker(Worker):
                 tokens.append(token)
         mr._mtp_seeds.commit(reqs, tokens)
 
+    @staticmethod
+    def _row_logprobs(plan):
+        return (plan.view("req").tolist(), plan.view("logprobs").tolist(),
+                plan.view("prompt_logprobs").tolist())
+
     def _logprob_rows(self, entry: _Launched):
         """Per row, the sampled token's logprobs for a request that asked."""
         if entry.lp_k is None:
@@ -672,10 +685,9 @@ class CoreWorker(Worker):
             ids = mr.lp_topid_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
             vals = mr.lp_topval_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
         rows = [None] * len(entry.seqs)
-        for i, seq in enumerate(entry.seqs):
-            if not (entry.samples[i] and seq.logprobs_enabled):
+        for i, n in enumerate(entry.logprobs):
+            if not (entry.samples[i] and n >= 0):
                 continue
-            n = seq.num_top_logprobs
             rows[i] = (sampled[i], ids[i][:n], vals[i][:n]) if k > 0 else (sampled[i], [], [])
         return rows
 
@@ -684,13 +696,13 @@ class CoreWorker(Worker):
         request: the core sends them with the row's token. A pipelined step
         takes them from the last stage's sidecar (``shipped``)."""
         out = []
-        for i, seq in enumerate(entry.seqs):
-            if not (entry.samples[i] and seq.prompt_logprobs_enabled):
+        for i, (n, req) in enumerate(zip(entry.prompt_logprobs, entry.reqs)):
+            if not (entry.samples[i] and n >= 0):
                 continue
             if self._pipelined:
-                data = shipped.get(seq.seq_id) if shipped else None
+                data = shipped.get(req) if shipped else None
             else:
-                data = self.model_runner.take_prompt_logprobs(seq.seq_id)
+                data = self.model_runner.take_prompt_logprobs(req)
             if data is not None:
                 out.append((i, data))
         return out
@@ -698,7 +710,7 @@ class CoreWorker(Worker):
     def _collect_sidecar(self, entry: _Launched):
         """Logprobs of a pipelined step, which the last stage sends: per row
         as ``_logprob_rows``, and the prompt logprobs it completed."""
-        if not any(seq.logprobs_enabled or seq.prompt_logprobs_enabled for seq in entry.seqs):
+        if max(entry.logprobs, default=-1) < 0 and max(entry.prompt_logprobs, default=-1) < 0:
             return None, None
         sidecar = self.comm.recv_tokens(block=True)
         if not (isinstance(sidecar, tuple) and len(sidecar) == 3
@@ -706,10 +718,9 @@ class CoreWorker(Worker):
             raise RuntimeError(f"invalid PP logprobs sidecar: {sidecar!r}")
         _, logprobs, prompt_logprobs = sidecar
         rows = [None] * len(entry.seqs)
-        for i, seq in enumerate(entry.seqs):
-            if logprobs is None or not (entry.samples[i] and seq.logprobs_enabled):
+        for i, n in enumerate(entry.logprobs):
+            if logprobs is None or not (entry.samples[i] and n >= 0):
                 continue
-            n = seq.num_top_logprobs
             sampled, ids, vals = logprobs[i]
             rows[i] = (sampled, ids[:n], vals[:n])
         return rows, prompt_logprobs
@@ -731,10 +742,7 @@ class CoreWorker(Worker):
     def speculate(self, seq_ids, ctx) -> bool:
         mr = self.model_runner
         seqs = [self._waiting[i] for i in seq_ids]
-        return bool(
-            mr.mtp_sampling_compatible(seqs)
-            and mr.mtp_begin_iter(len(seqs), seqs=seqs, ctx=ctx)
-        )
+        return bool(mr.mtp_begin_iter(len(seqs), seqs=seqs, ctx=ctx))
 
     def can_chain(self, seq_ids) -> bool:
         return bool(self.model_runner.mtp_async_can_chain([self._waiting[i] for i in seq_ids]))
@@ -779,10 +787,11 @@ class CoreWorker(Worker):
     def _drop(self, seq_id: int) -> None:
         mr = self.model_runner
         seq = self.follower_store.evict(seq_id)
-        if seq is not None:
-            if self._by_req.get(seq._req) is seq:
-                del self._by_req[seq._req]
-        mr.free_follower_state(seq_id)
+        req = None
+        if seq is not None and self._by_req.get(seq._req) is seq:
+            req = seq._req
+            del self._by_req[req]
+        mr.free_follower_state(seq_id, req)
 
     def _follow(self, plan, payload) -> list:
         """The plan's deltas, applied to this stage's records as ``_apply``
@@ -835,9 +844,9 @@ class CoreWorker(Worker):
         mr.prepare_input_gpu()
         copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(
             mr, payload.dp_counts if self._dp else None, payload.dp_padded_size)
-        if is_output_rank() and any(
-            seq.logprobs_enabled or seq.prompt_logprobs_enabled for seq in input_data.seqs
-        ):
+        tops = input_data.row_logprobs_cpu
+        prompt_tops = input_data.row_prompt_logprobs_cpu
+        if is_output_rank() and ((tops >= 0).any() or (prompt_tops >= 0).any()):
             # The first stage waits for this per step that asked for them.
             copy_done.synchronize()
             logprobs = None
@@ -849,7 +858,16 @@ class CoreWorker(Worker):
                     (sampled[i], ids[i] if ids else [], vals[i] if vals else [])
                     for i in range(batch_size)
                 ]
-            self.comm.send_tokens(("overlap_logprobs", logprobs, mr.take_prompt_logprobs()))
+            # A prompt's logprobs go back with a row that samples, which the
+            # first stage hands to the core.
+            samples = input_data.row_samples_cpu
+            reqs = input_data.row_req_cpu
+            prompt = {}
+            for i in np.flatnonzero((prompt_tops >= 0) & (samples != 0)).tolist():
+                data = mr.take_prompt_logprobs(int(reqs[i]))
+                if data is not None:
+                    prompt[int(reqs[i])] = data
+            self.comm.send_tokens(("overlap_logprobs", logprobs, prompt))
         self._in_flight.append((copy_done, input_data))
         self._retire(self._lag)
 

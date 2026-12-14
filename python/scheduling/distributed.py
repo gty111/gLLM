@@ -12,7 +12,7 @@ the first stage applies them to its ``GenerationSequence`` records.
 What a plan does not carry rides along in a :class:`SchedulePayload`:
 
 * :class:`SeqRegister` -- the immutable per-request fields (prompt, sampling
-  parameters, logprob flags, ``mm_contents``, structured output), sent once
+  parameters, ``mm_contents``, structured output), sent once
   when the core admits a request to a slot. The slot (and the later
   stage's record) lasts until the request retires, preemptions included.
 * ``frees`` -- requests released between plans (by request id).
@@ -56,19 +56,9 @@ class SeqRegister:
     top_p: float
     top_k: int
     repetition_penalty: float
-    # Generation-logprobs flags: the output rank (a follower under PP>1) needs
-    # these to know which seqs want per-token logprobs and how many top
-    # alternatives to report.
-    logprobs_enabled: bool = False
-    num_top_logprobs: int = 0
-    # Prompt-logprobs flags (PP>1): the output-rank follower computes prompt
-    # logprobs over the full prompt during prefill (it holds the hidden states
-    # + LM head), so it needs the request flag, the top-k count, and the
-    # original prompt length. The follower must also keep the full prompt
-    # ``token_ids`` (to look up the target token at each position) -- forced on
-    # via ``_keeps_token_ids`` when ``prompt_logprobs_enabled``.
-    prompt_logprobs_enabled: bool = False
-    num_prompt_logprobs: int = 0
+    # The output-rank follower computes prompt logprobs (the plan names
+    # which rows and how many top tokens) and needs the original prompt
+    # length for them.
     raw_prompt_len: int = 0
     # ``mm_contents`` is the dict produced by
     # ``ModelRunner.extract_modify_mm`` ({"image": [...], "video": [...]}).
@@ -135,10 +125,6 @@ _REGISTER_FIELDS = {
     "top_p": None,
     "top_k": None,
     "repetition_penalty": None,
-    "logprobs_enabled": None,
-    "num_top_logprobs": None,
-    "prompt_logprobs_enabled": None,
-    "num_prompt_logprobs": None,
     "raw_prompt_len": None,
     "mm_contents": lambda seq, use_mm: seq.mm_contents if use_mm else None,
     # The repetition-penalty mask seeds from the prompt.

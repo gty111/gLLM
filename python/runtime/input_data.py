@@ -420,6 +420,11 @@ class InputData:
         self.row_penalty_cpu = step.penalty
         self.row_penalty_row_cpu = step.penalty_row
         self.row_samples_cpu = step.view("samples")
+        # Top tokens each row reports with its sampled token's logprob, and
+        # with its prompt tokens' logprobs while the core still expects
+        # them (-1: none).
+        self.row_logprobs_cpu = step.view("logprobs")
+        self.row_prompt_logprobs_cpu = step.view("prompt_logprobs")
         # The token after a row that runs short of its prompt end, else -1.
         self.row_next_cpu = step.view("next")
         pages = meta[:, RowField.PAGES].astype(np.int32)
@@ -755,6 +760,8 @@ class InputData:
         "row_penalty_cpu",
         "row_penalty_row_cpu",
         "row_samples_cpu",
+        "row_logprobs_cpu",
+        "row_prompt_logprobs_cpu",
         "row_next_cpu",
         "sample_first_row",
         "row_pages_cpu",

@@ -204,15 +204,6 @@ class MtpMixin:
         index = async_tensor_h2d(last.tolist(), torch.int64, hidden.device, True)
         self._mtp_seeds.record(reqs[rows].tolist(), ends.tolist(), hidden.index_select(0, index))
 
-    @staticmethod
-    def mtp_sampling_compatible(seqs) -> bool:
-        # Verify still does not collect generation logprobs. Repetition
-        # penalties are applied causally in both draft and target sampling.
-        return not any(
-            getattr(s, "logprobs_enabled", False)
-            for s in seqs
-        )
-
     def prepare_input_mtp(self, seqs: List[GenerationSequence]) -> None:
         """Minimal prep for a fused MTP step: batch bookkeeping only.
 

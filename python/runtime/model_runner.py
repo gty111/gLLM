@@ -1,7 +1,7 @@
 import gc
 import time
 from contextlib import nullcontext as _nullcontext
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -188,14 +188,14 @@ class ModelRunner(
         # sampled tokens (incl. over the token socket under PP>1). ``None`` when
         # the last batch requested no logprobs.
         self._last_logprobs = None
-        # Prompt logprobs per seq_id: lists still filling across prefill
-        # chunks, completed lists not yet claimed (by the first stage's
-        # collect, or the PP output rank's sidecar), and the requests whose
-        # prompt is done, so a re-prefill after preemption neither recomputes
-        # nor resends them. All dropped in ``free_follower_state``.
+        # Prompt logprobs per request slot: lists still filling across
+        # prefill chunks, and completed lists not yet claimed (by the first
+        # stage's collect, or the PP output rank's sidecar). The plan asks
+        # for a prompt's logprobs only until the engine core received them,
+        # so a prompt recomputed after a preemption computes none. Both
+        # dropped in ``free_follower_state``.
         self._prompt_logprobs: Dict[int, list] = {}
         self._prompt_logprobs_ready: Dict[int, list] = {}
-        self._prompt_logprobs_done: Set[int] = set()
 
         self.use_mm = self.model_loader.use_mm
         self.use_mla = self.model_loader.use_mla
@@ -570,11 +570,12 @@ class ModelRunner(
     # representation. All are populated in ``init`` (or ``__init__`` where
     # noted) and read only afterwards.
 
-    def take_prompt_logprobs(self, seq_id: Optional[int] = None):
-        """Claim ``seq_id``'s completed prompt logprobs (``None`` while
-        incomplete), or every completed list as ``{seq_id: list}``."""
-        if seq_id is not None:
-            return self._prompt_logprobs_ready.pop(seq_id, None)
+    def take_prompt_logprobs(self, req: Optional[int] = None):
+        """Claim the completed prompt logprobs of request slot ``req``
+        (``None`` while incomplete), or every completed list as
+        ``{req: list}``."""
+        if req is not None:
+            return self._prompt_logprobs_ready.pop(req, None)
         ready, self._prompt_logprobs_ready = self._prompt_logprobs_ready, {}
         return ready
 
@@ -1224,26 +1225,24 @@ class ModelRunner(
         return self.input_data.num_prefills == 0
 
     @staticmethod
-    def _build_logprob_rows(seqs, logprobs):
+    def _build_logprob_rows(tops, logprobs):
         """Materialize per-batch-row generation logprobs as a Python list.
 
         ``logprobs`` is the GPU tuple from ``Sampler.compute_logprobs``
-        (``sampled`` ``[B]``, ``top_vals`` ``[B, k]``, ``top_ids`` ``[B, k]``).
-        Returns a list aligned with ``seqs`` (batch order): ``None`` for seqs
-        that did not request logprobs, else ``(sampled, top_ids, top_vals)``
-        sliced to that seq's own ``num_top_logprobs``. The scheduler keys into
-        this by batch index.
+        (``sampled`` ``[B]``, ``top_vals`` ``[B, k]``, ``top_ids`` ``[B, k]``)
+        and ``tops`` each row's top-token count from the plan (-1: none).
+        Returns a list in batch order: ``None`` for rows without logprobs,
+        else ``(sampled, top_ids, top_vals)`` sliced to the row's own count.
         """
         sampled, top_vals, top_ids = logprobs
         sampled = sampled.cpu().tolist()
         top_vals = top_vals.cpu().tolist()
         top_ids = top_ids.cpu().tolist()
         rows = []
-        for i, seq in enumerate(seqs):
-            if not seq.logprobs_enabled:
+        for i, k in enumerate(tops):
+            if k < 0:
                 rows.append(None)
                 continue
-            k = seq.num_top_logprobs
             rows.append((sampled[i], top_ids[i][:k], top_vals[i][:k]))
         return rows
 
@@ -1274,7 +1273,8 @@ class ModelRunner(
         ranks, so the collective is balanced. Each rank computes the same
         result; only the output rank's copy is actually shipped (others drop).
         """
-        if not any(getattr(s, "prompt_logprobs_enabled", False) for s in seqs):
+        tops = self.input_data.row_prompt_logprobs_cpu
+        if not (tops >= 0).any():
             return
         # Models expose ``logits_from_hidden`` to project arbitrary positions to
         # full-vocab logits (LM-head placement stays a model-internal detail).
@@ -1287,10 +1287,12 @@ class ModelRunner(
         rows_per_step = max(
             1, _PROMPT_LOGPROBS_STEP_BYTES // (4 * (vocab_size or (1 << 18)))
         )
+        reqs = self.input_data.row_req_cpu
         for i, seq in enumerate(seqs):
-            if (not getattr(seq, "prompt_logprobs_enabled", False)
-                    or seq.seq_id in self._prompt_logprobs_done):
+            k = int(tops[i])
+            if k < 0:
                 continue
+            req = int(reqs[i])
             c0, end, ids = rows.span(i)
             prompt_len = seq.raw_prompt_len
             start = int(rows.qsl[i])
@@ -1309,7 +1311,6 @@ class ModelRunner(
             target = torch.tensor(
                 target_ids, device=hidden_states.device, dtype=torch.long
             ).view(-1, 1)
-            k = seq.num_prompt_logprobs
             sampled, top_vals, top_ids = [], [], []
             # Full-vocab logprobs for a whole prefill chunk would need
             # rows x vocab floats (GiBs for a long prompt); project a bounded
@@ -1329,9 +1330,9 @@ class ModelRunner(
             if k == 0:
                 top_vals = [[] for _ in range(jmax)]
                 top_ids = [[] for _ in range(jmax)]
-            data = self._prompt_logprobs.get(seq.seq_id)
+            data = self._prompt_logprobs.get(req)
             if data is None:
-                data = self._prompt_logprobs[seq.seq_id] = [None] * prompt_len
+                data = self._prompt_logprobs[req] = [None] * prompt_len
             for j in range(jmax):
                 pos = c0 + 1 + j
                 data[pos] = (
@@ -1344,9 +1345,8 @@ class ModelRunner(
             # end of the prompt (c0 + n >= prompt_len). At that point every
             # position 1..prompt_len-1 is filled, so the list is complete.
             if c0 + n >= prompt_len:
-                del self._prompt_logprobs[seq.seq_id]
-                self._prompt_logprobs_ready[seq.seq_id] = data
-                self._prompt_logprobs_done.add(seq.seq_id)
+                del self._prompt_logprobs[req]
+                self._prompt_logprobs_ready[req] = data
 
     @torch.inference_mode()
     def step_once(self, dp_padded_size: Optional[int] = None):
@@ -1354,7 +1354,8 @@ class ModelRunner(
         # Fused MTP path: every seq's uncached token already has a draft seed
         # (recorded by whichever target forward sampled it), so the step goes
         # straight to draft/verify. Anything else runs the ordinary forward
-        # below, which records the seeds for the next step.
+        # below, which records the seeds for the next step. The engine core
+        # never speculates a step that reports logprobs.
         if (
             self.mtp_enabled
             and dp_padded_size is None
@@ -1364,7 +1365,6 @@ class ModelRunner(
             and self.input_data.num_decodes > 0
             and self.mtp_speculate_batch(self.input_data.num_decodes)
             and self.check_decode_batch()
-            and self.mtp_sampling_compatible(self.input_data.seqs)
         ):
             seqs = self.input_data.seqs[: self.input_data.num_decodes]
             if seqs:
@@ -1418,15 +1418,12 @@ class ModelRunner(
             # the token socket under PP>1, where the sampling rank is a follower.
             seqs = self.input_data.seqs
             self._last_logprobs = None
-            if is_output_rank() and any(s.logprobs_enabled for s in seqs):
-                num_logprobs = max(
-                    (s.num_top_logprobs for s in seqs if s.logprobs_enabled),
-                    default=0,
-                )
+            tops = self.input_data.row_logprobs_cpu
+            if is_output_rank() and (tops >= 0).any():
                 next_tokens_gpu, logprobs = self.sampler.forward_gpu(
-                    logits, self.input_data, True, num_logprobs
+                    logits, self.input_data, True, int(tops.max())
                 )
-                self._last_logprobs = self._build_logprob_rows(seqs, logprobs)
+                self._last_logprobs = self._build_logprob_rows(tops.tolist(), logprobs)
                 next_tokens = next_tokens_gpu.cpu().tolist()
             elif any(getattr(s, "structured_output", None) is not None for s in seqs):
                 next_tokens_gpu = self.sampler.forward_gpu(logits, self.input_data)
@@ -1468,16 +1465,16 @@ class ModelRunner(
         """Drop a released request's per-seq runner state; pages and state
         blocks belong to the engine core.
 
-        Drops the draft seed of the request's slot ``req`` (when it held
-        one) and, for VL on the first PP rank, the ``embedding_cache`` row
-        (otherwise each finished VL request leaks a multimodal-embedding
-        tensor), and its prompt logprobs.
+        Drops the prompt logprobs and draft seed of the request's slot
+        ``req`` (when it held one) and, for VL on the first PP rank, the
+        ``embedding_cache`` row (otherwise each finished VL request leaks a
+        multimodal-embedding tensor).
         """
-        self._prompt_logprobs.pop(seq_id, None)
-        self._prompt_logprobs_ready.pop(seq_id, None)
-        self._prompt_logprobs_done.discard(seq_id)
-        if req is not None and self.mtp_enabled:
-            self._mtp_seeds.release(req)
+        if req is not None:
+            self._prompt_logprobs.pop(req, None)
+            self._prompt_logprobs_ready.pop(req, None)
+            if self.mtp_enabled:
+                self._mtp_seeds.release(req)
         if self.use_mm and is_first_pp_rank():
             self.embedding_cache.pop(seq_id, None)
             self._disagg_free(seq_id)
@@ -1834,19 +1831,13 @@ class OverlapModelRunner(ModelRunner):
                 for s in self.input_data.seqs
             ))
             if _sample_here:
-                seqs = self.input_data.seqs
                 # The current forward is already enqueued. Advance grammar
                 # from the previous authoritative D2H result while it runs;
                 # only mask application and sampling follow on the GPU stream.
                 structured = self.sampler.prepare_structured(logits, self.input_data)
-                if is_output_rank() and any(s.logprobs_enabled for s in seqs):
-                    lp_k = min(
-                        self._max_top_logprobs,
-                        max(
-                            (s.num_top_logprobs for s in seqs if s.logprobs_enabled),
-                            default=0,
-                        ),
-                    )
+                tops = self.input_data.row_logprobs_cpu
+                if is_output_rank() and (tops >= 0).any():
+                    lp_k = min(self._max_top_logprobs, int(tops.max()))
                     next_tokens_gpu, lp_gpu = self.sampler.forward_gpu(
                         logits, self.input_data, True, lp_k, structured=structured
                     )
@@ -1857,7 +1848,8 @@ class OverlapModelRunner(ModelRunner):
                     next_tokens_gpu = _nt
             # Prompt logprobs accumulate directly onto the (real) seqs; the
             # scheduler ships the completed list once the prompt finishes
-            # prefill. Gated inside the helper on ``prompt_logprobs_enabled``.
+            # prefill. Gated inside the helper on the plan's prompt-logprobs
+            # counts.
             # Run on ALL last-PP TP ranks (outside the output-rank block): it
             # re-enters the LM head (a TP all-gather) and must stay balanced
             # across the TP group. Every rank has identical seqs, so the result

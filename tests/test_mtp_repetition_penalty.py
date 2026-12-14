@@ -17,13 +17,6 @@ from gllm.speculative.repetition_penalty import (
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
 
-def test_penalty_allows_mtp_but_logprobs_still_fall_back():
-    seqs = [SimpleNamespace(repetition_penalty=p) for p in (1.0, 1.05, 0.8)]
-    assert ModelRunner.mtp_sampling_compatible(seqs)
-    seqs[1].logprobs_enabled = True
-    assert not ModelRunner.mtp_sampling_compatible(seqs)
-
-
 def _penalties(*seqs):
     return np.array([s.repetition_penalty for s in seqs], dtype=np.float32)
 

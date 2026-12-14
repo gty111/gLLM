@@ -245,18 +245,6 @@ def test_no_grammar_gpu_work_for_ordinary_requests(monkeypatch):
     assert result.tolist() == [1]
 
 
-def test_mtp_sampling_supports_constraints_but_preserves_optional_features():
-    from gllm.runtime.model_runner import ModelRunner
-
-    a = seq()
-    assert ModelRunner.mtp_sampling_compatible([a])
-    a.logprobs_enabled = True
-    assert not ModelRunner.mtp_sampling_compatible([a])
-    a.logprobs_enabled = False
-    a.repetition_penalty = 1.1
-    assert ModelRunner.mtp_sampling_compatible([a])
-
-
 def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
     a = seq(so.StructuredOutput('{"const":{"x":1}}'))
     candidates = [[ord('{'), ord('x'), ord('!')]]

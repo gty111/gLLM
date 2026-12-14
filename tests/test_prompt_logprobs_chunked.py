@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -28,15 +29,22 @@ def _seq(seq_id, token_ids, top):
         prompt_len=len(token_ids),
         computed_token_num=0,
         to_compute_token_num=len(token_ids),
-        prompt_logprobs_enabled=True,
         num_prompt_logprobs=top,
     )
+
+
+def _input(seqs, rows, tops=None):
+    """The staged rows, with the plan's request slots (the seq ids here)
+    and prompt-logprobs counts."""
+    tops = [s.num_prompt_logprobs for s in seqs] if tops is None else tops
+    return SimpleNamespace(staged_rows=lambda: rows,
+                           row_req_cpu=np.array([s.seq_id for s in seqs]),
+                           row_prompt_logprobs_cpu=np.array(tops))
 
 
 def _runner():
     runner = ModelRunner.__new__(ModelRunner)
     runner._prompt_logprobs, runner._prompt_logprobs_ready = {}, {}
-    runner._prompt_logprobs_done = set()
     runner.mtp_enabled = runner.use_mm = False
     return runner
 
@@ -51,7 +59,7 @@ def test_prompt_logprobs_project_bounded_rows_and_match_one_shot(monkeypatch):
     runner.model = SimpleNamespace(logits_from_hidden=head)
     runner.model_loader = SimpleNamespace(vocab_size=vocab)
     seqs = [_seq(1, torch.randint(vocab, (11,)).tolist(), 3), _seq(2, torch.randint(vocab, (6,)).tolist(), 0)]
-    runner.input_data = SimpleNamespace(staged_rows=lambda: staged(seqs)["rows"])
+    runner.input_data = _input(seqs, staged(seqs)["rows"])
     hidden = torch.randn(17, hidden_size)
 
     runner._compute_prompt_logprobs(seqs, hidden)
@@ -93,7 +101,7 @@ def test_chunked_prompt_takes_the_next_token_from_the_plan():
         seq.computed_token_num, seq.to_compute_token_num = start, end - start
         rows = staged([seq])["rows"]
         seq.token_ids = None  # the plan carries every target
-        runner.input_data = SimpleNamespace(staged_rows=lambda: rows)
+        runner.input_data = _input([seq], rows)
         runner._compute_prompt_logprobs([seq], hidden[start:end])
         seq.token_ids = prompt
         assert (3 in runner._prompt_logprobs_ready) == (end == 9)
@@ -103,12 +111,19 @@ def test_chunked_prompt_takes_the_next_token_from_the_plan():
         token, value, _, _ = data[pos]
         assert token == prompt[pos]
         assert abs(value - full[pos - 1, token].item()) < 1e-6
-    # A re-prefill after preemption neither recomputes nor resends them.
+    # A re-prefill after preemption, once the core has the logprobs, asks
+    # for none: nothing is recomputed or resent.
     calls = len(head.rows)
     seq.computed_token_num, seq.to_compute_token_num = 0, 9
     rows = staged([seq])["rows"]
-    runner.input_data = SimpleNamespace(staged_rows=lambda: rows)
+    runner.input_data = _input([seq], rows, [-1])
     runner._compute_prompt_logprobs([seq], hidden)
     assert len(head.rows) == calls and runner.take_prompt_logprobs() == {}
-    runner.free_follower_state(3)
-    assert 3 not in runner._prompt_logprobs_done
+    # A partial list goes with its request slot.
+    seq.computed_token_num, seq.to_compute_token_num = 0, 4
+    rows = staged([seq])["rows"]
+    runner.input_data = _input([seq], rows)
+    runner._compute_prompt_logprobs([seq], hidden[:4])
+    assert 3 in runner._prompt_logprobs
+    runner.free_follower_state(99, 3)
+    assert 3 not in runner._prompt_logprobs

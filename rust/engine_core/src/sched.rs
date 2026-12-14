@@ -6,7 +6,7 @@
 
 use crate::config::{Config, ScheduleMethod};
 use crate::kv::KvCache;
-use crate::plan::{BatchPlan, Collected, Output};
+use crate::plan::{BatchPlan, Collected, LogprobRow, Output, PromptLogprob};
 use crate::request::{Extras, Request};
 use crate::{bail, Result};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -322,6 +322,20 @@ impl Core {
 
     /// The repetition-penalty pool row of request `r`, handed out on its
     /// first launch; 0 without a penalty.
+    /// Row `idx`'s logprobs from a collected step. A request's prompt
+    /// logprobs go out once: a copy the runner computed again after a
+    /// preemption is dropped.
+    fn take_extras(req: &mut Request, got: &mut Collected, idx: usize) -> (Option<LogprobRow>, Option<Vec<PromptLogprob>>) {
+        let (logprobs, mut prompt) = got.take_extras(idx);
+        if prompt.is_some() {
+            if req.prompt_logprobs_sent {
+                prompt = None;
+            }
+            req.prompt_logprobs_sent = true;
+        }
+        (logprobs, prompt)
+    }
+
     fn penalty_row(&mut self, r: u32) -> u32 {
         let req = self.rq(r);
         if req.extras.repetition_penalty == 1.0 || req.penalty_row > 0 {
@@ -497,10 +511,11 @@ impl Core {
             let computed_prompt = req.computed_prompt();
             let eos = !req.ignore_eos && req.finish_tokens.contains(&tok);
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
+            let extras = Self::take_extras(&mut req, &mut got, d.idx);
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.push_row(d.seq_id, vec![tok], got.take_extras(d.idx));
+                out.push_row(d.seq_id, vec![tok], extras);
                 if eos || at_max {
                     self.retire(d.req, &mut out, Release::NextLaunch)?;
                 }
@@ -571,10 +586,11 @@ impl Core {
             let finished = computed_prompt
                 && ((!req.ignore_eos && req.finish_tokens.contains(&row[kept - 1]))
                     || req.generated() >= req.output_len);
+            let extras = Self::take_extras(&mut req, &mut got, d.idx);
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.push_row(d.seq_id, row[..kept].to_vec(), got.take_extras(d.idx));
+                out.push_row(d.seq_id, row[..kept].to_vec(), extras);
             }
             if finished {
                 let release = match defer.as_deref_mut() {
@@ -909,7 +925,7 @@ impl Core {
                 self.defer_prefill(r, fresh, counts, &mut deferred)?;
                 continue;
             }
-            if self.kv.has_prefix() && self.rq(r).computed == 0 && !self.rq(r).extras.prompt_logprobs {
+            if self.kv.has_prefix() && self.rq(r).computed == 0 && !self.rq(r).owes_prompt_logprobs() {
                 let mut req = self.reqs[r as usize].take().unwrap();
                 let res = self.kv.retain_prefix(&mut req);
                 self.reqs[r as usize] = Some(req);
@@ -1294,6 +1310,8 @@ impl Core {
             let samples = verifying || ctx + qlen >= req.prompt_len;
             plan.samples.push(samples);
             plan.next.push(if samples { -1 } else { req.tokens[ctx + qlen] });
+            plan.logprobs.push(req.extras.logprobs);
+            plan.prompt_logprobs.push(if req.owes_prompt_logprobs() { req.extras.prompt_logprobs } else { -1 });
         }
         if self.kv.has_state() {
             plan.snapshot = vec![-1; rows.len()];
@@ -1450,7 +1468,14 @@ impl Core {
         let fits = n > 0
             && batch.width > 1
             && n * batch.width <= self.cfg.max_num_batched_tokens
-            && (self.cfg.spec_max_batch == 0 || n <= self.cfg.spec_max_batch);
+            && (self.cfg.spec_max_batch == 0 || n <= self.cfg.spec_max_batch)
+            // A speculative step reports no logprobs: neither for its verify
+            // rows nor for the prompts it prefills alongside them, whose last
+            // chunk samples a first token.
+            && batch.rows.iter().enumerate().all(|(i, r)| {
+                self.reqs[r.req as usize].as_ref().filter(|q| q.seq_id == r.seq_id)
+                    .is_none_or(|q| q.extras.logprobs < 0 && (i < n || !q.owes_prompt_logprobs()))
+            });
         Ok((fits && rn.speculate(&ids, &ctx)?).then_some(ids))
     }
 

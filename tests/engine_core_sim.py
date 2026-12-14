@@ -464,7 +464,8 @@ class RustDriver:
     """``EngineCore.tick`` with this object as its runner."""
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
-                 state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8):
+                 state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8,
+                 logprobs=()):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
@@ -492,6 +493,13 @@ class RustDriver:
         # the most rows ever held at once (rows never go past it).
         self.penalty_rows: Dict[int, int] = {}
         self.penalty_peak = 0
+        # Requests that report sampled-token logprobs; requests that want
+        # prompt logprobs, and those whose prompt logprobs the core received.
+        self.logprobs = set(logprobs)
+        self.wants_prompt: set = set()
+        self.prompt_sent: set = set()
+        # Per launched step, the rows that return their prompt's logprobs.
+        self.prompt_rows: Dict[int, list] = {}
         # The runner's device page table, written only by the plans' writes.
         self.device_table: Dict[int, Dict[int, int]] = {}
 
@@ -563,6 +571,16 @@ class RustDriver:
                 self.penalty_rows[r] = row
                 self.penalty_peak = max(self.penalty_peak, len(self.penalty_rows))
                 assert row <= self.penalty_peak, "pool rows not compact"
+        # Logprobs: as the request asked; prompt logprobs only until the core
+        # received them; a speculative step reports none.
+        tops, prompt_tops = plan["logprobs"], plan["prompt_logprobs"]
+        for i, r in enumerate(plan["req"]):
+            sid = self.seq_of[r]
+            assert tops[i] == (2 if sid in self.logprobs else -1), "row logprobs"
+            owed = sid in self.wants_prompt and sid not in self.prompt_sent
+            assert prompt_tops[i] == (0 if owed else -1), "row prompt logprobs"
+            if width > 1:
+                assert tops[i] < 0 and prompt_tops[i] < 0, "logprobs in a speculative step"
         if plan.state_width:
             # The SSM rows: cached context, and the row-end snapshot block.
             ctx, qlen = plan["ctx"], plan["qlen"]
@@ -601,10 +619,20 @@ class RustDriver:
         self.trace.plans.append(_plan_record(rows, ops))
         assert plan["step"] not in self.results
         self.results[plan["step"]] = self.gpu.run(rows, ops)
+        self.prompt_rows[plan["step"]] = [
+            (i, self.seq_of[r]) for i, r in enumerate(plan["req"])
+            if plan["prompt_logprobs"][i] >= 0 and plan["samples"][i]]
 
     def collect(self, step):
         assert step == min(self.results), "collected out of order"
-        return self.results.pop(step)
+        rows = self.results.pop(step)
+        prompt = self.prompt_rows.pop(step)
+        if not prompt:
+            return rows
+        # A row that finished its prompt returns the prompt's logprobs.
+        for _, sid in prompt:
+            self.prompt_sent.add(sid)
+        return rows, [], [(i, [None]) for i, _ in prompt]
 
     def speculate(self, seq_ids, ctx):
         return self.policy.speculate(seq_ids)
@@ -618,8 +646,12 @@ class RustDriver:
         self.embed.admit(admits, gates)
         for s in admits:
             self.core.add_request(s.seq_id, list(s.prompt), [EOS], s.output_len, False,
-                                  hash_prompt=s.hash_prompt, prompt_logprobs=s.prompt_logprobs,
+                                  hash_prompt=s.hash_prompt,
+                                  logprobs=2 if s.seq_id in self.logprobs else -1,
+                                  prompt_logprobs=0 if s.prompt_logprobs else -1,
                                   repetition_penalty=penalty_of(s.seq_id))
+            if s.prompt_logprobs:
+                self.wants_prompt.add(s.seq_id)
         for sid, limit in gates:
             self.core.set_prefill_limit(sid, limit)
         if aborts:

@@ -327,15 +327,3 @@ def test_deepseek_v4_mapping_conforms_and_maps_to_mtp_keys():
     }
     for name, expected in cases.items():
         assert mapping.checkpoint_key(name) == expected, name
-
-
-@pytest.mark.parametrize("seqs,expected", [
-    ([dict(temperature=0, top_k=20), dict(temperature=0.7, top_k=20)], True),
-    ([dict(temperature=0, top_k=20, logprobs_enabled=True)], False),
-])
-def test_dspark_speculates_sampled_batches(seqs, expected):
-    """Sampled rows use rejection sampling; only logprobs skip speculation."""
-    from gllm.speculative.mtp import MtpMixin
-
-    batch = [SimpleNamespace(**{"logprobs_enabled": False, **seq}) for seq in seqs]
-    assert MtpMixin.mtp_sampling_compatible(batch) is expected

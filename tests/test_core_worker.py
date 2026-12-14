@@ -67,6 +67,8 @@ class _InputData:
         assert plan.staged and plan.num_rows == len(seqs)
         self.memory_manager._device_page_tables.bind(seqs, plan)
         _stage_rows(seqs, plan)
+        for name in ("req", "samples", "logprobs", "prompt_logprobs"):
+            setattr(self, f"row_{name}_cpu", plan.view(name))
         if num_decodes is None:
             # A later pipeline stage: the plan says which rows decode.
             num_decodes = plan.num_decode
@@ -271,10 +273,6 @@ class _Runner:
         live = self.live or ()
         return all(s.seq_id in live or self.relay.get(s.seq_id) == c
                    for s, c in zip(seqs, ctx))
-
-    @staticmethod
-    def mtp_sampling_compatible(seqs):
-        return True
 
     def mtp_async_can_chain(self, seqs):
         # Now and then a bucket miss: the predecessor drains first.
@@ -725,19 +723,15 @@ def _check(w, specs, aborts):
 
 def test_pipelined_step_takes_prompt_logprobs_from_the_sidecar():
     """A pipelined first stage reports the prompt logprobs the last stage
-    shipped with the step, once, on the row that finished the prompt."""
+    shipped with the step, keyed by request slot, on the row that finished
+    the prompt; the plan's rows say which ask for logprobs."""
     worker = CoreWorker.__new__(CoreWorker)
     worker._pipelined = True
     data = [None, (5, -0.5, [], [])]
-    sidecar = ("overlap_logprobs", [(-0.1, [3], [-0.1]), None], {7: data})
+    sidecar = ("overlap_logprobs", [(-0.1, [3, 4], [-0.1, -2.0]), None], {3: data})
     worker.comm = SimpleNamespace(recv_tokens=lambda block: sidecar)
-    seqs = [
-        SimpleNamespace(seq_id=7, logprobs_enabled=True, num_top_logprobs=1,
-                        prompt_logprobs_enabled=True),
-        SimpleNamespace(seq_id=8, logprobs_enabled=False, num_top_logprobs=0,
-                        prompt_logprobs_enabled=False),
-    ]
-    entry = SimpleNamespace(seqs=seqs, samples=[1, 0])
+    entry = SimpleNamespace(seqs=[None, None], samples=[1, 0], reqs=[3, 5],
+                            logprobs=[1, -1], prompt_logprobs=[0, -1])
     rows, shipped = worker._collect_sidecar(entry)
     assert rows == [(-0.1, [3], [-0.1]), None]
     assert worker._prompt_logprobs(entry, shipped) == [(0, data)]
