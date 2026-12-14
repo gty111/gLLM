@@ -147,17 +147,9 @@ _WORLD_SIZE = 1
 # compressed MLA latent KV cache is sharded across replicas instead of being
 # replicated on every TP rank.
 #
-# The *experts* are, in contrast, sharded across all replicas with
-# ``EP = DP x TP`` (the DeepSeek/SGLang MoE deployment): every replica holds
-# ``1/DP`` of the routed experts. Each MoE layer therefore all-gathers the
-# per-replica tokens into the global batch, runs its local expert shard, and
-# all-reduces the result back before each replica slices out its own rows. To
-# do that the replicas *do* form a shared NCCL communicator -- the torch
-# *default* process group of size ``_DP_SIZE`` (see :func:`init_dp_ep`). gLLM's
-# own TP/PP/world bookkeeping is deliberately left in single-rank mode so each
-# replica still behaves as a self-contained column driver (own frontend
-# sockets, no PP/TP followers); only ``_EP_*`` and the DP collectives use the
-# default group.
+# With EP enabled, routed experts span a pipeline stage (EP = DP x TP).
+# Otherwise every replica owns all experts, with optional TP sharding of
+# each expert's projections. DP metadata exchange is needed in either mode.
 _DP_RANK = 0
 _DP_SIZE = 1
 # Per-forward token counts across the DP group (one int per replica), published
@@ -265,7 +257,7 @@ def init_dp_ep(
     master_port,
     assigned_layers=None,
 ):
-    """Bring up (PP x) DP-attention + Expert-Parallel (``EP = DP x TP``).
+    """Bring up (PP x) DP-attention with optional EP (``EP = DP x TP``).
 
     Layout: ``world = pp_size * dp_size * tp_size`` ranks arranged as a
     ``pp x dp x tp`` grid with
@@ -284,7 +276,7 @@ def init_dp_ep(
     * **DP subgroups** -- fix ``(pp, tp)``, vary ``dp``. Used by the MoE to
       all-gather tokens across the DP dimension *within a stage*
       (:func:`dp_gather_hidden`, :func:`dp_all_gather_meta`).
-    * **EP groups** -- fix ``pp``, all ``(dp, tp)`` (the ``S`` ranks of one
+    * **Optional EP groups** -- fix ``pp``, all ``(dp, tp)`` (the ``S`` ranks of one
       stage). The routed experts are sharded across a stage's ``S`` ranks;
       :func:`ep_all_reduce` sums the shards over :func:`get_ep_group`.
     * **PP** -- adjacent stages talk via ``rank +/- S`` (same ``(dp, tp)``),
@@ -311,9 +303,10 @@ def init_dp_ep(
     _WORLD_SIZE = world_size
     _USE_EP = use_ep
     _ASSIGNED_LAYERS = assigned_layers
-    # EP spans one pipeline stage (EP = DP x TP); each rank owns 1/S experts.
-    _EP_SIZE = stage_size if use_ep else tp_size
-    _EP_RANK = (dp_rank * tp_size + tp_rank) if use_ep else tp_rank
+    # Loaders derive their expert map from these values. Match init_dist:
+    # TP-only shards need every expert ID, even when TP is greater than one.
+    _EP_SIZE = stage_size if use_ep else 1
+    _EP_RANK = (dp_rank * tp_size + tp_rank) if use_ep else 0
     _LOCAL_RANK = local_rank
 
     init_method = f"tcp://{master_addr}:{master_port}"
@@ -359,14 +352,14 @@ def init_dp_ep(
         if global_rank in ranks:
             _DP_GROUP = g
 
-    # EP groups (routed-expert all-reduce, one per pipeline stage).
-    ep_groups = [
-        [_stage_base(pp) + i for i in range(stage_size)] for pp in range(pp_size)
-    ]
-    for ranks in ep_groups:
-        g = dist.new_group(ranks)
-        if global_rank in ranks:
-            _EP_GROUP = g
+    # All ranks use the same flag and create groups in the same order.
+    _EP_GROUP = None
+    if use_ep:
+        for pp in range(pp_size):
+            ranks = [_stage_base(pp) + i for i in range(stage_size)]
+            g = dist.new_group(ranks)
+            if global_rank in ranks:
+                _EP_GROUP = g
 
     # PP columns: fix (dp,tp), vary pp.
     pp_groups = [
@@ -470,7 +463,7 @@ def ep_all_reduce(x: torch.Tensor) -> torch.Tensor:
     across ``dp_size * tp_size`` ranks, while custom all-reduce is initialized
     only for a TP subgroup, so that topology continues to use NCCL.
     """
-    if not is_dp_attn():
+    if not is_dp_attn() or not is_use_ep():
         return tensor_model_parallel_all_reduce(x)
     dist.all_reduce(x, group=_EP_GROUP)
     return x

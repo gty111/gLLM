@@ -10,6 +10,7 @@ from gllm.distributed.parallel_state import (
     is_dp_attn,
     is_first_pp_rank,
     is_last_pp_rank,
+    is_use_ep,
     tensor_model_parallel_all_reduce,
 )
 from gllm.runtime.input_data import InputData
@@ -128,14 +129,15 @@ class DeepseekV2MOE(nn.Module):
             # MoE must not publish its result by overwriting that tensor.
             self.experts.inplace = False
 
-        # Reduce owned by this block (routed + shared are summed first). Set to
-        # ``False`` to hand the caller the partial sum for a fused norm.
-        self.reduce_results = True
+        # DP+EP finishes both reductions inside the block. Only the local
+        # path can defer a pending TP sum to the next norm via defer_reduce.
+        self.use_dp_ep = is_dp_attn() and is_use_ep()
+        self.reduce_results = not self.use_dp_ep
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
-        if is_dp_attn():
+        if self.use_dp_ep:
             return self._forward_dp_ep(hidden_states, num_tokens, hidden_dim)
 
         def routed_forward():
@@ -166,12 +168,12 @@ class DeepseekV2MOE(nn.Module):
     def _forward_dp_ep(
         self, hidden_states: torch.Tensor, num_tokens: int, hidden_dim: int
     ) -> torch.Tensor:
-        """DP-attention + Expert-Parallel MoE (``EP = DP x TP``, TP=1 here).
+        """DP-attention + Expert-Parallel MoE (``EP = DP x TP``).
 
         Each replica arrives with only *its own* tokens. The routed experts are
-        sharded across the whole DP group, so we:
+        sharded across the pipeline stage, so we:
 
-        1. run the (dense, replicated) shared experts on the local tokens;
+        1. run the shared experts on local tokens and sum any TP partials;
         2. all-gather every replica's tokens into the global batch;
         3. run this replica's local expert shard over the global batch
            (``reduce_results=False`` -> partial, non-local rows are zero);

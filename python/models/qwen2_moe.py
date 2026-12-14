@@ -9,6 +9,7 @@ from gllm.distributed.parallel_state import (
     get_ep_size,
     get_tp_size,
     is_dp_attn,
+    is_use_ep,
     tensor_model_parallel_all_reduce,
 )
 
@@ -80,17 +81,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.shared_expert_gate = torch.nn.Linear(
                 config.hidden_size, 1, bias=False, device="cuda"
             )
-        # Owned by this block rather than a ``RowParallelLinear``: the routed
-        # and shared branches are summed first and reduced once. ``False`` hands
-        # the caller the partial sum so a following norm can fuse the reduce.
-        self.reduce_results = True
+        # DP+EP finishes both reductions inside the block. Only the local
+        # path can defer a pending TP sum to the next norm via defer_reduce.
+        self.use_dp_ep = is_dp_attn() and is_use_ep()
+        self.reduce_results = not self.use_dp_ep
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # NOTE: hidden_states can have either 1D or 2D shape.
         orig_shape = hidden_states.shape
         hidden_dim = hidden_states.shape[-1]
         hidden_states = hidden_states.view(-1, hidden_dim)
-        if is_dp_attn():
+        if self.use_dp_ep:
             return self._forward_dp_ep(hidden_states, orig_shape)
         if self.shared_expert is not None:
 
