@@ -338,9 +338,10 @@ The core schedules every model family the engine serves.
 - DeepSeek-V4 compressor state, handled like recurrent state with one block
   per request and no snapshots: a prefix hit keeps its pages but computes
   the prompt again.
-- Multimodal requests: the runner computes content-derived hash ids before
-  admission and passes them with the request. Encoder-disaggregation
-  embedding arrivals are events that bound how far a prefill may advance.
+- Multimodal requests: the runner computes content-derived hash ids and the
+  prompt's media items before admission and passes them with the request.
+  Encoder-disaggregation embedding arrivals are events that bound how far a
+  prefill may advance.
 - Prompt logprobs (such requests skip prefix hits).
 - Pipeline parallelism through the forwarded plan and per-step feedback events.
 
@@ -389,21 +390,31 @@ outputs to the frontend as `IPCPackage`s.
 - DP attention: see "Multi-rank consistency". With pipeline stages, a
   filler step travels to the later stages like a plan, carrying the agreed
   counts and graph bucket, so DP and PP combine with overlap scheduling.
-- Media rows: a prompt's encoded image and video rows live in arena slots of
-  one group (`register_mm`), which compete with KV pages. For a local encoder
-  the core claims them when the prefill first needs them, a plan names them
-  (`mm_alloc`) for the runner to encode into, and the plan that computes the
-  prompt is their last reader. Released slots are zeroed by the next plan
-  (`mm_zero`) before anything else lands on their pages.
-- Encoder disaggregation: the coordinator's fanned-out events claim slots
-  before admission (`claim_media`), identically on every TP rank; admission
-  hands them to the request, which keeps them until it retires (a recompute
-  cannot encode them again). The request stays pinned until no encoder writes
-  them (`unpin`): slots it releases meanwhile wait. A claim also hands over
-  the next plan's pending zeroes and state commands, which may cover the
-  slots; the runner runs them at once, and TP0 sends the encoder its target
-  only after an event recorded behind the next step has passed. Each
-  admission and embedding arrival updates the request's prefill bound
+- Media items: a request passes its prompt's media items at admission
+  (`media`: content key, rows and token span per image or video, in prompt
+  order). Their encoded rows live in arena slots of one group
+  (`register_mm`), which compete with KV pages. The core caches items by
+  key and shares them across requests by reference count; an item no
+  request holds stays cached in an LRU, counted as free and reclaimed under
+  pressure. A prefill holds every item it has yet to read. Each plan names
+  the items the runner encodes before the forward (`mm_alloc`) and the slots
+  of every item each prefill row reads (`mm_read`); the plan that computes
+  the prompt is the request's last reader. A preempted request keeps its
+  items; a recompute after the prompt finished finds them cached or, missed,
+  claims them again. Released slots are zeroed by the next plan (`mm_zero`)
+  before anything else lands on their pages.
+- Encoder disaggregation: the same runner path reads the rows; only the
+  writer differs. The coordinator's fanned-out events claim each item before
+  admission (`claim_media`), identically on every TP rank: a cached item
+  needs no write, otherwise it stays pinned until no encoder writes it
+  (`unpin`), and only a complete item is cached for other prompts.
+  Admission hands the claims to the request. A claim also hands over the
+  next plan's pending zeroes and state commands, which may cover the slots;
+  the runner runs them at once, and TP0 sends the encoder its target only
+  after an event recorded behind the next step has passed. A recompute that
+  misses a reclaimed item asks for it again (`take_media_wants`): the
+  coordinator encodes it anew into a fresh claim. Each admission, embedding
+  arrival and refetch updates the request's prefill bound
   (`set_prefill_limit`).
 
 ## Verification

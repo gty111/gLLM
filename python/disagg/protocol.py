@@ -66,7 +66,8 @@ class EmbTarget:
 @dataclass
 class EmbCancel:
     """LM PP0 -> Encoder (job channel): stop working on (and writing) item
-    ``(seq_id, item_idx)``; it was re-dispatched to another encoder."""
+    ``(seq_id, item_idx)``: it was re-dispatched to another encoder, or its
+    rows are cached on the LM already. A later job for it is new work."""
 
     seq_id: int
     item_idx: int

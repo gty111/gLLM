@@ -357,7 +357,8 @@ def test_media_rows_live_in_core_slots(pages, prefix, state, spec_k, per_slot, d
     back from them. Slots share the arena with KV pages and state blocks."""
     specs = mm_workload(95 + pages, disagg_rate=disagg)
     kw = dict(pages=pages, prefix=prefix, method="chunked_prefill", state=state,
-              spec_k=spec_k, spec_max_batch=4 if spec_k else 0, mm_rows_per_slot=per_slot)
+              spec_k=spec_k, spec_max_batch=4 if spec_k else 0, mm_rows_per_slot=per_slot,
+              remote_media=disagg > 0)
     free = RustDriver(**kw).num_free_pages()
     driver = RustDriver(**kw)
     trace = run(driver, specs)
@@ -366,27 +367,41 @@ def test_media_rows_live_in_core_slots(pages, prefix, state, spec_k, per_slot, d
     assert driver.num_free_pages() == free
 
 
-def test_encoder_slots_wait_for_unpin():
-    """Slots claimed for an encoder before admission: a request never
-    admitted gives them back at unpin; an admitted one holds them until it
-    retires and is unpinned, in either order. Released slots come back with
-    the next claim, to be zeroed before its encoder writes."""
-    kw = dict(pages=40, prefix=False, method="chunked_prefill", mm_rows_per_slot=4)
+def test_media_items_are_shared_and_pinned():
+    """An item claimed for an outside encoder before admission is cached
+    only once it is unpinned whole; then another prompt with the same key
+    shares it. Unheld items stay cached until their slots are wanted, and a
+    claim never admitted is dropped at its unpin."""
+    from engine_core_sim import PAD, VOCAB, media_items
+
+    kw = dict(pages=40, prefix=False, method="chunked_prefill", mm_rows_per_slot=4,
+              remote_media=True)
     free = RustDriver(**kw).num_free_pages()
     driver = RustDriver(**kw)
     core = driver.core
-    slots, zero, ops = core.claim_media(7, 3)
-    assert len(slots) == 3 and zero == [] and core.media_slots() == 3
-    core.unpin(7)
+    image = [VOCAB + 100 + j for j in range(10)]
+    head, tail = list(range(3, 15)), list(range(3, 9))
+    spec = Spec(9, head + [PAD] * 10 + tail, 3, 0, hash_prompt=head + image + tail)
+    (key, rows, _, _), = media_items(spec)
+    hit, slots, zero, _ = core.claim_media(7, 0, key, 3)
+    assert not hit and len(slots) == 3 and zero == [] and core.media_slots() == 3
+    # Still pinned: another prompt with the same key gets its own copy.
+    hit, other, _, _ = core.claim_media(8, 0, key, 3)
+    assert not hit and not set(other) & set(slots)
+    driver.gpu.write_mm(slots, rows, 4)
+    core.unpin(7, 0, True)
+    core.unpin(8, 0, False)  # partly written, and never admitted
+    # Cached, and held by no request: reclaimable, not in use.
     assert core.media_slots() == 0
-    held, zero, _ = core.claim_media(8, 2)
-    assert sorted(zero) == sorted(slots)
-    run(driver, [Spec(8, list(range(3, 40)), 3, 0)])
-    assert core.media_slots() == 2  # retired, still pinned
+    trace = run(driver, [spec])
+    _check_oracle(trace, [spec])
+    assert driver.mm_hits == 1 and driver.mm_claims == 0
     core.check()
-    core.unpin(8)
+    # Finished, the item stays cached and counts as free pages.
+    assert core.media_slots() == 0 and driver.num_free_pages() == free
+    # An unpin drops a claim whose request never came.
+    core.claim_media(10, 0, key + 1, 2)
+    assert core.media_slots() == 2
+    core.unpin(10, 0, True)
     assert core.media_slots() == 0
     core.check()
-    assert driver.num_free_pages() == free
-    _, zero, _ = core.claim_media(9, 1)
-    assert sorted(zero) == sorted(held)

@@ -93,29 +93,26 @@ def test_prebuilt_input_embeds_verify_rows_as_decode_rows(monkeypatch):
 def _text_owner(**kw):
     from types import SimpleNamespace
 
-    return SimpleNamespace(**{"uses_mrope": True, "disagg_embeds": {}, **kw})
+    return SimpleNamespace(**{"uses_mrope": True, "disagg_embeds": {}, "_mm_encodes": [], **kw})
 
 
 def test_steps_without_media_skip_the_host_pass():
     """A step whose prefill rows carry no media embeds and positions every
-    token on the device; one media row (or a pending disaggregated encode)
-    keeps the multimodal pass."""
+    token on the device; one media row keeps the multimodal pass."""
     from types import SimpleNamespace
 
     from gllm.multimodal.mixin import MmMixin
 
     owner = _text_owner()
     owner._mm_text_only = lambda seqs, nd: MmMixin._mm_text_only(owner, seqs, nd)
-    media = SimpleNamespace(seq_id=1, mm_contents={"image": [object()]})
-    text = SimpleNamespace(seq_id=2, mm_contents=None)
+    media = SimpleNamespace(seq_id=1, _media=object())
+    text = SimpleNamespace(seq_id=2, _media=None)
     rows = SimpleNamespace(qsl=torch.tensor([0, 2, 9, 14]))
     # A media request's decode row does not count.
     ctx = MmMixin._mm_prepare_cpu(owner, [media, text, text], num_decodes=1, rows=rows)
     assert ctx["num_text_tokens"] == 14 and ctx["num_decode_tokens"] == 2
     assert ctx["mrope_positions"] is None and ctx["prefill_works"] == []
     assert not MmMixin._mm_text_only(owner, [text, media], 1)
-    owner.disagg_embeds = {2: object()}
-    assert not MmMixin._mm_text_only(owner, [media, text], 1)
     assert not MmMixin._mm_text_only(_text_owner(uses_mrope=False), [text], 0)
 
 

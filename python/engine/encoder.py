@@ -293,6 +293,9 @@ class Encoder:
             if isinstance(msg, EmbCancel):
                 key = (msg.seq_id, msg.item_idx)
                 self._targets.pop(key, None)
+                # A later job for it (the LM encodes it again) is not a
+                # duplicate.
+                self._finished.pop(key, None)
                 w = self._active.pop(key, None)
                 if w is not None:
                     w.failed = True  # drops its staged / queued segments

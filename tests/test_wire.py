@@ -185,8 +185,9 @@ def test_front_end_media_keys_skip_the_worker_hash():
     runner = SimpleNamespace(_build_mm_content_hashes=no_worker_hash,
                              _splice_mm_pad_ids=MmMixin._splice_mm_pad_ids)
     mask = torch.tensor([False, True, True, False, True])
-    key = MmMixin._mm_item_hashes(runner, seq, None, None, None, mask)
+    key, digests, prompt_order = MmMixin._mm_item_hashes(runner, seq, None, None, None, mask)
     assert key == hashlib.sha256(b"".join(hashes)).digest()
+    assert digests == list(hashes) and prompt_order
     assert seq.hash_token_ids == keyed
     # Without the spliced prompt the worker splices the front end's digests.
     seq.hash_token_ids = None

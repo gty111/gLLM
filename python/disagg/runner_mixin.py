@@ -6,10 +6,9 @@ admitted before all their embeddings arrived -- which the LM disagg manager
 updates, the scheduler reads for gate B and the multimodal embed path consumes.
 
 The embeddings themselves stay where the encoder wrote them: in media slots
-of this rank's model cache arena, which the engine core claims through the
-coordinator's fanned-out events (identically on every TP rank) and releases
-once the request's prompt is computed. Prefill gathers the rows it needs
-straight from those slots.
+of this rank's model cache arena, which the engine core claims per media item
+through the coordinator's fanned-out events (identically on every TP rank)
+and names in its plans; prefill reads them as it reads locally encoded ones.
 """
 
 from typing import Dict, List, Optional, Tuple
@@ -17,7 +16,6 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from attr import Factory, dataclass
 
-from gllm.disagg.paging import PagedRows, row_index
 from gllm.runtime.sequence import GenerationSequence
 
 
@@ -29,13 +27,10 @@ class DisaggSeqState:
     the scheduler's chunked-prefill ``deepcopy`` of the :class:`GenerationSequence`. The
     LM disagg manager advances ``item_rows[i]`` (and flips ``item_ready[i]``)
     as each item's rows land over NIXL; the scheduler reads them for the
-    two-layer prefill gate and the model runner gathers the ready rows from
-    ``visual_rows``.
+    two-layer prefill gate.
 
-    Items are stored in **image-then-video order** (the order
-    ``model.embed_multimodal`` returns its tuple in). Each carries its
-    ``[span_start, span_end)`` in the *expanded* token sequence so gate B and
-    the ready-prefix embed can be computed.
+    Items are stored in prompt order. Each carries its ``[span_start,
+    span_end)`` in the *expanded* token sequence so gate B can be computed.
     """
 
     num_items: int
@@ -50,11 +45,6 @@ class DisaggSeqState:
     # Rows ``[0, item_rows[i])`` of item ``i`` have landed (streamed items
     # advance segment by segment).
     item_rows: List[int] = Factory(list)
-    # Arena ``mm_embed`` pages holding each item's rows, in row order.
-    item_pages: List[List[int]] = Factory(list)
-    # Every visual row of the prompt in token order, read from the pages
-    # (built per rank by :meth:`DisaggMixin.disagg_register`).
-    visual_rows: Optional[PagedRows] = None
 
 
 class DisaggMixin:
@@ -64,17 +54,9 @@ class DisaggMixin:
         # arrived. Populated by the LM disagg manager; consumed by the
         # scheduler (gate B) and the embed path. Empty for the monolith.
         self.disagg_embeds: Dict[int, DisaggSeqState] = {}
-        # ``mm_embed`` view ``[num_pages, rows_per_page, feat_dim]`` of the
-        # cache arena (set by the LM disagg receiver).
-        self._disagg_pool: Optional[torch.Tensor] = None
-        self._disagg_rows_per_page = 0
-
-    def disagg_attach_pool(self, pool: torch.Tensor, rows_per_page: int) -> None:
-        self._disagg_pool = pool
-        self._disagg_rows_per_page = rows_per_page
 
     def _disagg_free(self, seq_id: int) -> None:
-        """Drop a seq's disagg state (prefill done, freed, or aborted)."""
+        """Drop a released seq's disagg state."""
         self.disagg_embeds.pop(seq_id, None)
 
     def disagg_register(self, seq_id: int, state: DisaggSeqState) -> None:
@@ -85,33 +67,28 @@ class DisaggMixin:
         A satisfied) but before the visual embeddings have necessarily landed.
         Readiness then advances via :meth:`disagg_mark_ready`.
         """
-        page: List[int] = []
-        off: List[int] = []
-        for i in sorted(range(state.num_items), key=lambda i: state.item_span[i][0]):
-            start, end = state.item_span[i]
-            rows = int(state.is_multimodal_cpu[start:end].sum())
-            p, o = row_index(state.item_pages[i], rows, self._disagg_rows_per_page)
-            page += p
-            off += o
-        dev = self._disagg_pool.device
-        state.visual_rows = PagedRows(
-            self._disagg_pool,
-            torch.tensor(page, dtype=torch.long, device=dev),
-            torch.tensor(off, dtype=torch.long, device=dev),
-        )
         self.disagg_embeds[seq_id] = state
 
+    def disagg_refetch(self, seq_id: int, idx: int) -> None:
+        """Item ``idx`` is being encoded again (the core reclaimed its rows
+        before a recompute read them): its rows land anew."""
+        st = self.disagg_embeds.get(seq_id)
+        if st is None:
+            return
+        st.item_rows[idx] = 0
+        st.item_ready[idx] = False
+
     def disagg_mark_ready(
-        self, seq_id: int, ordered_idx: int, rows_end: int, final: bool
+        self, seq_id: int, idx: int, rows_end: int, final: bool
     ) -> None:
         """Rows ``[0, rows_end)`` of one item have landed in its pages;
         ``final`` completes the item."""
         st = self.disagg_embeds.get(seq_id)
         if st is None:
             return
-        st.item_rows[ordered_idx] = rows_end
+        st.item_rows[idx] = rows_end
         if final:
-            st.item_ready[ordered_idx] = True
+            st.item_ready[idx] = True
 
     def disagg_prefill_limit(self, seq: GenerationSequence) -> Optional[int]:
         """Gate-B upper bound: the largest token position this
@@ -160,45 +137,3 @@ class DisaggMixin:
             if not st.item_ready[i]:
                 rl = min(rl, DisaggMixin._disagg_item_ready_end(st, i))
         return rl
-
-    def _mm_disagg_collect(
-        self,
-        span: Dict,
-        st: DisaggSeqState,
-        prefill_works: List[Dict],
-        batch_positions: List[torch.Tensor],
-    ) -> None:
-        """Build the prefill work for an overlap disagg seq.
-
-        Positions come from the request's rotary segment table (all grids
-        known once meta arrived). Visual rows cover the ready prefix; refresh that view
-        (kind ``uncached``; no data is copied) whenever the scheduler advances
-        past the cached ``coverage_len`` because more rows landed, otherwise
-        it is re-sliced for the current chunk (kind ``cached``).
-        """
-        seq, start, end = span["seq"], span["start"], span["end"]
-        batch_positions.append(self._mm_positions(seq, start, end))
-        info = self.embedding_cache.get(seq.seq_id)
-        need_build = info is None or info.is_multimodal_cpu is None or (
-            info.coverage_len is not None and end > info.coverage_len
-        )
-        if not need_build:
-            prefill_works.append({**span, "kind": "cached", "embedding_info": info})
-            return
-        ready_len = self._disagg_ready_len(st)
-        # The visual rows of the ready prefix, in token order: rows of a
-        # partially landed item stop at its first missing row.
-        ready_rows = int(st.is_multimodal_cpu[:ready_len].sum())
-        prefill_works.append(
-            {
-                **span,
-                "kind": "uncached",
-                "input_ids_cpu": st.input_ids_cpu[:ready_len],
-                "is_multimodal_cpu": st.is_multimodal_cpu[:ready_len],
-                "mm_input": {},
-                "visual_rows": st.visual_rows.prefix(ready_rows),
-                "mm_bundle_key": None,
-                # A complete prompt is followed by text only.
-                "coverage_len": None if ready_len >= st.prompt_len else ready_len,
-            }
-        )

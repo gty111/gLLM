@@ -31,8 +31,8 @@ from gllm.multimodal.video_io import (
     video_target_size,
 )
 from gllm.runtime.model_loader import ModelLoader
+from gllm.multimodal.mixin import MultiModalEmbeddingCache
 from gllm.runtime.model_runner import (
-    MultiModalEmbeddingCache,
     _build_item_content_hash,
     apply_mm_processor_pixels,
 )

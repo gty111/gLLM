@@ -416,8 +416,10 @@ class Worker(TorchProfilerMixin):
         for seq, state in events.admits:
             mr.disagg_register(seq.seq_id, state)
             self.scheduler.add_new_requests([seq])
-        for seq_id, ordered_idx, _lo, hi, final in events.emb_ready:
-            mr.disagg_mark_ready(seq_id, ordered_idx, hi, final)
+        for seq_id, idx in events.refetch:
+            mr.disagg_refetch(seq_id, idx)
+        for seq_id, idx, _lo, hi, final in events.emb_ready:
+            mr.disagg_mark_ready(seq_id, idx, hi, final)
         if events.aborts:
             # An admitted seq whose encode failed unrecoverably (coordinator
             # watchdog gave up). Drop it from every column's scheduler in this

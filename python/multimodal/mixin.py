@@ -12,7 +12,6 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-from attr import dataclass
 from transformers.image_utils import load_images
 from transformers.video_utils import load_video
 
@@ -20,18 +19,8 @@ from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
 from gllm.multimodal import mrope
 from gllm.disagg.paging import PagedRows
 from gllm.multimodal.batching import pack_media_items, split_media_items
+from gllm.multimodal.media import PromptMedia, local_media
 from gllm.runtime.sequence import GenerationSequence
-
-
-@dataclass
-class EmbeddingInfo:
-    # Only encoded visual rows are retained between prefill chunks. Text and
-    # deepstack embeddings are materialized for the scheduled span each time.
-    multimodal_embeddings: Optional[torch.Tensor] = None
-    is_multimodal_cpu: Optional[torch.Tensor] = None
-    # Disaggregated encoders may have delivered only a ready prefix. Refresh
-    # the visual rows when the scheduler advances beyond this coverage.
-    coverage_len: Optional[int] = None
 
 
 # High-id offset for the synthetic ``pad_id``s spliced into the prefix-cache
@@ -197,14 +186,16 @@ def _leaf_rows(embeddings):
 
 
 class MmMixin:
-    # Arena slots for prompts' encoded media rows (``mm_attach_arena``): the
-    # ``[slots, rows, width]`` view and rows per slot; whether the engine
-    # core claims them for local encoding; and the slots it claimed for the
-    # current step's requests (replaced with each plan, never mutated).
+    # Arena slots holding encoded media rows (``mm_attach_arena``): the
+    # ``[slots, rows, width]`` view and rows per slot. Each plan names the
+    # media items to encode (``_mm_encodes``: ``(seq, item, slots)``) and the
+    # slots of every item its prefill rows read (``_mm_reads``: request ->
+    # slots per item, empty for an item not held). Both are replaced with
+    # each plan, never mutated.
     _mm_pool: Optional[torch.Tensor] = None
     _mm_rows_per_slot = 0
-    _mm_core_slots = False
-    _mm_claims: Dict[int, List[int]] = {}
+    _mm_encodes: List = []
+    _mm_reads: Dict[int, List[List[int]]] = {}
 
     # ---- media rows in arena slots ------------------------------------------
 
@@ -220,8 +211,8 @@ class MmMixin:
     def mm_attach_arena(self):
         """Register the cache arena's media-row slots (once) and return the
         cache. Encoded media rows live there, in pages shared with the KV
-        cache: the engine core claims a request's slots and names them in
-        its plans, and a disaggregated encoder writes into them."""
+        cache: the engine core claims each media item's slots and names them
+        in its plans; the local encoder or a disaggregated one writes them."""
         from gllm.disagg.paging import MM_EMBED, embed_layout, rows_per_page
 
         arena = self.memory_manager.cache_arena
@@ -243,10 +234,9 @@ class MmMixin:
         with torch.cuda.stream(self.forward_stream):
             self._mm_pool.index_fill_(0, index, 0)
 
-    def _mm_store_rows(self, embeddings, slots, num_rows: int) -> PagedRows:
-        """Write a prompt's encoded media rows into its claimed slots, row
-        ``j`` at row ``j % rows_per_slot`` of ``slots[j // rows_per_slot]``,
-        and return them as a view over the slots."""
+    def _mm_store_rows(self, embeddings, slots, num_rows: int) -> None:
+        """Write an item's encoded media rows into its slots, row ``j`` at
+        row ``j % rows_per_slot`` of ``slots[j // rows_per_slot]``."""
         per = self._mm_rows_per_slot
         if len(slots) != -(-num_rows // per):
             raise RuntimeError(f"{len(slots)} media slots for {num_rows} rows")
@@ -257,11 +247,44 @@ class MmMixin:
         at = 0
         for rows in _leaf_rows(embeddings):
             n = rows.shape[0]
+            if at + n > num_rows:
+                break
             self._mm_pool.index_put_((page[at:at + n], off[at:at + n]), rows)
             at += n
         if at != num_rows:
-            raise ValueError(f"Expected {num_rows} visual embedding rows, got {at}")
-        return PagedRows(self._mm_pool, page, off)
+            raise ValueError(f"Expected {num_rows} visual embedding rows, got more or fewer")
+
+    def _mm_paged(self, seq, media: PromptMedia, reads, first: int, count: int):
+        """Slot and row-in-slot of a prompt's visual rows ``[first, first +
+        count)``, from the slots the plan names."""
+        got = None if reads is None else media.paged(reads, first, count, self._mm_rows_per_slot)
+        if got is None:
+            raise RuntimeError(
+                f"request {seq.seq_id}: media rows [{first}, {first + count}) without slots")
+        return got
+
+    def _mm_mtp_visual(self) -> bool:
+        return bool(getattr(self, "mtp_enabled", False)) and getattr(
+            getattr(self.model, "mtp", None), "supports_visual_inputs", False)
+
+    def _mm_mtp_chunk(self, seq, media: PromptMedia, reads, start: int, end: int):
+        """Visual replacements for the MTP input shifted one token left:
+        ``(start, end, indices, rows)``, ``rows`` as :meth:`_mm_paged` gives
+        them. Includes the *next* chunk's first visual row when the boundary
+        splits an image; ``None`` while a disaggregated encoder has not
+        supplied it yet. Deepstack residuals belong to the target layers, not
+        to the MTP head's input embedding."""
+        n = media.mask.numel()
+        shifted_end = min(end + 1, n)
+        st = self.disagg_embeds.get(seq.seq_id)
+        if st is not None and shifted_end > self._disagg_ready_len(st):
+            return None
+        lo = min(start + 1, n)
+        indices = media.mask[lo:shifted_end].nonzero(as_tuple=True)[0]
+        if not indices.numel():
+            return start, end, indices, None
+        first, count = media.visual_slice(lo, shifted_end)
+        return start, end, indices, self._mm_paged(seq, media, reads, first, count)
 
     @torch.inference_mode()
     def _mm_prepare_cpu(
@@ -273,12 +296,14 @@ class MmMixin:
         each row as staged and its leading ``num_decodes`` rows are decode
         (or verify) rows: a request's record need not follow its progress.
 
-        Computes mrope positions and collects per-seq prefill work to run in
-        :meth:`_mm_prepare_gpu`. Decode rows only contribute positions and a
-        token count: their embedding rows are re-written in one fused call by
+        Computes mrope positions and, per prefill row, its placeholder mask
+        and where its visual rows live: in the slots of the prompt's media
+        items the plan names (written by the plan's encodes, run first in
+        :meth:`_mm_prepare_gpu`, or earlier by a disaggregated encoder).
+        Decode rows only contribute positions and a token count: their
+        embedding rows are re-written in one fused call by
         :meth:`OverlapModelRunner._fixup_vl_decode_embeddings` on the forward
-        stream, so we skip the per-seq ``embed_input_ids`` launch (and the
-        attendant ``aten::any`` / ``aten::clamp`` sync points) entirely.
+        stream, so we skip the per-seq ``embed_input_ids`` launch entirely.
 
         Returning a context dict (instead of going straight to GPU work) lets
         the overlap scheduler run this phase concurrently with the previous
@@ -286,11 +311,14 @@ class MmMixin:
         """
         if num_decodes is not None and not 0 <= num_decodes <= len(seqs):
             raise ValueError("decode partition is outside the current batch")
-        if self._mm_text_only(seqs, num_decodes):
+        # Encoded once, by the step whose plan named them.
+        encodes, self._mm_encodes = self._mm_encodes, []
+        if not encodes and self._mm_text_only(seqs, num_decodes):
             # No row carries media: the forward embeds every token from its
             # id and derives the positions on the device.
             return {
                 "prefill_works": [],
+                "encodes": [],
                 "mrope_positions": None,
                 "num_decode_tokens": int(rows.qsl[num_decodes]),
                 "num_text_tokens": int(rows.qsl[-1]),
@@ -306,123 +334,31 @@ class MmMixin:
             )
             batch_positions.append(decode_positions)
 
+        mtp = self._mm_mtp_visual()
         for i in range(num_decodes, len(seqs)):
             seq = seqs[i]
             start, end, ids = rows.span(i)
-            finishes = rows.finishes_prompt(i)
-            span = {"seq": seq, "row": i, "start": start, "end": end, "ids": ids,
-                    "finishes": finishes}
-            if seq.seq_id in self.disagg_embeds:
-                # Encoder-disaggregation overlap: this seq was
-                # admitted before all its visual embeddings landed. Embed only
-                # the span-aligned *ready prefix*; rebuild when more items land.
-                self._mm_disagg_collect(
-                    span,
-                    self.disagg_embeds[seq.seq_id],
-                    prefill_works,
-                    batch_positions,
-                )
-                continue
-            if seq.mm_contents is None:
-                # Text has no cross-chunk visual embeddings or mrope offsets.
-                # Materialize only the scheduled span, including on prefix hits
-                # and re-prefill after preemption. A full-prompt embedding can
-                # otherwise consume gigabytes even with a small prefill budget.
-                input_ids_cpu = ids
-                is_multimodal_cpu = self._mm_placeholder_mask(input_ids_cpu)
+            work = {"seq": seq, "row": i, "ids": ids, "visual": None, "mtp": None}
+            media = getattr(seq, "_media", None)
+            if media is None:
+                # Text: only the scheduled span is materialized.
                 positions = torch.arange(start, end, device="cpu")
                 batch_positions.append(
-                    positions.unsqueeze(0).expand(3, -1)
-                    if self.uses_mrope
-                    else positions
-                )
-                prefill_works.append(
-                    {
-                        **span,
-                        "kind": "text",
-                        "input_ids_cpu": input_ids_cpu,
-                        "is_multimodal_cpu": is_multimodal_cpu,
-                    }
-                )
+                    positions.unsqueeze(0).expand(3, -1) if self.uses_mrope else positions)
+                work["mask"] = self._mm_placeholder_mask(ids)
+                prefill_works.append(work)
                 continue
-            cached_info = self.embedding_cache.get(seq.seq_id)
-            claimed = (self._mm_claims.get(getattr(seq, "_core_req", None))
-                       if self._mm_core_slots else None)
-            if (self._mm_core_slots and claimed is None
-                    and (cached_info is None or cached_info.is_multimodal_cpu is None)):
-                # The engine core claims media slots while a prefill still
-                # has media rows to embed, so this span (after a prefix hit,
-                # or past the last item) is text.
-                is_multimodal_cpu = self._mm_placeholder_mask(ids)
-                if bool(is_multimodal_cpu.any()):
-                    raise RuntimeError(
-                        f"request {seq.seq_id}: media rows in [{start}, {end}) without slots")
-                batch_positions.append(self._mm_positions(seq, start, end))
-                prefill_works.append(
-                    {**span, "kind": "text", "input_ids_cpu": ids,
-                     "is_multimodal_cpu": is_multimodal_cpu}
-                )
-                continue
-            if claimed is not None or cached_info is None or cached_info.is_multimodal_cpu is None:
-                # If the scheduler already ran ``_mm_precompute_hash`` for
-                # this seq (required for multimodal prefix-cache correctness
-                # -- see that method's docstring), reuse the cached
-                # image_processor output and is_multimodal mask. Otherwise
-                # build them now (non-prefix-cache configs and the
-                # never-cached scheduler in tests land here).
-                pre = getattr(seq, "_mm_precomputed", None)
-                if pre is not None:
-                    mm_input = pre["mm_input"]
-                    image_grid_thw = pre["image_grid_thw"]
-                    video_grid_thw = pre["video_grid_thw"]
-                    input_ids_cpu = pre["input_ids_cpu"]
-                    is_multimodal_cpu = pre["is_multimodal_cpu"]
-                    mm_bundle_key = pre["mm_bundle_key"]
-                    # Encoder-disaggregation: the per-item visual
-                    # embeddings were produced on the encoder and NIXL-written
-                    # into the LM slot pool, then cloned into this tuple by the
-                    # LM disagg manager. When present, ``_mm_prepare_gpu`` uses
-                    # them verbatim instead of running the (absent) local ViT.
-                    mm_embeddings = pre.get("mm_embeddings")
-                    # Single-use: drop the stash so a re-scheduled seq
-                    # (preempt + resume) doesn't accidentally read stale
-                    # tensors. The work it represents is now folded into
-                    # ``embedding_cache[seq.seq_id]`` below.
-                    seq._mm_precomputed = None
-                else:
-                    mm_embeddings = None
-                    mm_input, image_grid_thw, video_grid_thw = self._mm_run_processor(
-                        seq
-                    )
-                    input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(
-                        seq
-                    )
-                    mm_bundle_key = self._mm_item_hashes(
-                        seq, mm_input, image_grid_thw, video_grid_thw,
-                        is_multimodal_cpu)
-
-                if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
-                    self._mm_set_mrope(seq, image_grid_thw, video_grid_thw)
-                batch_positions.append(self._mm_positions(seq, start, end))
-
-                prefill_works.append(
-                    {
-                        **span,
-                        "kind": "uncached",
-                        "input_ids_cpu": input_ids_cpu,
-                        "is_multimodal_cpu": is_multimodal_cpu,
-                        "mm_input": mm_input,
-                        "mm_embeddings": mm_embeddings,
-                        "mm_bundle_key": mm_bundle_key,
-                        "mm_slots": claimed,
-                    }
-                )
-            else:
-                embedding_info = self.embedding_cache[seq.seq_id]
-                batch_positions.append(self._mm_positions(seq, start, end))
-                prefill_works.append(
-                    {**span, "kind": "cached", "embedding_info": embedding_info}
-                )
+            batch_positions.append(self._mm_positions(seq, start, end))
+            work["mask"] = media.span_mask(start, end)
+            # Sliced by placeholder ordinal: chunks and prefix hits may start
+            # in the middle of an item.
+            first, count = media.visual_slice(start, end)
+            reads = self._mm_reads.get(getattr(seq, "_core_req", None))
+            if count:
+                work["visual"] = self._mm_paged(seq, media, reads, first, count)
+            if mtp:
+                work["mtp"] = self._mm_mtp_chunk(seq, media, reads, start, end)
+            prefill_works.append(work)
 
         # Qwen-VL packs positions as (3, N) and concatenates on the token axis
         # (dim=1); Kimi uses 1-D positions (dim=0). Kimi's result is discarded
@@ -436,6 +372,7 @@ class MmMixin:
             mrope_positions = None
         return {
             "prefill_works": prefill_works,
+            "encodes": encodes,
             "mrope_positions": mrope_positions,
             "num_decode_tokens": num_decode_tokens,
         }
@@ -445,10 +382,7 @@ class MmMixin:
         model, whose text embedding is the token embedding."""
         if not self.uses_mrope:
             return False
-        return all(
-            seq.mm_contents is None and seq.seq_id not in self.disagg_embeds
-            for seq in seqs[num_decodes:]
-        )
+        return all(getattr(seq, "_media", None) is None for seq in seqs[num_decodes:])
 
     def _mm_decode_positions(self, ctx, qlen, delta):
         """Positions of decode rows with ``ctx`` cached and ``qlen`` query
@@ -625,24 +559,23 @@ class MmMixin:
         return input_ids_cpu, self._mm_placeholder_mask(input_ids_cpu)
 
     def _mm_precompute_hash(self, seq: GenerationSequence) -> None:
-        """Pre-build ``seq.hash_token_ids`` before the engine core's prefix
-        cache lookup, so distinct multimodal items don't collide on the
-        raw ``<|image_pad|>`` placeholder id.
+        """Run the processors and lay out the prompt's media items before
+        the engine core admits it.
 
-        A request is admitted to the core (which looks up its prefix)
-        *before* ``_mm_prepare_cpu`` runs. The core hashes
-        ``seq.hash_token_ids`` when present and otherwise
-        ``seq.token_ids``; without this hook the fallback makes every
-        image-bearing request share the same placeholder ids at the image
-        span, so a second request would silently reuse the first request's
-        KV pages there (wrong-image answers).
+        The core hashes ``seq.hash_token_ids`` for its prefix cache when
+        present and otherwise ``seq.token_ids``; without content-derived
+        placeholder ids every image-bearing prompt would share pages over
+        its image span (wrong-image answers).
 
         Side effects:
             * ``seq.hash_token_ids`` is populated when the prompt has
               at least one mm item, ``None`` otherwise.
-            * ``seq._mm_precomputed`` stashes the heavy outputs of the
-              image/video processor + the cpu masks so the later
-              ``_mm_prepare_cpu`` pass does not repeat the work.
+            * ``seq._mm_precomputed`` keeps the processor outputs and the
+              placeholder mask, to encode the prompt's items whenever the
+              core names them (again after a recompute).
+            * ``seq._media`` lays out the prompt's media items
+              (:class:`~gllm.multimodal.media.PromptMedia`) and
+              ``seq._mm_parts`` their encoder inputs.
         """
         if not self.use_mm:
             return
@@ -653,7 +586,7 @@ class MmMixin:
 
         mm_input, image_grid_thw, video_grid_thw = self._mm_run_processor(seq)
         input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(seq)
-        mm_bundle_key = self._mm_item_hashes(
+        mm_bundle_key, item_hashes, prompt_order = self._mm_item_hashes(
             seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu)
 
         if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
@@ -666,20 +599,48 @@ class MmMixin:
             "is_multimodal_cpu": is_multimodal_cpu,
             "mm_bundle_key": mm_bundle_key,
         }
+        self._mm_layout(seq, item_hashes, prompt_order)
+
+    def _mm_layout(self, seq, item_hashes, prompt_order: bool) -> None:
+        """Split the prompt's media into items the core caches by content:
+        one per image or video when the model describes its encoder inputs
+        per item, else the whole prompt's media as one."""
+        pre = seq._mm_precomputed
+        mm_input = pre["mm_input"]
+        describe = getattr(self.model, "multimodal_batch_layout", None)
+        parts = split_media_items(mm_input, describe(mm_input)) if describe and mm_input else None
+        config = self.model.config
+        modality_ids = {}
+        for modality in {part.modality for part in parts or ()}:
+            token = getattr(config, f"{modality}_token_id", None)
+            if token is None:
+                parts = None
+                break
+            modality_ids[modality] = int(token)
+        bundle = pre["mm_bundle_key"] or hashlib.sha256(
+            f"request:{seq.seq_id}".encode()).digest()
+        seq._media = local_media(
+            pre["input_ids_cpu"], pre["is_multimodal_cpu"], modality_ids,
+            [(part.modality, part.cost) for part in parts] if parts else None,
+            item_hashes or [], bundle, prompt_order=prompt_order)
+        seq._mm_parts = parts if seq._media is not None and seq._media.encode != [None] else None
 
     def _mm_item_hashes(
         self, seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu,
-    ) -> Optional[bytes]:
-        """Set ``seq.hash_token_ids`` and return the prompt's media key.
+    ) -> Tuple[Optional[bytes], List[bytes], bool]:
+        """Set ``seq.hash_token_ids``; return the prompt's media key, each
+        item's digest, and whether those are in prompt order (else in the
+        model's embedding order).
 
-        The front end sends each item's digest and the spliced prompt; a
-        request without them hashes its processor outputs here."""
+        The front end sends each item's digest (prompt order) and the
+        spliced prompt; a request without them hashes its processor outputs
+        here."""
         item_hashes = getattr(seq, "mm_item_hashes", None)
         if item_hashes:
             if seq.hash_token_ids is None:
                 seq.hash_token_ids = self._splice_mm_pad_ids(
                     seq.token_ids, is_multimodal_cpu, item_hashes)
-            return hashlib.sha256(b"".join(item_hashes)).digest()
+            return hashlib.sha256(b"".join(item_hashes)).digest(), list(item_hashes), True
         mm_bundle_key, item_hashes = self._build_mm_content_hashes(
             mm_input, image_grid_thw, video_grid_thw
         )
@@ -687,7 +648,7 @@ class MmMixin:
             self._splice_mm_pad_ids(seq.token_ids, is_multimodal_cpu, item_hashes)
             if item_hashes else None
         )
-        return mm_bundle_key
+        return mm_bundle_key, item_hashes, False
 
     @staticmethod
     def _build_mm_content_hashes(
@@ -780,130 +741,74 @@ class MmMixin:
             i = j
         return out
 
-    def _mm_batch_prefill_media(self, works: List[Dict]) -> Dict[int, Optional[tuple]]:
-        """Pack compatible media already scheduled in this step."""
-        describe = getattr(self.model, "multimodal_batch_layout", None)
-        if len(works) < 2 or describe is None:
-            return {}
-
-        resolved: Dict[int, Optional[tuple]] = {}
-        pending = {}
-        leaders = {}
-        aliases = {}
-        for index, work in enumerate(works):
-            if (
-                work["kind"] != "uncached"
-                or work.get("visual_rows") is not None
-                or work.get("mm_embeddings") is not None
-                or not work["mm_input"]
-            ):
-                continue
-            key = work.get("mm_bundle_key")
-            if key is not None and key in leaders:
-                aliases[index] = leaders[key]
-                continue
-            if key is not None:
-                leaders[key] = index
-            cached = self.mm_embed_cache.get(key)
-            resolved[index] = cached
-            if cached is not None:
-                continue
-            inputs = work["mm_input"]
-            items = split_media_items(inputs, describe(inputs))
-            if items:
-                pending[index] = items
-
-        # Stable ordering within a modality keeps each item's original offset
-        # for reassembly, even when its request contains other modalities.
-        ordered = sorted(
-            (
-                (index, offset, item)
-                for index, items in pending.items()
-                for offset, item in enumerate(items)
-            ),
-            key=lambda entry: entry[2].modality,
-        )
-        batches = []
+    def _mm_run_encodes(self, encodes) -> None:
+        """Encode the media items the plan named into their slots, packing
+        compatible items (across requests) into shared encoder calls."""
+        if not encodes:
+            return
+        singles = []
+        pending = []
+        for seq, idx, slots in encodes:
+            media = seq._media
+            part = media.encode[idx] if media.encode is not None else None
+            if part is None or seq._mm_parts is None:
+                singles.append((seq, idx, slots))
+            else:
+                pending.append((seq._mm_parts[part], slots, media.rows[idx]))
+        for seq, idx, slots in singles:
+            # The whole prompt's media as one item.
+            out = self.model.embed_multimodal(**seq._mm_precomputed["mm_input"])
+            self._mm_store_rows(() if out is None else out, slots, seq._media.rows[idx])
+        pending.sort(key=lambda entry: entry[0].modality)
         group = []
         cost = 0
-        for entry in ordered:
-            item = entry[2]
+        for entry in pending:
+            item = entry[0]
             if group and (
-                not group[0][2].compatible_with(item)
+                not group[0][0].compatible_with(item)
                 or cost + item.cost > self.max_num_batched_tokens
             ):
-                batches.append(group)
+                self._mm_encode_group(group)
                 group = []
                 cost = 0
             group.append(entry)
             cost += item.cost
         if group:
-            batches.append(group)
+            self._mm_encode_group(group)
 
-        # Keep the regular model call for requests that cannot share a batch.
-        batched = set()
-        for batch in batches:
-            owners = {index for index, _, _ in batch}
-            if len(owners) > 1:
-                batched.update(owners)
-        outputs = {index: [None] * len(pending[index]) for index in batched}
-        for batch in batches:
-            group = [entry for entry in batch if entry[0] in batched]
-            if group:
-                self._mm_encode_media_group(group, outputs)
-
-        for index, items in outputs.items():
-            if all(item is not None for item in items):
-                resolved[index] = tuple(items)
-                self.mm_embed_cache.put(works[index].get("mm_bundle_key"), resolved[index])
-        for index, leader in aliases.items():
-            if resolved[leader] is not None:
-                resolved[index] = resolved[leader]
-        return resolved
-
-    def _mm_encode_media_group(self, group, outputs) -> None:
+    def _mm_encode_group(self, group) -> None:
         try:
             encoded = self.model.embed_multimodal(
-                **pack_media_items([item for _, _, item in group])
-            )
-            if encoded is None or len(encoded) != len(group):
-                raise RuntimeError("Batched media encoder returned the wrong number of items")
-            if len(group) > 1:
-                # Cached views must not keep another request's storage alive.
-                encoded = tuple(item.clone() for item in encoded)
+                **pack_media_items([item for item, _, _ in group]))
         except torch.OutOfMemoryError:
             # A single rank in a TP group cannot retry independently.
-            if get_tp_size() != 1:
+            if get_tp_size() != 1 or len(group) == 1:
                 raise
-            # The normal per-request path retries any missing request.
+            for entry in group:
+                self._mm_encode_group([entry])
             return
-        for (index, offset, _), embedding in zip(group, encoded):
-            outputs[index][offset] = embedding
+        if encoded is None or len(encoded) != len(group):
+            raise RuntimeError("Batched media encoder returned the wrong number of items")
+        for (_, slots, rows), embedding in zip(group, encoded):
+            self._mm_store_rows(embedding, slots, rows)
 
     @torch.inference_mode()
     def _mm_prepare_gpu(self, ctx: Dict) -> Optional[torch.Tensor]:
         """GPU phase of :meth:`mm_prepare_inputs`.
 
-        Runs each prefill seq's multimodal+text embed and produces a single
-        ``input_embeddings`` tensor laid out as ``[decode_rows, prefill_rows]``.
-        Decode rows are an uninitialized placeholder; they will be overwritten
-        by :meth:`OverlapModelRunner._fixup_vl_decode_embeddings` on the
-        forward stream right before the model runs, so the placeholder content
-        is irrelevant.
+        Encodes the media items the plan named into their slots, then runs
+        each prefill row's embed, merging its visual rows read in place from
+        the slots, and produces a single ``input_embeddings`` tensor laid
+        out as ``[decode_rows, prefill_rows]``. Decode rows are an
+        uninitialized placeholder; they will be overwritten by
+        :meth:`OverlapModelRunner._fixup_vl_decode_embeddings` on the forward
+        stream right before the model runs.
         """
         device = self.input_hidden_states.device
         # Forward-stream-owned references by batch row, consumed by the MTP
-        # KV refresh before the next GPU prep. Keep visual rows only, never
-        # full prompt embeddings; the request cache may be released on the
-        # final chunk.
+        # KV refresh before the next GPU prep.
         self._mtp_prefill_visual = {}
-        batch_embeddings: List[torch.Tensor] = []
-        # Per-chunk deepstack tensors aligned 1-1 with ``batch_embeddings``.
-        # ``None`` means "no deepstack contribution for this chunk" (decode
-        # rows, text-only prompts, non-deepstack VL models). A single
-        # buffer-write at the end of this method stitches the non-``None``
-        # chunks into the right rows of the model's deepstack buffer.
-        batch_deepstack: List[Optional[torch.Tensor]] = []
+        self._mm_run_encodes(ctx["encodes"])
         # Leading tokens the forward embeds from their ids: the decode rows,
         # or every row of a step without media.
         num_text_tokens = ctx.get("num_text_tokens")
@@ -920,115 +825,55 @@ class MmMixin:
                 dtype=self.input_hidden_states.dtype,
             )
         works = ctx["prefill_works"]
-        media_embeddings = self._mm_batch_prefill_media(works)
-        for index, work in enumerate(works):
-            seq = work["seq"]
+        # Every row's slot indices in one upload.
+        parts = []
+        for work in works:
+            if work["visual"] is not None:
+                parts.append(work["visual"])
+            if work["mtp"] is not None and work["mtp"][3] is not None:
+                parts.append(work["mtp"][3])
+        if parts:
+            index = torch.from_numpy(np.stack((
+                np.concatenate([p for p, _ in parts]), np.concatenate([o for _, o in parts]))))
+            if self._mm_pool.is_cuda:
+                index = index.pin_memory()
+            page_all, off_all = index.to(self._mm_pool.device, non_blocking=True)
+        at = 0
+
+        def take(pair) -> PagedRows:
+            nonlocal at
+            n = len(pair[0])
+            rows = PagedRows(self._mm_pool, page_all[at:at + n], off_all[at:at + n])
+            at += n
+            return rows
+
+        batch_embeddings: List[torch.Tensor] = []
+        # Per-chunk deepstack tensors aligned 1-1 with ``batch_embeddings``.
+        # ``None`` means "no deepstack contribution for this chunk" (decode
+        # rows, text-only prompts, non-deepstack VL models). A single
+        # buffer-write at the end of this method stitches the non-``None``
+        # chunks into the right rows of the model's deepstack buffer.
+        batch_deepstack: List[Optional[torch.Tensor]] = []
+        for work in works:
             visual_chunk = None
-            if work["kind"] == "text":
-                # Text takes the same embedding path, without encoded media.
-                input_ids_cpu = work["input_ids_cpu"]
-                mask_cpu = work["is_multimodal_cpu"]
-                embedding_info = EmbeddingInfo()
-                self.embedding_cache[seq.seq_id] = embedding_info
-            else:
-                if work["kind"] == "uncached":
-                    from gllm.models.utils import _flatten_embeddings
-
-                    # These come from a local encoder or the visual feature
-                    # cache; a disaggregated encoder's ready prefix arrives as
-                    # ``visual_rows`` read in place from arena pages.
-                    visual_rows = work.get("visual_rows")
-                    mm_embeddings = work.get("mm_embeddings")
-                    mm_input = work["mm_input"]
-                    if visual_rows is None and mm_embeddings is None and mm_input:
-                        bundle_key = work.get("mm_bundle_key")
-                        mm_embeddings = (
-                            media_embeddings[index]
-                            if index in media_embeddings
-                            else self.mm_embed_cache.get(bundle_key)
-                        )
-                        if mm_embeddings is None:
-                            mm_embeddings = self.model.embed_multimodal(**mm_input)
-                            if bundle_key is not None:
-                                self.mm_embed_cache.put(bundle_key, mm_embeddings)
-                    mask = work["is_multimodal_cpu"]
-                    slots = work.get("mm_slots")
-                    if visual_rows is None and slots is not None:
-                        # Into the slots the engine core claimed; read in place.
-                        visual_rows = self._mm_store_rows(
-                            () if mm_embeddings is None else mm_embeddings, slots, int(mask.sum()))
-                    elif visual_rows is None:
-                        visual_rows = (
-                            _flatten_embeddings(mm_embeddings)
-                            if mm_embeddings is not None and len(mm_embeddings) > 0
-                            else None
-                        )
-                    expected = int(mask.sum())
-                    actual = visual_rows.shape[0] if visual_rows is not None else 0
-                    if actual != expected:
-                        raise ValueError(
-                            f"Expected {expected} visual embedding rows, got {actual}"
-                        )
-                    embedding_info = EmbeddingInfo(
-                        multimodal_embeddings=visual_rows,
-                        is_multimodal_cpu=mask,
-                        coverage_len=work.get("coverage_len"),
-                    )
-                    self.embedding_cache[seq.seq_id] = embedding_info
-                else:
-                    embedding_info = work["embedding_info"]
-
-                start, end, ids = work["start"], work["end"], work["ids"]
-                mask = embedding_info.is_multimodal_cpu
-                # Past a whole prompt's mask come text tokens (outputs
-                # prefilled again); past a partial one, missing embeddings.
-                if mask is None or (
-                    end > mask.numel() and embedding_info.coverage_len is not None
-                ):
-                    raise RuntimeError(
-                        f"Visual metadata does not cover prefill span [{start}, {end})"
-                    )
-                input_ids_cpu = ids
-                mask_cpu = mask[start:end]
-                if mask_cpu.numel() < end - start:
-                    mask_cpu = torch.cat((mask_cpu, torch.zeros(
-                        end - start - mask_cpu.numel(), dtype=mask_cpu.dtype)))
-                visual_start = int(mask[:start].sum())
-                visual_count = int(mask_cpu.sum())
-                if getattr(self, "mtp_enabled", False) and getattr(
-                    getattr(self.model, "mtp", None), "supports_visual_inputs", False
-                ):
-                    self._mtp_prefill_visual[work["row"]] = self._mtp_visual_chunk(
-                        seq, embedding_info, visual_start, start, end
-                    )
-                if visual_count:
-                    # Slice by placeholder ordinal, not by image boundaries:
-                    # chunks and prefix hits may start in the middle of an image.
-                    visual_chunk = (
-                        embedding_info.multimodal_embeddings[
-                            visual_start : visual_start + visual_count
-                        ],
-                    )
-
+            if work["visual"] is not None:
+                visual_chunk = (take(work["visual"])[:],)
+            if work["mtp"] is not None:
+                start, end, indices, rows = work["mtp"]
+                self._mtp_prefill_visual[work["row"]] = (
+                    start, end, indices,
+                    None if rows is None else take(rows)[:, :self.hidden_size])
             # One path for text, images and video: embed only this chunk, then
             # merge its visual rows (and produce only this chunk's deepstack).
             embed_result = self.model.embed_input_ids(
-                input_ids_cpu.to(device, non_blocking=True),
+                work["ids"].to(device, non_blocking=True),
                 visual_chunk,
-                mask_cpu.to(device, non_blocking=True),
+                work["mask"].to(device, non_blocking=True),
             )
             if isinstance(embed_result, tuple):
                 embedding, deepstack_chunk = embed_result
             else:
                 embedding, deepstack_chunk = embed_result, None
-
-            if work["finishes"]:
-                # Retain position metadata for decode, but no request-owned
-                # visual tensors after prefill has completed.
-                embedding_info.multimodal_embeddings = None
-                embedding_info.is_multimodal_cpu = None
-                self._disagg_free(seq.seq_id)
-
             batch_embeddings.append(embedding)
             batch_deepstack.append(deepstack_chunk)
 
@@ -1075,30 +920,6 @@ class MmMixin:
                 offset += n
 
         return torch.concat(batch_embeddings)
-
-    def _mtp_visual_chunk(self, seq, info, visual_start, start, end):
-        """Visual replacements for the MTP input shifted one token left.
-
-        Include the *next* chunk's first visual row when the boundary splits
-        an image. Indices are computed on CPU, so no CUDA nonzero/sum or D2H
-        synchronization is needed. Deepstack residuals belong to the target
-        layers, not to the MTP head's input embedding.
-        """
-        mask = info.is_multimodal_cpu
-        shifted_end = min(end + 1, seq.prompt_len)
-        if info.coverage_len is None:
-            # The whole prompt's mask: text follows it.
-            shifted_end = min(end + 1, mask.numel())
-        elif shifted_end > mask.numel():
-            # A disaggregated encoder has not supplied the lookahead row yet.
-            return None
-        indices = mask[start + 1:shifted_end].nonzero(as_tuple=True)[0]
-        first = visual_start + (int(mask[start]) if start < mask.numel() else 0)
-        visual = info.multimodal_embeddings
-        values = None if indices.numel() == 0 else visual[
-            first:first + indices.numel(), :self.hidden_size
-        ]
-        return start, end, indices, values
 
     @torch.inference_mode()
     def mm_prepare_inputs(

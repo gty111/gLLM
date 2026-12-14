@@ -1168,7 +1168,7 @@ class MtpMixin:
         offsets, values = [], []
         for row in range(input_data.num_decode_rows(), len(input_data.seqs)):
             seq = input_data.seqs[row]
-            if getattr(seq, "mm_contents", None) is None:
+            if getattr(seq, "_media", None) is None:
                 continue
             chunk = chunks.get(row)
             if chunk is None:

@@ -101,12 +101,7 @@ impl Core {
         // Cache ownership.
         let tables: Vec<&[u32]> = self.reqs.iter().flatten().map(|q| q.page_table.as_slice()).collect();
         let states: Vec<&[u32]> = self.reqs.iter().flatten().map(|q| q.state_alloc.as_slice()).collect();
-        let mms: Vec<&[u32]> = self.reqs.iter().flatten().map(|q| q.mm_slots.as_slice()).collect();
-        for req in self.reqs.iter().flatten() {
-            if req.mm_fresh && req.mm_slots.is_empty() {
-                bail!("request {}: fresh media slots without slots", req.seq_id);
-            }
-        }
-        self.kv.check(&tables, &states, &mms, &self.cfg.reserved_pages)
+        let media: Vec<&[crate::request::MediaUse]> = self.reqs.iter().flatten().map(|q| q.media.as_slice()).collect();
+        self.kv.check(&tables, &states, &media, &self.cfg.reserved_pages)
     }
 }

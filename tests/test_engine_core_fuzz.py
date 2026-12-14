@@ -53,8 +53,10 @@ def config(seed):
         "mm": lambda: mm_workload(s, disagg_rate=rng.choice([0.0, 0.5])),
     }[kind]()
     if kind == "mm":
-        # Drawn apart so the other seeds keep their configurations.
+        # Drawn apart so the other seeds keep their configurations. With
+        # late images an outside encoder fills the items.
         kw["mm_rows_per_slot"] = random.Random(~seed).choice([None, 4, 8, 16])
+        kw["remote_media"] = any(spec.gates for spec in specs)
     return kw, specs
 
 

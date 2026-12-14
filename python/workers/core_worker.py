@@ -115,9 +115,6 @@ class CoreWorker(Worker):
     The first pipeline stage runs the core; a later stage follows its plans.
     """
 
-    # The core claims arena slots for local media encoding (``_init_media``).
-    _media_slots = False
-
     def init(self):
         Worker.init(self)
         if not is_first_pp_rank():
@@ -132,17 +129,19 @@ class CoreWorker(Worker):
     # ---- construction ---------------------------------------------------
 
     def _init_media(self) -> None:
-        """Encoded media rows live in arena slots the core claims for each
-        request's prefill and releases once its prompt is computed."""
+        """Encoded media rows live in arena slots the core claims per media
+        item, shared by every prompt showing it, and keeps cached once no
+        prompt reads them. A local encoder fills an item when a plan names
+        it; a disaggregated one before the core admits its request."""
         mr = self.model_runner
-        self._media_slots = bool(mr.use_mm) and self._disagg_recv is None
-        if not self._media_slots:
+        if not mr.use_mm:
             return
         arena = mr.memory_manager.cache_arena
         cache = mr.mm_attach_arena()
         self.core.register_mm(cache.slot_bytes // arena.physical_page_bytes,
-                              mr._mm_rows_per_slot)
-        mr._mm_core_slots = True
+                              mr._mm_rows_per_slot, self._disagg_recv is not None)
+        if self._disagg_coord is not None:
+            self._disagg_coord.media_slots = self.core.media_slots
 
     def _init_state(self, mm) -> dict:
         """Recurrent-state hooks; returns the core's hybrid arguments.
@@ -244,38 +243,29 @@ class CoreWorker(Worker):
 
     # ---- encoder disaggregation -----------------------------------------
 
-    def _maybe_init_disagg(self):
-        Worker._maybe_init_disagg(self)
-        recv = self._disagg_recv
-        if recv is None:
-            return
-        # Encoder embeddings land in media slots the core claims.
-        arena = self.model_runner.memory_manager.cache_arena
-        self.core.register_mm(recv.page_stride // arena.physical_page_bytes, recv.rows_per_page)
-        if self._disagg_coord is not None:
-            self._disagg_coord.media_slots = self.core.media_slots
-
     def _disagg_claim(self, allocs) -> list:
-        """Claim media slots for ``(seq_id, item_idx, count)`` in order; once
-        one fails the rest are skipped, so large items are not starved."""
+        """Claim media slots for ``(seq_id, item_idx, key, count)`` in order:
+        ``(cached, slots)`` each, ``None`` once one fails (the rest are
+        skipped, so large items are not starved)."""
         out = []
-        for seq_id, _, count in allocs:
-            got = None if out and out[-1] is None else self.core.claim_media(seq_id, count)
+        for seq_id, idx, key, count in allocs:
+            got = None if out and out[-1] is None else self.core.claim_media(
+                seq_id, idx, key, count)
             if got is None:
                 out.append(None)
                 continue
-            slots, zero, ops = got
+            cached, slots, zero, ops = got
             # What the next plan would run before its forward may cover the
             # slots: run it now, before the encoder may write.
             if zero:
                 self.model_runner.mm_zero_slots(zero)
             self._run_state_ops(ops)
-            out.append(list(slots))
+            out.append((cached, list(slots)))
         return out
 
-    def _disagg_unpin(self, seq_ids) -> None:
-        for seq_id in seq_ids:
-            self.core.unpin(seq_id)
+    def _disagg_unpin(self, unpins) -> None:
+        for seq_id, idx, ok in unpins:
+            self.core.unpin(seq_id, idx, ok)
 
     def _apply_disagg_events(self, events) -> None:
         Worker._apply_disagg_events(self, events)
@@ -286,6 +276,7 @@ class CoreWorker(Worker):
         mr = self.model_runner
         seq_ids = [seq.seq_id for seq, _ in events.admits]
         seq_ids += [seq_id for seq_id, *_ in events.emb_ready]
+        seq_ids += [seq_id for seq_id, _ in events.refetch]
         for seq_id in dict.fromkeys(seq_ids):
             seq = self._waiting.get(seq_id)
             if seq is not None:
@@ -317,20 +308,14 @@ class CoreWorker(Worker):
                 sampling=sampling,
                 repetition_penalty=float(getattr(seq, "repetition_penalty", 1.0)),
                 mrope_delta=int(getattr(seq, "mrope_delta", 0) or 0),
-                **self._media_extent(seq),
+                media=self._media_items(seq),
             )
 
-    def _media_extent(self, seq) -> dict:
-        """The prompt's media rows and the end of its last item, for the
-        core to claim media slots."""
-        pre = getattr(seq, "_mm_precomputed", None) if self._media_slots else None
-        if pre is None:
-            return {}
-        mask = pre["is_multimodal_cpu"].numpy()
-        where = np.flatnonzero(mask)
-        if where.size == 0:
-            return {}
-        return dict(mm_rows=int(where.size), mm_end=int(where[-1]) + 1)
+    @staticmethod
+    def _media_items(seq) -> list:
+        """The prompt's media items, for the core to cache by content."""
+        media = getattr(seq, "_media", None)
+        return media.core_items() if media is not None else []
 
     def _ready_for_memory_cmd(self) -> bool:
         ready = (
@@ -361,6 +346,12 @@ class CoreWorker(Worker):
         self.recv_ipc_package()
         self._dp_joined = False
         self.core.tick(self)
+        if self._disagg_recv is not None:
+            # Media items a recompute needs that the core no longer caches:
+            # every rank's core wants the same; the coordinator refetches.
+            wants = self.core.take_media_wants()
+            if wants and self._disagg_coord is not None:
+                self._disagg_coord.refetch(wants)
         if self._dp and not self._dp_joined:
             self._dp_idle_step()
         self._publish()
@@ -497,6 +488,8 @@ class CoreWorker(Worker):
                 # A plan's own releases reach the later stages with it.
                 self._follower_frees.append(seq.seq_id)
             mr.free_follower_state(seq.seq_id, req)
+            if self._disagg_coord is not None:
+                self._disagg_coord.forget(seq.seq_id)
             # A speculative completion materializes no state for it.
             seq._core_req = None
 
@@ -510,10 +503,14 @@ class CoreWorker(Worker):
             if mr.mtp_enabled:
                 mr._mtp_seeds.admit(req)
         # In order before the forward: zero released media slots, apply the
-        # state ops, then (in the multimodal prep) encode the claimed slots.
+        # state ops, then (in the multimodal prep) encode the named items
+        # and read every prefill row's media from the slots the plan names.
         if plan.view("mm_zero").shape[0]:
             mr.mm_zero_slots(plan.view("mm_zero").tolist())
-        mr._mm_claims = plan.mm_alloc() if plan.view("mm_alloc").shape[0] else {}
+        if plan.view("mm_alloc").shape[0]:
+            by_req = self._by_req
+            mr._mm_encodes = [(by_req[req], idx, slots) for req, idx, slots in plan.mm_alloc()]
+        mr._mm_reads = plan.mm_read() if plan.view("mm_read").shape[0] else {}
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 

@@ -1,9 +1,9 @@
 //! Paged KV and recurrent-state ownership on top of the shared cache arena.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 
 use crate::config::{Config, StateKind};
-use crate::request::Request;
+use crate::request::{MediaUse, Request};
 use crate::{bail, Result};
 use crate::arena::{ArenaCore, PrefixCore};
 
@@ -33,6 +33,57 @@ struct StateGroups {
 /// Working block 0 is the padding target of graph-captured rows.
 const DUMMY_BLOCK: u32 = 0;
 
+/// An encoded media item: its rows fill `slots`.
+struct MediaItem {
+    key: u64,
+    slots: Vec<u32>,
+    /// Requests (and claims before admission) that hold it.
+    refs: u32,
+    /// An encoder outside the plans may still be writing it.
+    pinned: bool,
+    /// Claimed for local encoding; no plan has named it yet.
+    fresh: bool,
+    /// Found by its key. Items an outside encoder fills join the index
+    /// once it is done with them.
+    indexed: bool,
+    /// Unheld and evictable; `stamp` tells its entry in the idle queue from
+    /// stale ones.
+    idle: bool,
+    stamp: u32,
+}
+
+/// Encoded media rows, cached by content and shared by the prompts that
+/// show them. An unheld item stays until its slots are wanted.
+struct MediaCache {
+    group: usize,
+    span: usize,
+    rows_per_slot: usize,
+    /// Items are filled by an encoder outside the plans, never locally.
+    remote: bool,
+    items: Vec<Option<MediaItem>>,
+    free_ids: Vec<u32>,
+    index: HashMap<u64, u32>,
+    /// Unheld items, least recently released first.
+    idle: VecDeque<(u32, u32)>,
+    idle_slots: usize,
+    held: usize,
+    /// Items claimed for requests not yet admitted: `(item index, item)`.
+    claims: HashMap<u64, Vec<(u32, u32)>>,
+    /// Items an outside encoder may be writing, by request and item index.
+    pins: HashMap<(u64, u32), u32>,
+    /// `(seq_id, item index)` an outside encoder must fill again.
+    wants: Vec<(u64, u32)>,
+}
+
+/// A plan row's media: the items to encode (`(index, slots)`) and every
+/// item's slots.
+pub type RowMedia = (Vec<(u32, Vec<u32>)>, Vec<Vec<u32>>);
+
+/// What a media claim found: whether the item was cached (nothing to
+/// write), its slots, and the zeroes and state commands to run before an
+/// encoder may write.
+pub type MediaClaim = (bool, Vec<u32>, Vec<u32>, Vec<(i64, u32)>);
+
 pub struct KvCache {
     arena: ArenaCore,
     prefix: Option<PrefixCore>,
@@ -46,18 +97,8 @@ pub struct KvCache {
     pub num_hit_pages: usize,
     /// State commands for the next launched plan.
     pub ops: Vec<StateOp>,
-    /// Media-row slots: the arena group and rows per slot.
-    mm: Option<(usize, usize)>,
-    /// Media slots held, by requests and outside them.
-    mm_held: usize,
-    /// Media slots claimed for a request not yet admitted, which an encoder
-    /// outside the plans fills; admission hands them to the request.
-    claims: HashMap<u64, Vec<u32>>,
-    /// Requests whose slots an encoder may still be writing: their slots
-    /// return to the arena only after `unpin`.
-    pinned: HashSet<u64>,
-    /// Released slots of pinned requests.
-    parked: HashMap<u64, Vec<u32>>,
+    /// Encoded media items in arena slots, when registered.
+    mm: Option<MediaCache>,
     /// Media slots released since the last plan. The next plan zeroes them
     /// before its forward: their pages may come back as KV pages, whose
     /// unwritten slots must not read as NaN.
@@ -105,10 +146,6 @@ impl KvCache {
             num_hit_pages: 0,
             ops: Vec::new(),
             mm: None,
-            mm_held: 0,
-            claims: HashMap::new(),
-            pinned: HashSet::new(),
-            parked: HashMap::new(),
             mm_zero: Vec::new(),
         })
     }
@@ -145,15 +182,17 @@ impl KvCache {
             (Some(s), Some(p)) if s.snapshot.is_some() => p.reclaimable() * s.span,
             _ => 0,
         };
-        self.num_pages.min(self.free_slots(self.group) + reclaimable / self.kv_span)
+        let idle_media = self.mm.as_ref().map_or(0, |m| m.idle_slots * m.span);
+        self.num_pages.min(self.free_slots(self.group) + (reclaimable + idle_media) / self.kv_span)
     }
 
-    // ---- media slots ------------------------------------------------------
+    // ---- media items ------------------------------------------------------
 
-    /// Register the group whose slots hold a prompt's encoded media rows,
-    /// `rows` per slot of `span` pages. Its slots compete with KV pages: a
-    /// claim evicts cached prefix pages like a KV allocation does.
-    pub fn register_mm(&mut self, span: usize, rows: usize) -> Result<()> {
+    /// Register the group whose slots hold encoded media rows, `rows` per
+    /// slot of `span` pages. Its slots compete with KV pages: a claim evicts
+    /// cached prefix pages like a KV allocation does, and unheld items go
+    /// first. `remote` items are filled by an encoder outside the plans.
+    pub fn register_mm(&mut self, span: usize, rows: usize, remote: bool) -> Result<()> {
         if self.mm.is_some() {
             bail!("media slots are already registered");
         }
@@ -161,121 +200,360 @@ impl KvCache {
             bail!("a media slot must hold at least one row");
         }
         let group = self.arena.register(span, true)?;
-        self.mm = Some((group, rows));
+        self.mm = Some(MediaCache {
+            group,
+            span,
+            rows_per_slot: rows,
+            remote,
+            items: Vec::new(),
+            free_ids: Vec::new(),
+            index: HashMap::new(),
+            idle: VecDeque::new(),
+            idle_slots: 0,
+            held: 0,
+            claims: HashMap::new(),
+            pins: HashMap::new(),
+            wants: Vec::new(),
+        });
         Ok(())
     }
 
-    /// Media slots held now, in and outside requests.
-    pub fn mm_held(&self) -> usize {
-        self.mm_held
+    /// Media slots in use: held by an item some request holds (or an
+    /// encoder writes). Cached items no request holds are reclaimable and
+    /// not counted.
+    pub fn mm_busy(&self) -> usize {
+        self.mm.as_ref().map_or(0, |m| m.held - m.idle_slots)
+    }
+
+    /// `(seq_id, item index)` an outside encoder must fill again: a
+    /// recompute needs an item no longer cached.
+    pub fn take_media_wants(&mut self) -> Vec<(u64, u32)> {
+        self.mm.as_mut().map_or_else(Vec::new, |m| std::mem::take(&mut m.wants))
+    }
+
+    fn media(&mut self) -> Result<&mut MediaCache> {
+        match self.mm.as_mut() {
+            Some(m) => Ok(m),
+            None => bail!("media slots are not registered"),
+        }
+    }
+
+    fn item(&mut self, id: u32) -> &mut MediaItem {
+        self.mm.as_mut().unwrap().items[id as usize].as_mut().unwrap()
+    }
+
+    fn new_item(&mut self, item: MediaItem) -> u32 {
+        let m = self.mm.as_mut().unwrap();
+        m.held += item.slots.len();
+        match m.free_ids.pop() {
+            Some(id) => {
+                m.items[id as usize] = Some(item);
+                id
+            }
+            None => {
+                m.items.push(Some(item));
+                (m.items.len() - 1) as u32
+            }
+        }
+    }
+
+    /// Return an item's slots to the arena; `written` ones are zeroed by the
+    /// next plan, before anything else lands on their pages.
+    fn free_item(&mut self, id: u32, written: bool) -> Result<()> {
+        let m = self.mm.as_mut().unwrap();
+        let item = m.items[id as usize].take().unwrap();
+        m.free_ids.push(id);
+        m.held -= item.slots.len();
+        if item.idle {
+            m.idle_slots -= item.slots.len();
+        }
+        if item.indexed && m.index.get(&item.key) == Some(&id) {
+            m.index.remove(&item.key);
+        }
+        let group = m.group;
+        if written {
+            self.mm_zero.extend_from_slice(&item.slots);
+        }
+        self.arena.free(group, item.slots.into_iter().map(|s| s as usize).collect())?;
+        Ok(())
+    }
+
+    /// An item nobody holds: unwritten ones go back, cached ones wait in the
+    /// idle queue, others (never indexed, or written partly) are dropped.
+    fn settle(&mut self, id: u32) -> Result<()> {
+        let item = self.item(id);
+        if item.refs > 0 || item.pinned {
+            return Ok(());
+        }
+        if item.fresh {
+            return self.free_item(id, false);
+        }
+        if !item.indexed {
+            return self.free_item(id, true);
+        }
+        item.idle = true;
+        item.stamp = item.stamp.wrapping_add(1);
+        let (stamp, n) = (item.stamp, item.slots.len());
+        let m = self.mm.as_mut().unwrap();
+        m.idle.push_back((id, stamp));
+        m.idle_slots += n;
+        Ok(())
+    }
+
+    fn hold(&mut self, id: u32) {
+        let item = self.item(id);
+        item.refs += 1;
+        if item.idle {
+            item.idle = false;
+            let n = item.slots.len();
+            self.mm.as_mut().unwrap().idle_slots -= n;
+        }
+    }
+
+    fn unhold(&mut self, id: u32) -> Result<()> {
+        let item = self.item(id);
+        if item.refs == 0 {
+            bail!("media item {id} released more often than held");
+        }
+        item.refs -= 1;
+        self.settle(id)
+    }
+
+    /// Evict the least recently released unheld item.
+    fn reclaim_media(&mut self) -> Result<bool> {
+        let Some(m) = self.mm.as_mut() else {
+            return Ok(false);
+        };
+        while let Some((id, stamp)) = m.idle.pop_front() {
+            if m.items[id as usize].as_ref().is_some_and(|it| it.idle && it.stamp == stamp) {
+                self.free_item(id, true)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn alloc_slots(&mut self, count: usize) -> Result<Option<Vec<u32>>> {
-        let Some((group, _)) = self.mm else {
-            bail!("media slots are not registered");
-        };
-        let Some(slots) = self.alloc(group, count)? else {
-            return Ok(None);
-        };
-        self.mm_held += count;
-        Ok(Some(slots.into_iter().map(|s| s as u32).collect()))
+        let group = self.media()?.group;
+        Ok(self.alloc(group, count)?.map(|s| s.into_iter().map(|x| x as u32).collect()))
     }
 
-    /// Return slots to the arena; `written` ones are zeroed by the next plan.
-    fn release_slots(&mut self, slots: Vec<u32>, written: bool) -> Result<()> {
-        let Some((group, _)) = self.mm else {
-            bail!("media slots are not registered");
+    /// Hold the media items the request's next prefill still embeds (those
+    /// ending past its progress): cached ones are shared, missing ones are
+    /// claimed for local encoding. False when the arena cannot hold them, or
+    /// when an item only an outside encoder can fill is missing (it is
+    /// wanted once).
+    pub fn acquire_media(&mut self, req: &mut Request) -> Result<bool> {
+        let Some(m) = self.mm.as_ref() else {
+            return Ok(true);
         };
-        if slots.is_empty() {
-            return Ok(());
+        let (rows_per_slot, remote) = (m.rows_per_slot, m.remote);
+        let mut ok = true;
+        for i in 0..req.media.len() {
+            let MediaUse { key, rows, end, item, wanted, .. } = req.media[i];
+            if item.is_some() || end <= req.computed {
+                continue;
+            }
+            // The item an outside encoder is still filling for this request,
+            // else the cached one.
+            let m = self.mm.as_ref().unwrap();
+            let found = m.pins.get(&(req.seq_id, i as u32)).or_else(|| m.index.get(&key)).copied();
+            if let Some(id) = found {
+                self.hold(id);
+                req.media[i].item = Some(id);
+                req.media[i].new = true;
+                continue;
+            }
+            if remote {
+                if !wanted {
+                    self.mm.as_mut().unwrap().wants.push((req.seq_id, i as u32));
+                    req.media[i].wanted = true;
+                }
+                ok = false;
+                continue;
+            }
+            let Some(slots) = self.alloc_slots(rows.div_ceil(rows_per_slot))? else {
+                return Ok(false);
+            };
+            let id = self.new_item(MediaItem {
+                key,
+                slots,
+                refs: 1,
+                pinned: false,
+                fresh: true,
+                indexed: true,
+                idle: false,
+                stamp: 0,
+            });
+            self.mm.as_mut().unwrap().index.insert(key, id);
+            req.media[i].item = Some(id);
+            req.media[i].new = true;
         }
-        if written {
-            self.mm_zero.extend_from_slice(&slots);
+        Ok(ok)
+    }
+
+    /// Give back the items held since this scheduling pass began; an item
+    /// claimed for local encoding and named by no plan goes back unwritten.
+    pub fn release_new_media(&mut self, req: &mut Request) -> Result<()> {
+        for i in 0..req.media.len() {
+            if std::mem::take(&mut req.media[i].new)
+                && let Some(id) = req.media[i].item.take()
+            {
+                self.unhold(id)?;
+            }
         }
-        self.mm_held -= slots.len();
-        self.arena.free(group, slots.into_iter().map(|s| s as usize).collect())?;
         Ok(())
     }
 
-    /// Claim the media slots of a request whose next prefill still has
-    /// media rows to embed. False when the arena cannot hold them.
-    pub fn alloc_mm(&mut self, req: &mut Request) -> Result<bool> {
-        let Some((_, rows)) = self.mm else {
-            return Ok(true);
-        };
-        let need = req.extras.mm_rows.div_ceil(rows);
-        if need == 0 || !req.mm_slots.is_empty() || req.computed >= req.extras.mm_end {
-            return Ok(true);
+    /// Release every item the request holds.
+    pub fn release_media(&mut self, req: &mut Request) -> Result<()> {
+        for i in 0..req.media.len() {
+            if let Some(id) = req.media[i].item.take() {
+                self.unhold(id)?;
+            }
         }
-        let Some(slots) = self.alloc_slots(need)? else {
-            return Ok(false);
-        };
-        req.mm_slots = slots;
-        req.mm_fresh = true;
-        Ok(true)
+        Ok(())
     }
 
-    /// Release a request's media slots. Slots a plan named or an encoder
-    /// filled may hold rows, which the next plan zeroes; fresh ones were
-    /// never written. A pinned request's slots wait for `unpin`.
-    pub fn free_mm(&mut self, req: &mut Request) -> Result<()> {
-        if req.mm_slots.is_empty() {
-            return Ok(());
+    /// For a plan row: the items to encode (`(index, slots)`, now named)
+    /// and every item's slots, empty for one the request does not hold.
+    pub fn media_for_row(&mut self, req: &Request) -> RowMedia {
+        let mut encode = Vec::new();
+        let mut read = Vec::with_capacity(req.media.len());
+        for (i, u) in req.media.iter().enumerate() {
+            match u.item {
+                Some(id) => {
+                    let item = self.item(id);
+                    if std::mem::take(&mut item.fresh) {
+                        encode.push((i as u32, item.slots.clone()));
+                    }
+                    read.push(item.slots.clone());
+                }
+                None => read.push(Vec::new()),
+            }
         }
-        let slots = std::mem::take(&mut req.mm_slots);
-        let fresh = std::mem::take(&mut req.mm_fresh);
-        if self.pinned.contains(&req.seq_id) {
-            self.parked.entry(req.seq_id).or_default().extend(slots);
-            return Ok(());
-        }
-        self.release_slots(slots, !fresh)
+        (encode, read)
     }
 
-    /// Claim `count` media slots for request `seq_id` before its admission,
-    /// for an encoder to fill outside the plans; `None` when the arena cannot
-    /// hold them. The request stays pinned until `unpin`.
-    ///
-    /// Also hands over what the next plan would run before its forward: the
-    /// media slots to zero, then the state commands (`(src, dst)`, `src < 0`
-    /// for a reset). Either may cover the claimed slots, so the caller runs
-    /// them, in that order, before the encoder may write.
-    #[allow(clippy::type_complexity)]
+    /// Claim media item `idx` of request `seq_id` (admitted as `req`, or
+    /// not yet) for an encoder outside the plans; `None` when the arena
+    /// cannot hold it. A cached item is shared and needs no write.
+    /// Otherwise the item stays pinned until `unpin`, and the claim hands
+    /// over what the next plan would run before its forward: the media
+    /// slots to zero, then the state commands (`(src, dst)`, `src < 0` for a
+    /// reset). Either may cover the slots, so the caller runs them, in that
+    /// order, before the encoder may write.
     pub fn claim_media(
         &mut self,
         seq_id: u64,
+        idx: u32,
+        key: u64,
         count: usize,
-    ) -> Result<Option<(Vec<u32>, Vec<u32>, Vec<(i64, u32)>)>> {
-        let Some(slots) = self.alloc_slots(count)? else {
-            return Ok(None);
-        };
-        let zero = std::mem::take(&mut self.mm_zero);
-        let ops = std::mem::take(&mut self.ops)
-            .into_iter()
-            .map(|op| match op {
-                StateOp::Reset(block) => (-1, block),
-                StateOp::Restore { src, dst } => (src as i64, dst),
-            })
-            .collect();
-        self.claims.entry(seq_id).or_default().extend_from_slice(&slots);
-        self.pinned.insert(seq_id);
-        Ok(Some((slots, zero, ops)))
-    }
-
-    /// Hand a newly admitted request the slots claimed for it.
-    pub fn attach_media(&mut self, req: &mut Request) {
-        if let Some(slots) = self.claims.remove(&req.seq_id) {
-            req.mm_slots = slots;
-            req.mm_remote = true;
+        req: Option<&mut Request>,
+    ) -> Result<Option<MediaClaim>> {
+        if let Some(req) = &req {
+            match req.media.get(idx as usize) {
+                // Found again since it was wanted: nothing to write.
+                Some(u) if u.key == key && u.item.is_some() => {
+                    let slots = self.item(u.item.unwrap()).slots.clone();
+                    return Ok(Some((true, slots, Vec::new(), Vec::new())));
+                }
+                Some(u) if u.key == key => {}
+                _ => bail!("request {seq_id} has no media item {idx} with that key"),
+            }
+            if self.mm.as_ref().is_some_and(|m| m.pins.contains_key(&(seq_id, idx))) {
+                bail!("request {seq_id} media item {idx} is already being written");
+            }
         }
+        let hit = self.media()?.index.get(&key).copied();
+        let (id, claim) = match hit {
+            Some(id) => {
+                self.hold(id);
+                (id, (true, self.item(id).slots.clone(), Vec::new(), Vec::new()))
+            }
+            None => {
+                let Some(slots) = self.alloc_slots(count)? else {
+                    return Ok(None);
+                };
+                let zero = std::mem::take(&mut self.mm_zero);
+                let ops = std::mem::take(&mut self.ops)
+                    .into_iter()
+                    .map(|op| match op {
+                        StateOp::Reset(block) => (-1, block),
+                        StateOp::Restore { src, dst } => (src as i64, dst),
+                    })
+                    .collect();
+                let id = self.new_item(MediaItem {
+                    key,
+                    slots: slots.clone(),
+                    refs: 1,
+                    pinned: true,
+                    fresh: false,
+                    indexed: false,
+                    idle: false,
+                    stamp: 0,
+                });
+                self.mm.as_mut().unwrap().pins.insert((seq_id, idx), id);
+                (id, (false, slots, zero, ops))
+            }
+        };
+        match req {
+            Some(req) => {
+                req.media[idx as usize].item = Some(id);
+                req.media[idx as usize].wanted = false;
+            }
+            None => self.mm.as_mut().unwrap().claims.entry(seq_id).or_default().push((idx, id)),
+        }
+        Ok(Some(claim))
     }
 
-    /// No encoder writes request `seq_id`'s slots any more: release the ones
-    /// it gave back, and claims of a request never admitted.
-    pub fn unpin(&mut self, seq_id: u64) -> Result<()> {
-        self.pinned.remove(&seq_id);
-        let mut slots = self.parked.remove(&seq_id).unwrap_or_default();
-        slots.extend(self.claims.remove(&seq_id).unwrap_or_default());
-        self.release_slots(slots, true)
+    /// Hand a newly admitted request the items claimed for it.
+    pub fn attach_media(&mut self, req: &mut Request) -> Result<()> {
+        let Some(claims) = self.mm.as_mut().and_then(|m| m.claims.remove(&req.seq_id)) else {
+            return Ok(());
+        };
+        for (idx, id) in claims {
+            match req.media.get_mut(idx as usize) {
+                Some(u) if u.item.is_none() && u.key == self.mm.as_ref().unwrap().items[id as usize].as_ref().unwrap().key => {
+                    u.item = Some(id);
+                }
+                _ => bail!("request {} has no media item {idx} for its claim", req.seq_id),
+            }
+        }
+        Ok(())
+    }
+
+    /// No encoder writes item `idx` of request `seq_id` any more; `ok` when
+    /// all its rows landed, and only then is it cached for other prompts.
+    /// Also drops the claim of a request never admitted.
+    pub fn unpin(&mut self, seq_id: u64, idx: u32, ok: bool) -> Result<()> {
+        let m = self.media()?;
+        if let Some(id) = m.pins.remove(&(seq_id, idx)) {
+            let key = {
+                let item = m.items[id as usize].as_mut().unwrap();
+                item.pinned = false;
+                item.key
+            };
+            if ok && !m.index.contains_key(&key) {
+                m.index.insert(key, id);
+                m.items[id as usize].as_mut().unwrap().indexed = true;
+            }
+            self.settle(id)?;
+        }
+        let m = self.mm.as_mut().unwrap();
+        let mut drop = None;
+        if let Some(claims) = m.claims.get_mut(&seq_id) {
+            if let Some(pos) = claims.iter().position(|&(i, _)| i == idx) {
+                drop = Some(claims.remove(pos).1);
+            }
+            if claims.is_empty() {
+                m.claims.remove(&seq_id);
+            }
+        }
+        if let Some(id) = drop {
+            self.unhold(id)?;
+        }
+        Ok(())
     }
 
     // ---- arena -----------------------------------------------------------
@@ -342,6 +620,9 @@ impl KvCache {
     fn alloc(&mut self, group: usize, count: usize) -> Result<Option<Vec<usize>>> {
         let donor = self.state.as_ref().and_then(|s| s.snapshot).filter(|&s| s != group);
         while self.free_slots(group) < count {
+            if self.reclaim_media()? {
+                continue;
+            }
             if donor.is_none() || !self.reclaim_snapshot()? {
                 return Ok(None);
             }
@@ -582,34 +863,63 @@ impl KvCache {
 }
 
 impl KvCache {
+    /// Media items: every live slot belongs to one item, each item is held
+    /// as often as requests and claims name it, and the counts agree.
+    fn check_media(&self, media: &[&[MediaUse]]) -> Result<()> {
+        let Some(m) = &self.mm else {
+            if media.iter().any(|uses| uses.iter().any(|u| u.item.is_some())) {
+                bail!("a request holds media without a media group");
+            }
+            return Ok(());
+        };
+        let mut refs = vec![0u32; m.items.len()];
+        let held_ids = media.iter().flat_map(|uses| uses.iter().filter_map(|u| u.item));
+        let claimed = m.claims.values().flat_map(|c| c.iter().map(|&(_, id)| id));
+        for id in held_ids.chain(claimed) {
+            match refs.get_mut(id as usize) {
+                Some(n) if m.items[id as usize].is_some() => *n += 1,
+                _ => bail!("media item {id} is held but gone"),
+            }
+        }
+        let live: std::collections::BTreeSet<usize> = self.arena.slots(m.group, "live")?.into_iter().collect();
+        let mut slots = std::collections::BTreeSet::new();
+        let (mut held, mut idle) = (0, 0);
+        for (id, item) in m.items.iter().enumerate() {
+            let Some(item) = item else { continue };
+            if item.refs != refs[id] {
+                bail!("media item {id} counts {} holders, has {}", item.refs, refs[id]);
+            }
+            if item.idle != (item.refs == 0 && !item.pinned) {
+                bail!("media item {id} is idle {} with {} holders", item.idle, item.refs);
+            }
+            if item.indexed != (m.index.get(&item.key) == Some(&(id as u32))) {
+                bail!("media item {id} disagrees with the index");
+            }
+            if item.pinned != m.pins.values().any(|&p| p as usize == id) {
+                bail!("media item {id} disagrees with the pins");
+            }
+            for &s in &item.slots {
+                if !slots.insert(s as usize) || !live.contains(&(s as usize)) {
+                    bail!("media slot {s} is shared or free");
+                }
+            }
+            held += item.slots.len();
+            if item.idle {
+                idle += item.slots.len();
+            }
+        }
+        if slots.len() != live.len() || held != m.held || idle != m.idle_slots {
+            bail!("{} media slots live, {} in items, {} held, {}/{} idle", live.len(), slots.len(), m.held, idle, m.idle_slots);
+        }
+        Ok(())
+    }
+
     /// Check page and state-block ownership against the requests that hold
     /// them: `tables` are the page tables of every request that still owns
     /// pages, `states` their working blocks in allocation order. Returns the
     /// first broken invariant.
-    pub fn check(&self, tables: &[&[u32]], states: &[&[u32]], mms: &[&[u32]], reserved: &[u32]) -> Result<()> {
-        if let Some((group, _)) = self.mm {
-            // Media slots are held once each, by a request, a claim or a
-            // pinned request's release, and every live slot is held.
-            let live: std::collections::BTreeSet<usize> =
-                self.arena.slots(group, "live")?.into_iter().collect();
-            let mut held = std::collections::BTreeSet::new();
-            let outside = self.claims.values().chain(self.parked.values()).map(|s| s.as_slice());
-            for slots in mms.iter().copied().chain(outside) {
-                for &s in slots {
-                    if !held.insert(s as usize) {
-                        bail!("media slot {s} is held twice");
-                    }
-                    if !live.contains(&(s as usize)) {
-                        bail!("media slot {s} is held but free");
-                    }
-                }
-            }
-            if held.len() != live.len() || held.len() != self.mm_held {
-                bail!("{} media slots are live, {} held, {} counted", live.len(), held.len(), self.mm_held);
-            }
-        } else if mms.iter().any(|s| !s.is_empty()) {
-            bail!("a request holds media slots without a media group");
-        }
+    pub fn check(&self, tables: &[&[u32]], states: &[&[u32]], media: &[&[MediaUse]], reserved: &[u32]) -> Result<()> {
+        self.check_media(media)?;
         let mut holders = vec![0usize; self.num_pages];
         for table in tables {
             for &p in *table {
