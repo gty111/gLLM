@@ -999,15 +999,34 @@ class ModelRunner(
         # peaks of the startup runs above also hold autotuning scratch and
         # graph-capture blocks, which stay in the graph pools (already out of
         # the free memory) or are never needed again.
+        transient_peak, reserve_growth = self._measure_peak(self.profile_run)
+        if self.use_mm and is_first_pp_rank() and self.config.disagg_config is None:
+            # A step encodes its media before its forward, so the larger of
+            # the two peaks bounds it.
+            rows = []
+            encoder_peak, encoder_growth = self._measure_peak(
+                lambda: rows.append(self.mm_profile_encoder()))
+            if rows[0] is not None:
+                logger.info(
+                    "Encoder profile: %d rows, %.2f GiB transient peak, %.2f GiB allocator growth",
+                    rows[0], encoder_peak / (1 << 30), encoder_growth / (1 << 30),
+                )
+                transient_peak = max(transient_peak, encoder_peak)
+                reserve_growth = max(reserve_growth, encoder_growth)
+        self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
+        self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
+
+    @staticmethod
+    def _measure_peak(run) -> Tuple[int, int]:
+        """Live and allocator-footprint growth of ``run`` over an emptied
+        allocator."""
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         allocated, reserved = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
-        self.profile_run()
-        transient_peak = torch.cuda.max_memory_allocated() - allocated
-        reserve_growth = torch.cuda.max_memory_reserved() - reserved
-        self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
-        self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
+        run()
+        return (torch.cuda.max_memory_allocated() - allocated,
+                torch.cuda.max_memory_reserved() - reserved)
 
     def prepare_input_embeddings(self, hidden_states=None):
         if hidden_states is not None:
