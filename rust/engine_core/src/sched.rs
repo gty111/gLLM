@@ -36,6 +36,8 @@ struct Batch {
     rows: Vec<Row>,
     /// Query tokens reserved in the page tables for each decode row.
     width: usize,
+    /// Fill the remaining token and row budget when this batch reaches launch.
+    prefill_pending: bool,
 }
 
 /// Output slots reserved at launch, filled at completion.
@@ -1113,8 +1115,22 @@ impl Core {
         Ok((rows, width))
     }
 
+    fn fill_chunked_batch(&mut self, batch: &mut Batch, reserve: usize) -> Result<()> {
+        debug_assert!(batch.rows.iter().all(|row| row.decode));
+        let n = batch.rows.len();
+        let width = batch.width.max(self.cfg.reservation_width(n));
+        let budget = self.cfg.maxp.min(self.cfg.max_num_batched_tokens)
+            .saturating_sub(n * width);
+        let (prefill, _) = self.schedule_prefill_batch(
+            budget as i64, self.cfg.maxd - n, reserve, n != 0,
+        )?;
+        batch.rows.extend(prefill);
+        batch.prefill_pending = false;
+        Ok(())
+    }
+
     fn chunked_prefill(&mut self, rn: &mut dyn Runner) -> Result<Batch> {
-        let mut budget = self.cfg.maxp;
+        let budget = self.cfg.maxp;
         let reserve = self.decode_reserve_pages();
         let num_decode = self.num_decode_seqs();
         let mut decode_budget = self.balanced_decode_budget(num_decode).min(budget);
@@ -1124,19 +1140,23 @@ impl Core {
         if prefer_prefill {
             decode_budget = 0;
         }
-        let (mut decode, mut width) = self.schedule_decode_batch(decode_budget, Some(budget), rn)?;
-        budget = budget.saturating_sub(decode.len() * self.cfg.reservation_width(decode.len()));
-        let row_budget = self.cfg.maxd - decode.len();
-        let (prefill, _) =
-            self.schedule_prefill_batch(budget as i64, row_budget, reserve, !decode.is_empty())?;
-        if prefer_prefill && prefill.is_empty() && decode.is_empty() {
+        let (decode, width) = self.schedule_decode_batch(decode_budget, Some(budget), rn)?;
+        let prefill_pending = self.cfg.method == ScheduleMethod::ChunkedPrefill
+            && self.cfg.world_size == 1
+            && self.cfg.collect_lag > 0
+            && width > 1
+            && self.recovery_ids.is_empty();
+        let mut batch = Batch { rows: decode, width, prefill_pending };
+        if !prefill_pending {
+            self.fill_chunked_batch(&mut batch, reserve)?;
+        }
+        if prefer_prefill && batch.rows.is_empty() {
             let fallback = self.balanced_decode_budget(num_decode).min(self.cfg.maxp);
-            (decode, width) =
+            (batch.rows, batch.width) =
                 self.schedule_decode_batch(fallback, Some(self.cfg.max_num_batched_tokens), rn)?;
         }
         self.decay_token_ratio();
-        decode.extend(prefill);
-        Ok(Batch { rows: decode, width })
+        Ok(batch)
     }
 
     fn token_throttling(&mut self, rn: &mut dyn Runner) -> Result<Batch> {
@@ -1169,7 +1189,7 @@ impl Core {
         let (mut decode, width) = self.schedule_decode_batch(decode_budget, Some(capacity), rn)?;
         self.decay_token_ratio();
         decode.extend(prefill);
-        Ok(Batch { rows: decode, width })
+        Ok(Batch { rows: decode, width, prefill_pending: false })
     }
 
     fn schedule_once(&mut self, rn: &mut dyn Runner) -> Result<()> {
@@ -1215,6 +1235,22 @@ impl Core {
                 self.follower_frees.clear();
             }
         }
+        Ok(())
+    }
+
+    /// Reserve decode pages while prefetching, then fill prefill rows once
+    /// the worker has polled incoming requests and is ready to launch.
+    fn finalize_prefetched(&mut self) -> Result<()> {
+        let Some(batch) = self.running.front_mut() else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut batch.prefill_pending) || self.prefill.is_empty() {
+            return Ok(());
+        }
+        let reserve = self.decode_reserve_pages();
+        let mut batch = self.running.pop_front().unwrap();
+        self.fill_chunked_batch(&mut batch, reserve)?;
+        self.running.push_front(batch);
         Ok(())
     }
 
@@ -1584,6 +1620,7 @@ impl Core {
         if self.running.is_empty() {
             self.build(rn)?;
         }
+        self.finalize_prefetched()?;
         let mut spec = self.plan_spec(rn)?;
         if !self.spec_flight.is_empty() && spec.is_none() {
             // Leaving speculation: one-token inputs are host-derived, so the
