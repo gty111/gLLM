@@ -2,59 +2,23 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
-from gllm.engine.llm import LLM
 from gllm.layers import sampler as sampler_module
-from gllm.runtime.id_allocator import IDAllocator
 from gllm.runtime.input_data import InputData
-from gllm.runtime.sequence import GenerationSequence
+from gllm.runtime.sequence import GenerationSequence, resolve_output_len
 
 pytestmark = pytest.mark.core
 
 
-def make_engine(context=262144):
-    engine = LLM.__new__(LLM)
-    engine.model_max_length = context
-    engine.model_path = "test"
-    engine.generation_config = SimpleNamespace(
-        temperature=None, top_p=None, top_k=None, repetition_penalty=None,
-    )
-    engine.finish_tokens = [99]
-    engine.id_allocator = IDAllocator()
-    return engine
-
-
-@pytest.mark.parametrize("requested,configured,expected", [
-    (None, 20, 20),
-    (1, 20, 1),
-    (5, 20, 5),
-    (None, None, 1),
-    (None, 1, 1),
-])
-def test_engine_top_k_sampling_defaults(requested, configured, expected):
-    from gllm.layers.sampler import Sampler
-
-    engine = make_engine()
-    engine.generation_config.top_k = configured
-    seq = engine.allocate_seq([1, 2], top_k=requested)
-    assert seq.top_k == expected
-    flags = Sampler._get_sampling_flags(SimpleNamespace(seqs=[seq]))
-    assert flags["is_all_greedy"] == (expected == 1)
-
-
-def test_engine_zero_temperature_overrides_model_sampling_defaults():
-    from gllm.layers.sampler import Sampler
-
-    engine = make_engine()
-    engine.generation_config.temperature = 1.0
-    engine.generation_config.top_k = 20
-    engine.generation_config.top_p = 0.95
-    seq = engine.allocate_seq([1, 2], temperature=0)
-    assert seq.temperature == 0
-    assert seq.top_k == 1
-    assert Sampler._get_sampling_flags(SimpleNamespace(seqs=[seq]))["is_all_greedy"]
+def make_seq(tokens, requested=None, context=262144):
+    """A request as the worker receives it from the front end."""
+    seq = GenerationSequence(1, list(tokens), [99], resolve_output_len(len(tokens), requested, context))
+    seq.requested_output_len = requested
+    seq.model_max_length = context
+    return seq
 
 
 @pytest.mark.parametrize("prompt_len,requested,expected", [
@@ -63,63 +27,38 @@ def test_engine_zero_temperature_overrides_model_sampling_defaults():
     (180000, 16384, 16384),
     (180000, 82144, 82144),
 ])
-def test_engine_resolves_budget(prompt_len, requested, expected):
-    engine = make_engine()
-    tokens = [1] * prompt_len
-    assert engine.check_seq_length(tokens, requested)
-    seq = engine.allocate_seq(tokens, requested)
-    assert seq.output_len == expected
-    assert seq.requested_output_len == requested
+def test_budget_fills_the_context(prompt_len, requested, expected):
+    assert resolve_output_len(prompt_len, requested, 262144) == expected
 
 
 @pytest.mark.parametrize("prompt_len,requested", [
     (262144, None), (262145, None), (262144, 1),
     (180000, 82145), (1, 0), (1, -1),
 ])
-def test_invalid_budget_is_rejected_before_id_allocation(prompt_len, requested):
-    engine = make_engine()
-    tokens = [1] * prompt_len
-    assert not engine.check_seq_length(tokens, requested)
+def test_invalid_budget_is_rejected(prompt_len, requested):
     with pytest.raises(ValueError):
-        engine.allocate_seq(tokens, requested)
-    assert engine.id_allocator.get_num_used_ids() == 0
+        resolve_output_len(prompt_len, requested, 262144)
 
 
 def test_default_budget_survives_cache_progress_and_preemption():
-    engine = make_engine(context=8)
-    seq = engine.allocate_seq([1, 2, 3, 4])
+    seq = make_seq([1, 2, 3, 4], context=8)
     seq.computed_token_num = 3  # Prefix hits must not enlarge the budget.
     assert seq.output_len == 4
     seq.append(10)
-    seq.preempt()
+    # A preemption prefills the outputs again: the boundary moves, the
+    # original prompt and the budget do not.
+    seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
     assert seq.raw_prompt_len == 4
-    assert seq.prompt_len == 5
     assert seq.output_len == 4
-    seq.computed_token_num = 5
-    seq.token_ids.extend([11, 12])
-    assert not seq.is_finish
-    seq.append(13)
-    assert seq.is_finish
-    # The budget, not a finish token, ended it.
-    assert seq.token_ids[-1] not in seq.finish_tokens
-    assert len(seq.token_ids) - seq.raw_prompt_len == seq.output_len
-
-
-def test_default_budget_still_stops_at_eos():
-    seq = make_engine(context=8192).allocate_seq([1, 2])
-    seq.computed_token_num = 2
-    seq.append(99)
-    assert seq.is_finish
-    assert seq.token_ids[-1] in seq.finish_tokens
 
 
 @pytest.mark.parametrize("requested,expected", [(None, 2), (1, 1), (2, 2)])
 def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expected):
     from gllm.disagg.lm_manager import DisaggCoordinator, DisaggEvents, _PendingSeq
-    from gllm.layers.rotary_embedding import MRotaryEmbedding
+    from gllm.multimodal.mixin import MmMixin
     from gllm.runtime.model_runner import ModelRunner
 
-    seq = make_engine(context=8).allocate_seq([1, 126, 2], requested)
+    seq = make_seq([1, 126, 2], requested, context=8)
     pending = _PendingSeq(seq, [SimpleNamespace(
         item_idx=0, modality="image",
         meta=SimpleNamespace(num_tokens=4, grid_thw=(1, 2, 2), content_hash="image"),
@@ -128,16 +67,21 @@ def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expect
     coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
     coordinator.image_token_id = 126
     coordinator.video_token_id = 127
-    coordinator.mr = SimpleNamespace(model=SimpleNamespace(
-        config=None, get_mm_placeholder_token_ids=lambda: [126, 127],
+    mr = coordinator.mr = SimpleNamespace(uses_mrope=True, model=SimpleNamespace(
+        config=SimpleNamespace(
+            image_token_id=126, video_token_id=127,
+            vision_config=SimpleNamespace(spatial_merge_size=1)),
+        get_mm_placeholder_token_ids=lambda: [126, 127],
     ))
+    mr._mm_set_mrope = lambda *args: MmMixin._mm_set_mrope(mr, *args)
     monkeypatch.setattr(ModelRunner, "_splice_mm_pad_ids", lambda *args: args[0])
-    monkeypatch.setattr(MRotaryEmbedding, "get_input_positions", lambda **kwargs: (None, 0))
     events = DisaggEvents()
     coordinator._admit_meta_complete(pending, events)
     assert seq.token_ids == [1, 126, 126, 126, 126, 2]
     assert seq.raw_prompt_len == 6
     assert seq.output_len == expected
+    # The image is a 2x2 grid at offset 1; text after it resumes at 3.
+    assert seq.mrope_table.tolist() == [[1, 1, 2, 2, 0]] and seq.mrope_delta == -2
     assert len(events.admits) == 1
 
 
@@ -145,7 +89,7 @@ def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expect
 def test_disagg_rejects_budget_that_no_longer_fits(requested, image_tokens):
     from gllm.disagg.lm_manager import DisaggCoordinator, DisaggEvents, _PendingSeq
 
-    seq = make_engine(context=8).allocate_seq([1, 126, 2], requested)
+    seq = make_seq([1, 126, 2], requested, context=8)
     pending = _PendingSeq(seq, [SimpleNamespace(meta=SimpleNamespace(num_tokens=image_tokens))])
     coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
     coordinator.image_token_id = 126
@@ -214,10 +158,11 @@ def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
         SimpleNamespace(temperature=0.5, top_k=20, top_p=0.95),
     ]
     data.memory_manager = SimpleNamespace(
-        dtype=torch.float32, vocab_size=32, build_repetition_penalty_mask=lambda seqs: None
+        dtype=torch.float32, vocab_size=32, build_repetition_penalty_mask=lambda seqs, rows, penalties: None
     )
-    sampling = pack_sampling(data.seqs, 32).reshape(-1)
-    data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling).cuda())
+    sampling = pack_sampling(data.seqs, 32)
+    data.row_penalty_cpu, data.row_penalty_row_cpu = sampling[3].view(np.float32), sampling[4]
+    data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling.reshape(-1)).cuda())
     data.prepare_sample()
     assert data.top_k.tolist() == [1, 20]
     assert data.temperature.tolist() == [1.0, 0.5]

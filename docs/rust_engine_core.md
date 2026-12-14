@@ -404,8 +404,15 @@ outputs to the frontend as `IPCPackage`s.
    commands), page ids included: both drove the same arena code in the same
    order. `tests/record_engine_core_golden.py` records them again from the
    core, for an intended change in scheduling only.
-2. **Live parity.** Greedy outputs with the core matched the Python scheduler
+2. **Invariants and fuzzing.** The simulator calls `EngineCore.check` after
+   every tick: request slots and queues, device page-table row ownership,
+   prefix reference counts against the page tables that hold each page, and
+   working state blocks against the arena. `tests/test_engine_core_fuzz.py`
+   draws a configuration and workload per seed, with no reference trace, and
+   requires the oracle outputs and a fully free cache at the end
+   (`--fuzz-seeds N` for a longer run).
+3. **Live parity.** Greedy outputs with the core matched the Python scheduler
    on the parity configurations, within the run-to-run noise of hybrid and
    speculative models.
-3. **Performance.** Scheduling CPU time per step, GPU idle time between steps
+4. **Performance.** Scheduling CPU time per step, GPU idle time between steps
    and TPOT at several concurrencies, A/B inside one job.

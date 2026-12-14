@@ -9,6 +9,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
+/// A runner's `collect` result: token rows, per-row logprobs, prompt logprobs by row.
+type CollectParts<'py> = (Bound<'py, PyAny>, Vec<Option<LogprobRow>>, Vec<(usize, Vec<PromptLogprob>)>);
+
 fn err(e: EngineError) -> PyErr {
     PyRuntimeError::new_err(e.0)
 }
@@ -58,8 +61,7 @@ impl Runner for PyRunner<'_, '_> {
             let Ok(parts) = v.cast::<PyTuple>() else {
                 return Ok(Collected::tokens(rows(&v)?));
             };
-            let (r, logprobs, prompt): (Bound<'_, PyAny>, Vec<Option<LogprobRow>>, Vec<(usize, Vec<PromptLogprob>)>) =
-                parts.extract()?;
+            let (r, logprobs, prompt): CollectParts<'_> = parts.extract()?;
             let rows = rows(&r)?;
             let mut by_row = vec![None; if prompt.is_empty() { 0 } else { rows.len() }];
             for (i, p) in prompt {
@@ -169,7 +171,7 @@ impl EngineCore {
     }
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, prompt_logprobs=false, sampling=(1.0, 1.0, 1)))]
+        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, sampling=(1.0, 1.0, 1), repetition_penalty=1.0, mrope_delta=0))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -179,10 +181,13 @@ impl EngineCore {
         output_len: usize,
         ignore_eos: bool,
         hash_prompt: Option<Vec<i64>>,
-        prompt_logprobs: bool,
+        logprobs: i32,
+        prompt_logprobs: i32,
         sampling: (f32, f32, i32),
+        repetition_penalty: f32,
+        mrope_delta: i64,
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, prompt_logprobs, sampling, mrope_delta: 0 };
+        let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -251,15 +256,15 @@ impl EngineCore {
         self.core.drop_cached_contents().map_err(err)
     }
 
-    /// Set a live request's multimodal rotary offset, which every later row
-    /// of it stages; false when the core no longer holds it.
-    fn set_mrope_delta(&mut self, seq_id: u64, delta: i64) -> bool {
-        self.core.set_mrope_delta(seq_id, delta)
-    }
-
     /// Request slots released since the last plan; see `BatchPlan.released`.
     fn take_released(&mut self) -> Vec<u32> {
         self.core.take_released()
+    }
+
+    /// Requests forgotten without a plan ever admitting them; see
+    /// `Core::take_dropped`.
+    fn take_dropped(&mut self) -> Vec<u64> {
+        self.core.take_dropped()
     }
 
     fn idle(&self) -> bool {
@@ -271,6 +276,11 @@ impl EngineCore {
         self.core
             .request(seq_id)
             .map(|r| (r.tokens.clone(), r.pending, r.computed, r.page_table.clone()))
+    }
+
+    /// Raise if a structural invariant of the core is broken (tests only).
+    fn check(&self) -> PyResult<()> {
+        self.core.check().map_err(err)
     }
 
     fn num_free_pages(&self) -> usize {
@@ -311,7 +321,7 @@ fn encode_output<'py>(
     prompt_logprobs: Vec<(u64, Vec<PromptLogprob>)>,
 ) -> Bound<'py, PyBytes> {
     let out = crate::plan::Output {
-        seq_ids, tokens, free_ids, errors, logprobs, prompt_logprobs, ..Default::default()
+        seq_ids, tokens, free_ids, errors, logprobs, prompt_logprobs,
     };
     PyBytes::new(py, &crate::wire::encode_output(&out))
 }

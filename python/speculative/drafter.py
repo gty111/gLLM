@@ -91,6 +91,12 @@ class Drafter:
         """The :meth:`sync_kv` of a uniform verify batch, inside its graph."""
         raise NotImplementedError
 
+    def follow_piecewise(self, target):
+        """A :class:`PiecewiseGraphRunner` replaying :meth:`sync_kv`'s forward
+        right after the target's piecewise forward, or ``None`` to keep it
+        eager. Called once while the target's buckets are captured."""
+        return None
+
 
 def smallest_bucket(graphs, n: int) -> Optional[int]:
     """The smallest captured batch size that holds ``n`` rows."""

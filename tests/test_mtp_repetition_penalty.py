@@ -1,5 +1,4 @@
 """Speculative penalties preserve causal history and rejected-tail isolation."""
-from collections import deque
 from types import SimpleNamespace
 
 import numpy as np
@@ -18,20 +17,14 @@ from gllm.speculative.repetition_penalty import (
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
 
-def test_penalty_allows_mtp_but_logprobs_still_fall_back():
-    seqs = [SimpleNamespace(repetition_penalty=p) for p in (1.0, 1.05, 0.8)]
-    assert ModelRunner.mtp_sampling_compatible(seqs)
-    seqs[1].logprobs_enabled = True
-    assert not ModelRunner.mtp_sampling_compatible(seqs)
-
-
 def _penalties(*seqs):
     return np.array([s.repetition_penalty for s in seqs], dtype=np.float32)
 
 
 def test_neutral_penalties_do_not_touch_manager():
     assert SpeculativeRepetitionPenalty.prepare(
-        object(), [SimpleNamespace(repetition_penalty=1.0)], np.ones(1, dtype=np.float32)) is None
+        object(), [SimpleNamespace(repetition_penalty=1.0)], np.zeros(1, dtype=np.int64),
+        np.ones(1, dtype=np.float32)) is None
 
 
 @cuda
@@ -74,7 +67,7 @@ def _manager(vocab=64, capacity=2):
     manager.vocab_size = vocab
     manager.max_running_seqs = capacity
     manager._rep_pool = None
-    manager._rep_free_slots = None
+    manager._rep_owner = None
     return manager
 
 
@@ -83,26 +76,26 @@ def _manager(vocab=64, capacity=2):
 def test_only_accepted_prefix_survives_async_placeholders_and_slot_reuse(accepted):
     manager = _manager()
     seq = GenerationSequence(1, [2, 7, 7], [], output_len=16, repetition_penalty=1.05)
-    state = SpeculativeRepetitionPenalty.prepare(manager, [seq], _penalties(seq))
+    # The engine core's pool row for the request.
+    row = np.array([3])
+    state = SpeculativeRepetitionPenalty.prepare(manager, [seq], row, _penalties(seq))
     candidates = torch.tensor([[13, 17, 17, 23]], device='cuda')
     count = torch.tensor([accepted], device='cuda')
     state.commit(candidates, count)
     # The successor can start before CPU finalization; placeholders must not
     # become vocabulary indices or cause accepted GPU tokens to be forgotten.
     seq.token_ids.extend([-1, -2, -3, -4])
-    successor = SpeculativeRepetitionPenalty.prepare(manager, [seq], _penalties(seq))
+    successor = SpeculativeRepetitionPenalty.prepare(manager, [seq], row, _penalties(seq))
     expected = torch.ones_like(successor.history)
     ids = [2, 7] + [13, 17, 17, 23][:accepted+1]
     expected[0, ids] = state.values[0]
     torch.testing.assert_close(successor.history, expected, rtol=0, atol=0)
     seq.token_ids[3:] = [13, 17, 17, 23][:accepted+1]
-    compacted = SpeculativeRepetitionPenalty.prepare(manager, [seq], _penalties(seq))
+    compacted = SpeculativeRepetitionPenalty.prepare(manager, [seq], row, _penalties(seq))
     torch.testing.assert_close(compacted.history, expected, rtol=0, atol=0)
-    manager.free_rep_slot(seq)
-    # Force reuse of the old slot, as after request completion or preemption.
-    manager._rep_free_slots = deque([int(state.slots[0].item())])
+    # The core passes the row to a later request once this one is released.
     replacement = GenerationSequence(2, [31], [], output_len=16, repetition_penalty=0.8)
-    reused = SpeculativeRepetitionPenalty.prepare(manager, [replacement], _penalties(replacement))
+    reused = SpeculativeRepetitionPenalty.prepare(manager, [replacement], row, _penalties(replacement))
     expected.fill_(1)
     expected[0, 31] = reused.values[0]
     torch.testing.assert_close(reused.history, expected, rtol=0, atol=0)

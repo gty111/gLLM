@@ -46,6 +46,15 @@ class MediaItem(msgspec.Struct, array_like=True):
     # Or the processor outputs, already computed by the front end (which then
     # sends a prompt with the placeholders expanded).
     tensors: Optional[List[Tensor]] = None
+    # Digest of the item's processor outputs, from the front end.
+    hash: Optional[bytes] = None
+
+
+class Mrope(msgspec.Struct, array_like=True):
+    """A prompt's multimodal rotary segment table (``[items, 5]`` flattened
+    row-major, see ``multimodal/mrope.py``) and offset."""
+    table: List[int]
+    delta: int
 
 
 class Request(msgspec.Struct, array_like=True):
@@ -70,6 +79,11 @@ class Request(msgspec.Struct, array_like=True):
     # Processor outputs of all ``media`` items, already merged per name in
     # prompt order (the items then carry only their modality).
     media_tensors: Optional[List[Tensor]] = None
+    # The prompt as the prefix cache keys it (media positions carry ids
+    # derived from their item's digest), from the front end.
+    hash_token_ids: Optional[List[int]] = None
+    # Models with multimodal rotary positions: computed by the front end.
+    mrope: Optional[Mrope] = None
 
 
 class Control(msgspec.Struct, array_like=True):
@@ -272,6 +286,16 @@ def seq_from_request(req: Request) -> GenerationSequence:
     )
     seq.mm_items = (
         [(item.modality, item.ref) for item in req.disagg_items] if req.disagg_items else None
+    )
+    seq.hash_token_ids = req.hash_token_ids
+    if req.mrope is not None:
+        import numpy as np
+
+        seq.mrope_table = np.array(req.mrope.table, dtype=np.int64).reshape(-1, 5)
+        seq.mrope_delta = req.mrope.delta
+    seq.mm_item_hashes = (
+        [item.hash for item in req.media]
+        if req.media and all(item.hash for item in req.media) else None
     )
     seq.requested_output_len = req.requested_output_len
     seq.model_max_length = req.model_max_length

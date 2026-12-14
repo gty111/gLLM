@@ -38,6 +38,8 @@ from gllm.speculative.relay import DraftSeeds  # noqa: E402
 # Whether each request's latest staged row samples, by seq_id (follower
 # records take no new attributes).
 _SAMPLES = {}
+# ``id(record) -> (ctx, qlen, inputs)``: each stage record's latest staged row.
+_ROWS = {}
 
 
 def _stage_rows(seqs, plan, first=0):
@@ -47,8 +49,7 @@ def _stage_rows(seqs, plan, first=0):
     samples = plan.view("samples").tolist()
     for i, seq in enumerate(seqs, first):
         ctx, qlen, start = meta[i, :3].tolist()
-        seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
-        seq.to_compute_tokens = ids[start:start + qlen]
+        _ROWS[id(seq)] = (ctx, qlen, ids[start:start + qlen])
         _SAMPLES[seq.seq_id] = bool(samples[i])
 
 
@@ -66,15 +67,15 @@ class _InputData:
         assert plan.staged and plan.num_rows == len(seqs)
         self.memory_manager._device_page_tables.bind(seqs, plan)
         _stage_rows(seqs, plan)
+        for name in ("req", "samples", "logprobs", "prompt_logprobs"):
+            setattr(self, f"row_{name}_cpu", plan.view(name))
+        if num_decodes is None:
+            # A later pipeline stage: the plan says which rows decode.
+            num_decodes = plan.num_decode
         state = None if plan.state is None else plan.state[:, 0].tolist()
         self._stage(seqs, num_decodes, plan.view("snapshot").tolist(), state)
 
     def _stage(self, seqs, num_decodes, snapshots, state_blocks):
-        if num_decodes is None:
-            # A later pipeline stage: the records' progress says which rows decode.
-            num_decodes = sum(1 for s in seqs if s.computed_prompt)
-        assert all(s.computed_prompt for s in seqs[:num_decodes])
-        assert not any(s.computed_prompt for s in seqs[num_decodes:])
         self.seqs = list(seqs)
         # Each row's committed state block, as the plan names it.
         self.state_blocks = state_blocks
@@ -211,7 +212,7 @@ class _Runner:
         self.memory_manager = SimpleNamespace(
             cache_arena=arena, num_pages=pages, page_size=PAGE_SIZE, dummy_page=self.dummy,
             vocab_size=1000,
-            free_rep_slot=lambda seq: None, ssm_segment=self.ssm, dsv4_state_segment=None,
+            ssm_segment=self.ssm, dsv4_state_segment=None,
             segment=SimpleNamespace(), ssm_snapshot_stride=1,
         )
         # The worker takes the device page table from here at start.
@@ -270,17 +271,8 @@ class _Runner:
         if self.begin_calls % 7 == 0:
             return False
         live = self.live or ()
-        for s, c in zip(seqs, ctx):
-            if s.seq_id not in live and s._tracked:
-                # The core's progress is the record's: everything before the
-                # one uncached token.
-                assert c == len(s.token_ids) - 1, (s.seq_id, c, len(s.token_ids))
         return all(s.seq_id in live or self.relay.get(s.seq_id) == c
                    for s, c in zip(seqs, ctx))
-
-    @staticmethod
-    def mtp_sampling_compatible(seqs):
-        return True
 
     def mtp_async_can_chain(self, seqs):
         # Now and then a bucket miss: the predecessor drains first.
@@ -317,15 +309,14 @@ class _Runner:
             if self.live is not None and seq.seq_id in self.live:
                 x1 = self.dev_last[req]
             else:
-                # Host relay: the last committed token is the uncached one.
+                # Host relay: the core names the last committed token,
+                # the uncached one.
                 assert self.relay.get(seq.seq_id) == staged_ctx[i], seq.seq_id
-                x1 = int(self._mtp_seeds.last[req])
+                x1 = int(plan.meta[i][5])
                 assert x1 == self.dev_last[req], (seq.seq_id, x1)
             ctx = self.dev_ctx[req]
             # The staged context bounds the device's from above.
             assert ctx <= staged_ctx[i]
-            if seq._tracked:
-                assert staged_ctx[i] == len(seq.token_ids) - 1
             context = self._read(seq, ctx) + [x1]
             drafts = []
             for _ in range(k):
@@ -375,7 +366,7 @@ class _Runner:
         return [self.kv[(pages[p // PAGE_SIZE], p % PAGE_SIZE)] for p in range(end)]
 
     def _resolve(self, seq, req):
-        inputs = list(seq.to_compute_tokens)
+        inputs = list(_ROWS[id(seq)][2])
         if inputs and inputs[0] < 0:
             assert inputs[0] == -(req + 1)
             inputs[0] = self.future_map.last[req]
@@ -391,8 +382,8 @@ class _Runner:
         assert self._pages(seq)[0] != self.dummy
         if inputs is None:
             inputs = self._resolve(seq, req)
-        assert len(inputs) == seq.to_compute_token_num
-        ctx = seq.computed_token_num
+        ctx, qlen, _ = _ROWS[id(seq)]
+        assert len(inputs) == qlen
         for j, tok in enumerate(inputs):
             self._write(seq, ctx + j, tok)
         end = ctx + len(inputs)
@@ -421,9 +412,7 @@ class _Runner:
 
     def create_dummy_seqs(self, size):
         seqs = [GenerationSequence(i, [1, 2], [], output_len=1) for i in range(size)]
-        for seq in seqs:
-            seq.prompt_len = seq.computed_token_num = seq.to_compute_token_num = 1
-        return seqs
+        return seqs, ([1] * size, [[2]] * size)
 
     def run_batch_async(self, dp_padded_size=None):
         seqs = self.input_data.seqs
@@ -731,3 +720,19 @@ def _check(w, specs, aborts):
         w.core.tick(w)
         w._publish()
     assert w.core.cache_stats[1] == hits
+
+
+def test_pipelined_step_takes_prompt_logprobs_from_the_sidecar():
+    """A pipelined first stage reports the prompt logprobs the last stage
+    shipped with the step, keyed by request slot, on the row that finished
+    the prompt; the plan's rows say which ask for logprobs."""
+    worker = CoreWorker.__new__(CoreWorker)
+    worker._pipelined = True
+    data = [None, (5, -0.5, [], [])]
+    sidecar = ("overlap_logprobs", [(-0.1, [3, 4], [-0.1, -2.0]), None], {3: data})
+    worker.comm = SimpleNamespace(recv_tokens=lambda block: sidecar)
+    entry = SimpleNamespace(seqs=[None, None], samples=[1, 0], reqs=[3, 5],
+                            logprobs=[1, -1], prompt_logprobs=[0, -1])
+    rows, shipped = worker._collect_sidecar(entry)
+    assert rows == [(-0.1, [3], [-0.1]), None]
+    assert worker._prompt_logprobs(entry, shipped) == [(0, data)]

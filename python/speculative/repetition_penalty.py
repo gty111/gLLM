@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -82,22 +83,21 @@ class SpeculativeRepetitionPenalty:
     values: torch.Tensor
 
     @classmethod
-    def prepare(cls, manager, seqs, penalties):
-        """``penalties`` holds each row's repetition penalty (host array)."""
-        if not (penalties != 1.0).any():
+    def prepare(cls, manager, seqs, rows, penalties):
+        """``rows`` and ``penalties`` hold each seq's penalty-pool row and
+        repetition penalty, as the engine core packed them (host arrays)."""
+        if not np.asarray(rows).any():
             return None
-        # The existing pool seeds the prompt once and consumes only new CPU
-        # tokens afterwards. GPU commits below cover async accepted tokens even
-        # while CPU history still contains optimistic FutureMap placeholders.
-        history = manager.build_repetition_penalty_mask(seqs)
+        # The pool seeds each request's prompt once; the commit below adds
+        # the accepted tokens on the device.
+        history = manager.build_repetition_penalty_mask(seqs, rows, penalties)
         if history is None:
             return None
         slots = async_tensor_h2d(
-            [s.rep_slot if s.repetition_penalty != 1.0 else 0 for s in seqs],
-            torch.int64, history.device, True,
+            np.asarray(rows, dtype=np.int64).tolist(), torch.int64, history.device, True,
         )
         values = async_tensor_h2d(
-            penalties.tolist(), history.dtype, history.device, True,
+            np.asarray(penalties, dtype=np.float32).tolist(), history.dtype, history.device, True,
         )
         return cls(manager, history, slots, values)
 
@@ -106,7 +106,7 @@ class SpeculativeRepetitionPenalty:
 
     def commit(self, candidates, accepted):
         # Mixed-prefill sampling may grow the pool after prepare(). Look up the
-        # current allocation here; slot identities survive pool growth.
+        # current allocation here; row numbers survive pool growth.
         _commit_kernel[(candidates.shape[0],)](
             self.manager._rep_pool, self.slots, self.values, candidates, accepted,
             VOCAB=self.history.shape[1], WIDTH=candidates.shape[1],

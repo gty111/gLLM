@@ -69,7 +69,7 @@ pub async fn run(model: &str, request: &Path, (tool, reasoning): (ParserSelectio
         model_names: vec![model.to_owned()],
         max_model_len: 1 << 20,
         disagg_lm: false,
-        legacy_v4_effort: crate::legacy_v4_effort(model),
+        legacy_v4_effort: crate::server::legacy_v4_effort(model),
     };
     let mut body: serde_json::Value = serde_json::from_slice(&body)?;
     body["model"] = serde_json::json!(model);

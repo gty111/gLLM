@@ -450,17 +450,22 @@ def _plan_record(rows, ops):
     return ([(r[0], r[1], r[2], tuple(r[4]), r[6], tuple(r[7]), r[8]) for r in rows], ops)
 
 
-# Device page-table rows: twice the batch row limit, as the runner sizes it.
-TABLE_ROWS = 16
+# Device page-table rows are twice the batch row limit, as the runner sizes them.
 LIMITS = dict(maxd=8, maxp=64, max_num_batched_tokens=64, minp=1, iterp=1,
               init_new_token_ratio=0.1, min_new_token_ratio=0.1)
+
+
+def penalty_of(seq_id: int) -> float:
+    """Every third request carries a repetition penalty."""
+    return 1.25 if seq_id % 3 == 0 else 1.0
 
 
 class RustDriver:
     """``EngineCore.tick`` with this object as its runner."""
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
-                 state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64):
+                 state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8,
+                 logprobs=()):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
@@ -471,9 +476,11 @@ class RustDriver:
         self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
                                schedule_method=method, spec_k=spec_k,
                                spec_max_batch=spec_max_batch, collect_lag=collect_lag(pp),
-                               pp_size=pp, table_rows=TABLE_ROWS,
+                               pp_size=pp, table_rows=2 * maxd,
                                snapshot_alignment=snapshot_alignment,
-                               **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp))
+                               **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp,
+                                                maxd=maxd))
+        self.table_rows = 2 * maxd
         self.gpu = Gpu()
         self.policy = Policy()
         self.trace = Trace()
@@ -482,6 +489,21 @@ class RustDriver:
         self.seq_of: Dict[int, int] = {}
         # Each launched row's page table, read from the device table.
         self.tables: Dict[int, List[int]] = {}
+        # The repetition-penalty pool row each live request slot holds, and
+        # the most rows ever held at once (rows never go past it).
+        self.penalty_rows: Dict[int, int] = {}
+        self.penalty_peak = 0
+        # Requests added, ever admitted to a slot, and dropped unadmitted.
+        self.added: set = set()
+        self.admitted_ever: set = set()
+        self.dropped: set = set()
+        # Requests that report sampled-token logprobs; requests that want
+        # prompt logprobs, and those whose prompt logprobs the core received.
+        self.logprobs = set(logprobs)
+        self.wants_prompt: set = set()
+        self.prompt_sent: set = set()
+        # Per launched step, the rows that return their prompt's logprobs.
+        self.prompt_rows: Dict[int, list] = {}
         # The runner's device page table, written only by the plans' writes.
         self.device_table: Dict[int, Dict[int, int]] = {}
 
@@ -489,9 +511,12 @@ class RustDriver:
         for r in plan["released"]:
             self.seq_of.pop(r)
             self.tables.pop(r, None)
+            self.penalty_rows.pop(r, None)
         for r, sid in plan["admitted"]:
             assert r not in self.seq_of, "slot reused before release"
+            assert sid not in self.dropped, "a dropped request admitted"
             self.seq_of[r] = sid
+            self.admitted_ever.add(sid)
 
     def _check_staging(self, plan):
         """Each row's device page-table row holds every page the row names,
@@ -502,7 +527,7 @@ class RustDriver:
         if writes is not None:
             rows, cols, pages = np.frombuffer(writes, dtype=np.int64).reshape(3, -1).tolist()
             for row, col, page in zip(rows, cols, pages):
-                assert 0 <= row < TABLE_ROWS
+                assert 0 <= row < self.table_rows
                 self.device_table.setdefault(row, {})[col] = page
         rows = plan["row"]
         assert len(rows) == len(plan["req"]) and len(set(rows)) == len(rows), "rows shared in a step"
@@ -522,7 +547,11 @@ class RustDriver:
         expect = []
         for i, r in enumerate(plan["req"]):
             qlen = plan["qlen"][i]
-            assert meta[i] == [plan["ctx"][i], qlen, start, rows[i], len(self.tables[r]), 0, 0, 0]
+            assert meta[i][:5] == [plan["ctx"][i], qlen, start, rows[i], len(self.tables[r])]
+            # Anchor token and accepted count only on verify rows (a chained
+            # row's anchor is 0: only the device holds it); no mrope delta.
+            assert meta[i][6] == 0 and meta[i][7] == int(i < verify)
+            assert meta[i][5] >= 0 and (i < verify or meta[i][5] == 0)
             start += qlen
             if i < verify:
                 expect.extend([-(r + 1)] + [0] * (width - 1))
@@ -532,6 +561,49 @@ class RustDriver:
                 expect.extend(plan["tokens"][at:at + qlen])
                 at += qlen
         assert ids == expect, "staged input ids"
+        # A request with a repetition penalty holds one pool row from its first
+        # row until it is released; no two live requests share one, and rows
+        # are reused rather than grown.
+        for i, r in enumerate(plan["req"]):
+            want = penalty_of(self.seq_of[r])
+            assert plan.penalty[i] == np.float32(want), "row penalty"
+            row = int(plan.penalty_row[i])
+            if want == 1.0:
+                assert row == 0, "a pool row without a penalty"
+            elif r in self.penalty_rows:
+                assert self.penalty_rows[r] == row, "pool row changed while held"
+            else:
+                assert row > 0 and row not in self.penalty_rows.values(), "pool row shared"
+                self.penalty_rows[r] = row
+                self.penalty_peak = max(self.penalty_peak, len(self.penalty_rows))
+                assert row <= self.penalty_peak, "pool rows not compact"
+        # Logprobs: as the request asked; prompt logprobs only until the core
+        # received them; a speculative step reports none.
+        # A chained speculative step names each verify row's row in the
+        # device state of its predecessor; no other row names one.
+        prev = plan["prev_row"]
+        cohort = list(self.gpu.cohort)
+        for i, r in enumerate(plan["req"]):
+            if plan["chain"] and i < verify:
+                assert prev[i] == cohort.index(self.seq_of[r]), "prev row"
+            else:
+                assert prev[i] == -1, "prev row outside a chained verify"
+        tops, prompt_tops = plan["logprobs"], plan["prompt_logprobs"]
+        for i, r in enumerate(plan["req"]):
+            sid = self.seq_of[r]
+            assert tops[i] == (2 if sid in self.logprobs else -1), "row logprobs"
+            owed = sid in self.wants_prompt and sid not in self.prompt_sent
+            assert prompt_tops[i] == (0 if owed else -1), "row prompt logprobs"
+            if width > 1:
+                assert tops[i] < 0 and prompt_tops[i] < 0, "logprobs in a speculative step"
+        if plan.state_width:
+            # The SSM rows: cached context, and the row-end snapshot block.
+            ctx, qlen = plan["ctx"], plan["qlen"]
+            snaps, ends = plan["snapshot"], plan["snapshot_end"]
+            has_init, targets = plan.ssm.tolist()
+            assert has_init == [int(c > 0) for c in ctx]
+            assert targets == [s if s >= 0 and e == c + q else -1
+                               for s, e, c, q in zip(snaps, ends, ctx, qlen)], "row-end snapshots"
 
     # ---- runner ----
 
@@ -562,10 +634,20 @@ class RustDriver:
         self.trace.plans.append(_plan_record(rows, ops))
         assert plan["step"] not in self.results
         self.results[plan["step"]] = self.gpu.run(rows, ops)
+        self.prompt_rows[plan["step"]] = [
+            (i, self.seq_of[r]) for i, r in enumerate(plan["req"])
+            if plan["prompt_logprobs"][i] >= 0 and plan["samples"][i]]
 
     def collect(self, step):
         assert step == min(self.results), "collected out of order"
-        return self.results.pop(step)
+        rows = self.results.pop(step)
+        prompt = self.prompt_rows.pop(step)
+        if not prompt:
+            return rows
+        # A row that finished its prompt returns the prompt's logprobs.
+        for _, sid in prompt:
+            self.prompt_sent.add(sid)
+        return rows, [], [(i, [None]) for i, _ in prompt]
 
     def speculate(self, seq_ids, ctx):
         return self.policy.speculate(seq_ids)
@@ -579,17 +661,32 @@ class RustDriver:
         self.embed.admit(admits, gates)
         for s in admits:
             self.core.add_request(s.seq_id, list(s.prompt), [EOS], s.output_len, False,
-                                  hash_prompt=s.hash_prompt, prompt_logprobs=s.prompt_logprobs)
+                                  hash_prompt=s.hash_prompt,
+                                  logprobs=2 if s.seq_id in self.logprobs else -1,
+                                  prompt_logprobs=0 if s.prompt_logprobs else -1,
+                                  repetition_penalty=penalty_of(s.seq_id))
+            if s.prompt_logprobs:
+                self.wants_prompt.add(s.seq_id)
+            self.added.add(s.seq_id)
         for sid, limit in gates:
             self.core.set_prefill_limit(sid, limit)
         if aborts:
             self.core.add_aborts(aborts)
         self.core.tick(self)
+        self.core.check()
         for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
             self.trace.record(seq_ids, tokens, free_ids, dict(errors))
+        # A request is dropped once, and only if no plan ever admitted it.
+        for sid in self.core.take_dropped():
+            assert sid not in self.admitted_ever and sid not in self.dropped, "dropped request"
+            self.dropped.add(sid)
 
     def idle(self):
-        return self.core.idle() and self.core.num_live_requests() == 0
+        idle = self.core.idle() and self.core.num_live_requests() == 0
+        if idle:
+            # Every request ended admitted or was reported dropped.
+            assert self.added == self.admitted_ever | self.dropped, "request neither admitted nor dropped"
+        return idle
 
     def num_free_pages(self):
         return self.core.num_free_pages()

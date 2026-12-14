@@ -228,8 +228,7 @@ class DSparkDrafter(Drafter):
             ))
         async_state = r._mtp_async_state
         if (
-            req.x1_is_gpu and async_state is not None
-            and async_state.matches([s.seq_id for s in decode_seqs])
+            req.x1_is_gpu and async_state is not None and r._mtp_chained()
         ):
             context_lens = async_state.context_lens[:nd]
         else:

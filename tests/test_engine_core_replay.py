@@ -298,3 +298,21 @@ def test_pipeline_aborts_return_every_page(pp, method, pages, seed):
     _check_oracle(trace, specs, aborted=aborted)
     assert trace.finished == {s.seq_id for s in specs}
     assert driver.num_free_pages() == pages
+
+
+@pytest.mark.parametrize("pp,spec_k,pages", [(1, 3, 400), (1, 3, 60), (2, 0, 60)])
+def test_logprob_rows_follow_their_requests(pp, spec_k, pages):
+    """Each row carries its request's logprob counts, and prompt logprobs
+    only until the core received them (the driver checks every plan; a
+    small cache preempts some prompts after that). No speculative step
+    carries either, and every prompt's logprobs arrive."""
+    specs = mm_workload(91)
+    with_logprobs = {s.seq_id for s in specs if s.seq_id % 5 == 0}
+    driver = RustDriver(pages=pages, prefix=True, method="chunked_prefill", pp=pp,
+                        spec_k=spec_k, logprobs=with_logprobs)
+    trace = run(driver, specs)
+    _check_oracle(trace, specs)
+    assert driver.wants_prompt and driver.wants_prompt <= driver.prompt_sent | set(trace.errors)
+    if spec_k:
+        # Requests without logprobs still speculate.
+        assert any(row[4] for rows, _ in trace.plans for row in rows)

@@ -408,7 +408,8 @@ class _PiecewiseGraph:
     static_input: torch.Tensor
     runtime: PiecewiseRuntime
     capture: PiecewiseCapture
-    output: torch.Tensor
+    # ``None`` for a forward that only writes cache state.
+    output: Optional[torch.Tensor]
 
 
 class PiecewiseGraphRunner:
@@ -418,6 +419,11 @@ class PiecewiseGraphRunner:
     which can contain the real batch. All buckets are captured during model
     initialization; request-time execution is replay-only, with eager fallback
     if initialization did not produce a graph for a bucket.
+
+    A forward that runs right after another runner's, on the same batch (the
+    draft head's KV refresh after the target), can follow it with
+    :meth:`follow`: it then shares that runner's buckets, graph pool, step
+    layout and boundary buffers, and reads the other runner's output in place.
     """
 
     def __init__(
@@ -445,6 +451,27 @@ class PiecewiseGraphRunner:
         # ``MixedGraphLayout`` when GDN/attention cores are captured; a step
         # it cannot describe runs eagerly.
         self.mixed_graph = None
+
+    @classmethod
+    def follow(cls, leader: "PiecewiseGraphRunner", model: Callable) -> "PiecewiseGraphRunner":
+        """A runner for ``model(input_data, leader_output)``, replayed after
+        ``leader`` on the same stream.
+
+        Serialized replay is what makes the sharing safe: every value crossing
+        a segment of either runner lives in the shared external buffers, never
+        in the pool, and is dead once its consumer ran. Call after the leader
+        captured its first bucket, so its output buffer exists.
+        """
+        if leader.static_output is None:
+            raise RuntimeError("follow() needs a leader with a captured bucket")
+        runner = cls(model, leader.capture_sizes)
+        runner.graph_pool = leader.graph_pool
+        runner.mixed_graph = leader.mixed_graph
+        runner.break_buffers = leader.break_buffers
+        runner.break_input_buffers = leader.break_input_buffers
+        runner.passthrough_buffers = leader.passthrough_buffers
+        runner.static_input = leader.static_output
+        return runner
 
     @staticmethod
     def build_capture_sizes(max_capture_size: int) -> list[int]:
@@ -511,7 +538,7 @@ class PiecewiseGraphRunner:
         ):
             raise RuntimeError("piecewise model input signature changed")
         static_input = self.static_input[:bucket]
-        static_input[:n].copy_(hidden_states)
+        _publish(static_input, hidden_states, n)
         if self.mixed_graph is not None and not self.mixed_graph.prepare(
             input_data, bucket, capture=True
         ):
@@ -533,9 +560,7 @@ class PiecewiseGraphRunner:
         with warmup.activate():
             self.model(input_data, static_input)
         torch.cuda.synchronize()
-        static_input[:n].copy_(hidden_states)
-        if n < bucket:
-            static_input[n:].zero_()
+        _publish(static_input, hidden_states, n)
 
         runtime = PiecewiseRuntime(
             bucket,
@@ -552,15 +577,16 @@ class PiecewiseGraphRunner:
         runtime.capture = capture
         with runtime.activate(), capture:
             output = self.model(input_data, static_input)
-            if self.static_output is None:
-                self.static_output = torch.zeros(
-                    (self.capture_sizes[-1], *output.shape[1:]),
-                    dtype=output.dtype,
-                    device=output.device,
-                )
-            static_output = self.static_output[:bucket]
-            static_output.copy_(output)
-        output = static_output
+            if output is not None:
+                if self.static_output is None:
+                    self.static_output = torch.zeros(
+                        (self.capture_sizes[-1], *output.shape[1:]),
+                        dtype=output.dtype,
+                        device=output.device,
+                    )
+                static_output = self.static_output[:bucket]
+                static_output.copy_(output)
+                output = static_output
 
         graph = _PiecewiseGraph(bucket, static_input, runtime, capture, output)
         self.size_to_graph[bucket] = graph
@@ -572,10 +598,12 @@ class PiecewiseGraphRunner:
             capture.num_graphs,
             capture.num_eager_breaks,
         )
-        return output[:n]
+        return None if output is None else output[:n]
 
     @torch.inference_mode()
     def run(self, input_data, hidden_states: torch.Tensor):
+        """Replay the bucket holding ``hidden_states``; ``None`` means the
+        caller must run eagerly. A forward without output returns ``True``."""
         n = int(hidden_states.shape[0])
         bucket = self.bucket_for(n)
         if bucket is None:
@@ -588,9 +616,8 @@ class PiecewiseGraphRunner:
         if self.mixed_graph is not None and not self.mixed_graph.prepare(input_data, bucket):
             return None
         graph.runtime.num_tokens = n
-        graph.static_input[:n].copy_(hidden_states)
+        _publish(graph.static_input, hidden_states, n)
         if n < bucket:
-            graph.static_input[n:].zero_()
             # Segments may store K/V for every bucket row; a negative slot
             # makes the cache write skip the padding rows.
             slots = getattr(input_data, "slot_mapping", None)
@@ -604,4 +631,14 @@ class PiecewiseGraphRunner:
                 if mrope is not None:
                     mrope[:, n:bucket].zero_()
         graph.capture.replay()
-        return graph.output[:n]
+        return True if graph.output is None else graph.output[:n]
+
+
+def _publish(static_input: torch.Tensor, hidden_states: torch.Tensor, n: int) -> None:
+    """Copy the real rows into the bucket input and zero its padding; a
+    follower already reading its leader's output in place copies nothing."""
+    if hidden_states.data_ptr() == static_input.data_ptr():
+        return
+    static_input[:n].copy_(hidden_states)
+    if n < static_input.shape[0]:
+        static_input[n:].zero_()

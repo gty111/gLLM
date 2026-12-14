@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{error, warn};
 use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
-use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmField, MmKwargValue, MmModality};
+use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, MmField, MmKwargValue, MmKwargsItem, MmModality};
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 use vllm_llm::{
     AuxOutputRows, BoxGenerateOutputStream, FinishReason, GenerateOutput, GeneratePromptInfo,
@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use crate::arena::{MediaArena, Range};
 use crate::launcher::Launcher;
+use crate::mrope::{self, MropeSpec};
 use crate::sleep::{MemoryCommand, SleepCtl};
 
 /// How long a request waits for room in a full media arena.
@@ -139,6 +140,10 @@ pub struct EngineReady {
     /// placeholder per media item, and items travel as raw references.
     #[serde(default)]
     pub disagg_lm: bool,
+    /// Present for models with multimodal rotary positions: the front end
+    /// computes each media prompt's segment table.
+    #[serde(default)]
+    pub mrope: Option<MropeSpec>,
 }
 
 fn one() -> u32 {
@@ -176,6 +181,7 @@ pub struct GllmLlm {
     health: watch::Receiver<bool>,
     readiness: watch::Receiver<bool>,
     tokenizer: Option<DynTokenizer>,
+    mrope: Option<MropeSpec>,
 }
 
 /// Worker-side sequence ids, handed out like the engine's `IDAllocator`: fresh
@@ -264,6 +270,7 @@ impl GllmLlm {
             health,
             readiness,
             tokenizer,
+            mrope: ready.mrope.filter(|_| !ready.disagg_lm),
         })
     }
 
@@ -356,6 +363,8 @@ impl GllmLlm {
                 media: None,
                 disagg_items: disagg_items(sp.extra_args.as_ref())?,
                 media_tensors: None,
+                hash_token_ids: None,
+                mrope: None,
             },
             sp.eos_token_id,
         ))
@@ -365,6 +374,13 @@ impl GllmLlm {
     async fn stage_media(&self, request: &GenerateRequest, out: &mut wire::Request) -> vllm_llm::Result<Vec<Range>> {
         let Some(features) = &request.mm_features else { return Ok(Vec::new()) };
         let (items, merged) = merge_media(features)?;
+        if let Some(spec) = &self.mrope {
+            let grids = |name| grid_rows(&merged, name);
+            out.mrope = Some(
+                mrope::segments(&out.token_ids, &grids("image_grid_thw")?, &grids("video_grid_thw")?, spec)
+                    .map_err(|message| vllm_llm::Error::InvalidMultimodalInput { message })?,
+            );
+        }
         let mut ranges = Vec::new();
         let mut tensors = Vec::with_capacity(merged.len());
         for (mut tensor, chunks) in merged {
@@ -386,6 +402,7 @@ impl GllmLlm {
             }
             tensors.push(tensor);
         }
+        out.hash_token_ids = Some(hash_token_ids(&out.token_ids, features, &items));
         out.media = Some(items);
         out.media_tensors = Some(tensors);
         Ok(ranges)
@@ -853,7 +870,7 @@ fn disagg_items(extra: Option<&HashMap<String, serde_json::Value>>) -> vllm_llm:
         .ok_or_else(invalid)?
         .iter()
         .map(|pair| match (pair[0].as_str(), pair[1].as_str()) {
-            (Some(m @ ("image" | "video")), Some(r)) => Ok(wire::MediaItem { modality: m.into(), reference: Some(r.into()), tensors: None }),
+            (Some(m @ ("image" | "video")), Some(r)) => Ok(wire::MediaItem { modality: m.into(), reference: Some(r.into()), tensors: None, hash: None }),
             _ => Err(invalid()),
         })
         .collect::<vllm_llm::Result<Vec<_>>>()?;
@@ -865,6 +882,86 @@ fn disagg_items(extra: Option<&HashMap<String, serde_json::Value>>) -> vllm_llm:
 /// A merged tensor (without data yet) and its per-item byte chunks.
 type MergedTensor = (wire::Tensor, Vec<bytes::Bytes>);
 
+/// Digest of one media item's processor outputs: every tensor's name, dtype,
+/// shape and bytes, in name order. Two prompts share prefix-cache pages and
+/// encoder outputs over an item only when these agree.
+/// The item's digest: the chat layer's hash of the encoded media (with the
+/// decode parameters folded in) when it keyed the item by content, else a
+/// hash of the processor outputs (a client `uuid` is not trusted to tell
+/// items apart).
+fn media_key(feature: &MmFeatureSpec, data: &MmKwargsItem) -> Vec<u8> {
+    let content = feature.mm_hash.as_deref().unwrap_or(&feature.identifier).strip_prefix("content:");
+    match content.and_then(|hex| blake3::Hash::from_hex(hex).ok()) {
+        Some(hash) => hash.as_bytes().to_vec(),
+        None => media_hash(data).to_vec(),
+    }
+}
+
+fn media_hash(data: &MmKwargsItem) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    for (name, elem) in data {
+        h.update(name.as_bytes());
+        h.update(&[0]);
+        if let Some(MmKwargValue::Tensor(t)) = &elem.data {
+            h.update(t.dtype.as_str().as_bytes());
+            for d in t.shape.iter() {
+                h.update(&(*d as u64).to_le_bytes());
+            }
+            if let Some(bytes) = t.data.as_raw_view() {
+                h.update(&(bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
+            }
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+/// High-id base of the prefix-cache ids that stand for media items, above
+/// any vocabulary id; the low 30 bits come from the item's digest.
+const MEDIA_ID_BASE: u32 = 1 << 30;
+
+/// The prompt as the prefix cache keys it: each item's embedded positions
+/// (its placeholder range, narrowed by `is_embed`) carry an id derived from
+/// the item's digest, so prompts that differ only in their media diverge.
+fn hash_token_ids(prompt: &[u32], features: &MmFeatures, items: &[wire::MediaItem]) -> Vec<u32> {
+    let mut out = prompt.to_vec();
+    for (feature, item) in features.iter().zip(items) {
+        let Some(hash) = &item.hash else { continue };
+        let range = &feature.mm_position;
+        let mask = range.is_embed.as_ref().and_then(|m| m.data.as_raw_view());
+        splice_media_id(&mut out, range.offset, range.length, mask.map(|m| &m[..]), hash);
+    }
+    out
+}
+
+fn splice_media_id(out: &mut [u32], offset: usize, length: usize, mask: Option<&[u8]>, hash: &[u8]) {
+    let id = MEDIA_ID_BASE | (u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) & (MEDIA_ID_BASE - 1));
+    for j in 0..length {
+        if mask.is_none_or(|m| m.get(j).is_some_and(|&b| b != 0))
+            && let Some(slot) = out.get_mut(offset + j)
+        {
+            *slot = id;
+        }
+    }
+}
+
+/// The `[t, h, w]` rows of a merged grid tensor (none when absent).
+fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result<Vec<[i64; 3]>> {
+    let Some((tensor, chunks)) = merged.iter().find(|(t, _)| t.name == name) else { return Ok(Vec::new()) };
+    let invalid = || vllm_llm::Error::InvalidMultimodalInput { message: format!("media field `{name}` is not an int64 [n, 3] tensor") };
+    if tensor.dtype != "int64" || tensor.shape.len() != 2 || tensor.shape[1] != 3 {
+        return Err(invalid());
+    }
+    let values: Vec<i64> = chunks
+        .iter()
+        .flat_map(|c| c.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b)))
+        .collect();
+    if values.len() != tensor.shape[0] * 3 {
+        return Err(invalid());
+    }
+    Ok(values.as_chunks::<3>().0.to_vec())
+}
+
 fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::MediaItem>, Vec<MergedTensor>)> {
     let invalid = |message: String| vllm_llm::Error::InvalidMultimodalInput { message };
     let mut items = Vec::with_capacity(features.len());
@@ -875,8 +972,13 @@ fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::MediaItem>,
             MmModality::Video => "video",
             MmModality::Audio => return Err(vllm_llm::Error::Unsupported { field: "audio inputs" }),
         };
-        items.push(wire::MediaItem { modality: modality.into(), reference: None, tensors: None });
         let data = feature.data.as_ref().ok_or_else(|| invalid("media item without data".into()))?;
+        items.push(wire::MediaItem {
+            modality: modality.into(),
+            reference: None,
+            tensors: None,
+            hash: Some(media_key(feature, data)),
+        });
         for (name, elem) in data {
             let Some(MmKwargValue::Tensor(t)) = &elem.data else {
                 return Err(invalid(format!("media field `{name}` is not a tensor")));
@@ -955,3 +1057,31 @@ fn prompt_logprobs_for_response(raw: Vec<Option<wire::PromptLogprob>>) -> Logpro
     Logprobs { positions }
 }
 
+
+#[cfg(test)]
+mod media_key_tests {
+    use super::*;
+
+    #[test]
+    fn splice_marks_only_embedded_positions() {
+        let mut ids = vec![7u32; 8];
+        let hash = [0xffu8, 0, 0, 1, 9];
+        splice_media_id(&mut ids, 2, 4, Some(&[1, 0, 1, 1]), &hash);
+        let id = MEDIA_ID_BASE | 0x3f00_0001;
+        assert_eq!(ids, vec![7, 7, id, 7, id, id, 7, 7]);
+    }
+
+    #[test]
+    fn splice_without_mask_covers_the_range_and_stays_in_bounds() {
+        let mut ids = vec![1u32; 4];
+        splice_media_id(&mut ids, 2, 5, None, &[0, 0, 0, 2]);
+        assert_eq!(ids, vec![1, 1, MEDIA_ID_BASE | 2, MEDIA_ID_BASE | 2]);
+    }
+
+    #[test]
+    fn media_hash_depends_on_the_item() {
+        let empty = MmKwargsItem::new();
+        assert_eq!(media_hash(&empty), media_hash(&empty.clone()));
+        assert_ne!(media_hash(&empty), [0u8; 32]);
+    }
+}

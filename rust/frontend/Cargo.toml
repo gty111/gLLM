@@ -1,11 +1,9 @@
 [package]
 name = "gllm-frontend"
-# Same as the Python package version in setup.py (tests/test_frontend_version.py).
-version = "0.0.7"
-edition = "2024"
-# The vLLM crates build with this toolchain; older ones fail mid-build.
-rust-version = "1.95"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "OpenAI-compatible HTTP front end for gLLM workers"
 
 [[bin]]
@@ -50,17 +48,9 @@ reqwest = { version = "0.12.8", default-features = false, features = ["native-tl
 bytes = "1.12.0"
 memmap2 = "0.9"
 serde_bytes = "0.11"
+blake3 = "1.8"
 thiserror = "2.0.16"
 uuid = { version = "1.22.0", features = ["v4"] }
 zeromq = { git = "https://github.com/zeromq/zmq.rs", rev = "67dcba97559ebe8e8206dab753710d8b9cb07591", default-features = false, features = ["tokio-runtime", "all-transport"] }
-pyo3 = { version = "0.29.3", features = ["abi3-py39"], optional = true }
+pyo3 = { workspace = true, optional = true }
 icu_properties = { version = "2.1.2", optional = true }
-
-[profile.release]
-lto = "thin"
-codegen-units = 16
-
-# Mirrors the [patch] of the vLLM workspace: its parser needs unreleased pcre2
-# APIs. Keep in sync when bumping the vllm rev.
-[patch.crates-io]
-pcre2 = { git = "https://github.com/vllm-project/rust-pcre2", rev = "bb2f377c9f919c881860c210fad8375945c90d43" }

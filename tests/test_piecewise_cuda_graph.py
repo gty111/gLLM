@@ -1,12 +1,11 @@
 import argparse
-import inspect
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import gllm.runtime.model_runner as model_runner_module
-from gllm.engine.llm import LLM
+from gllm.entrypoints.cli_args import engine_argv
 from gllm.entrypoints.cli_args import add_runtime_args
 from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.piecewise_cuda_graph import (
@@ -30,12 +29,9 @@ def test_piecewise_cuda_graph_defaults_on_for_cli_and_library():
     parser = argparse.ArgumentParser()
     add_runtime_args(parser)
     assert parser.parse_args([]).piecewise_cuda_graph == "on"
-    assert (
-        inspect.signature(LLM.__init__)
-        .parameters["piecewise_cuda_graph"]
-        .default
-        is True
-    )
+    # The offline engine starts workers with the CLI defaults.
+    assert engine_argv() == []
+    assert engine_argv(piecewise_cuda_graph=False) == ["--piecewise-cuda-graph", "off"]
 
 
 def test_capture_registers_eager_break_without_executing_it(monkeypatch):
@@ -82,6 +78,59 @@ def test_capture_registers_eager_break_without_executing_it(monkeypatch):
         "graph",
         "graph",
     ]
+
+
+
+def test_follower_reads_the_leader_output_in_place(monkeypatch):
+    """A follower replays after its leader on the leader's buckets, pool and
+    output buffer; a cache-only forward has no output buffer."""
+
+    class _Graph:
+        """Records nothing: replay re-runs the captured Python callable."""
+
+        def __init__(self):
+            self.fn = None
+
+        def capture_begin(self, pool=None):
+            pass
+
+        def capture_end(self):
+            pass
+
+        def replay(self):
+            pass
+
+        def pool(self):
+            return "pool"
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _Graph)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    data = SimpleNamespace(slot_mapping=torch.zeros(8, dtype=torch.int64))
+    seen = []
+    leader = PiecewiseGraphRunner(lambda _d, h: h * 2, [4, 8])
+    leader.capture_bucket(data, torch.ones(8, 3))
+    follower = PiecewiseGraphRunner.follow(leader, lambda _d, h: seen.append(h))
+    assert follower.capture_sizes == leader.capture_sizes
+    assert follower.graph_pool is leader.graph_pool
+    assert follower.break_buffers is leader.break_buffers
+    assert follower.static_input is leader.static_output
+    follower.capture_bucket(data, leader.static_output[:8])
+    leader.capture_bucket(data, torch.ones(4, 3))
+    follower.capture_bucket(data, leader.static_output[:4])
+    # The capture saw the leader's buffer itself, not a copy of it.
+    assert all(h.data_ptr() == leader.static_output.data_ptr() for h in seen)
+
+    out = leader.run(data, torch.full((3, 3), 5.0))
+    assert out.data_ptr() == leader.static_output.data_ptr()
+    before = leader.static_output.clone()
+    assert follower.run(data, out) is True
+    # In place: the follower neither copied nor zeroed the padding row.
+    assert torch.equal(leader.static_output, before)
+    # Padding rows skip the cache write.
+    assert data.slot_mapping[3:4].tolist() == [-1]
+    # An eager leader's output is copied in.
+    assert follower.run(data, torch.full((2, 3), 7.0)) is True
+    assert leader.static_output[:2].eq(7).all() and leader.static_output[2:4].eq(0).all()
 
 
 def _backend_validation_runner(requested):

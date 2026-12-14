@@ -6,7 +6,7 @@ on:
   pull_request:
 
 # `build` is a required check, so the workflow runs on every change and skips
-# the build (which counts as passing) when nothing under rust/frontend changed.
+# the build (which counts as passing) when nothing under rust/ changed.
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -21,7 +21,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if ! git cat-file -e "$BASE^{commit}" 2>/dev/null \
-            || git diff --name-only "$BASE" HEAD | grep -qE '^(rust/frontend/|\.github/workflows/rust-frontend\.yml$)'; then
+            || git diff --name-only "$BASE" HEAD | grep -qE '^(rust/|\.github/workflows/rust-frontend\.yml$)'; then
             echo rust=true >> "$GITHUB_OUTPUT"
           else
             echo rust=false >> "$GITHUB_OUTPUT"
@@ -33,20 +33,20 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: rust/frontend
+        working-directory: rust
     steps:
       - uses: actions/checkout@v5
       - name: System packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
-      # Keep in sync with `rust-version` in rust/frontend/Cargo.toml.
+      # Keep in sync with `rust-version` in rust/Cargo.toml.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95"
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust/frontend
+          workspaces: rust
       - name: Clippy
-        run: cargo clippy --release --locked --all-targets --features python -- -D warnings
+        run: cargo clippy --release --locked --workspace --all-targets --features gllm-frontend/python,gllm-engine-core/python -- -D warnings
       - name: Tests
-        run: cargo test --release --locked
+        run: cargo test --release --locked --workspace

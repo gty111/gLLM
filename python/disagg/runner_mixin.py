@@ -46,8 +46,6 @@ class DisaggSeqState:
     video_grid_thw: Optional[torch.Tensor]
     input_ids_cpu: torch.Tensor  # full expanded prompt ids (cpu)
     is_multimodal_cpu: torch.Tensor  # full mask (cpu)
-    prompt_positions: torch.Tensor  # full-prompt mrope positions
-    mrope_position_delta: torch.Tensor
     prompt_len: int
     # Rows ``[0, item_rows[i])`` of item ``i`` have landed (streamed items
     # advance segment by segment).
@@ -235,28 +233,27 @@ class DisaggMixin:
 
     def _mm_disagg_collect(
         self,
-        seq: GenerationSequence,
+        span: Dict,
         st: DisaggSeqState,
         prefill_works: List[Dict],
         batch_positions: List[torch.Tensor],
     ) -> None:
         """Build the prefill work for an overlap disagg seq.
 
-        Positions come from the full-prompt mrope grid (all grids known once
-        meta arrived). Visual rows cover the ready prefix; refresh that view
+        Positions come from the request's rotary segment table (all grids
+        known once meta arrived). Visual rows cover the ready prefix; refresh that view
         (kind ``uncached``; no data is copied) whenever the scheduler advances
         past the cached ``coverage_len`` because more rows landed, otherwise
         it is re-sliced for the current chunk (kind ``cached``).
         """
-        batch_positions.append(
-            st.prompt_positions[:, seq.computed_token_num : seq.seq_len]
-        )
+        seq, start, end = span["seq"], span["start"], span["end"]
+        batch_positions.append(self._mm_positions(seq, start, end))
         info = self.embedding_cache.get(seq.seq_id)
         need_build = info is None or info.is_multimodal_cpu is None or (
-            info.coverage_len is not None and seq.seq_len > info.coverage_len
+            info.coverage_len is not None and end > info.coverage_len
         )
         if not need_build:
-            prefill_works.append({"kind": "cached", "seq": seq, "embedding_info": info})
+            prefill_works.append({**span, "kind": "cached", "embedding_info": info})
             return
         ready_len = self._disagg_ready_len(st)
         # The visual rows of the ready prefix, in token order: rows of a
@@ -264,15 +261,14 @@ class DisaggMixin:
         ready_rows = int(st.is_multimodal_cpu[:ready_len].sum())
         prefill_works.append(
             {
+                **span,
                 "kind": "uncached",
-                "seq": seq,
                 "input_ids_cpu": st.input_ids_cpu[:ready_len],
                 "is_multimodal_cpu": st.is_multimodal_cpu[:ready_len],
                 "mm_input": {},
                 "visual_rows": st.visual_rows.prefix(ready_rows),
-                "prompt_positions": st.prompt_positions,
-                "mrope_position_delta": st.mrope_position_delta,
                 "mm_bundle_key": None,
-                "coverage_len": ready_len,
+                # A complete prompt is followed by text only.
+                "coverage_len": None if ready_len >= st.prompt_len else ready_len,
             }
         )

@@ -169,17 +169,18 @@ class MtpMixin:
         device when it continues the step in flight, else the committed
         tokens and recorded seeds."""
         state = self._mtp_async_state
-        if async_publish and state is not None and state.matches([s.seq_id for s in seqs]):
+        if async_publish and state is not None and self._mtp_chained():
             # Predecessor acceptance, relay token, hidden state and real
             # context length stay on the GPU.
             return state.relay_tokens[: len(seqs)], state.relay_hidden[: len(seqs)]
-        reqs = [s._core_req for s in seqs]
-        ctx = self._mtp_staged_rows(len(seqs))[:, RowField.CTX]
-        ready = self._mtp_seeds.ready(reqs, ctx)
+        reqs = self._mtp_staged(len(seqs))[0].view("req")[: len(seqs)].tolist()
+        rows = self._mtp_staged_rows(len(seqs))
+        ready = self._mtp_seeds.ready(reqs, rows[:, RowField.CTX])
         if not ready.all():
             missing = [s.seq_id for s, ok in zip(seqs, ready) if not ok]
             raise RuntimeError(f"MTP step scheduled without draft seeds for {missing}")
-        return self._mtp_seeds.last[reqs].tolist(), self._mtp_seeds.gather(reqs)
+        # The engine core names each verify row's last committed token.
+        return rows[:, RowField.X1].tolist(), self._mtp_seeds.gather(reqs)
 
     def _mtp_record_relay(self, input_data, hidden) -> None:
         """Remember each sampled row's final hidden state as its draft seed.
@@ -203,15 +204,6 @@ class MtpMixin:
         last = input_data.query_start_loc_cpu.numpy()[rows + 1] - 1
         index = async_tensor_h2d(last.tolist(), torch.int64, hidden.device, True)
         self._mtp_seeds.record(reqs[rows].tolist(), ends.tolist(), hidden.index_select(0, index))
-
-    @staticmethod
-    def mtp_sampling_compatible(seqs) -> bool:
-        # Verify still does not collect generation logprobs. Repetition
-        # penalties are applied causally in both draft and target sampling.
-        return not any(
-            getattr(s, "logprobs_enabled", False)
-            for s in seqs
-        )
 
     def prepare_input_mtp(self, seqs: List[GenerationSequence]) -> None:
         """Minimal prep for a fused MTP step: batch bookkeeping only.
@@ -248,7 +240,7 @@ class MtpMixin:
         return bool(
             n
             and state is not None
-            and state.can_remap([s.seq_id for s in seqs])
+            and state.batch_size > 0
             and self._mtp_verify_graph
             and self._drafter.has_graph(n, sampled=sampled, sparse=sparse)
             and any(b >= n for b in self._verify_size_to_graph)
@@ -268,7 +260,12 @@ class MtpMixin:
         state = self._mtp_async_state
         if state is None:
             raise RuntimeError("MTP async state is not installed")
-        return state.remap([s.seq_id for s in seqs])
+        # The engine core names each row's row in the predecessor's state.
+        rows = self._mtp_staged_step[0].view("prev_row")[: len(seqs)].tolist()
+        remapped = state.remap(rows)
+        if state.seq_ids != tuple(s.seq_id for s in seqs):
+            raise RuntimeError("the engine core's MTP cohort rows name other requests")
+        return remapped
 
     def _record_mtp_metrics(self, nd: int, k: int, n_accepted: list) -> None:
         """Accumulate MTP acceptance stats and periodically log them (TP0 only).
@@ -418,6 +415,13 @@ class MtpMixin:
         if float(top_ps.min().item()) < 1.0:
             probs = top_p_renorm_prob(probs, top_ps)
         return probs
+
+    def _mtp_chained(self) -> bool:
+        """Whether this speculative step continues the one in flight on the
+        device, which the engine core decides and has remapped the state
+        for."""
+        staged = self._mtp_staged_step
+        return staged is not None and bool(staged[0].chain)
 
     def _mtp_staged(self, nd: int):
         """This step's staged ``(plan, DeviceStep)``, which the worker sets
@@ -914,58 +918,19 @@ class MtpMixin:
         return (q.float() / noise).argmax(dim=-1).to(torch.int64)
 
     def _create_dummy_verify_seqs(self, nd: int, qlen: int, ctx: int = 1):
-        """Build ``nd`` dummy MTP-verify seqs (each: ``ctx`` cached + ``qlen`` new).
+        """``(seqs, rows)`` of ``nd`` dummy MTP-verify rows (each: ``ctx``
+        cached + ``qlen`` new).
 
-        Each seq references the memory manager's dummy page (all KV reads/writes
-        land there harmlessly) and has ``computed_token_num=ctx`` /
-        ``to_compute_token_num=qlen``, so staging them as verify rows builds
-        the exact uniform 1+k shape the captured graph expects.
+        Host staging puts every dummy row on the page table's dummy row and
+        its state on the padding block 0, so all KV reads and writes land
+        there harmlessly; staged as verify rows they build the uniform 1+k
+        shape the captured graph expects.
         """
-        # Host staging puts every dummy row on the page table's dummy row and
-        # its state on the padding block 0, with a real verify batch's 1+k
-        # columns.
-        # Dummy seq ids are offset high to avoid the common case of colliding
-        # with a live request id, but correctness does NOT rely on that: we only
-        # seed an embedding-cache stub when the id is currently ABSENT, remember
-        # exactly which ids we inserted (``self._dummy_verify_cache_ids``), and
-        # ``_drop_dummy_verify_cache`` removes only those after the forward. So a
-        # dummy id can safely overlap a real one -- we never clobber or delete a
-        # genuine entry.
-        base_id = 1_000_000
-        seeded_ids = []
-        seqs = []
-        for i in range(nd):
-            sid = base_id + i
-            s = GenerationSequence(sid, [1] * (ctx + qlen), [], output_len=1)
-            # ``prompt_len = ctx`` => computed_prompt True => the seq is
-            # decode-classified in the VL mm-prep path (reads a position-delta
-            # stub from embedding_cache instead of trying to build image
-            # embeddings for a text-only dummy). Staging them as verify rows
-            # still forces the verify (prefill-with-context) attention shape.
-            s.prompt_len = ctx
-            s.computed_token_num = ctx
-            s.to_compute_token_num = qlen
-            # Seed a minimal embedding-cache stub so the VL mrope decode branch
-            # (``mm_prepare_inputs``) finds a position delta for this dummy --
-            # but ONLY if this id isn't already a live entry (never clobber).
-            if self.use_mm and self.uses_mrope and sid not in self.embedding_cache:
-                from gllm.multimodal.mixin import EmbeddingInfo
-
-                self.embedding_cache[sid] = EmbeddingInfo(
-                    mrope_position_delta=torch.zeros(1, dtype=torch.long, device="cuda"),
-                )
-                seeded_ids.append(sid)
-            seqs.append(s)
-        self._dummy_verify_cache_ids = seeded_ids
-        return seqs
-
-    def _drop_dummy_verify_cache(self) -> None:
-        """Remove the embedding-cache stubs seeded by the last
-        ``_create_dummy_verify_seqs`` so they never leak / shadow a real seq id
-        allocated later."""
-        for sid in getattr(self, "_dummy_verify_cache_ids", ()):
-            self.embedding_cache.pop(sid, None)
-        self._dummy_verify_cache_ids = []
+        seqs = [
+            GenerationSequence(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
+            for i in range(nd)
+        ]
+        return seqs, ([ctx] * nd, [[1] * qlen] * nd)
 
     def _verify_capture_sizes(self) -> List[int]:
         """Decode buckets that get a verify graph.
@@ -1020,8 +985,8 @@ class MtpMixin:
             )
         try:
             for bucket in iterator:
-                seqs = self._create_dummy_verify_seqs(bucket, qlen)
-                self.input_data.stage_and_set_input(seqs, num_mtp_verify_rows=bucket)
+                self.input_data.stage_and_set_input(
+                    *self._create_dummy_verify_seqs(bucket, qlen), num_mtp_verify_rows=bucket)
                 for graphs, direct_prefix in graph_sets:
                     self.input_data.qsa_verify_direct_prefix = direct_prefix
                     # Warm up the target and the drafter's KV write outside capture.
@@ -1033,10 +998,8 @@ class MtpMixin:
                         self.forward()
                         self._capture_verify_head_kv(bucket, qlen)
                     graphs[bucket] = graph
-                self._drop_dummy_verify_cache()
         finally:
             self.input_data.qsa_verify_direct_prefix = False
-            self._drop_dummy_verify_cache()
 
     def _capture_verify_head_kv(self, bucket: int, qlen: int) -> None:
         """Fold the drafter's KV write for this verify batch into its graph."""
@@ -1134,19 +1097,17 @@ class MtpMixin:
         async_state = None
         if torch.is_tensor(x1):
             candidate = self._mtp_async_state
-            if candidate is not None and candidate.matches(
-                [s.seq_id for s in decode_seqs]
-            ):
+            if candidate is not None and self._mtp_chained():
                 async_state = candidate
+        nd = len(decode_seqs)
+        plan, device = self._mtp_staged(nd)
         gp.push_meta(
             decode_seqs,
             bucket,
             epoch=self._mtp_prep_epoch,
-            row_meta=self._mtp_staged_rows(len(decode_seqs)),
-            row_state=self._mtp_staged(len(decode_seqs))[1].state,
-            # Host values are only staging fallbacks for a chained step; the
-            # authoritative context/x1/resume column is overwritten D2D below.
-            x1=([0] * len(decode_seqs) if torch.is_tensor(x1) else x1),
+            row_meta=plan.meta[:nd],
+            device_meta=device.meta[:nd],
+            row_state=device.state,
             dummy_page=self.memory_manager.dummy_page,
             ctx_lens_gpu=(async_state.context_lens if async_state else None),
             x1_gpu=(
@@ -1205,14 +1166,15 @@ class MtpMixin:
         if not chunks:
             return None
         offsets, values = [], []
-        for row, seq in enumerate(input_data.seqs):
-            if seq.computed_prompt or getattr(seq, "mm_contents", None) is None:
+        for row in range(input_data.num_decode_rows(), len(input_data.seqs)):
+            seq = input_data.seqs[row]
+            if getattr(seq, "mm_contents", None) is None:
                 continue
-            chunk = chunks.get(seq.seq_id)
+            chunk = chunks.get(row)
             if chunk is None:
                 continue
             start, end, indices, visual = chunk
-            if (start, end) != (seq.computed_token_num, seq.seq_len):
+            if (start, end) != input_data.row_span(row):
                 raise RuntimeError("MTP visual inputs do not match the scheduled prefill span")
             if indices.numel():
                 offsets.append(indices + int(input_data.query_start_loc_cpu[row]))
@@ -1314,7 +1276,7 @@ class MtpMixin:
         else:
             self.prepare_input(
                 verify_and_prefill, num_mtp_verify_rows=nd,
-                lead=(ctx_lens, [[x1[i]] + drafts[i] for i in range(nd)]),
+                rows=(ctx_lens, [[x1[i]] + drafts[i] for i in range(nd)]),
                 layout=RowLayout.of_plan(self._mtp_staged(nd)[0]),
             )
         if mixed_gpu_prep is not None:
@@ -1334,13 +1296,10 @@ class MtpMixin:
         if (
             self._piecewise_runner is not None
             and self.input_data.embedding_size == total_tokens
-            and all(seq.mm_contents is None for seq in verify_and_prefill)
             and self._piecewise_runner.can_run(total_tokens)
         ):
             self._prepare_attention_metadata(self.input_data)
-            self._fixup_vl_decode_embeddings(
-                self.input_data.num_leading_decode_tokens()
-            )
+            self._fixup_vl_decode_embeddings()
             mixed_embeddings = self.input_hidden_states[:total_tokens]
             with torch.profiler.record_function("gllm::mtp_target_mixed_piecewise"):
                 all_hidden = self._piecewise_runner.run(
@@ -1377,6 +1336,8 @@ class MtpMixin:
             prefill_logits = selected_logits[num_verify_tokens:]
 
             self.input_data.seqs = extra_prefill_seqs
+            # The prefill rows follow the ``nd`` verify rows.
+            self.input_data.sample_first_row = nd
             mixed_greedy = all(
                 seq.top_k == 1 and seq.repetition_penalty == 1.0
                 for seq in extra_prefill_seqs
@@ -1384,7 +1345,6 @@ class MtpMixin:
             if mixed_greedy:
                 self.input_data.needs_repetition_penalty = False
             else:
-                # The prefill rows follow the ``nd`` verify rows.
                 self.input_data.prepare_sample(first_row=nd)
             prefill_tokens_gpu = self.sampler.forward_gpu(
                 prefill_logits, self.input_data
@@ -1521,9 +1481,10 @@ class MtpMixin:
         # core reserved the pages of the whole window (the draft chain writes
         # ctx .. ctx+k-1, the verify ctx .. ctx+k) before planning it.
         ctx_lens = self._mtp_staged_rows(nd)[:, RowField.CTX].tolist()
+        staged_plan = self._mtp_staged(nd)[0]
         self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(
             self.memory_manager, decode_seqs,
-            self._mtp_seeds.penalty[self._mtp_staged(nd)[0].view("req")[:nd]])
+            staged_plan.penalty_row[:nd], staged_plan.penalty[:nd])
         self._mtp_prep_epoch += 1
 
         # A target bonus is not a verify input, so it has no KV/GDN state yet:
@@ -1608,9 +1569,8 @@ class MtpMixin:
                     ready.synchronize()
                 rows = host.tolist()
                 structured_active = self.sampler._structured.mask_speculative(
-                    v_logits, decode_seqs,
-                    None if x1_is_gpu else [s.token_ids[:-1] for s in decode_seqs],
-                    [row[1:] for row in rows], positions=[row[0] for row in rows],
+                    v_logits, decode_seqs, [row[0] for row in rows],
+                    [row[1:] for row in rows],
                 )
 
         # Target p follows ordinary sampling; proposal q records the actual
@@ -1763,7 +1723,7 @@ class MtpMixin:
                     device=dev,
                 )
                 self._mtp_async_state = state
-            if not state.matches(seq_ids):
+            if not (self._mtp_chained() and state.seq_ids == seq_ids):
                 if any(state._busy):
                     raise RuntimeError(
                         "MTP async cohort changed before pending completion was collected"
@@ -1845,7 +1805,7 @@ class MtpMixin:
         # from this batch keep their seeds: each names the context it belongs
         # to, so a stale one can never be mistaken for a hit.
         self._mtp_seeds.record(
-            [s._core_req for s in decode_seqs],
+            self._mtp_staged(nd)[0].view("req")[:nd].tolist(),
             [ctx_lens[i] + 1 + na_cpu[i] for i in range(nd)],
             bonus_hidden_all,
         )

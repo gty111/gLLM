@@ -102,11 +102,10 @@ impl PrefixCore {
         if !replace && self.index.contains_key(&hash) {
             return Ok(());
         }
-        if let Some(old) = self.pages[p].hash {
-            if self.index.get(&old) == Some(&p) {
+        if let Some(old) = self.pages[p].hash
+            && self.index.get(&old) == Some(&p) {
                 self.index.remove(&old);
             }
-        }
         self.pages[p].hash = Some(hash);
         self.pages[p].canary = Some(canary);
         self.index.insert(hash, p);
@@ -201,11 +200,10 @@ impl PrefixCore {
         if page.refs != 0 || page.pins != 0 || page.snapshot.is_some() {
             return Err(ArenaError::Runtime("cannot evict referenced page or attached snapshot"));
         }
-        if let Some(h) = page.hash {
-            if self.index.get(&h) == Some(&p) {
+        if let Some(h) = page.hash
+            && self.index.get(&h) == Some(&p) {
                 self.index.remove(&h);
             }
-        }
         self.untouch(p);
         self.pages[p] = Page::default();
         Ok(())

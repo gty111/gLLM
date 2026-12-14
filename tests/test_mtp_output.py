@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -75,7 +77,9 @@ def test_stale_draft_seed_is_never_a_relay_hit():
     assert not runner.mtp_begin_iter(1, seqs=[seq], ctx=[ctx + 1])
     rows = np.zeros((1, ROW_W), dtype=np.int64)
     rows[0, RowField.CTX] = ctx + 1
-    runner._mtp_staged_rows = lambda nd: rows
+    # The staged plan names the row's request slot and context.
+    plan = SimpleNamespace(meta=rows, view=lambda name: np.array([seq._core_req]))
+    runner._mtp_staged = lambda nd: (plan, None)
     with pytest.raises(RuntimeError, match="draft seeds"):
         runner._mtp_step_inputs([seq], async_publish=False)
 

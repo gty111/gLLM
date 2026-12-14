@@ -247,20 +247,11 @@ class MtpAsyncBatchState:
         self.relay_hidden[:n].copy_(relay_hidden[:n])
         self.resume_num_accepted[:n].fill_(1)
 
-    def matches(self, seq_ids: SequenceType[int]) -> bool:
-        return tuple(int(x) for x in seq_ids) == self.seq_ids
-
-    def can_remap(self, seq_ids: SequenceType[int]) -> bool:
-        """Whether every successor row already has authoritative GPU state."""
-        ids = tuple(int(x) for x in seq_ids)
-        if not ids or len(ids) != len(set(ids)):
-            return False
-        current = set(self.seq_ids)
-        return all(seq_id in current for seq_id in ids)
-
     @torch.inference_mode()
-    def remap(self, seq_ids: SequenceType[int]) -> bool:
-        """Gather live state into ``seq_ids`` order without synchronizing.
+    def remap(self, rows: SequenceType[int]) -> bool:
+        """Gather live state into the successor's order without
+        synchronizing: successor row ``i`` takes the live row ``rows[i]``,
+        which the engine core names.
 
         Returns ``True`` when a physical remap was enqueued and ``False`` for
         an already-identical cohort. This method must run on the same CUDA
@@ -270,16 +261,13 @@ class MtpAsyncBatchState:
         Busy completion slots are legal: their D2H source is the immutable
         per-slot completion record, not the live tensors rearranged here.
         """
-        ids = tuple(int(x) for x in seq_ids)
-        if ids == self.seq_ids:
+        rows = [int(r) for r in rows]
+        n = len(rows)
+        if n == self.batch_size and rows == list(range(n)):
             return False
-        if not self.can_remap(ids):
-            raise ValueError(
-                f"cannot remap MTP async cohort {self.seq_ids} to {ids}"
-            )
-
-        old_row = {seq_id: i for i, seq_id in enumerate(self.seq_ids)}
-        n = len(ids)
+        if not n or len(set(rows)) != n or not all(0 <= r < self.batch_size for r in rows):
+            raise ValueError(f"cannot remap MTP async rows {rows} of {self.batch_size}")
+        ids = tuple(self.seq_ids[r] for r in rows)
         # A successor remap may be submitted while the predecessor's index
         # H2D is still queued. Preserve the pinned source until that copy ends.
         slot = self._remap_host_next
@@ -288,7 +276,7 @@ class MtpAsyncBatchState:
             self._remap_copy_done[slot].synchronize()
         self._remap_idx_host = self._remap_host_slots[slot]
         self._remap_idx_host_np = self._remap_idx_host.numpy()
-        self._remap_idx_host_np[:n] = [old_row[seq_id] for seq_id in ids]
+        self._remap_idx_host_np[:n] = rows
         self._remap_idx_device[:n].copy_(
             self._remap_idx_host[:n], non_blocking=True
         )

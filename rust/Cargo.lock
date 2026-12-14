@@ -1323,6 +1323,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gllm-engine-core"
+version = "0.0.7"
+dependencies = [
+ "pyo3",
+]
+
+[[package]]
 name = "gllm-frontend"
 version = "0.0.7"
 dependencies = [
@@ -1331,6 +1338,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "blake3",
  "bytes",
  "clap",
  "futures",

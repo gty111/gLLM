@@ -136,8 +136,8 @@ class CudaGraphMixin:
         try:
             if self._full_cuda_graph_on and warmup_per_bucket:
                 for size in self.capture_sizes:
-                    seqs = self.create_dummy_seqs(size)
-                    self.input_data.stage_and_set_input(seqs=seqs)
+                    self.input_data.stage_and_set_input(
+                        *self.create_dummy_seqs(size), num_decodes=size)
                     if self.uses_mrope:
                         self.input_data.set_mrope_position(
                             torch.zeros((3, size), device="cpu")
@@ -150,8 +150,8 @@ class CudaGraphMixin:
             with capture_ctx:
                 if self._full_cuda_graph_on:
                     for size in iterator:
-                        seqs = self.create_dummy_seqs(size)
-                        self.input_data.stage_and_set_input(seqs=seqs)
+                        self.input_data.stage_and_set_input(
+                            *self.create_dummy_seqs(size), num_decodes=size)
                         if self.uses_mrope:
                             self.input_data.set_mrope_position(
                                 torch.zeros((3, size), device="cpu")
@@ -214,26 +214,32 @@ class CudaGraphMixin:
         # pool reuse and makes startup scale linearly with Python GC work.
         gc.collect()
         torch.cuda.empty_cache()
+        drafter = getattr(self, "_drafter", None)
+        follower = None
         stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullcontext()
         with stream_ctx:
             for bucket in iterator:
                 seq_id = -(1_000_000 + bucket)
                 seq = GenerationSequence(seq_id, [1] * bucket, [], output_len=1)
-                seq.prompt_len = bucket
-                seq.computed_token_num = 0
-                seq.to_compute_token_num = bucket
                 try:
                     # Dynamic Attention/SSM boundaries are not executed while
                     # capturing, so graph-resident regions only need a correctly
                     # shaped activation. Skip token embedding, multimodal prep,
                     # and backend metadata construction for the synthetic row.
-                    self.input_data.stage_and_set_input([seq])
+                    self.input_data.stage_and_set_input([seq], ([0], [[1] * bucket]))
                     capture_hidden = self.input_hidden_states[:bucket]
                     capture_hidden.zero_()
                     runner.capture_bucket(
                         self.input_data,
                         capture_hidden,
                     )
+                    if follower is None and drafter is not None:
+                        follower = drafter.follow_piecewise(runner) or False
+                    if follower:
+                        # The draft head's KV refresh, replayed right after.
+                        follower.capture_bucket(
+                            self.input_data, runner.static_output[:bucket]
+                        )
                 finally:
                     self.embedding_cache.pop(seq_id, None)
                     self._disagg_free(seq_id)
@@ -336,8 +342,7 @@ class CudaGraphMixin:
         if embedding_size:
             if embedding_size != num_tokens:
                 return None
-            num_decode_tokens = self.input_data.num_leading_decode_tokens()
-            self._fixup_vl_decode_embeddings(num_decode_tokens)
+            self._fixup_vl_decode_embeddings()
             return self.input_hidden_states[:num_tokens]
 
         embed = getattr(self.model, "embed_input_ids", None)
@@ -367,12 +372,9 @@ class CudaGraphMixin:
             return False
         if not runner.can_run(num_tokens):
             return False
-        # Visual embeddings and deepstack residuals have request-dependent
-        # side buffers. Text-only traffic on a VL checkpoint is supported, but
-        # actual media stays eager until those side buffers are bucketed too.
-        if any(s.mm_contents is not None for s in self.input_data.seqs):
-            return False
-
+        # Media runs on the graphs too: visual embeddings are merged into the
+        # input before them, and deepstack residuals sit in a fixed buffer
+        # the forward reads in place (zero on rows without media).
         self._prepare_attention_metadata(self.input_data)
         hidden_states = self._piecewise_input_embeddings(num_tokens)
         if hidden_states is None:

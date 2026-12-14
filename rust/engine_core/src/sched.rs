@@ -6,10 +6,13 @@
 
 use crate::config::{Config, ScheduleMethod};
 use crate::kv::KvCache;
-use crate::plan::{BatchPlan, Collected, Output};
+use crate::plan::{BatchPlan, Collected, LogprobRow, Output, PromptLogprob};
 use crate::request::{Extras, Request};
 use crate::{bail, Result};
 use std::collections::{BTreeSet, HashMap, VecDeque};
+
+#[path = "check.rs"]
+mod check;
 
 /// One row of a scheduled step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +61,10 @@ struct Launched {
     /// may still read; released when this step completes.
     release_after: Vec<u32>,
     snapshots: Vec<(u32, u32)>,
+    /// A speculative step's requests whose state the device keeps for a
+    /// chained successor, in the device's order: the verify rows, then the
+    /// prefill rows that sample their first token.
+    cohort: Vec<u32>,
 }
 
 /// Executes plans. Calls come from the thread that ticks the core.
@@ -94,6 +101,10 @@ pub struct Core {
     pub kv: KvCache,
     reqs: Vec<Option<Request>>,
     free_slots: Vec<u32>,
+    /// Repetition-penalty pool rows: returned rows, and how many were ever
+    /// handed out (row 0 is the runner's no-penalty row).
+    free_penalty_rows: Vec<u32>,
+    penalty_rows: u32,
     by_seq: HashMap<u64, u32>,
     /// Unowned device page-table rows, highest first.
     free_rows: Vec<u32>,
@@ -127,6 +138,9 @@ pub struct Core {
     pending_frees: Vec<u32>,
     next_step: u64,
     released: Vec<u32>,
+    /// Requests forgotten without ever being admitted to the runner (no
+    /// plan named their slot), until the runner takes them.
+    dropped: Vec<u64>,
     /// Snapshots written by the step being launched: `(page, block)`.
     captures: Vec<(u32, u32)>,
     outbox: Vec<Output>,
@@ -148,11 +162,10 @@ fn commit_state_column(req: &mut Request, col: usize) {
 /// token, within its remaining output budget.
 fn output_prefix_length(tokens: &[i32], remaining: usize, finish: &[i32], ignore_eos: bool) -> usize {
     let count = tokens.len().min(remaining);
-    if !ignore_eos {
-        if let Some(i) = tokens[..count].iter().position(|t| finish.contains(t)) {
+    if !ignore_eos
+        && let Some(i) = tokens[..count].iter().position(|t| finish.contains(t)) {
             return i + 1;
         }
-    }
     count
 }
 
@@ -171,6 +184,8 @@ impl Core {
             kv,
             reqs: Vec::new(),
             free_slots: Vec::new(),
+            free_penalty_rows: Vec::new(),
+            penalty_rows: 0,
             by_seq: HashMap::new(),
             free_rows,
             row_owner: vec![None; table_rows],
@@ -192,6 +207,7 @@ impl Core {
             pending_frees: Vec::new(),
             next_step: 0,
             released: Vec::new(),
+            dropped: Vec::new(),
             captures: Vec::new(),
             outbox: Vec::new(),
         })
@@ -214,14 +230,6 @@ impl Core {
 
     pub fn request(&self, seq_id: u64) -> Option<&Request> {
         self.by_seq.get(&seq_id).map(|&r| self.rq(r))
-    }
-
-    pub fn set_mrope_delta(&mut self, seq_id: u64, delta: i64) -> bool {
-        let Some(&r) = self.by_seq.get(&seq_id) else {
-            return false;
-        };
-        self.rq_mut(r).extras.mrope_delta = delta;
-        true
     }
 
     pub fn add_request(
@@ -289,6 +297,12 @@ impl Core {
         std::mem::take(&mut self.released)
     }
 
+    /// Requests the core forgot without a plan ever admitting them (aborted
+    /// or failed while waiting): no later plan names them.
+    pub fn take_dropped(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.dropped)
+    }
+
     pub fn num_launched(&self) -> usize {
         self.in_flight.len() + self.spec_flight.len()
     }
@@ -320,6 +334,35 @@ impl Core {
             && self.pending_errors.is_empty()
     }
 
+    /// The repetition-penalty pool row of request `r`, handed out on its
+    /// first launch; 0 without a penalty.
+    /// Row `idx`'s logprobs from a collected step. A request's prompt
+    /// logprobs go out once: a copy the runner computed again after a
+    /// preemption is dropped.
+    fn take_extras(req: &mut Request, got: &mut Collected, idx: usize) -> (Option<LogprobRow>, Option<Vec<PromptLogprob>>) {
+        let (logprobs, mut prompt) = got.take_extras(idx);
+        if prompt.is_some() {
+            if req.prompt_logprobs_sent {
+                prompt = None;
+            }
+            req.prompt_logprobs_sent = true;
+        }
+        (logprobs, prompt)
+    }
+
+    fn penalty_row(&mut self, r: u32) -> u32 {
+        let req = self.rq(r);
+        if req.extras.repetition_penalty == 1.0 || req.penalty_row > 0 {
+            return req.penalty_row;
+        }
+        let row = self.free_penalty_rows.pop().unwrap_or_else(|| {
+            self.penalty_rows += 1;
+            self.penalty_rows
+        });
+        self.rq_mut(r).penalty_row = row;
+        row
+    }
+
     /// Release a request's pages and recurrent state. A retired request also
     /// gives up its slot.
     fn free_pages(&mut self, r: u32) -> Result<()> {
@@ -336,9 +379,14 @@ impl Core {
             let req = self.reqs[r as usize].take().unwrap();
             self.by_seq.remove(&req.seq_id);
             self.free_slots.push(r);
+            if req.penalty_row > 0 {
+                self.free_penalty_rows.push(req.penalty_row);
+            }
             // The runner only knows slots a plan has admitted.
             if req.sent_epoch.is_some() {
                 self.released.push(r);
+            } else {
+                self.dropped.push(req.seq_id);
             }
         }
         Ok(())
@@ -479,10 +527,11 @@ impl Core {
             let computed_prompt = req.computed_prompt();
             let eos = !req.ignore_eos && req.finish_tokens.contains(&tok);
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
+            let extras = Self::take_extras(&mut req, &mut got, d.idx);
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.push_row(d.seq_id, vec![tok], got.take_extras(d.idx));
+                out.push_row(d.seq_id, vec![tok], extras);
                 if eos || at_max {
                     self.retire(d.req, &mut out, Release::NextLaunch)?;
                 }
@@ -553,10 +602,11 @@ impl Core {
             let finished = computed_prompt
                 && ((!req.ignore_eos && req.finish_tokens.contains(&row[kept - 1]))
                     || req.generated() >= req.output_len);
+            let extras = Self::take_extras(&mut req, &mut got, d.idx);
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.push_row(d.seq_id, row[..kept].to_vec(), got.take_extras(d.idx));
+                out.push_row(d.seq_id, row[..kept].to_vec(), extras);
             }
             if finished {
                 let release = match defer.as_deref_mut() {
@@ -575,7 +625,7 @@ impl Core {
     /// Index the page closed by the committed token at `pos` once a launched
     /// step has written that token; until then remember it.
     fn register_boundary(&mut self, req: &mut Request, pos: usize, written: bool) -> Result<()> {
-        if (pos + 1) % self.cfg.page_size != 0 {
+        if !(pos + 1).is_multiple_of(self.cfg.page_size) {
             return Ok(());
         }
         if written {
@@ -891,7 +941,7 @@ impl Core {
                 self.defer_prefill(r, fresh, counts, &mut deferred)?;
                 continue;
             }
-            if self.kv.has_prefix() && self.rq(r).computed == 0 && !self.rq(r).extras.prompt_logprobs {
+            if self.kv.has_prefix() && self.rq(r).computed == 0 && !self.rq(r).owes_prompt_logprobs() {
                 let mut req = self.reqs[r as usize].take().unwrap();
                 let res = self.kv.retain_prefix(&mut req);
                 self.reqs[r as usize] = Some(req);
@@ -927,7 +977,7 @@ impl Core {
                 let end = ctx + to_compute;
                 let aligned = end / stride * stride;
                 let can_export = self.can_export_in_chunk_snapshot(ctx, stride);
-                if end % stride != 0 && aligned > ctx && !can_export {
+                if !end.is_multiple_of(stride) && aligned > ctx && !can_export {
                     to_compute = aligned - ctx;
                 }
             }
@@ -964,7 +1014,7 @@ impl Core {
     fn can_export_in_chunk_snapshot(&self, ctx: usize, stride: usize) -> bool {
         self.cfg.state.as_ref().is_some_and(|state| {
             let align = state.snapshot_alignment;
-            align != 0 && ctx % align == 0 && stride % align == 0
+            align != 0 && ctx.is_multiple_of(align) && stride.is_multiple_of(align)
         })
     }
 
@@ -1030,11 +1080,10 @@ impl Core {
             self.check_preempt(needed, rn)?;
         }
         let mut num = budget.min(self.decode.len());
-        if let Some(tb) = token_budget {
-            if num > 0 {
+        if let Some(tb) = token_budget
+            && num > 0 {
                 num = num.min(tb / self.cfg.reservation_width(num));
             }
-        }
         let mut rows = Vec::with_capacity(num);
         for _ in 0..num {
             let Some(r) = self.decode.pop_front() else { break };
@@ -1221,6 +1270,7 @@ impl Core {
                     }
                 };
                 self.row_used[row as usize] = step + 1;
+                let penalty_row = self.penalty_row(r);
                 let req = self.reqs[r as usize].as_mut().unwrap();
                 for (col, &page) in req.page_table.iter().enumerate().skip(req.table_sent) {
                     plan.table_row.push(row);
@@ -1232,6 +1282,8 @@ impl Core {
                 plan.row_pages.push(req.page_table.len() as u32);
                 let (t, top_p, k) = req.extras.sampling;
                 plan.sampling.push((t.to_bits(), top_p.to_bits(), k));
+                plan.penalty.push(req.extras.repetition_penalty.to_bits());
+                plan.penalty_row.push(penalty_row);
                 plan.mrope_delta.push(req.extras.mrope_delta);
                 if plan.state_width > 0 {
                     if req.state.len() != plan.state_width {
@@ -1247,6 +1299,11 @@ impl Core {
             let ctx = if row.chunk { row.ctx } else { req.computed };
             let verifying = i < verify;
             let qlen = if verifying { width } else { row.qlen };
+            if self.cfg.table_rows > 0 {
+                // A verify row's first input is the request's newest token;
+                // absent while a launched step's tokens are pending.
+                plan.anchor.push(if verifying { req.tokens.get(ctx).copied().unwrap_or(0) } else { 0 });
+            }
             let device = verifying || ctx >= req.prompt_len;
             if device {
                 plan.num_decode += 1;
@@ -1258,7 +1315,7 @@ impl Core {
                 let end = checkpoint_grid.filter(|_| ctx % alignment == 0)
                     .map_or(end, |stride| end / stride * stride);
                 let page_size = self.cfg.page_size;
-                if end > ctx && end % page_size == 0 && end / page_size <= req.page_table.len() {
+                if end > ctx && end.is_multiple_of(page_size) && end / page_size <= req.page_table.len() {
                     capture.push((i, req.page_table[end / page_size - 1], end));
                 }
             }
@@ -1269,6 +1326,9 @@ impl Core {
             let samples = verifying || ctx + qlen >= req.prompt_len;
             plan.samples.push(samples);
             plan.next.push(if samples { -1 } else { req.tokens[ctx + qlen] });
+            plan.logprobs.push(req.extras.logprobs);
+            plan.prompt_logprobs.push(if req.owes_prompt_logprobs() { req.extras.prompt_logprobs } else { -1 });
+            plan.prev_row.push(-1);
         }
         if self.kv.has_state() {
             plan.snapshot = vec![-1; rows.len()];
@@ -1299,11 +1359,10 @@ impl Core {
             .filter(|&i| self.row_used[i] != step + 1)
             .min_by_key(|&i| self.row_used[i])
             .ok_or_else(|| crate::EngineError(format!("step {step} has more rows than the device page table")))?;
-        if let Some(owner) = self.row_owner[row].take() {
-            if let Some(req) = self.reqs[owner as usize].as_mut() {
+        if let Some(owner) = self.row_owner[row].take()
+            && let Some(req) = self.reqs[owner as usize].as_mut() {
                 req.table_row = None;
             }
-        }
         Ok(row as u32)
     }
 
@@ -1360,7 +1419,7 @@ impl Core {
             }
         }
         let release_after = std::mem::take(&mut self.pending_frees);
-        self.in_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots });
+        self.in_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots, cohort: Vec::new() });
         Ok(())
     }
 
@@ -1426,7 +1485,14 @@ impl Core {
         let fits = n > 0
             && batch.width > 1
             && n * batch.width <= self.cfg.max_num_batched_tokens
-            && (self.cfg.spec_max_batch == 0 || n <= self.cfg.spec_max_batch);
+            && (self.cfg.spec_max_batch == 0 || n <= self.cfg.spec_max_batch)
+            // A speculative step reports no logprobs: neither for its verify
+            // rows nor for the prompts it prefills alongside them, whose last
+            // chunk samples a first token.
+            && batch.rows.iter().enumerate().all(|(i, r)| {
+                self.reqs[r.req as usize].as_ref().filter(|q| q.seq_id == r.seq_id)
+                    .is_none_or(|q| q.extras.logprobs < 0 && (i < n || !q.owes_prompt_logprobs()))
+            });
         Ok((fits && rn.speculate(&ids, &ctx)?).then_some(ids))
     }
 
@@ -1462,8 +1528,13 @@ impl Core {
         let mut verify = self.verify_rows(ids);
         let decode_ids: Vec<u64> =
             self.running.front().unwrap().rows[..verify].iter().map(|r| r.seq_id).collect();
+        // The successor continues on the device only if every verify row
+        // has device state from the step in flight.
+        let members = self.spec_flight.front().is_some_and(|prev| {
+            self.running.front().unwrap().rows[..verify].iter().all(|r| prev.cohort.contains(&r.req))
+        });
         let has_prev = !self.spec_flight.is_empty();
-        let chain = has_prev && rn.can_chain(&decode_ids)?;
+        let chain = has_prev && rn.can_chain(&decode_ids)? && members;
         if has_prev && !chain {
             self.drain_spec(rn)?;
             self.refresh_prefetched();
@@ -1477,7 +1548,18 @@ impl Core {
         }
         let rows = self.running.front().unwrap().rows.clone();
         let step = self.next_step();
-        let plan = self.make_plan(step, &rows, verify, width, chain)?;
+        let mut plan = self.make_plan(step, &rows, verify, width, chain)?;
+        if chain {
+            // Each verify row's row in the device state of the step in flight.
+            let prev = &self.spec_flight.front().unwrap().cohort;
+            for (i, row) in rows[..verify].iter().enumerate() {
+                plan.prev_row[i] = prev.iter().position(|&r| r == row.req).unwrap() as i32;
+            }
+        }
+        let cohort: Vec<u32> = (0..rows.len())
+            .filter(|&i| i < verify || plan.samples[i])
+            .map(|i| plan.req[i])
+            .collect();
         self.spec_stats.0 += 1;
         let snapshots = self.enqueue(&plan, rn)?;
         self.note_launched(&rows)?;
@@ -1489,7 +1571,7 @@ impl Core {
         let batch = self.running.pop_front().unwrap();
         let deferred = self.spec_deferred(&batch.rows, verify, width);
         debug_assert!(snapshots.is_empty(), "pipelines do not speculate");
-        self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots });
+        self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots, cohort });
         self.build(rn)
     }
 

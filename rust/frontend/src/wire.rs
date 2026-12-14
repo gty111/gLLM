@@ -37,6 +37,9 @@ pub struct MediaItem {
     pub modality: String,
     pub reference: Option<String>,
     pub tensors: Option<Vec<Tensor>>,
+    /// Digest of the item's processor outputs (see `backend::media_hash`).
+    #[serde(with = "serde_bytes")]
+    pub hash: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +62,11 @@ pub struct Request {
     pub disagg_items: Option<Vec<MediaItem>>,
     /// All media tensors, merged per name in prompt order.
     pub media_tensors: Option<Vec<Tensor>>,
+    /// The prompt as the prefix cache keys it: each media item's embedded
+    /// positions carry an id derived from the item's digest.
+    pub hash_token_ids: Option<Vec<u32>>,
+    /// The prompt's multimodal rotary segment table and offset.
+    pub mrope: Option<crate::mrope::Mrope>,
 }
 
 #[derive(Debug, Clone, Serialize)]

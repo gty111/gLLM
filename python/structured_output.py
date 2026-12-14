@@ -270,16 +270,6 @@ class _State:
         elif previous is not None:
             self.accept(previous)
 
-    def synchronize(self, tokens):
-        """Adopt scheduler-authoritative history at a synchronous boundary."""
-        if tokens[:len(self.history)] != self.history:
-            self.history = []
-            self.reset()
-        for token in tokens[len(self.history):]:
-            self.accept(token)
-            self.history.append(token)
-        self.pending = None
-
     def fill_mask(self, mask, row):
         if self.guard is not None:
             if self.matcher is None or not self.guard.in_content:
@@ -379,10 +369,13 @@ class StructuredSampler:
             state.pending = torch.tensor(emitted[-1], dtype=torch.int64)
             state.spec_pending = None
 
-    def mask_speculative(self, logits, seqs, contexts, candidates, *, positions=None):
+    def mask_speculative(self, logits, seqs, positions, candidates):
         """Mask target distributions after each verify input [x1, d1, ...].
 
-        Fork parsing state, not committed history. An unconstrained draft is a
+        ``positions`` holds each row's cached context length (the outputs
+        before x1, after its prompt), staged on the device and authoritative
+        while records do not follow progress. Fork parsing state, not
+        committed history. An unconstrained draft is a
         valid proposal q: masking target p before its sampling transforms makes
         illegal drafts reject with probability one, using the original q in
         the usual acceptance/residual calculation.
@@ -399,24 +392,20 @@ class StructuredSampler:
             if getattr(seq, "structured_output", None) is None:
                 continue
             state = self._state(seq, logits.shape[-1])
-            if contexts is not None:
-                state.synchronize(contexts[i][seq.raw_prompt_len:])
-            else:
-                # GPU context lengths are authoritative while CPU sequences
-                # still contain optimistic scheduler placeholders. The pending
-                # token is this verify's x1: leave it to the trial matcher.
-                position = positions[i] - seq.raw_prompt_len
-                previous = None
-                if position > len(state.history) and state.pending is not None:
-                    value = state.pending
-                    if isinstance(value, tuple):
-                        value, ready = value
-                        ready.synchronize()
-                    if value.is_cuda:
-                        raise RuntimeError("Structured feedback was not staged")
-                    previous = int(value)
-                state.advance(position, previous)
-                state.pending = None
+            # The pending token is this verify's x1 unless the history lacks
+            # it: leave x1 to the trial matcher.
+            position = positions[i] - seq.raw_prompt_len
+            previous = None
+            if position > len(state.history) and state.pending is not None:
+                value = state.pending
+                if isinstance(value, tuple):
+                    value, ready = value
+                    ready.synchronize()
+                if value.is_cuda:
+                    raise RuntimeError("Structured feedback was not staged")
+                previous = int(value)
+            state.advance(position, previous)
+            state.pending = None
             trial = copy.copy(state)
             trial.matcher = state.matcher.fork() if state.matcher is not None else None
             trial.guard = state.guard.fork() if state.guard is not None else None
@@ -441,34 +430,24 @@ class StructuredSampler:
             # convention as plain sampling, so either kind of step follows.
             state.pending = torch.tensor(bonuses[row], dtype=torch.int64)
 
-    def mask(self, logits, seqs):
-        prepared = self.prepare(seqs, logits.shape[-1], logits.device)
+    def mask(self, logits, seqs, ends, samples):
+        prepared = self.prepare(seqs, ends, samples, logits.shape[-1], logits.device)
         return self.apply(logits, prepared)
 
-    def prepare(self, seqs, vocab_size, device):
-        """CPU grammar-ready boundary, after forward submission, before sampling."""
-        import xgrammar as xgr
+    def prepare(self, seqs, ends, samples, vocab_size, device):
+        """CPU grammar-ready boundary, after forward submission, before sampling.
 
+        ``ends[row]`` is where the row's input ends and ``samples[row]``
+        whether its sample counts, as the step staged them. A request's
+        grammar state outlives a preemption: the re-prefill's final chunk
+        ends after the committed outputs, so :meth:`_State.advance` drops
+        any discarded overlap sample and keeps the rest."""
         active = []
         for row, seq in enumerate(seqs):
-            spec = getattr(seq, "structured_output", None)
-            if spec is None:
-                continue
-            end = seq.computed_token_num + seq.to_compute_token_num
-            position = end - seq.raw_prompt_len
-            if end < seq.prompt_len:
+            if getattr(seq, "structured_output", None) is None or not samples[row]:
                 continue  # intermediate prefill samples are discarded
             state = self._state(seq, vocab_size)
-            if seq.computed_token_num < seq.prompt_len and seq.prompt_len > seq.raw_prompt_len:
-                # Preemption retains committed outputs, but the scheduler
-                # deep-copies unfinished chunks. Rebuild from authoritative
-                # tokens at the final chunk, not from a discarded chunk sample
-                # or a matcher belonging to an earlier sequence object.
-                history = getattr(seq, "structured_output_history", None)
-                if history is None:
-                    history = seq.token_ids[seq.raw_prompt_len:end]
-                state.synchronize(history)
-            active.append((row, position, state))
+            active.append((row, int(ends[row]) - seq.raw_prompt_len, state))
         if not active:
             return None
         # One batched feedback transfer. These views refer to the returned token

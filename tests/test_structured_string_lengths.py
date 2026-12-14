@@ -5,6 +5,7 @@ import pytest
 import torch
 
 import gllm.structured_output as so
+from staged_rows import structured_mask
 from gllm.runtime.sequence import GenerationSequence
 
 pytestmark = pytest.mark.core
@@ -51,7 +52,7 @@ def accepts(backend, schema, raw):
     seq = sequence(schema)
     for token in [*raw.encode(), 256]:
         logits = torch.zeros(1, 260)
-        active = backend.mask(logits, [seq])
+        active = structured_mask(backend, logits, [seq])
         if torch.isneginf(logits[0, token]):
             return False
         backend.record(active, torch.tensor([token]))
@@ -87,12 +88,12 @@ def test_multi_character_token_boundary(backend):
     seq = sequence(title_schema({"maxLength": 2}))
     for token in b'{"title":"':
         logits = torch.zeros(1, 260)
-        active = backend.mask(logits, [seq])
+        active = structured_mask(backend, logits, [seq])
         assert not torch.isneginf(logits[0, token])
         backend.record(active, torch.tensor([token]))
         seq.computed_token_num += 1
     logits = torch.zeros(1, 260)
-    backend.mask(logits, [seq])
+    structured_mask(backend, logits, [seq])
     assert torch.isneginf(logits[0, 257])  # abc exceeds the bound in one token
     assert not torch.isneginf(logits[0, 258])  # Two Unicode characters fit the bound
     assert torch.isneginf(logits[0, 259])  # XGrammar 0.2.7 excludes bounded-string escapes
@@ -135,9 +136,13 @@ def test_nested_nullable_reference(backend):
 def test_speculative_length_boundary_rejects_draft_without_committing(backend):
     seq = sequence(title_schema({"minLength": 1, "maxLength": 2}))
     prefix = list(b'{"title":"')
+    for token in prefix:  # committed by earlier plain steps
+        active = structured_mask(backend, torch.zeros(1, 260), [seq])
+        backend.record(active, torch.tensor([token]))
+        seq.computed_token_num += 1
     logits = torch.zeros(3, 260)
     # Two-character token fills the string; draft 'a' must be rejected.
-    backend.mask_speculative(logits, [seq], [[1, *prefix]], [[258, ord('a'), ord('b')]])
+    backend.mask_speculative(logits, [seq], [1 + len(prefix)], [[258, ord('a'), ord('b')]])
     assert torch.isneginf(logits[0, ord('a')])
     assert not torch.isneginf(logits[0, ord('"')])
     assert torch.isfinite(logits[1:]).all()

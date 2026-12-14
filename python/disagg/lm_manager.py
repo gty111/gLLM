@@ -56,7 +56,6 @@ from gllm.disagg.protocol import (
     parse_emb_partial_notif,
 )
 from gllm.disagg.runner_mixin import DisaggSeqState
-from gllm.layers.rotary_embedding import MRotaryEmbedding
 from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.sequence import resolve_output_len
 from gllm.transfer.nixl_transfer import NixlEndpoint, RemoteRegion
@@ -1116,16 +1115,6 @@ class DisaggCoordinator:
             expanded, is_multimodal_cpu, item_hashes
         )
 
-        # 5) m-rope positions (same call the monolith makes); valid now that all
-        #    grids are known, independent of embedding readiness.
-        prompt_positions, mrope_position_delta = MRotaryEmbedding.get_input_positions(
-            input_tokens=expanded,
-            hf_config=self.mr.model.config,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
-            second_per_grid_ts=None,
-        )
-
         # 6) Rewrite the seq into a fully-formed prefill request (positions
         #    fixed); embeddings are NOT on the seq -- they live in the model
         #    runner's disagg_embeds (immune to chunked-prefill deepcopy).
@@ -1134,8 +1123,11 @@ class DisaggCoordinator:
         # both the raw length and the dynamic prefill boundary together.
         seq.raw_prompt_len = len(expanded)
         seq.prompt_len = len(expanded)
-        seq.cur_length = seq.prompt_len
         seq._mm_precomputed = None
+        # 7) The rotary segment table, now that every grid is known; the core
+        #    receives its offset at admission.
+        if self.mr.uses_mrope:
+            self.mr._mm_set_mrope(seq, image_grid_thw, video_grid_thw)
 
         # 7) Build the gate state (ordered = image-then-video). Spans for ordered
         #    items map back through their token-order ``item_idx``. Emit an ADMIT
@@ -1153,8 +1145,6 @@ class DisaggCoordinator:
             video_grid_thw=video_grid_thw,
             input_ids_cpu=input_ids_cpu,
             is_multimodal_cpu=is_multimodal_cpu,
-            prompt_positions=prompt_positions,
-            mrope_position_delta=mrope_position_delta,
             prompt_len=prompt_len,
         )
 

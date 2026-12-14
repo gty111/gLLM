@@ -283,24 +283,47 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -
 }
 
 async fn collect(
-    mut events: impl Stream<Item = vllm_chat::Result<ChatEvent>> + Unpin,
+    events: impl Stream<Item = vllm_chat::Result<ChatEvent>> + Unpin,
     id: String,
     model: String,
     want_logprobs: bool,
 ) -> Response {
+    match collect_value(events, id, model, want_logprobs).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Run one non-streaming request to completion and return the response body.
+pub async fn run(state: &AppState, body: ChatCompletionRequest) -> Result<Value, ApiError> {
+    if body.stream {
+        return Err(ApiError::unsupported("stream"));
+    }
+    let prepared = prepare(state, body)?;
+    let id = prepared.request.request_id.clone();
+    let events = state.chat.chat(prepared.request).await.map_err(submit_error)?;
+    collect_value(events, id, state.public_model().to_owned(), prepared.logprobs).await
+}
+
+async fn collect_value(
+    mut events: impl Stream<Item = vllm_chat::Result<ChatEvent>> + Unpin,
+    id: String,
+    model: String,
+    want_logprobs: bool,
+) -> Result<Value, ApiError> {
     let mut logprobs = Vec::new();
     let mut prompt_lp = None;
     while let Some(event) = events.next().await {
         let event = match event {
             Ok(e) => e,
-            Err(e) => return submit_error(e).into_response(),
+            Err(e) => return Err(submit_error(e)),
         };
         match event {
             ChatEvent::Start { prompt_logprobs: Some(p), .. } => prompt_lp = Some(prompt_logprobs(&p)),
             ChatEvent::LogprobsDelta { logprobs: Some(lp), .. } => logprobs.extend(token_logprobs(&lp)),
             ChatEvent::Done { message, usage, finish_reason, .. } => {
                 if let Some(err) = finish_error(&finish_reason) {
-                    return err.into_response();
+                    return Err(err);
                 }
                 let mut text = String::new();
                 let mut reasoning = String::new();
@@ -332,16 +355,15 @@ async fn collect(
                     choice["prompt_logprobs"] = json!(p);
                 }
                 let usage = Usage::new(usage.prompt_token_count, usage.output_token_count);
-                return Json(json!({
+                return Ok(json!({
                     "id": id, "object": "chat.completion", "created": unix_now(), "model": model,
                     "choices": [choice], "usage": usage,
-                }))
-                .into_response();
+                }));
             }
             _ => {}
         }
     }
-    ApiError::server("chat stream ended without a result").into_response()
+    Err(ApiError::server("chat stream ended without a result"))
 }
 
 fn stream_chunks(

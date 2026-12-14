@@ -29,7 +29,6 @@ def _make_mm_runner(uses_mrope, tuple_output):
     runner.hidden_size = 4
     runner.input_hidden_states = torch.empty((32, 4))
     runner.embedding_cache = {}
-    runner._new_mrope_deltas = []
     runner._init_disagg_state()
     weight = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4)
     calls = []
@@ -49,6 +48,9 @@ def _make_mm_runner(uses_mrope, tuple_output):
     runner.model = SimpleNamespace(
         get_mm_placeholder_token_ids=lambda: [126, 127],
         embed_input_ids=embed,
+        config=SimpleNamespace(
+            image_token_id=126, video_token_id=127,
+            vision_config=SimpleNamespace(spatial_merge_size=1, tokens_per_second=1.0)),
     )
     return runner, weight, calls
 
@@ -73,6 +75,8 @@ def make_mm_runner():
 def pytest_addoption(parser):
     parser.addoption("--full", action="store_true",
                      help="run every test, not only the core set")
+    parser.addoption("--fuzz-seeds", type=int, default=0,
+                     help="seeds for test_engine_core_fuzz.py (default: a few, more with --full)")
 
 
 def pytest_configure(config):

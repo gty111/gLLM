@@ -24,22 +24,42 @@ pub fn page_hash(prev: u64, tokens: impl IntoIterator<Item = i64>) -> u64 {
 }
 
 /// Optional properties of a request at admission.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Extras {
     /// Prompt ids for prefix hashing, one per prompt token: a multimodal
     /// prompt replaces each item's placeholder run by an id derived from the
     /// item's content, so prompts that differ only in their images do not
     /// share pages.
     pub hash_prompt: Option<Vec<i64>>,
-    /// Logprobs of every prompt token: the whole prompt is computed, so the
-    /// request never starts from a cached prefix.
-    pub prompt_logprobs: bool,
+    /// Top tokens to report with each sampled token's logprob (-1: no
+    /// logprobs).
+    pub logprobs: i32,
+    /// Top tokens to report with each prompt token's logprob (-1: no prompt
+    /// logprobs). Until they are delivered the whole prompt is computed, so
+    /// the request never starts from a cached prefix.
+    pub prompt_logprobs: i32,
     /// Sampling inputs the runner stages per row: temperature, top-p and
     /// top-k, already resolved (greedy is temperature 1 with top-k 1).
     pub sampling: (f32, f32, i32),
-    /// Multimodal rotary position offset of the request's decode tokens,
-    /// set by the runner once its prompt's positions are known.
+    /// Repetition penalty the runner applies to the row's logits (1 for
+    /// none).
+    pub repetition_penalty: f32,
+    /// Multimodal rotary position offset of the tokens after the prompt
+    /// (the front end or the runner computes it from the media grids).
     pub mrope_delta: i64,
+}
+
+impl Default for Extras {
+    fn default() -> Self {
+        Self {
+            hash_prompt: None,
+            logprobs: -1,
+            prompt_logprobs: -1,
+            sampling: (1.0, 1.0, 1),
+            repetition_penalty: 1.0,
+            mrope_delta: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -89,12 +109,23 @@ pub struct Request {
     /// verify reorders `state`.
     pub state_alloc: Vec<u32>,
     pub extras: Extras,
+    /// Row of the runner's repetition-penalty pool the request holds from
+    /// its first launch until it retires (0: none, or no penalty).
+    pub penalty_row: u32,
+    /// The runner returned the prompt's logprobs, which went out with a
+    /// token; a prompt recomputed after preemption asks for none.
+    pub prompt_logprobs_sent: bool,
     /// Prefill may not go past this position yet (multimodal embeddings
     /// computed elsewhere that have not arrived).
     pub prefill_limit: Option<usize>,
 }
 
 impl Request {
+    /// The runner still has to compute and return the prompt's logprobs.
+    pub fn owes_prompt_logprobs(&self) -> bool {
+        self.extras.prompt_logprobs >= 0 && !self.prompt_logprobs_sent
+    }
+
     pub fn new(
         seq_id: u64,
         tokens: Vec<i32>,
@@ -128,6 +159,8 @@ impl Request {
             state: Vec::new(),
             state_alloc: Vec::new(),
             extras,
+            penalty_row: 0,
+            prompt_logprobs_sent: false,
             prefill_limit: None,
         }
     }

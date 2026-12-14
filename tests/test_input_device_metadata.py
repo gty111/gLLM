@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from staged_steps import recorded_layout
+from staged_steps import recorded_layout, recorded_rows
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -18,7 +18,7 @@ def _input_data(max_rows=8, max_len=4096):
     mm = SimpleNamespace(
         page_size=PAGE, use_mla=False, use_recurrent_state=False, use_ssm_cache=False,
         dtype=torch.bfloat16, vocab_size=1000, requires_mrope_buffer=True,
-        build_repetition_penalty_mask=lambda seqs: None,
+        build_repetition_penalty_mask=lambda seqs, rows, penalties: None,
     )
     return InputData(True, mm, max_len, max_running_seqs=max_rows)
 
@@ -66,7 +66,7 @@ def _reference(seqs):
 
 
 def _check(idata, seqs):
-    idata.stage_sequences(seqs, layout=recorded_layout(idata, seqs))
+    idata.stage_sequences(seqs, recorded_rows(seqs), layout=recorded_layout(idata, seqs))
     idata.copy_to_input_buffer()
     torch.cuda.synchronize()
     pos, slots, seq_lens, bt = _reference(seqs)
@@ -219,7 +219,7 @@ def test_mixed_step_samples_its_trailing_rows():
         seq.temperature, seq.top_p, seq.top_k = t, p, k
         seq.grow_pages(pool)
         seqs.append(seq)
-    idata.stage_and_set_input(seqs, layout=recorded_layout(idata, seqs))
+    idata.stage_and_set_input(seqs, recorded_rows(seqs), layout=recorded_layout(idata, seqs))
     idata.seqs = seqs[1:]
     idata.prepare_sample(first_row=1)
     torch.cuda.synchronize()
@@ -243,7 +243,8 @@ def test_leading_verify_rows_come_from_the_caller_not_the_sequence():
     view = (decode.computed_token_num, decode.to_compute_token_num, decode.to_compute_tokens)
 
     idata.stage_sequences(
-        [decode, prefill], num_mtp_verify_rows=1, lead=([39], [[39, 7, 8, 9]]),
+        [decode, prefill], ([39, 0], [[39, 7, 8, 9], list(range(100, 130))]),
+        num_mtp_verify_rows=1,
         layout=recorded_layout(idata, [decode, prefill]))
     idata.copy_to_input_buffer()
     torch.cuda.synchronize()

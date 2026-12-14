@@ -85,14 +85,17 @@ def test_speculative_guard_forks_and_rewinds():
     spec = so.StructuredOutput(None, 257, 258, True)
     seq = GenerationSequence(0, [1], [256], 64, structured_output=spec)
     logits = torch.zeros(3, 259)
-    backend.mask_speculative(logits, [seq], [[1]], [[ord('a'), 258, ord('x')]])
+    active = backend.mask_speculative(logits, [seq], [1], [[ord('a'), 258, ord('x')]])
     assert torch.isneginf(logits[0, 256])
     assert logits[1, 256] == 0
     assert not backend.states[seq].guard.allows_eos
-    backend.mask_speculative(torch.zeros(1, 259), [seq], [[1, ord('a'), 258]], [[ord('x')]])
+    # Commit 'a' and the closing tag; 'x' is the bonus, the next x1.
+    backend.commit_speculative(active, [[ord('a'), 258]], [ord('x')])
+    backend.mask_speculative(torch.zeros(1, 259), [seq], [3], [[ord('x')]])
     assert backend.states[seq].guard.allows_eos
+    # A shorter context rewinds to it (a discarded speculative suffix).
     logits = torch.zeros(1, 259)
-    backend.mask_speculative(logits, [seq], [[1]], [[ord('b')]])
+    backend.mask_speculative(logits, [seq], [1], [[ord('b')]])
     assert not backend.states[seq].guard.allows_eos
     assert torch.isneginf(logits[0, 256])
 
@@ -122,16 +125,6 @@ def test_detokenizer_window_does_not_grow_with_output():
         guard.accept(ord('a'))
     assert tokenizer.max_window <= 2
     assert not guard.allows_eos
-
-
-def test_offline_stream_waits_for_complete_utf8():
-    sequence = GenerationSequence(0, [ord("a")], [], 4)
-    tokenizer = ByteTokenizer()
-    sequence.append(0xC3)
-    assert sequence.detokenize_inc(tokenizer) == ""
-    sequence.append(0xA9)
-    assert sequence.detokenize_inc(tokenizer) == "\u00e9"
-    assert sequence.detokenize_inc(tokenizer) == ""
 
 
 @pytest.mark.skipif(not os.environ.get('GLLM_TEST_QWEN_TOKENIZER'), reason='Checkpoint tokenizer unavailable')

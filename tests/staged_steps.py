@@ -38,15 +38,35 @@ def recorded_layout(data, seqs) -> RowLayout:
                      recorded_state(seqs, data.state_width()))
 
 
-class RecordedInputData(InputData):
-    """Host staging whose rows use the pages and state blocks the test
-    recorded on each sequence, for tests that drive the runner without an
-    engine core."""
+def recorded_rows(seqs):
+    """``(ctx, ids)`` of the span each test record describes: its
+    ``to_compute_token_num`` tokens after ``computed_token_num`` cached
+    ones (``to_compute_tokens`` when set, else its own)."""
+    ctx, ids = [], []
+    for seq in seqs:
+        c = getattr(seq, "computed_token_num", 0)
+        n = getattr(seq, "to_compute_token_num", 0)
+        own = getattr(seq, "to_compute_tokens", None)
+        ctx.append(c)
+        ids.append(list(own) if own is not None else list(seq.token_ids[c:c + n]))
+    return ctx, ids
 
-    def stage_sequences(self, seqs, *, layout=None, **kwargs):
+
+class RecordedInputData(InputData):
+    """Host staging of the spans, pages and state blocks the test recorded
+    on each sequence, for tests that drive the runner without an engine
+    core."""
+
+    def stage_sequences(self, seqs, rows=None, *, layout=None, **kwargs):
+        if rows is None:
+            rows = recorded_rows(seqs)
         if layout is None:
             layout = recorded_layout(self, seqs)
-        return super().stage_sequences(seqs, layout=layout, **kwargs)
+        return super().stage_sequences(seqs, rows, layout=layout, **kwargs)
+
+    def stage_and_set_input(self, seqs, rows=None, **kwargs):
+        self.stage_sequences(seqs, rows, **kwargs)
+        self.copy_to_input_buffer()
 
 
 def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):

@@ -161,3 +161,36 @@ def test_arena_tensors_are_views_of_shared_memory(tmp_path, monkeypatch):
     assert set(pre) == {"pixel_values", "image_grid_thw"}
     assert torch.equal(pre["pixel_values"], pixels)
     assert pre["image_grid_thw"].tolist() == [[1, 2, 3]]
+
+
+def test_front_end_media_keys_skip_the_worker_hash():
+    import hashlib
+    from types import SimpleNamespace
+
+    import torch
+
+    from gllm.multimodal.mixin import MmMixin
+
+    hashes = [bytes([1] * 32), bytes([2] * 32)]
+    items = [wire.MediaItem("image", hash=h) for h in hashes]
+    keyed = [1, 1 << 30 | 5, 1 << 30 | 5, 2, 1 << 30 | 6]
+    req = wire.Request(3, [1, 9, 9, 2, 9], [9], 8, 8, 4096, False, 0.0, 1.0, 0, 1.0,
+                       media=items, hash_token_ids=keyed)
+    seq = wire.decode_input(msgspec.msgpack.encode(wire.Input([req]))).schedule_lists[0]
+    assert seq.mm_item_hashes == hashes and seq.hash_token_ids == keyed
+
+    def no_worker_hash(*_):
+        raise AssertionError("the worker hashed media the front end keyed")
+
+    runner = SimpleNamespace(_build_mm_content_hashes=no_worker_hash,
+                             _splice_mm_pad_ids=MmMixin._splice_mm_pad_ids)
+    mask = torch.tensor([False, True, True, False, True])
+    key = MmMixin._mm_item_hashes(runner, seq, None, None, None, mask)
+    assert key == hashlib.sha256(b"".join(hashes)).digest()
+    assert seq.hash_token_ids == keyed
+    # Without the spliced prompt the worker splices the front end's digests.
+    seq.hash_token_ids = None
+    MmMixin._mm_item_hashes(runner, seq, None, None, None, mask)
+    spliced = seq.hash_token_ids
+    assert spliced[0] == 1 and spliced[3] == 2
+    assert spliced[1] == spliced[2] != spliced[4]

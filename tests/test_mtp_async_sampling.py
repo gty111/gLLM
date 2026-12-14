@@ -1,6 +1,7 @@
 """Sampled acceptance shares the GPU completion used by greedy overlap."""
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -23,8 +24,9 @@ def _staged_sample_input(seqs, memory_manager):
 
     data = InputData.__new__(InputData)
     data.seqs, data.memory_manager = seqs, memory_manager
-    sampling = pack_sampling(seqs, memory_manager.vocab_size).reshape(-1)
-    data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling).cuda())
+    sampling = pack_sampling(seqs, memory_manager.vocab_size)
+    data.row_penalty_cpu, data.row_penalty_row_cpu = sampling[3].view(np.float32), sampling[4]
+    data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling.reshape(-1)).cuda())
     data.prepare_sample()
     return data
 
@@ -145,7 +147,7 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     if sampled_peer:
         seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2))
     runner._mtp_can_sample = True
-    runner._mtp_async_state = SimpleNamespace(can_remap=lambda ids: True)
+    runner._mtp_async_state = SimpleNamespace(batch_size=len(seqs))
     runner._mtp_draft_graph = runner._mtp_verify_graph = True
     # Only greedy graphs are available. Sampled rows must not chain through them.
     runner._drafter = (DSparkDrafter(None, kv_base_layer=0, taps=None) if dspark
@@ -168,7 +170,7 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
 
     runner, seqs, hidden = _runner(monkeypatch, asynchronous=asynchronous, sparse=False)
     runner.memory_manager.dtype = torch.bfloat16
-    runner.memory_manager.build_repetition_penalty_mask = lambda seqs: None
+    runner.memory_manager.build_repetition_penalty_mask = lambda seqs, rows, penalties: None
     runner.capture_sizes = [3]
     runner._mtp_draft_graph = backend != "mtp_eager"
     for seq in seqs:
@@ -217,7 +219,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     vocab = 129  # Larger than the erroneous 65-slot route.
     runner.memory_manager.vocab_size = vocab
     runner.memory_manager.dtype = torch.bfloat16
-    runner.memory_manager.build_repetition_penalty_mask = lambda seqs: None
+    runner.memory_manager.build_repetition_penalty_mask = lambda seqs, rows, penalties: None
     for seq in seqs:
         seq.temperature, seq.top_k, seq.top_p = temperature, top_k, 1.
         seq.repetition_penalty = 1.

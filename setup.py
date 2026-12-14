@@ -13,8 +13,9 @@ assert sys.platform.startswith(
 ), "gLLM only supports Linux platform (including WSL)."
 
 
-# rust/frontend (and the vLLM crates it uses) needs this toolchain; an older
-# cargo fails deep inside a dependency, so refuse early with the fix.
+# The rust/ workspace (the vLLM crates the front end uses) needs this
+# toolchain, the workspace `rust-version`; an older cargo fails deep inside a
+# dependency, so refuse early with the fix.
 MIN_RUST = (1, 95)
 
 
