@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from gllm.runtime.model_runner import EmbeddingInfo
 from gllm.runtime.sequence import GenerationSequence
+from mm_slots import media_of, place
 from staged_rows import staged
 
 
@@ -20,15 +20,14 @@ def install_visual(runner, seq):
     # Extra columns simulate deepstack; only the base visual embedding belongs
     # in the MTP embedding input, while the target hidden already includes it.
     features = torch.arange(40, dtype=torch.float32).reshape(5, 8) + 1000
-    runner.embedding_cache[seq.seq_id] = EmbeddingInfo(
-        multimodal_embeddings=features, is_multimodal_cpu=mask,
-    )
+    media_of(seq, [(1, 4), (5, 7)])
+    place(runner, seq, features, [[6, 3], [1]])
     return mask, features
 
 
 @pytest.mark.parametrize('start,end', [(0, 1), (3, 5), (7, 8)])
 @torch.inference_mode()
-def test_shifted_visual_span_and_final_chunk_release(make_mm_runner, start, end):
+def test_shifted_visual_span(make_mm_runner, start, end):
     runner, weight, _ = make_mm_runner(False, True)
     runner.mtp_enabled = True
     runner.model.mtp = SimpleNamespace(supports_visual_inputs=True)
@@ -45,30 +44,49 @@ def test_shifted_visual_span_and_final_chunk_release(make_mm_runner, start, end)
     if indices.numel():
         actual[indices] = values
     torch.testing.assert_close(actual, full[start + 1:shifted_end])
-    if end == seq.prompt_len:
-        assert runner.embedding_cache[seq.seq_id].multimodal_embeddings is None
-        assert runner.embedding_cache[seq.seq_id].is_multimodal_cpu is None
+
+
+@torch.inference_mode()
+def test_shifted_visual_waits_for_a_disaggregated_lookahead_row(make_mm_runner):
+    from gllm.disagg.runner_mixin import DisaggSeqState
+
+    runner, _, _ = make_mm_runner(False, True)
+    runner.mtp_enabled = True
+    runner.model.mtp = SimpleNamespace(supports_visual_inputs=True)
+    seq = image_seq()
+    mask, _ = install_visual(runner, seq)
+    runner.disagg_register(seq.seq_id, DisaggSeqState(
+        num_items=2, item_span=[(1, 4), (5, 7)], item_modality=['image', 'video'],
+        item_ready=[True, False], image_grid_thw=None, video_grid_thw=None,
+        input_ids_cpu=torch.tensor(seq.token_ids), is_multimodal_cpu=mask,
+        prompt_len=len(seq.token_ids), item_rows=[3, 0]))
+    seq.computed_token_num, seq.to_compute_token_num = 3, 2
+    runner.mm_prepare_inputs([seq], **staged([seq]))
+    assert runner._mtp_prefill_visual.get(0) is None
 
 
 @torch.inference_mode()
 def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
     runner, _, _ = make_mm_runner(False, True)
+    runner.mtp_enabled = True
+    runner.model.mtp = SimpleNamespace(supports_visual_inputs=True)
     media = image_seq()
     media.computed_token_num, media.to_compute_token_num = 2, 2
     _, features = install_visual(runner, media)
-    chunk = runner._mtp_visual_chunk(media, runner.embedding_cache[media.seq_id], 1, 2, 4)
+    decode = GenerationSequence(1, [1, 2, 3], [], output_len=8)
+    decode.prompt_len = decode.computed_token_num = 2
+    decode.to_compute_token_num = 1
+    runner.mm_prepare_inputs([decode, media], **staged([decode, media], 1))
     # Keyed by the media row of the batch.
-    runner._mtp_prefill_visual = {1: chunk}
-    decode = GenerationSequence(1, [1, 2], [], output_len=8)
-    decode.computed_token_num = decode.prompt_len
-    data = SimpleNamespace(seqs=[decode, media], query_start_loc_cpu=torch.tensor([0, 4, 6]),
-                           tokens=torch.zeros(6, dtype=torch.long))
+    assert set(runner._mtp_prefill_visual) == {1}
+    data = SimpleNamespace(seqs=[decode, media], query_start_loc_cpu=torch.tensor([0, 1, 3]),
+                           tokens=torch.zeros(3, dtype=torch.long))
     # The rows as the step stages them.
     data.num_decode_rows = lambda: 1
     data.row_span = lambda i: (data.seqs[i].computed_token_num,
                                data.seqs[i].computed_token_num + data.seqs[i].to_compute_token_num)
     indices, values = runner._mtp_shifted_visual_inputs(data)
-    assert indices.tolist() == [4]
+    assert indices.tolist() == [1]
     torch.testing.assert_close(values, features[2:3, :4])
     media.computed_token_num = 3
     with pytest.raises(RuntimeError, match='scheduled prefill span'):

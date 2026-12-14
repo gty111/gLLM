@@ -400,31 +400,34 @@ class Worker(TorchProfilerMixin):
         Runs identically on every PP0 TP rank (TP0 applies the authoritative
         objects it built; peers apply their freshly-pickled copies). ``ADMIT``
         registers the gate state + adds the expanded seq to this column's
-        scheduler; ``ALLOC`` / ``FREE`` change *this rank's* cache arena;
-        ``EMB_READY`` advances readiness (the rows are read in place later).
+        scheduler; ``ALLOC`` / ``UNPIN`` claim and release media slots in
+        *this rank's* engine core; ``EMB_READY`` advances readiness (the rows
+        are read in place later).
         Keeping all of them on the same fanned-out stream guarantees every
         column mutates its scheduler / model runner / arena in lockstep.
         """
         if not events:
             return
         mr = self.model_runner
-        if events.frees:
-            mr.disagg_free_pages(events.frees)
         if events.allocs:
-            pages = mr.disagg_alloc_pages(events.allocs)
+            pages = self._disagg_claim(events.allocs)
             if self._disagg_coord is not None:
                 self._disagg_coord.on_pages(events.allocs, pages)
         for seq, state in events.admits:
             mr.disagg_register(seq.seq_id, state)
             self.scheduler.add_new_requests([seq])
-        for seq_id, ordered_idx, _lo, hi, final in events.emb_ready:
-            mr.disagg_mark_ready(seq_id, ordered_idx, hi, final)
+        for seq_id, idx in events.refetch:
+            mr.disagg_refetch(seq_id, idx)
+        for seq_id, idx, _lo, hi, final in events.emb_ready:
+            mr.disagg_mark_ready(seq_id, idx, hi, final)
         if events.aborts:
             # An admitted seq whose encode failed unrecoverably (coordinator
             # watchdog gave up). Drop it from every column's scheduler in this
             # same iteration; ``check_abort_seqs`` -> ``model_runner.free``
             # reclaims its page / SSM slot + disagg state on each rank.
             self.scheduler.add_abort_ids(events.aborts)
+        # After the admits, which hand the requests their claimed slots.
+        self._disagg_unpin(events.unpins)
 
     def _init_role_state(self):
         """A later pipeline stage keeps one :class:`FollowerSeqStore` record
@@ -478,10 +481,6 @@ class Worker(TorchProfilerMixin):
         per-layer all-reduce.
         """
         self._maybe_run_memory_cmd()
-        if self._disagg_recv is not None:
-            # Return embedding pages freed by earlier iterations before this
-            # iteration's events, identically on every rank.
-            self.model_runner.disagg_tick()
         cum: Optional[IPCPackage] = None
         frames: List[bytes] = []
         refused: List[int] = []

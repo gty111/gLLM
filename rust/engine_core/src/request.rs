@@ -47,6 +47,9 @@ pub struct Extras {
     /// Multimodal rotary position offset of the tokens after the prompt
     /// (the front end or the runner computes it from the media grids).
     pub mrope_delta: i64,
+    /// The prompt's media items in prompt order: content key, encoded rows
+    /// (one per placeholder token) and the item's span `[start, end)`.
+    pub media: Vec<(u64, usize, usize, usize)>,
 }
 
 impl Default for Extras {
@@ -58,6 +61,7 @@ impl Default for Extras {
             sampling: (1.0, 1.0, 1),
             repetition_penalty: 1.0,
             mrope_delta: 0,
+            media: Vec::new(),
         }
     }
 }
@@ -118,6 +122,29 @@ pub struct Request {
     /// Prefill may not go past this position yet (multimodal embeddings
     /// computed elsewhere that have not arrived).
     pub prefill_limit: Option<usize>,
+    /// The prompt's media items, in prompt order. A prefill that still has
+    /// an item's rows to embed holds a reference to the cached item until
+    /// the prompt is computed or the request retires; kept across a
+    /// preemption.
+    pub media: Vec<MediaUse>,
+}
+
+/// One media item of a prompt.
+#[derive(Debug, Clone)]
+pub struct MediaUse {
+    /// Content key: prompts that show the same item share its rows.
+    pub key: u64,
+    pub rows: usize,
+    /// The item's span in the prompt.
+    pub start: usize,
+    pub end: usize,
+    /// The cached item while the request holds it.
+    pub item: Option<u32>,
+    /// An encoder outside the plans was asked to fill the item again.
+    pub wanted: bool,
+    /// Held since the current scheduling pass began: a deferral gives it
+    /// back.
+    pub new: bool,
 }
 
 impl Request {
@@ -135,6 +162,11 @@ impl Request {
         extras: Extras,
     ) -> Self {
         let n = tokens.len();
+        let media = extras
+            .media
+            .iter()
+            .map(|&(key, rows, start, end)| MediaUse { key, rows, start, end, item: None, wanted: false, new: false })
+            .collect();
         Self {
             seq_id,
             tokens,
@@ -162,6 +194,7 @@ impl Request {
             penalty_row: 0,
             prompt_logprobs_sent: false,
             prefill_limit: None,
+            media,
         }
     }
 

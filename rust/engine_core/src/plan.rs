@@ -81,6 +81,18 @@ pub struct BatchPlan {
     /// Request slots whose pages were released; the slot may be reused by a
     /// later `admitted` entry.
     pub released: Vec<u32>,
+    /// Media items this step encodes: `(req, item, slots)`, item `item` of
+    /// the request's prompt, its row `j` at row `j % rows_per_slot` of slot
+    /// `slots[j / rows_per_slot]`. The runner writes them before the forward.
+    pub mm_alloc: Vec<(u32, u32, Vec<u32>)>,
+    /// For each prefill row with media: `(req, slots per item)`, empty for
+    /// an item the row's prefill no longer reads.
+    pub mm_read: Vec<(u32, Vec<Vec<u32>>)>,
+    /// Media slots to zero, released after earlier steps read them. Before
+    /// the forward the runner zeroes them, then applies `state_ops` (a
+    /// restore may land on their pages), then encodes `mm_alloc` (a reset
+    /// may cover pages a claim reuses).
+    pub mm_zero: Vec<u32>,
 }
 
 impl BatchPlan {
@@ -163,9 +175,9 @@ impl Output {
 }
 
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
-pub const PLAN_HEADER: usize = 16;
+pub const PLAN_HEADER: usize = 19;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 10;
+pub const PLAN_VERSION: i64 = 12;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -173,7 +185,8 @@ impl BatchPlan {
     /// Header (`PLAN_HEADER` words): version, step, num_decode,
     /// decode_width, chain, rows, host tokens, staged (0/1), staged ids,
     /// table writes, admitted, state ops,
-    /// snapshots, released, table rows, state width.
+    /// snapshots, released, table rows, state width, media-encode words,
+    /// media-read words, media zeroes.
     ///
     /// Then the device section, one contiguous run the runner uploads as
     /// is: the table writes (`rows, cols, pages`), each row's
@@ -197,7 +210,9 @@ impl BatchPlan {
     ///
     /// Then the host section: req, row, ctx, qlen, device_input, samples, next,
     /// logprobs, prompt logprobs, prev row, tokens, admitted `(req, seq_id)` pairs, state ops
-    /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released.
+    /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released,
+    /// media encodes (`req, item, n, n slots` each), media reads (`req,
+    /// items`, then `n, n slots` per item), media zeroes.
     pub fn encode(&self) -> Vec<u8> {
         let n = self.req.len();
         let verify = if self.decode_width > 1 { self.num_decode } else { 0 };
@@ -230,6 +245,12 @@ impl BatchPlan {
             self.released.len() as i64,
             self.row.len() as i64,
             if staged { self.state_width as i64 } else { 0 },
+            self.mm_alloc.iter().map(|(_, _, s)| 3 + s.len()).sum::<usize>() as i64,
+            self.mm_read
+                .iter()
+                .map(|(_, items)| 2 + items.iter().map(|s| 1 + s.len()).sum::<usize>())
+                .sum::<usize>() as i64,
+            self.mm_zero.len() as i64,
         ]);
         debug_assert_eq!(w.len(), PLAN_HEADER);
         // Device section.
@@ -315,6 +336,18 @@ impl BatchPlan {
         debug_assert_eq!(self.snapshot_end.len(), self.snapshot.len());
         w.extend(self.snapshot_end.iter().map(|&x| x as i64));
         w.extend(self.released.iter().map(|&x| x as i64));
+        for (req, item, slots) in &self.mm_alloc {
+            w.extend_from_slice(&[*req as i64, *item as i64, slots.len() as i64]);
+            w.extend(slots.iter().map(|&x| x as i64));
+        }
+        for (req, items) in &self.mm_read {
+            w.extend_from_slice(&[*req as i64, items.len() as i64]);
+            for slots in items {
+                w.push(slots.len() as i64);
+                w.extend(slots.iter().map(|&x| x as i64));
+            }
+        }
+        w.extend(self.mm_zero.iter().map(|&x| x as i64));
         let mut out = Vec::with_capacity(8 * w.len());
         for x in w {
             out.extend_from_slice(&x.to_le_bytes());

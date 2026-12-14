@@ -101,6 +101,7 @@ impl Core {
         // Cache ownership.
         let tables: Vec<&[u32]> = self.reqs.iter().flatten().map(|q| q.page_table.as_slice()).collect();
         let states: Vec<&[u32]> = self.reqs.iter().flatten().map(|q| q.state_alloc.as_slice()).collect();
-        self.kv.check(&tables, &states, &self.cfg.reserved_pages)
+        let media: Vec<&[crate::request::MediaUse]> = self.reqs.iter().flatten().map(|q| q.media.as_slice()).collect();
+        self.kv.check(&tables, &states, &media, &self.cfg.reserved_pages)
     }
 }

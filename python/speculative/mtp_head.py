@@ -23,6 +23,13 @@ from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import apply_speculative_penalties
 
 
+
+def _has_media(seq) -> bool:
+    """Whether a request's prompt carries media (on a later pipeline stage
+    only its media inputs are known)."""
+    return (getattr(seq, "_media", None) is not None
+            or getattr(seq, "mm_contents", None) is not None)
+
 class MtpHeadDrafter(Drafter):
     def __init__(self, runner):
         self.attach(runner)
@@ -94,11 +101,10 @@ class MtpHeadDrafter(Drafter):
         r = self.runner
         if getattr(r.model, "mtp", None) is None:
             return False
-        mm_seqs = [s for s in input_data.seqs
-                   if getattr(s, "mm_contents", None) is not None]
+        mm_seqs = [s for s in input_data.seqs if _has_media(s)]
         first = input_data.num_decode_rows()
         mm_prefills = [first + i for i, s in enumerate(input_data.seqs[first:])
-                       if getattr(s, "mm_contents", None) is not None]
+                       if _has_media(s)]
         visual_chunks = getattr(r, "_mtp_prefill_visual", {})
         if mm_seqs and (
             not is_first_pp_rank()

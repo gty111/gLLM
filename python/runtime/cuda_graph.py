@@ -241,7 +241,6 @@ class CudaGraphMixin:
                             self.input_data, runner.static_output[:bucket]
                         )
                 finally:
-                    self.embedding_cache.pop(seq_id, None)
                     self._disagg_free(seq_id)
 
         if stream is not None:

@@ -28,8 +28,12 @@ def _make_mm_runner(uses_mrope, tuple_output):
     runner.uses_mrope = uses_mrope
     runner.hidden_size = 4
     runner.input_hidden_states = torch.empty((32, 4))
-    runner.embedding_cache = {}
     runner._init_disagg_state()
+    # Media rows live in arena slots of 2 rows (``mm_slots.place`` fills them).
+    runner._mm_pool = torch.zeros((16, 2, 8))
+    runner._mm_rows_per_slot = 2
+    runner._mm_encodes, runner._mm_reads = [], {}
+    runner.max_num_batched_tokens = 1 << 20
     weight = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4)
     calls = []
 

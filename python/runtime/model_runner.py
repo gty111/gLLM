@@ -43,11 +43,7 @@ from gllm.layers.attention.qkv_backends import (
 from gllm.disagg.runner_mixin import DisaggMixin
 from gllm.layers.fused_allreduce_norm import prepare_fused_allreduce_norm
 from gllm.layers.sampler import Sampler
-from gllm.multimodal.mixin import (
-    EmbeddingInfo,
-    MmMixin,
-    MultiModalEmbeddingCache,
-)
+from gllm.multimodal.mixin import MmMixin
 # Re-exported for ``gllm.runtime.vision_encoder_runner`` and tests that import
 # these helpers from their historical ``gllm.runtime.model_runner`` location.
 from gllm.multimodal.mixin import (  # noqa: F401
@@ -320,20 +316,11 @@ class ModelRunner(
         self.output_hidden_states: torch.Tensor = None
         self.output_residual: torch.Tensor = None
 
-        # embedding cache: seq_id => embedding
-        self.embedding_cache: Dict[int, EmbeddingInfo] = {}
         # ``(seq_id, mrope delta)`` learned since the worker last handed them
         # to the engine core, which stages each request's delta in its rows.
 
         self._init_disagg_state()
 
-        # Multimodal vision-tower output cache, keyed by the content hash of
-        # the prompt's MM items. Hits skip ``model.embed_multimodal``
-        # entirely. Independent of ``self.embedding_cache`` (which is per
-        # seq_id) so it survives across requests. Disabled cheaply when the
-        # model isn't multimodal: the put/get paths are guarded by
-        # ``self.use_mm`` callers.
-        self.mm_embed_cache = MultiModalEmbeddingCache(max_entries=64, max_mb=256.0)
 
         # cuda graph
         self.disable_cuda_graph = config.disable_cuda_graph
@@ -1466,9 +1453,8 @@ class ModelRunner(
         blocks belong to the engine core.
 
         Drops the prompt logprobs and draft seed of the request's slot
-        ``req`` (when it held one) and, for VL on the first PP rank, the
-        ``embedding_cache`` row (otherwise each finished VL request leaks a
-        multimodal-embedding tensor).
+        ``req`` (when it held one) and, for VL on the first PP rank, its
+        encoder-disaggregation state.
         """
         if req is not None:
             self._prompt_logprobs.pop(req, None)
@@ -1476,7 +1462,6 @@ class ModelRunner(
             if self.mtp_enabled:
                 self._mtp_seeds.release(req)
         if self.use_mm and is_first_pp_rank():
-            self.embedding_cache.pop(seq_id, None)
             self._disagg_free(seq_id)
 
 

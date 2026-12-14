@@ -5,7 +5,7 @@
 //! replaced; the replay tests hold its recorded traces.
 
 use crate::config::{Config, ScheduleMethod};
-use crate::kv::KvCache;
+use crate::kv::{KvCache, MediaClaim};
 use crate::plan::{BatchPlan, Collected, LogprobRow, Output, PromptLogprob};
 use crate::request::{Extras, Request};
 use crate::{bail, Result};
@@ -252,7 +252,11 @@ impl Core {
         if extras.hash_prompt.as_ref().is_some_and(|ids| ids.len() != tokens.len()) {
             bail!("request {seq_id}: hash ids do not cover the prompt");
         }
-        let req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
+        if extras.media.iter().any(|&(_, rows, start, end)| rows == 0 || start >= end || end > tokens.len()) {
+            bail!("request {seq_id}: a media item is empty or outside the prompt");
+        }
+        let mut req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
+        self.kv.attach_media(&mut req)?;
         let r = match self.free_slots.pop() {
             Some(r) => {
                 self.reqs[r as usize] = Some(req);
@@ -378,6 +382,7 @@ impl Core {
         self.reqs[r as usize] = Some(req);
         res?;
         if self.rq(r).retired {
+            self.release_mm(r)?;
             let req = self.reqs[r as usize].take().unwrap();
             self.by_seq.remove(&req.seq_id);
             self.free_slots.push(r);
@@ -961,6 +966,12 @@ impl Core {
                 }
                 continue;
             }
+            // Media rows the prefill still embeds need their slots first;
+            // after the lookup, which may have passed every media item.
+            if !self.claim_mm(r)? {
+                self.defer_prefill(r, fresh, counts, &mut deferred)?;
+                continue;
+            }
             let req = self.rq(r);
             let mut avail = req.len() as i64 - req.computed as i64;
             if let Some(l) = limit {
@@ -999,6 +1010,9 @@ impl Core {
                 chunks.push(r);
             }
             let seq_id = self.rq(r).seq_id;
+            for u in &mut self.rq_mut(r).media {
+                u.new = false;
+            }
             batch.push(Row { req: r, seq_id, ctx, qlen: to_compute, chunk, decode: false });
         }
         for &r in deferred.iter().rev() {
@@ -1028,6 +1042,36 @@ impl Core {
         res
     }
 
+    /// Hold the media items the request's prefill still embeds.
+    fn claim_mm(&mut self, r: u32) -> Result<bool> {
+        let mut req = self.reqs[r as usize].take().unwrap();
+        let res = self.kv.acquire_media(&mut req);
+        self.reqs[r as usize] = Some(req);
+        res
+    }
+
+    fn release_mm(&mut self, r: u32) -> Result<()> {
+        let mut req = self.reqs[r as usize].take().unwrap();
+        let res = self.kv.release_media(&mut req);
+        self.reqs[r as usize] = Some(req);
+        res
+    }
+
+    /// Claim media item `idx` of request `seq_id` for an encoder outside
+    /// the plans: for an admitted request (filling an item again), or
+    /// before its admission. See `KvCache::claim_media`.
+    pub fn claim_media(&mut self, seq_id: u64, idx: u32, key: u64, count: usize) -> Result<Option<MediaClaim>> {
+        match self.by_seq.get(&seq_id) {
+            Some(&r) => {
+                let mut req = self.reqs[r as usize].take().unwrap();
+                let res = self.kv.claim_media(seq_id, idx, key, count, Some(&mut req));
+                self.reqs[r as usize] = Some(req);
+                res
+            }
+            None => self.kv.claim_media(seq_id, idx, key, count, None),
+        }
+    }
+
     /// Put back a request that cannot be scheduled now. A request admitted
     /// in this pass gives back everything it claimed, so its prefix stays
     /// evictable.
@@ -1039,6 +1083,13 @@ impl Core {
         deferred: &mut Vec<u32>,
     ) -> Result<()> {
         self.rq_mut(r).to_compute = 0;
+        // Items claimed in this pass go back unwritten.
+        {
+            let mut req = self.reqs[r as usize].take().unwrap();
+            let res = self.kv.release_new_media(&mut req);
+            self.reqs[r as usize] = Some(req);
+            res?;
+        }
         if fresh {
             self.free_pages(r)?;
             self.rq_mut(r).preempt();
@@ -1275,6 +1326,7 @@ impl Core {
             ..Default::default()
         };
         let mut capture = Vec::new();
+        let mut read_mm = Vec::new();
         let checkpoint_grid = self.kv.snapshot_stride().filter(|&stride| {
             self.can_export_in_chunk_snapshot(0, stride)
         });
@@ -1355,6 +1407,19 @@ impl Core {
                     capture.push((i, req.page_table[end / page_size - 1], end));
                 }
             }
+            if !device && req.media.iter().any(|u| u.item.is_some()) {
+                let req = self.reqs[r as usize].take().unwrap();
+                let (encode, read) = self.kv.media_for_row(&req);
+                let finishes = ctx + qlen >= req.prompt_len;
+                self.reqs[r as usize] = Some(req);
+                plan.mm_alloc.extend(encode.into_iter().map(|(i, slots)| (r, i, slots)));
+                plan.mm_read.push((r, read));
+                if finishes {
+                    // The prompt is computed by this step, the last to read them.
+                    read_mm.push(r);
+                }
+            }
+            let req = self.reqs[r as usize].as_mut().unwrap();
             plan.req.push(r);
             plan.ctx.push(ctx as u32);
             plan.qlen.push(qlen as u32);
@@ -1380,6 +1445,14 @@ impl Core {
         // Last: reserving a snapshot may reclaim one, whose reset belongs to
         // this step.
         plan.state_ops = std::mem::take(&mut self.kv.ops);
+        // Media slots released so far, by this plan's allocations too (a
+        // snapshot may evict a cached item): zeroed before its forward.
+        plan.mm_zero = std::mem::take(&mut self.kv.mm_zero);
+        // After every allocation of this plan: this forward reads the items,
+        // so the slots of any it releases are zeroed by the next plan.
+        for r in read_mm {
+            self.release_mm(r)?;
+        }
         Ok(plan)
     }
 

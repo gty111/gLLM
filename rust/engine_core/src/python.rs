@@ -171,7 +171,7 @@ impl EngineCore {
     }
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, sampling=(1.0, 1.0, 1), repetition_penalty=1.0, mrope_delta=0))]
+        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, sampling=(1.0, 1.0, 1), repetition_penalty=1.0, mrope_delta=0, media=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -186,8 +186,9 @@ impl EngineCore {
         sampling: (f32, f32, i32),
         repetition_penalty: f32,
         mrope_delta: i64,
+        media: Vec<(u64, usize, usize, usize)>,
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta };
+        let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, media };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -199,19 +200,45 @@ impl EngineCore {
         self.core.set_prefill_limit(seq_id, limit);
     }
 
-    /// Register an arena group the runner claims directly (`span` pages per
-    /// slot); returns its id for `allocate_pages` / `free_pages`.
-    fn register_pages(&mut self, span: usize) -> PyResult<usize> {
-        self.core.kv.register_extra(span).map_err(err)
+    /// Register the group whose slots hold encoded media rows, `rows` per
+    /// slot of `span` pages. Items are cached by content and shared across
+    /// prompts; `remote` ones are filled by an encoder outside the plans.
+    #[pyo3(signature = (span, rows, remote=false))]
+    fn register_mm(&mut self, span: usize, rows: usize, remote: bool) -> PyResult<()> {
+        self.core.kv.register_mm(span, rows, remote).map_err(err)
     }
 
-    /// `count` slots of a registered group, or `None` when the arena is full.
-    fn allocate_pages(&mut self, group: usize, count: usize) -> PyResult<Option<Vec<u32>>> {
-        self.core.kv.alloc_extra(group, count).map_err(err)
+    /// Claim media item `idx` (content `key`, `count` slots) of request
+    /// `seq_id`, admitted or not yet, for an encoder outside the plans:
+    /// `(cached, slots, zero, ops)`, or `None` when the arena is full. A
+    /// cached item needs no write; otherwise the item stays pinned until
+    /// `unpin`, and the media slots `zero` and state commands `ops` (`(src,
+    /// dst)`) run, in that order, before the encoder writes.
+    #[allow(clippy::type_complexity)]
+    fn claim_media(
+        &mut self,
+        seq_id: u64,
+        idx: u32,
+        key: u64,
+        count: usize,
+    ) -> PyResult<Option<(bool, Vec<u32>, Vec<u32>, Vec<(i64, u32)>)>> {
+        self.core.claim_media(seq_id, idx, key, count).map_err(err)
     }
 
-    fn free_pages(&mut self, group: usize, slots: Vec<u32>) -> PyResult<()> {
-        self.core.kv.free_extra(group, slots).map_err(err)
+    /// No encoder writes item `idx` of request `seq_id` any more; `ok` when
+    /// all its rows landed.
+    fn unpin(&mut self, seq_id: u64, idx: u32, ok: bool) -> PyResult<()> {
+        self.core.kv.unpin(seq_id, idx, ok).map_err(err)
+    }
+
+    /// `(seq_id, item index)` an outside encoder must fill again.
+    fn take_media_wants(&mut self) -> Vec<(u64, u32)> {
+        self.core.kv.take_media_wants()
+    }
+
+    /// Media slots in use; cached items no request holds are not counted.
+    fn media_slots(&self) -> usize {
+        self.core.kv.mm_busy()
     }
 
     fn add_aborts(&mut self, ids: Vec<u64>) {

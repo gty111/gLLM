@@ -12,13 +12,14 @@ from typing import Optional
 import numpy as np
 import torch
 
-HEADER = 16
-VERSION = 10
+HEADER = 19
+VERSION = 12
 ROW_W = 8
 
 # Header word of each count.
 (_VERSION, _STEP, _NUM_DECODE, _WIDTH, _CHAIN, _ROWS, _TOKENS, _STAGED, _IDS,
- _WRITES, _ADMITTED, _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS, _STATE_WIDTH) = range(HEADER)
+ _WRITES, _ADMITTED, _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS, _STATE_WIDTH,
+ _MM_ALLOC, _MM_READ, _MM_ZERO) = range(HEADER)
 
 
 class Plan:
@@ -82,6 +83,8 @@ class Plan:
             ("state_ops", 2 * h[_STATE_OPS]), ("snapshot", h[_SNAPSHOT]),
             ("snapshot_end", h[_SNAPSHOT]),
             ("released", h[_RELEASED]),
+            ("mm_alloc", h[_MM_ALLOC]), ("mm_read", h[_MM_READ]),
+            ("mm_zero", h[_MM_ZERO]),
         ):
             self._host[name] = (at, at + size)
             at += size
@@ -143,6 +146,34 @@ class Plan:
         if not self.state_width:
             return None
         return self._dev(self.ssm_at).reshape(2, self.num_rows)
+
+    def mm_alloc(self) -> list:
+        """Media items this step encodes: ``[(req, item, slots)]``, item
+        ``item`` of the request's prompt, its row ``j`` at row
+        ``j % rows_per_slot`` of ``slots[j // rows_per_slot]``."""
+        flat = self.view("mm_alloc").tolist()
+        out, i = [], 0
+        while i < len(flat):
+            req, item, n = flat[i:i + 3]
+            out.append((req, item, flat[i + 3:i + 3 + n]))
+            i += 3 + n
+        return out
+
+    def mm_read(self) -> dict:
+        """The slots each prefill row with media reads: ``{req: [slots per
+        item]}``, empty for an item its prefill no longer reads."""
+        flat = self.view("mm_read").tolist()
+        out, i = {}, 0
+        while i < len(flat):
+            req, k = flat[i], flat[i + 1]
+            i += 2
+            items = []
+            for _ in range(k):
+                n = flat[i]
+                items.append(flat[i + 1:i + 1 + n])
+                i += 1 + n
+            out[req] = items
+        return out
 
     # ---- the field names, as lists ----------------------------------------
 
