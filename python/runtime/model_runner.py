@@ -988,18 +988,24 @@ class ModelRunner(
         prepare_fused_allreduce_norm(
             self.hidden_size, self.output_hidden_states.dtype
         )
-        # The peak forward (and graph capture) measures the runtime headroom
-        # the rest of the arena must leave.
-        # Peaks are taken above what stays resident (graph pools included),
-        # which the free memory seen afterwards already accounts for.
-        torch.cuda.reset_peak_memory_stats()
         if self._full_cuda_graph_on or self._piecewise_runner is not None:
             self.capture_graph()
         else:
             with self.flashinfer_autotune():
                 self.profile_run()
-        transient_peak = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
-        reserve_growth = torch.cuda.max_memory_reserved() - torch.cuda.memory_reserved()
+        # The runtime headroom the rest of the arena must leave: one eager
+        # forward at the peak shape (a batch the graphs cannot take falls back
+        # to it) with a speculative step's tensors, measured on its own. The
+        # peaks of the startup runs above also hold autotuning scratch and
+        # graph-capture blocks, which stay in the graph pools (already out of
+        # the free memory) or are never needed again.
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        allocated, reserved = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
+        self.profile_run()
+        transient_peak = torch.cuda.max_memory_allocated() - allocated
+        reserve_growth = torch.cuda.max_memory_reserved() - reserved
         self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
         self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
 

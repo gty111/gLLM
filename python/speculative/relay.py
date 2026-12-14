@@ -42,7 +42,18 @@ class DraftSeeds:
         return async_tensor_h2d(list(reqs), torch.int64, self.device, True)
 
     def admit(self, req: int) -> None:
+        # Slots number every live request, queued ones included, so they can
+        # pass the running-request bound the table was sized for.
+        if req >= len(self.ctx):
+            self._grow(max(req + 1, 2 * len(self.ctx)))
         self.ctx[req] = -1
+
+    def _grow(self, num_slots: int) -> None:
+        n = len(self.ctx)
+        self.ctx = np.concatenate([self.ctx, np.full(num_slots - n, -1, dtype=np.int64)])
+        hidden = self.hidden.new_zeros((num_slots, self.hidden.shape[1]))
+        hidden[:n].copy_(self.hidden)
+        self.hidden = hidden
 
     def release(self, req: int) -> None:
         self.ctx[req] = -1
