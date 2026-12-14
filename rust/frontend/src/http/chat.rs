@@ -354,7 +354,7 @@ async fn collect_value(
                 if let Some(p) = &prompt_lp {
                     choice["prompt_logprobs"] = json!(p);
                 }
-                let usage = Usage::new(usage.prompt_token_count, usage.output_token_count);
+                let usage = Usage::finished(&usage).with_reasoning(usage.reasoning_tokens);
                 return Ok(json!({
                     "id": id, "object": "chat.completion", "created": unix_now(), "model": model,
                     "choices": [choice], "usage": usage,
@@ -434,7 +434,7 @@ fn stream_chunks(
                     let reason = finish_reason_str(&finish_reason, !tool_index.is_empty());
                     yield Ok(chunk(json!([{"index": 0, "delta": {}, "logprobs": null, "finish_reason": reason}]), None));
                     if include_usage {
-                        yield Ok(chunk(json!([]), Some(Usage::new(usage.prompt_token_count, usage.output_token_count))));
+                        yield Ok(chunk(json!([]), Some(Usage::finished(&usage).with_reasoning(usage.reasoning_tokens))));
                     }
                     break;
                 }

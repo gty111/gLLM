@@ -122,7 +122,7 @@ async fn collect(
                     return Json(json!({
                         "id": id, "object": "text_completion", "created": unix_now(), "model": model,
                         "choices": [choice],
-                        "usage": Usage::new(f.usage.prompt_token_count, f.usage.output_token_count),
+                        "usage": Usage::finished(&f.usage),
                     }))
                     .into_response();
                 }
@@ -172,7 +172,7 @@ fn stream_chunks(
                         }
                         yield Ok(chunk(json!([{"index": 0, "text": "", "finish_reason": finish_reason_str(&f.finish_reason, false)}]), None));
                         if include_usage {
-                            yield Ok(chunk(json!([]), Some(Usage::new(f.usage.prompt_token_count, f.usage.output_token_count))));
+                            yield Ok(chunk(json!([]), Some(Usage::finished(&f.usage))));
                         }
                         break;
                     }
