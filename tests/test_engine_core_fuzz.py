@@ -52,6 +52,9 @@ def config(seed):
         "repeat": lambda: repeat_workload(s),
         "mm": lambda: mm_workload(s, disagg_rate=rng.choice([0.0, 0.5])),
     }[kind]()
+    if kind == "mm":
+        # Drawn apart so the other seeds keep their configurations.
+        kw["mm_rows_per_slot"] = random.Random(~seed).choice([None, 4, 8, 16])
     return kw, specs
 
 

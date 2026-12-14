@@ -378,6 +378,7 @@ impl Core {
         self.reqs[r as usize] = Some(req);
         res?;
         if self.rq(r).retired {
+            self.release_mm(r)?;
             let req = self.reqs[r as usize].take().unwrap();
             self.by_seq.remove(&req.seq_id);
             self.free_slots.push(r);
@@ -961,6 +962,12 @@ impl Core {
                 }
                 continue;
             }
+            // Media rows the prefill still embeds need their slots first;
+            // after the lookup, which may have passed every media item.
+            if !self.claim_mm(r)? {
+                self.defer_prefill(r, fresh, counts, &mut deferred)?;
+                continue;
+            }
             let req = self.rq(r);
             let mut avail = req.len() as i64 - req.computed as i64;
             if let Some(l) = limit {
@@ -1028,6 +1035,21 @@ impl Core {
         res
     }
 
+    /// Claim the request's media slots if its prefill needs them.
+    fn claim_mm(&mut self, r: u32) -> Result<bool> {
+        let mut req = self.reqs[r as usize].take().unwrap();
+        let res = self.kv.alloc_mm(&mut req);
+        self.reqs[r as usize] = Some(req);
+        res
+    }
+
+    fn release_mm(&mut self, r: u32) -> Result<()> {
+        let mut req = self.reqs[r as usize].take().unwrap();
+        let res = self.kv.free_mm(&mut req);
+        self.reqs[r as usize] = Some(req);
+        res
+    }
+
     /// Put back a request that cannot be scheduled now. A request admitted
     /// in this pass gives back everything it claimed, so its prefix stays
     /// evictable.
@@ -1039,6 +1061,10 @@ impl Core {
         deferred: &mut Vec<u32>,
     ) -> Result<()> {
         self.rq_mut(r).to_compute = 0;
+        // Slots claimed in this pass go back unwritten.
+        if self.rq(r).mm_fresh {
+            self.release_mm(r)?;
+        }
         if fresh {
             self.free_pages(r)?;
             self.rq_mut(r).preempt();
@@ -1272,9 +1298,13 @@ impl Core {
             state_width: if self.cfg.table_rows > 0 { self.kv.state_blocks() } else { 0 },
             chain,
             released: std::mem::take(&mut self.released),
+            // Released before this plan; slots this plan releases are
+            // zeroed by the next one, after this forward read them.
+            mm_zero: std::mem::take(&mut self.kv.mm_zero),
             ..Default::default()
         };
         let mut capture = Vec::new();
+        let mut read_mm = Vec::new();
         let checkpoint_grid = self.kv.snapshot_stride().filter(|&stride| {
             self.can_export_in_chunk_snapshot(0, stride)
         });
@@ -1355,6 +1385,14 @@ impl Core {
                     capture.push((i, req.page_table[end / page_size - 1], end));
                 }
             }
+            if req.mm_fresh {
+                req.mm_fresh = false;
+                plan.mm_alloc.push((r, req.mm_slots.clone()));
+            }
+            if !device && ctx + qlen >= req.prompt_len && !req.mm_slots.is_empty() {
+                // The prompt is computed by this step, the last to read them.
+                read_mm.push(r);
+            }
             plan.req.push(r);
             plan.ctx.push(ctx as u32);
             plan.qlen.push(qlen as u32);
@@ -1380,6 +1418,11 @@ impl Core {
         // Last: reserving a snapshot may reclaim one, whose reset belongs to
         // this step.
         plan.state_ops = std::mem::take(&mut self.kv.ops);
+        // After every allocation of this plan: this forward reads the slots,
+        // so nothing it writes may land on them.
+        for r in read_mm {
+            self.release_mm(r)?;
+        }
         Ok(plan)
     }
 

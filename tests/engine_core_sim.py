@@ -26,7 +26,12 @@ A multimodal prompt carries placeholder tokens; the model sees each image
 through its content (``hash_prompt``), which is also what the prefix cache
 keys on. With encoder disaggregation an image's embedding arrives late, and
 a prefill that runs past ``Spec.gates``' current limit reads a missing
-embedding.
+embedding. With media slots the core claims arena slots for a prompt's image
+rows; the device writes the rows there when a plan names the slots, and a
+prefill reads its image positions back from them, so a slot released or
+overwritten too early changes the text. Media slots share the arena too: a
+KV page over arena pages that held rows the core never had zeroed poisons
+its readers.
 """
 import dataclasses
 import gzip
@@ -48,9 +53,10 @@ def collect_lag(pp):
     """Launches a step stays uncollected: the runner's ``overlap_depth``."""
     return 1 if pp == 1 else pp + 2
 
-# Arena pages per KV page and per recurrent-state block.
+# Arena pages per KV page, per recurrent-state block and per media slot.
 KV_SPAN = 1
 STATE_SPAN = 3
+MM_SPAN = 1
 S0 = 1
 # An unwritten KV slot over arena pages that last held a nonzero state.
 POISON = -7
@@ -207,6 +213,40 @@ class Gpu:
         self.pos: Dict[object, int] = {}
         self.last: Dict[object, int] = {}
         self.cohort: tuple = ()
+        # Media slot -> rows written there and not zeroed since.
+        self.mm: Dict[int, List[int]] = {}
+
+    def _clobber_mm(self, lo, hi) -> bool:
+        """Arena pages ``[lo, hi)`` take other contents: media slots over
+        them lose their rows. True when one held unzeroed rows."""
+        dirty = False
+        for slot in range(lo // MM_SPAN, (hi - 1) // MM_SPAN + 1):
+            dirty |= self.mm.pop(slot, None) is not None
+        return dirty
+
+    def zero_mm(self, slots):
+        """Zero media slots. Their pages held only media rows since the
+        encoder wrote them, so nothing written since may lie under them:
+        a page or state block the last forward wrote there would be lost."""
+        for slot in slots:
+            self.mm.pop(slot, None)
+            lo, hi = slot * MM_SPAN, (slot + 1) * MM_SPAN
+            for page in range(lo // KV_SPAN, (hi - 1) // KV_SPAN + 1):
+                assert page not in self.kv, f"zeroing media slot {slot} wipes kv page {page}"
+            for blk in range(lo // STATE_SPAN, (hi - 1) // STATE_SPAN + 1):
+                assert blk not in self.state, f"zeroing media slot {slot} wipes state block {blk}"
+
+    def write_mm(self, slots, rows, per_slot):
+        for k, slot in enumerate(slots):
+            lo, hi = slot * MM_SPAN, (slot + 1) * MM_SPAN
+            for page in range(lo // KV_SPAN, (hi - 1) // KV_SPAN + 1):
+                self.kv.pop(page, None)
+            for blk in range(lo // STATE_SPAN, (hi - 1) // STATE_SPAN + 1):
+                self.state.pop(blk, None)
+            self.mm[slot] = rows[k * per_slot:(k + 1) * per_slot]
+
+    def read_mm(self, slots, j, per_slot):
+        return self.mm.get(slots[j // per_slot], [])[j % per_slot:][:1] or [MISSING]
 
     def _read(self, table, n):
         return [self.kv[table[p // PAGE_SIZE]][p % PAGE_SIZE] for p in range(n)]
@@ -222,7 +262,7 @@ class Gpu:
         if page not in self.kv:
             # The page's arena pages may have held a state block.
             lo, hi = page * KV_SPAN, (page + 1) * KV_SPAN
-            dirty = False
+            dirty = self._clobber_mm(lo, hi)
             for blk in range(lo // STATE_SPAN, (hi - 1) // STATE_SPAN + 1):
                 dirty |= self.state.pop(blk, 0) != 0
             self.kv[page] = [POISON if dirty else None] * PAGE_SIZE
@@ -232,6 +272,7 @@ class Gpu:
         lo, hi = blk * STATE_SPAN, (blk + 1) * STATE_SPAN
         for page in range(lo // KV_SPAN, (hi - 1) // KV_SPAN + 1):
             self.kv.pop(page, None)
+        self._clobber_mm(lo, hi)
         self.state[blk] = value
 
     def _check_state(self, key, blk, table, n):
@@ -240,12 +281,18 @@ class Gpu:
         return got
 
     def run(self, rows, ops=()) -> List[List[int]]:
+        self.apply_ops(ops)
+        return self._run(rows)
+
+    def apply_ops(self, ops):
         for src, dst in ops:
             if src < 0:
                 self._set_state(dst, 0)
             else:
                 assert src in self.state, f"restore from unwritten snapshot {src}"
                 self._set_state(dst, self.state[src])
+
+    def _run(self, rows) -> List[List[int]]:
         staged = []
         for key, ctx, qlen, inputs, table, samples, verify, blocks, snapshot, snapshot_end in rows:
             if verify:
@@ -327,7 +374,8 @@ class Embedder:
             else:
                 self.limits[sid] = limit
 
-    def __call__(self, seq_id, start, tokens):
+    def __call__(self, seq_id, start, tokens, read=None):
+        """``read(j)``, when given, returns the prompt's image row ``j``."""
         spec = self.specs[seq_id]
         if spec.hash_prompt is None:
             return list(tokens)
@@ -335,7 +383,10 @@ class Embedder:
         out = []
         for pos, tok in enumerate(tokens, start):
             if pos < len(spec.prompt) and spec.prompt[pos] == PAD:
-                tok = MISSING if limit is not None and pos >= limit else spec.hash_prompt[pos]
+                if read is not None:
+                    tok = read(spec.prompt[:pos].count(PAD))
+                else:
+                    tok = MISSING if limit is not None and pos >= limit else spec.hash_prompt[pos]
             out.append(tok)
         return out
 
@@ -465,7 +516,7 @@ class RustDriver:
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
                  state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8,
-                 logprobs=()):
+                 logprobs=(), mm_rows_per_slot=None):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
@@ -481,6 +532,13 @@ class RustDriver:
                                **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp,
                                                 maxd=maxd))
         self.table_rows = 2 * maxd
+        # Media slots: rows per slot, and the slots each request slot holds
+        # as the plans named them.
+        self.mm_per_slot = mm_rows_per_slot
+        if mm_rows_per_slot:
+            self.core.register_mm(MM_SPAN, mm_rows_per_slot)
+        self.mm_slots: Dict[int, List[int]] = {}
+        self.mm_claims = 0
         self.gpu = Gpu()
         self.policy = Policy()
         self.trace = Trace()
@@ -512,6 +570,7 @@ class RustDriver:
             self.seq_of.pop(r)
             self.tables.pop(r, None)
             self.penalty_rows.pop(r, None)
+            self.mm_slots.pop(r, None)
         for r, sid in plan["admitted"]:
             assert r not in self.seq_of, "slot reused before release"
             assert sid not in self.dropped, "a dropped request admitted"
@@ -613,6 +672,13 @@ class RustDriver:
         plan = Plan(data)
         self._apply(plan)
         self._check_staging(plan)
+        # Before the forward, in order: zero released media slots, apply the
+        # state ops (a reset may cover arena pages a claim reuses), encode the
+        # claimed media slots.
+        self.gpu.zero_mm(plan["mm_zero"])
+        ops = tuple(tuple(op) for op in plan["state_ops"])
+        self.gpu.apply_ops(ops)
+        self._media(plan)
         verify_width = plan["decode_width"] > 1
         # Each row's working state blocks, as the plan names them.
         state = None if plan.state is None else plan.state.tolist()
@@ -623,20 +689,48 @@ class RustDriver:
             if device:
                 inputs = None
             else:
-                inputs = self.embed(self.seq_of[r], ctx, plan["tokens"][at:at + qlen])
+                inputs = self.embed(self.seq_of[r], ctx, plan["tokens"][at:at + qlen],
+                                    self._media_reader(r))
                 at += qlen
             snapshot = plan["snapshot"][i] if plan["snapshot"] else -1
             snapshot_end = plan["snapshot_end"][i] if plan["snapshot"] else 0
             rows.append((self.seq_of[r], ctx, qlen, inputs, list(self.tables[r]),
                          plan["samples"][i], device and verify_width,
                          () if state is None else tuple(state[i]), snapshot, snapshot_end))
-        ops = tuple(tuple(op) for op in plan["state_ops"])
+        # A prompt computed by this step reads its media slots no more.
+        for i, r in enumerate(plan["req"]):
+            if plan["samples"][i] and not plan["device_input"][i]:
+                self.mm_slots.pop(r, None)
         self.trace.plans.append(_plan_record(rows, ops))
         assert plan["step"] not in self.results
-        self.results[plan["step"]] = self.gpu.run(rows, ops)
+        self.results[plan["step"]] = self.gpu._run(rows)
         self.prompt_rows[plan["step"]] = [
             (i, self.seq_of[r]) for i, r in enumerate(plan["req"])
             if plan["prompt_logprobs"][i] >= 0 and plan["samples"][i]]
+
+    def _media(self, plan):
+        """Encode the claimed media slots: each claim covers its request's
+        image rows, in prompt order."""
+        for r, slots in plan.mm_alloc().items():
+            assert self.mm_per_slot, "media slots without a media group"
+            spec = self.embed.specs[self.seq_of[r]]
+            rows = [h for t, h in zip(spec.prompt, spec.hash_prompt) if t == PAD]
+            assert len(slots) == -(-len(rows) // self.mm_per_slot), "media slot count"
+            assert not set(slots) & {x for v in self.mm_slots.values() for x in v}, \
+                "media slot shared"
+            self.gpu.write_mm(slots, rows, self.mm_per_slot)
+            self.mm_slots[r] = slots
+            self.mm_claims += 1
+
+    def _media_reader(self, r):
+        """How row ``r`` reads image row ``j``: from its media slots, when the
+        core manages them."""
+        if not self.mm_per_slot or self.embed.specs[self.seq_of[r]].gates:
+            return None
+        slots = self.mm_slots.get(r)
+        if slots is None:
+            return lambda j: MISSING
+        return lambda j: self.gpu.read_mm(slots, j, self.mm_per_slot)[0]
 
     def collect(self, step):
         assert step == min(self.results), "collected out of order"
@@ -648,6 +742,14 @@ class RustDriver:
         for _, sid in prompt:
             self.prompt_sent.add(sid)
         return rows, [], [(i, [None]) for i, _ in prompt]
+
+    def _media_extent(self, s):
+        """Image rows of the prompt and the end of its last image, for the
+        core to claim media slots (requests with gates get theirs elsewhere)."""
+        if not self.mm_per_slot or s.hash_prompt is None or s.gates:
+            return {}
+        pads = [i for i, t in enumerate(s.prompt) if t == PAD]
+        return dict(mm_rows=len(pads), mm_end=pads[-1] + 1) if pads else {}
 
     def speculate(self, seq_ids, ctx):
         return self.policy.speculate(seq_ids)
@@ -664,7 +766,8 @@ class RustDriver:
                                   hash_prompt=s.hash_prompt,
                                   logprobs=2 if s.seq_id in self.logprobs else -1,
                                   prompt_logprobs=0 if s.prompt_logprobs else -1,
-                                  repetition_penalty=penalty_of(s.seq_id))
+                                  repetition_penalty=penalty_of(s.seq_id),
+                                  **self._media_extent(s))
             if s.prompt_logprobs:
                 self.wants_prompt.add(s.seq_id)
             self.added.add(s.seq_id)

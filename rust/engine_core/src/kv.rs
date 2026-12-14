@@ -46,6 +46,12 @@ pub struct KvCache {
     pub ops: Vec<StateOp>,
     /// Arena groups the runner fills outside the plans (encoder embeddings).
     extra: Vec<usize>,
+    /// Media-row slots: the arena group and rows per slot.
+    mm: Option<(usize, usize)>,
+    /// Media slots released since the last plan. The next plan zeroes them
+    /// before its forward: their pages may come back as KV pages, whose
+    /// unwritten slots must not read as NaN.
+    pub mm_zero: Vec<u32>,
 }
 
 impl KvCache {
@@ -89,6 +95,8 @@ impl KvCache {
             num_hit_pages: 0,
             ops: Vec::new(),
             extra: Vec::new(),
+            mm: None,
+            mm_zero: Vec::new(),
         })
     }
 
@@ -137,6 +145,56 @@ impl KvCache {
         let group = self.arena.register(span, true)?;
         self.extra.push(group);
         Ok(self.extra.len() - 1)
+    }
+
+    /// Register the group whose slots hold a prompt's encoded media rows,
+    /// `rows` per slot of `span` pages; the core claims them for requests
+    /// with media. Returns its extra-group id.
+    pub fn register_mm(&mut self, span: usize, rows: usize) -> Result<usize> {
+        if self.mm.is_some() {
+            bail!("media slots are already registered");
+        }
+        if rows == 0 {
+            bail!("a media slot must hold at least one row");
+        }
+        let id = self.register_extra(span)?;
+        self.mm = Some((self.extra[id], rows));
+        Ok(id)
+    }
+
+    /// Claim the media slots of a request whose next prefill still has
+    /// media rows to embed. False when the arena cannot hold them.
+    pub fn alloc_mm(&mut self, req: &mut Request) -> Result<bool> {
+        let Some((group, rows)) = self.mm else {
+            return Ok(true);
+        };
+        let need = req.extras.mm_rows.div_ceil(rows);
+        if need == 0 || !req.mm_slots.is_empty() || req.computed >= req.extras.mm_end {
+            return Ok(true);
+        }
+        let Some(slots) = self.alloc(group, need)? else {
+            return Ok(false);
+        };
+        req.mm_slots = slots.into_iter().map(|s| s as u32).collect();
+        req.mm_fresh = true;
+        Ok(true)
+    }
+
+    /// Release a request's media slots. Slots a plan named may hold rows,
+    /// which the next plan zeroes; fresh ones were never written.
+    pub fn free_mm(&mut self, req: &mut Request) -> Result<()> {
+        let Some((group, _)) = self.mm else {
+            return Ok(());
+        };
+        if req.mm_slots.is_empty() {
+            return Ok(());
+        }
+        let slots = std::mem::take(&mut req.mm_slots);
+        if !std::mem::take(&mut req.mm_fresh) {
+            self.mm_zero.extend_from_slice(&slots);
+        }
+        self.arena.free(group, slots.into_iter().map(|s| s as usize).collect())?;
+        Ok(())
     }
 
     fn extra_group(&self, id: usize) -> Result<usize> {
@@ -467,7 +525,26 @@ impl KvCache {
     /// them: `tables` are the page tables of every request that still owns
     /// pages, `states` their working blocks in allocation order. Returns the
     /// first broken invariant.
-    pub fn check(&self, tables: &[&[u32]], states: &[&[u32]], reserved: &[u32]) -> Result<()> {
+    pub fn check(&self, tables: &[&[u32]], states: &[&[u32]], mms: &[&[u32]], reserved: &[u32]) -> Result<()> {
+        if let Some((group, _)) = self.mm {
+            // Media slots are held once each and live. The runner may hold
+            // slots of the same group outside the plans (encoder embeddings).
+            let live: std::collections::BTreeSet<usize> =
+                self.arena.slots(group, "live")?.into_iter().collect();
+            let mut held = std::collections::BTreeSet::new();
+            for slots in mms {
+                for &s in *slots {
+                    if !held.insert(s as usize) {
+                        bail!("media slot {s} is held twice");
+                    }
+                    if !live.contains(&(s as usize)) {
+                        bail!("media slot {s} is held but free");
+                    }
+                }
+            }
+        } else if mms.iter().any(|s| !s.is_empty()) {
+            bail!("a request holds media slots without a media group");
+        }
         let mut holders = vec![0usize; self.num_pages];
         for table in tables {
             for &p in *table {

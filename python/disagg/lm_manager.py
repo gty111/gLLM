@@ -45,7 +45,7 @@ import torch
 from logger import logger
 
 from gllm.disagg.discovery import make_discovery, make_payload, payload_nixl_meta
-from gllm.disagg.paging import MM_EMBED, embed_layout, num_pages, rows_per_page
+from gllm.disagg.paging import num_pages
 from gllm.disagg.protocol import (
     EmbCancel,
     EmbTarget,
@@ -211,11 +211,7 @@ class DisaggReceiver:
         self.tp_rank = tp_rank
         self.nixl_backend = nixl_backend
 
-        cfg = self.mr.model.config
-        self.feat_dim = int(
-            cfg.vision_config.out_hidden_size
-            * (1 + len(getattr(cfg.vision_config, "deepstack_visual_indexes", [])))
-        )
+        self.feat_dim = self.mr.mm_row_width()
         self.dtype = self.mr.model_loader.dtype
 
         self.nixl: Optional[NixlEndpoint] = None
@@ -233,12 +229,8 @@ class DisaggReceiver:
             name=f"lm-{self.lm_id}-tp{self.tp_rank}", backends=(self.nixl_backend,)
         )
         arena = self.mr.memory_manager.cache_arena
-        self.rows_per_page = rows_per_page(
-            arena.physical_page_bytes, self.feat_dim, self.dtype
-        )
-        cache = arena.register_cache(
-            embed_layout(MM_EMBED, self.feat_dim, self.dtype, self.rows_per_page)
-        )
+        cache = self.mr.mm_attach_arena()
+        self.rows_per_page = self.mr._mm_rows_per_slot
         self.page_stride = cache.cache_type.pages_per_slot * arena.physical_page_bytes
         self.num_pages = cache.num_slots
         self.mr.disagg_attach_pool(cache.tensor("rows"), self.rows_per_page)

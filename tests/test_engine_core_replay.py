@@ -341,3 +341,26 @@ def test_logprob_rows_follow_their_requests(pp, spec_k, pages):
     if spec_k:
         # Requests without logprobs still speculate.
         assert any(row[4] for rows, _ in trace.plans for row in rows)
+
+
+@pytest.mark.parametrize("pages,prefix,state,spec_k,per_slot,disagg", [
+    pytest.param(400, True, None, 0, 4, 0.0, marks=pytest.mark.core),
+    pytest.param(40, True, 1, 0, 16, 0.0, marks=pytest.mark.core),
+    (24, False, None, 3, 4, 0.0),
+    (60, True, 4, 3, 16, 0.5),
+    (16, True, None, 0, 8, 0.0),
+])
+def test_media_rows_live_in_core_slots(pages, prefix, state, spec_k, per_slot, disagg):
+    """The core claims arena slots for a prompt's image rows and releases them
+    once the prompt is computed or the request retires; the device writes the
+    rows there when a plan names the slots and every prefill reads its images
+    back from them. Slots share the arena with KV pages and state blocks."""
+    specs = mm_workload(95 + pages, disagg_rate=disagg)
+    kw = dict(pages=pages, prefix=prefix, method="chunked_prefill", state=state,
+              spec_k=spec_k, spec_max_batch=4 if spec_k else 0, mm_rows_per_slot=per_slot)
+    free = RustDriver(**kw).num_free_pages()
+    driver = RustDriver(**kw)
+    trace = run(driver, specs)
+    _check_oracle(trace, specs)
+    assert driver.mm_claims > 0
+    assert driver.num_free_pages() == free

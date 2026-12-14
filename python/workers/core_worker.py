@@ -130,10 +130,14 @@ class CoreWorker(Worker):
     The first pipeline stage runs the core; a later stage follows its plans.
     """
 
+    # The core claims arena slots for local media encoding (``_init_media``).
+    _media_slots = False
+
     def init(self):
         Worker.init(self)
         if not is_first_pp_rank():
             return
+        self._init_media()
         logger.info(
             "Rust engine core: %d pages of %d tokens, prefix cache %s",
             self._num_kv_pages, self.model_runner.memory_manager.page_size,
@@ -141,6 +145,19 @@ class CoreWorker(Worker):
         )
 
     # ---- construction ---------------------------------------------------
+
+    def _init_media(self) -> None:
+        """Encoded media rows live in arena slots the core claims for each
+        request's prefill and releases once its prompt is computed."""
+        mr = self.model_runner
+        self._media_slots = bool(mr.use_mm) and self._disagg_recv is None
+        if not self._media_slots:
+            return
+        arena = mr.memory_manager.cache_arena
+        cache = mr.mm_attach_arena()
+        self.core.register_mm(cache.slot_bytes // arena.physical_page_bytes,
+                              mr._mm_rows_per_slot)
+        mr._mm_core_slots = True
 
     def _init_state(self, mm) -> dict:
         """Recurrent-state hooks; returns the core's hybrid arguments.
@@ -293,7 +310,20 @@ class CoreWorker(Worker):
                 sampling=sampling,
                 repetition_penalty=float(getattr(seq, "repetition_penalty", 1.0)),
                 mrope_delta=int(getattr(seq, "mrope_delta", 0) or 0),
+                **self._media_extent(seq),
             )
+
+    def _media_extent(self, seq) -> dict:
+        """The prompt's media rows and the end of its last item, for the
+        core to claim media slots."""
+        pre = getattr(seq, "_mm_precomputed", None) if self._media_slots else None
+        if pre is None:
+            return {}
+        mask = pre["is_multimodal_cpu"].numpy()
+        where = np.flatnonzero(mask)
+        if where.size == 0:
+            return {}
+        return dict(mm_rows=int(where.size), mm_end=int(where[-1]) + 1)
 
     def _ready_for_memory_cmd(self) -> bool:
         ready = (
@@ -472,6 +502,11 @@ class CoreWorker(Worker):
             self._by_req[req] = seq
             if mr.mtp_enabled:
                 mr._mtp_seeds.admit(req)
+        # In order before the forward: zero released media slots, apply the
+        # state ops, then (in the multimodal prep) encode the claimed slots.
+        if plan.view("mm_zero").shape[0]:
+            mr.mm_zero_slots(plan.view("mm_zero").tolist())
+        mr._mm_claims = plan.mm_alloc() if plan.view("mm_alloc").shape[0] else {}
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 

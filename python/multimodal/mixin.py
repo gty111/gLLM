@@ -18,6 +18,7 @@ from transformers.video_utils import load_video
 
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
 from gllm.multimodal import mrope
+from gllm.disagg.paging import PagedRows
 from gllm.multimodal.batching import pack_media_items, split_media_items
 from gllm.runtime.sequence import GenerationSequence
 
@@ -186,7 +187,82 @@ class MultiModalEmbeddingCache:
             self._cur_bytes -= self._size_of(evicted)
 
 
+def _leaf_rows(embeddings):
+    """Each leaf tensor of ``embeddings`` as ``[rows, width]``, in order."""
+    if isinstance(embeddings, torch.Tensor):
+        yield embeddings.flatten(0, -2)
+        return
+    for item in embeddings:
+        yield from _leaf_rows(item)
+
+
 class MmMixin:
+    # Arena slots for prompts' encoded media rows (``mm_attach_arena``): the
+    # ``[slots, rows, width]`` view and rows per slot; whether the engine
+    # core claims them for local encoding; and the slots it claimed for the
+    # current step's requests (replaced with each plan, never mutated).
+    _mm_pool: Optional[torch.Tensor] = None
+    _mm_rows_per_slot = 0
+    _mm_core_slots = False
+    _mm_claims: Dict[int, List[int]] = {}
+
+    # ---- media rows in arena slots ------------------------------------------
+
+    def mm_row_width(self) -> int:
+        """Width of one encoded media row: the vision output, with any
+        deepstack levels concatenated."""
+        vision = getattr(self.model.config, "vision_config", None)
+        out = getattr(vision, "out_hidden_size", None)
+        if out is None:
+            return int(self.hidden_size)
+        return int(out * (1 + len(getattr(vision, "deepstack_visual_indexes", None) or [])))
+
+    def mm_attach_arena(self):
+        """Register the cache arena's media-row slots (once) and return the
+        cache. Encoded media rows live there, in pages shared with the KV
+        cache: the engine core claims a request's slots and names them in
+        its plans, and a disaggregated encoder writes into them."""
+        from gllm.disagg.paging import MM_EMBED, embed_layout, rows_per_page
+
+        arena = self.memory_manager.cache_arena
+        if self._mm_pool is not None:
+            return arena.cache(MM_EMBED)
+        width = self.mm_row_width()
+        dtype = self.model_loader.dtype
+        rows = rows_per_page(arena.physical_page_bytes, width, dtype)
+        cache = arena.register_cache(embed_layout(MM_EMBED, width, dtype, rows))
+        self._mm_pool = cache.tensor("rows")
+        self._mm_rows_per_slot = rows
+        return cache
+
+    def mm_zero_slots(self, slots) -> None:
+        """Zero released media slots on the forward stream, before any later
+        tenant of their pages: a KV page's unwritten slots must not read as
+        NaN."""
+        index = torch.as_tensor(slots, dtype=torch.long).to(self._mm_pool.device, non_blocking=True)
+        with torch.cuda.stream(self.forward_stream):
+            self._mm_pool.index_fill_(0, index, 0)
+
+    def _mm_store_rows(self, embeddings, slots, num_rows: int) -> PagedRows:
+        """Write a prompt's encoded media rows into its claimed slots, row
+        ``j`` at row ``j % rows_per_slot`` of ``slots[j // rows_per_slot]``,
+        and return them as a view over the slots."""
+        per = self._mm_rows_per_slot
+        if len(slots) != -(-num_rows // per):
+            raise RuntimeError(f"{len(slots)} media slots for {num_rows} rows")
+        j = np.arange(num_rows)
+        device = self._mm_pool.device
+        page = torch.from_numpy(np.asarray(slots, dtype=np.int64)[j // per]).to(device, non_blocking=True)
+        off = torch.from_numpy(j % per).to(device, non_blocking=True)
+        at = 0
+        for rows in _leaf_rows(embeddings):
+            n = rows.shape[0]
+            self._mm_pool.index_put_((page[at:at + n], off[at:at + n]), rows)
+            at += n
+        if at != num_rows:
+            raise ValueError(f"Expected {num_rows} visual embedding rows, got {at}")
+        return PagedRows(self._mm_pool, page, off)
+
     @torch.inference_mode()
     def _mm_prepare_cpu(
         self, seqs: List[GenerationSequence], *, num_decodes: int, rows,
@@ -270,7 +346,24 @@ class MmMixin:
                 )
                 continue
             cached_info = self.embedding_cache.get(seq.seq_id)
-            if cached_info is None or cached_info.is_multimodal_cpu is None:
+            claimed = (self._mm_claims.get(getattr(seq, "_core_req", None))
+                       if self._mm_core_slots else None)
+            if (self._mm_core_slots and claimed is None
+                    and (cached_info is None or cached_info.is_multimodal_cpu is None)):
+                # The engine core claims media slots while a prefill still
+                # has media rows to embed, so this span (after a prefix hit,
+                # or past the last item) is text.
+                is_multimodal_cpu = self._mm_placeholder_mask(ids)
+                if bool(is_multimodal_cpu.any()):
+                    raise RuntimeError(
+                        f"request {seq.seq_id}: media rows in [{start}, {end}) without slots")
+                batch_positions.append(self._mm_positions(seq, start, end))
+                prefill_works.append(
+                    {**span, "kind": "text", "input_ids_cpu": ids,
+                     "is_multimodal_cpu": is_multimodal_cpu}
+                )
+                continue
+            if claimed is not None or cached_info is None or cached_info.is_multimodal_cpu is None:
                 # If the scheduler already ran ``_mm_precompute_hash`` for
                 # this seq (required for multimodal prefix-cache correctness
                 # -- see that method's docstring), reuse the cached
@@ -321,6 +414,7 @@ class MmMixin:
                         "mm_input": mm_input,
                         "mm_embeddings": mm_embeddings,
                         "mm_bundle_key": mm_bundle_key,
+                        "mm_slots": claimed,
                     }
                 )
             else:
@@ -857,13 +951,18 @@ class MmMixin:
                             mm_embeddings = self.model.embed_multimodal(**mm_input)
                             if bundle_key is not None:
                                 self.mm_embed_cache.put(bundle_key, mm_embeddings)
-                    if visual_rows is None:
+                    mask = work["is_multimodal_cpu"]
+                    slots = work.get("mm_slots")
+                    if visual_rows is None and slots is not None:
+                        # Into the slots the engine core claimed; read in place.
+                        visual_rows = self._mm_store_rows(
+                            () if mm_embeddings is None else mm_embeddings, slots, int(mask.sum()))
+                    elif visual_rows is None:
                         visual_rows = (
                             _flatten_embeddings(mm_embeddings)
                             if mm_embeddings is not None and len(mm_embeddings) > 0
                             else None
                         )
-                    mask = work["is_multimodal_cpu"]
                     expected = int(mask.sum())
                     actual = visual_rows.shape[0] if visual_rows is not None else 0
                     if actual != expected:

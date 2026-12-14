@@ -171,7 +171,7 @@ impl EngineCore {
     }
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, sampling=(1.0, 1.0, 1), repetition_penalty=1.0, mrope_delta=0))]
+        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, sampling=(1.0, 1.0, 1), repetition_penalty=1.0, mrope_delta=0, mm_rows=0, mm_end=0))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -186,8 +186,10 @@ impl EngineCore {
         sampling: (f32, f32, i32),
         repetition_penalty: f32,
         mrope_delta: i64,
+        mm_rows: usize,
+        mm_end: usize,
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta };
+        let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, mm_rows, mm_end };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -203,6 +205,14 @@ impl EngineCore {
     /// slot); returns its id for `allocate_pages` / `free_pages`.
     fn register_pages(&mut self, span: usize) -> PyResult<usize> {
         self.core.kv.register_extra(span).map_err(err)
+    }
+
+    /// Register the group whose slots hold prompts' encoded media rows,
+    /// `rows` per slot of `span` pages; the core claims and releases them
+    /// for requests with media and names them in the plans. Returns its id
+    /// for `allocate_pages` / `free_pages`.
+    fn register_mm(&mut self, span: usize, rows: usize) -> PyResult<usize> {
+        self.core.kv.register_mm(span, rows).map_err(err)
     }
 
     /// `count` slots of a registered group, or `None` when the arena is full.
