@@ -147,9 +147,20 @@ _WORLD_SIZE = 1
 # compressed MLA latent KV cache is sharded across replicas instead of being
 # replicated on every TP rank.
 #
-# With EP enabled, routed experts span a pipeline stage (EP = DP x TP).
-# Otherwise every replica owns all experts, with optional TP sharding of
-# each expert's projections. DP metadata exchange is needed in either mode.
+# With ``--enable-ep`` the *experts* are, in contrast, sharded across all
+# replicas with ``EP = DP x TP``: every replica holds ``1/DP`` of the routed
+# experts. Each MoE layer therefore all-gathers the per-replica tokens into the
+# global batch, runs its local expert shard, and all-reduces the result back
+# before each replica slices out its own rows. Without EP every replica holds
+# all experts (TP-sharding each expert's projections) and its MoE runs on its
+# own tokens only.
+#
+# Either way the replicas form a shared NCCL communicator -- the torch
+# *default* process group (see :func:`init_dp_ep`) -- for the per-step DP
+# metadata exchange. gLLM's own TP/PP/world bookkeeping is deliberately left
+# in single-rank mode so each replica still behaves as a self-contained column
+# driver (own frontend sockets, no PP/TP followers); only ``_EP_*`` and the DP
+# collectives use the default group.
 _DP_RANK = 0
 _DP_SIZE = 1
 # Per-forward token counts across the DP group (one int per replica), published

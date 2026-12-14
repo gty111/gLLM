@@ -125,12 +125,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     def forward_parts(self, hidden_states: torch.Tensor):
         """``(routed, (shared, gate_logits))`` for a caller that applies the
         sigmoid gate and adds the shared expert itself, or ``None`` when this
-        block must reduce or sum its branches (tensor/data parallel, no gated
+        block must reduce or sum its branches (tensor parallel, DP+EP, no gated
         shared expert)."""
         if (
             self.shared_expert is None
             or self.shared_expert_gate is None
-            or is_dp_attn()
+            or self.use_dp_ep
             or self.tp_size > 1
         ):
             return None
