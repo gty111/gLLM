@@ -738,10 +738,11 @@ impl KvCache {
     /// count it as computed. At least one token is left to compute so the
     /// step still produces a sample. With recurrent state the prefix is cut
     /// back to the deepest page whose snapshot is valid, and the snapshot is
-    /// restored into the request's working block.
-    pub fn retain_prefix(&mut self, req: &mut Request) -> Result<()> {
+    /// restored into the request's working block. Returns the number of
+    /// prompt pages found in the index, cut back or not.
+    pub fn retain_prefix(&mut self, req: &mut Request) -> Result<usize> {
         let Some(prefix) = self.prefix.as_mut() else {
-            return Ok(());
+            return Ok(0);
         };
         if !req.page_table.is_empty() {
             bail!("prefix lookup on a request that owns pages");
@@ -763,23 +764,24 @@ impl KvCache {
         }
         req.page_table.extend(pages.iter().map(|&p| p as u32));
         req.computed += pages.len() * self.page_size;
-        self.num_hit_pages += pages.len();
+        let found = pages.len();
+        self.num_hit_pages += found;
         if req.computed == 0 {
-            return Ok(());
+            return Ok(found);
         }
         match self.state.as_ref().map(|s| s.snapshot.is_some()) {
             None => {
                 if req.computed >= req.len() {
                     req.computed = req.len() - 1;
                 }
-                return Ok(());
+                return Ok(found);
             }
             Some(false) => {
                 // Compressor windows are not cached: keep the pinned pages
                 // as allocation targets and recompute the prompt.
                 self.num_hit_pages -= req.computed / self.page_size;
                 req.computed = 0;
-                return Ok(());
+                return Ok(found);
             }
             Some(true) => {}
         }
@@ -797,12 +799,12 @@ impl KvCache {
                     bail!("snapshot restore without a working block");
                 };
                 self.ops.push(StateOp::Restore { src: src as u32, dst });
-                return Ok(());
+                return Ok(found);
             }
             req.computed -= self.page_size;
             self.num_hit_pages -= 1;
         }
-        Ok(())
+        Ok(found)
     }
 
     /// Register the page completed by the committed token at `pos`.

@@ -348,7 +348,7 @@ fn encode_output<'py>(
     prompt_logprobs: Vec<(u64, Vec<PromptLogprob>)>,
 ) -> Bound<'py, PyBytes> {
     let out = crate::plan::Output {
-        seq_ids, tokens, free_ids, errors, logprobs, prompt_logprobs,
+        seq_ids, tokens, free_ids, errors, logprobs, prompt_logprobs, ..Default::default()
     };
     PyBytes::new(py, &crate::wire::encode_output(&out))
 }

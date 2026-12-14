@@ -55,6 +55,8 @@ class IPCPackage:
         self.request_errors = {}  # terminal per-request capacity errors
         # Error code per ``request_errors`` entry; absent means capacity.
         self.request_error_codes = {}
+        # seq_id -> (cached, newly cached) prompt tokens, with the first token.
+        self.prompt_cache = {}
         self.act_schedule_ids = []
         self.next_tokens = []
         # Per-token logprobs aligned with ``next_tokens`` (one entry per acted

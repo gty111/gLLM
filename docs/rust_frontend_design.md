@@ -100,6 +100,7 @@ Output {
   logprobs, prompt_logprobs, finished,
   errors: {seq_id: message}, control_ack: None | map,
   error_codes: {seq_id: code},  # absent = KV-cache capacity error
+  prompt_cache: {seq_id: [cached, written]},  # prefix-cache tokens, with the first token
 }
 ```
 

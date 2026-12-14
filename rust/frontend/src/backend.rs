@@ -18,7 +18,7 @@ use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, M
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 use vllm_llm::{
     AuxOutputRows, BoxGenerateOutputStream, FinishReason, GenerateOutput, GeneratePromptInfo,
-    GenerateRequest, Llm, LlmInfo, Logprobs, PositionLogprobs, RequestTimestamps, TokenLogprob,
+    GenerateRequest, Llm, LlmInfo, Logprobs, PositionLogprobs, PromptCacheUsage, RequestTimestamps, TokenLogprob,
     WeightVersions,
 };
 use vllm_tokenizer::DynTokenizer;
@@ -757,7 +757,9 @@ impl Actor {
                 warn!("unexpected control ack");
             }
         }
-        let Output { seq_ids, tokens, logprobs, mut prompt_logprobs, finished, mut errors, mut error_codes, .. } = output;
+        let Output {
+            seq_ids, tokens, logprobs, mut prompt_logprobs, finished, mut errors, mut error_codes, mut prompt_cache, ..
+        } = output;
         let mut error = |seq_id: u32| errors.remove(&seq_id).map(|m| (error_codes.remove(&seq_id), m));
         let mut finished_set: std::collections::HashSet<u32> = finished.iter().copied().collect();
         let mut logprobs = logprobs.into_iter();
@@ -767,6 +769,10 @@ impl Actor {
             let tokens = tokens.into_vec();
             req.last_token = tokens.last().copied().or(req.last_token);
             let mut out = new_output(&req.external_id, tokens);
+            if let Some((cached, created)) = prompt_cache.remove(&seq_id) {
+                out.prompt_cache_usage =
+                    PromptCacheUsage { cached_token_count: cached, cache_creation_token_count: created };
+            }
             if let Some(prompt) = req.prompt.take() {
                 let prompt_lp = prompt_logprobs.remove(&seq_id).map(prompt_logprobs_for_response);
                 out.prompt_info = Some(Box::new(GeneratePromptInfo {

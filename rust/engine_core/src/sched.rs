@@ -171,6 +171,19 @@ fn output_prefix_length(tokens: &[i32], remaining: usize, finish: &[i32], ignore
     count
 }
 
+/// Record a prefix lookup's outcome for the request's usage report: the
+/// prompt tokens it skips, and the complete prompt pages beyond the `found`
+/// indexed ones, which its prefill registers. A lookup after the first token
+/// went out changes nothing.
+fn note_prompt_cache(req: &mut Request, found: usize, page_size: usize) {
+    if req.prompt_cache_sent {
+        return;
+    }
+    let cached = req.computed.min(req.raw_prompt_len);
+    let created = (req.raw_prompt_len / page_size).saturating_sub(found) * page_size;
+    req.prompt_cache = Some((cached as u32, created as u32));
+}
+
 impl Core {
     pub fn new(cfg: Config) -> Result<Self> {
         let kv = KvCache::new(&cfg)?;
@@ -535,10 +548,12 @@ impl Core {
             let eos = !req.ignore_eos && req.finish_tokens.contains(&tok);
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
             let extras = Self::take_extras(&mut req, &mut got, d.idx);
+            let cache = if computed_prompt { req.take_prompt_cache() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
                 out.push_row(d.seq_id, vec![tok], extras);
+                out.push_prompt_cache(d.seq_id, cache);
                 if eos || at_max {
                     self.retire(d.req, &mut out, Release::NextLaunch)?;
                 }
@@ -610,10 +625,12 @@ impl Core {
                 && ((!req.ignore_eos && req.finish_tokens.contains(&row[kept - 1]))
                     || req.generated() >= req.output_len);
             let extras = Self::take_extras(&mut req, &mut got, d.idx);
+            let cache = if computed_prompt { req.take_prompt_cache() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
                 out.push_row(d.seq_id, row[..kept].to_vec(), extras);
+                out.push_prompt_cache(d.seq_id, cache);
             }
             if finished {
                 let release = match defer.as_deref_mut() {
@@ -951,8 +968,13 @@ impl Core {
             if self.kv.has_prefix() && self.rq(r).computed == 0 && !self.rq(r).owes_prompt_logprobs() {
                 let mut req = self.reqs[r as usize].take().unwrap();
                 let res = self.kv.retain_prefix(&mut req);
+                if let Ok(found) = res {
+                    note_prompt_cache(&mut req, found, page_size);
+                }
                 self.reqs[r as usize] = Some(req);
                 res?;
+            } else if fresh && self.kv.has_prefix() {
+                note_prompt_cache(self.rq_mut(r), 0, page_size);
             }
             // Checked after the lookup: a hit must not jump past an item
             // whose embedding is still missing.

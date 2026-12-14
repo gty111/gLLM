@@ -127,6 +127,11 @@ pub struct Request {
     /// the prompt is computed or the request retires; kept across a
     /// preemption.
     pub media: Vec<MediaUse>,
+    /// Prompt tokens the prefix lookup found cached, and prompt tokens it
+    /// leaves to be indexed into the prefix cache; sent with the first
+    /// token. `None` without a prefix cache.
+    pub prompt_cache: Option<(u32, u32)>,
+    pub prompt_cache_sent: bool,
 }
 
 /// One media item of a prompt.
@@ -151,6 +156,13 @@ impl Request {
     /// The runner still has to compute and return the prompt's logprobs.
     pub fn owes_prompt_logprobs(&self) -> bool {
         self.extras.prompt_logprobs >= 0 && !self.prompt_logprobs_sent
+    }
+
+    /// The prompt's cache usage, once: for the row carrying the request's
+    /// first token.
+    pub fn take_prompt_cache(&mut self) -> Option<(u32, u32)> {
+        self.prompt_cache_sent = true;
+        self.prompt_cache.take()
     }
 
     pub fn new(
@@ -195,6 +207,8 @@ impl Request {
             prompt_logprobs_sent: false,
             prefill_limit: None,
             media,
+            prompt_cache: None,
+            prompt_cache_sent: false,
         }
     }
 

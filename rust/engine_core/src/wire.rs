@@ -103,7 +103,7 @@ fn top(buf: &mut Vec<u8>, ids: &[u32], vals: &[f64]) {
 /// `out` as the front end reads it.
 pub fn encode_output(out: &Output) -> Vec<u8> {
     let mut buf = Vec::with_capacity(16 + 8 * out.seq_ids.len());
-    array(&mut buf, 8);
+    array(&mut buf, 9);
     array(&mut buf, out.seq_ids.len());
     for &id in &out.seq_ids {
         uint(&mut buf, id);
@@ -158,6 +158,13 @@ pub fn encode_output(out: &Output) -> Vec<u8> {
     }
     buf.push(NIL);
     map(&mut buf, 0);
+    map(&mut buf, out.prompt_cache.len());
+    for &(id, cached, created) in &out.prompt_cache {
+        uint(&mut buf, id);
+        array(&mut buf, 2);
+        uint(&mut buf, cached as u64);
+        uint(&mut buf, created as u64);
+    }
     buf
 }
 
@@ -175,10 +182,18 @@ mod tests {
             ..Default::default()
         };
         let want: Vec<u8> = vec![
-            0x98, 0x92, 0x01, 0xcd, 0x01, 0x2c, 0x92, 0x05, 0x92, 0xce, 0x00, 0x01, 0x11,
+            0x99, 0x92, 0x01, 0xcd, 0x01, 0x2c, 0x92, 0x05, 0x92, 0xce, 0x00, 0x01, 0x11,
             0x70, 0xff, 0x92, 0xc0, 0xc0, 0x80, 0x91, 0xcd, 0x01, 0x2c, 0x81, 0x09, 0xa1,
-            b'x', 0xc0, 0x80,
+            b'x', 0xc0, 0x80, 0x80,
         ];
         assert_eq!(encode_output(&out), want);
+    }
+
+    #[test]
+    fn prompt_cache_usage() {
+        let out = Output { prompt_cache: vec![(7, 32, 300)], ..Default::default() };
+        let got = encode_output(&out);
+        // seq 7 -> [32, 300], the last field.
+        assert_eq!(&got[got.len() - 7..], &[0x81, 0x07, 0x92, 0x20, 0xcd, 0x01, 0x2c]);
     }
 }

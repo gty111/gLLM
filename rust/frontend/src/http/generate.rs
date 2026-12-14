@@ -117,7 +117,7 @@ pub async fn run(state: &AppState, body: GenerateRequest) -> Result<Value, ApiEr
                     "request_id": id,
                     "model": state.public_model(),
                     "created": unix_now(),
-                    "usage": Usage::new(f.usage.prompt_token_count, f.usage.output_token_count),
+                    "usage": Usage::finished(&f.usage),
                     "output_mode": mode.as_str(),
                     "choices": [choice],
                     "prompt_logprobs": null,
