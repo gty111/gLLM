@@ -24,6 +24,12 @@ pub struct BatchPlan {
     /// Each row's request sampling inputs (with rows): temperature and
     /// top-p as `f32` bits, top-k.
     pub sampling: Vec<(u32, u32, i32)>,
+    /// Each row's repetition penalty as `f32` bits (with rows; 1 for none),
+    /// and the row of the runner's penalty pool its request holds (0 for
+    /// none). A pool row passes to a later request once its holder is
+    /// released.
+    pub penalty: Vec<u32>,
+    pub penalty_row: Vec<u32>,
     /// Each row's multimodal rotary position offset (with rows).
     pub mrope_delta: Vec<i64>,
     /// Each verify row's first query token when the host knows it (with
@@ -151,7 +157,7 @@ impl Output {
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
 pub const PLAN_HEADER: usize = 16;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 7;
+pub const PLAN_VERSION: i64 = 8;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -169,7 +175,8 @@ impl BatchPlan {
     /// committed state, and 0 elsewhere), the input
     /// ids (`-(req + 1)` names `last_token[req]`), the query start
     /// offsets, and the sampling inputs (temperature and top-p as `f32`,
-    /// top-k as `i32`, each a run of rows, packed two to a word), then
+    /// top-k as `i32`, the repetition penalty as `f32` and its penalty-pool
+    /// row, each a run of rows, packed two to a word), then
     /// each row's `state width` recurrent-state blocks and, with recurrent
     /// state, two runs of rows: whether the row starts from cached context,
     /// and the snapshot block that receives its state at the row end (-1
@@ -252,10 +259,14 @@ impl BatchPlan {
                 start += self.qlen[i] as i64;
                 w.push(start);
             }
-            let mut halves: Vec<u32> = Vec::with_capacity(3 * n + 1);
+            debug_assert_eq!(self.penalty.len(), n);
+            debug_assert_eq!(self.penalty_row.len(), n);
+            let mut halves: Vec<u32> = Vec::with_capacity(5 * n + 1);
             halves.extend(self.sampling.iter().map(|s| s.0));
             halves.extend(self.sampling.iter().map(|s| s.1));
             halves.extend(self.sampling.iter().map(|s| s.2 as u32));
+            halves.extend_from_slice(&self.penalty);
+            halves.extend_from_slice(&self.penalty_row);
             if halves.len() % 2 == 1 {
                 halves.push(0);
             }

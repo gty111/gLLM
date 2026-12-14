@@ -1,8 +1,8 @@
-from collections import deque
 from dataclasses import dataclass, field
 from math import lcm
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from logger import logger
@@ -946,12 +946,14 @@ class MemoryManager:
         # no-op), rows ``1..num_slots`` are per-request persistent rows. A row
         # is seeded with its request's prompt; each output reaches it on the
         # device, and the per-step ``[batch, vocab]`` mask is a single
-        # ``index_select`` gather over the slot ids.
+        # ``index_select`` gather over the rows.
         self.max_running_seqs = max_running_seqs
         self._rep_pool: Optional[torch.Tensor] = None
-        self._rep_free_slots: Optional[deque] = None
-        # ``seq_id -> pool row`` of each request with a penalty.
-        self._rep_slots: Dict[int, int] = {}
+        # The request (seq id) whose history each pool row holds, -1 for
+        # none. The engine core hands each request with a penalty its row and
+        # passes it to a later request once the holder is released, which
+        # then seeds it afresh.
+        self._rep_owner: Optional[np.ndarray] = None
 
     @property
     def use_ssm_cache(self) -> bool:
@@ -1513,94 +1515,64 @@ class MemoryManager:
             self.v_scale,
         )
 
-    def _ensure_rep_pool(self) -> None:
-        if self._rep_pool is not None:
+    def _ensure_rep_rows(self, rows: int) -> None:
+        """Grow the pool (all-ones rows) to hold rows ``0 .. rows - 1``.
+
+        The engine core hands out rows compactly to running requests with a
+        penalty, so the pool stays within ``max_running_seqs`` rows in
+        steady state and is allocated in steps of that size."""
+        have = 0 if self._rep_pool is None else self._rep_pool.shape[0]
+        if rows <= have:
             return
-        num_slots = max(self.max_running_seqs, 1)
-        # +1 for the row-0 all-ones sentinel.
-        self._rep_pool = torch.ones(
-            (num_slots + 1, self.vocab_size), dtype=self.dtype, device="cuda"
-        )
-        self._rep_free_slots = deque(range(1, num_slots + 1))
+        rows = max(rows, have + max(self.max_running_seqs, 1) + (have == 0))
+        new_rows = torch.ones((rows - have, self.vocab_size), dtype=self.dtype, device="cuda")
+        self._rep_pool = new_rows if self._rep_pool is None else torch.cat([self._rep_pool, new_rows])
+        owner = np.full(rows, -1, dtype=np.int64)
+        if self._rep_owner is not None:
+            owner[:have] = self._rep_owner
+        self._rep_owner = owner
 
-    def _grow_rep_pool(self, extra: int) -> None:
-        """Append ``extra`` fresh all-ones rows to the pool.
-
-        Concurrent decode is normally bounded by ``max_running_seqs`` (the
-        scheduler caps each batch at that many rows), so this is a rare
-        safety valve rather than a steady-state path.
-        """
-        old_rows = self._rep_pool.shape[0]
-        new_rows = torch.ones((extra, self.vocab_size), dtype=self.dtype, device="cuda")
-        self._rep_pool = torch.cat([self._rep_pool, new_rows], dim=0)
-        self._rep_free_slots.extend(range(old_rows, old_rows + extra))
-
-    def rep_slot(self, seq) -> int:
-        """``seq``'s pool row, or the all-ones row 0 without a penalty."""
-        if getattr(seq, "repetition_penalty", 1.0) == 1.0:
-            return 0
-        return self._rep_slots.get(seq.seq_id, 0)
-
-    def free_rep_slot(self, seq_id: int) -> None:
-        slot = self._rep_slots.pop(seq_id, None)
-        # Lazy reset: the row is re-filled with ones when the slot is handed
-        # to the next request (see ``build_repetition_penalty_mask``).
-        if slot is not None:
-            self._rep_free_slots.append(slot)
-
-    def build_repetition_penalty_mask(self, seqs: List[GenerationSequence]):
+    def build_repetition_penalty_mask(self, seqs: List[GenerationSequence], rows, penalties):
         """Return a ``[batch, vocab]`` scaling-penalty mask, or ``None``.
 
-        Persistent: a request with ``repetition_penalty != 1.0`` gets a pool
-        row on first use, seeded with its prompt (the record as admitted);
-        its outputs reach the row on the device, as the next step's inputs
+        ``rows`` gives each seq's pool row and ``penalties`` its penalty, as
+        the engine core packed them (row 0, the all-ones row, for none).
+        Persistent: a row is seeded with its request's prompt (the record as
+        admitted) the first time the request is seen there; its outputs
+        reach the row on the device, as the next step's inputs
         (:meth:`apply_resolved_repetition_tokens`) or through the
         speculative commit. The batch mask gathers those rows in one op.
         """
-        active = [
-            seq
-            for seq in seqs
-            if getattr(seq, "repetition_penalty", 1.0) != 1.0
-            and seq.token_ids is not None
-        ]
-        if not active:
+        rows = np.asarray(rows, dtype=np.int64)
+        if not rows.any():
             return None
-
-        self._ensure_rep_pool()
-        new_slots: List[int] = []
+        self._ensure_rep_rows(int(rows.max()) + 1)
+        owner = self._rep_owner
+        new_rows: List[int] = []
         new_tokens: List[int] = []
         new_pens: List[float] = []
-        reset_slots: List[int] = []
-        for seq in active:
-            if seq.seq_id in self._rep_slots:
+        reset_rows: List[int] = []
+        for i in np.flatnonzero(rows).tolist():
+            row, seq = int(rows[i]), seqs[i]
+            if owner[row] == seq.seq_id:
                 continue
-            if not self._rep_free_slots:
-                self._grow_rep_pool(self.max_running_seqs)
-            slot = self._rep_slots[seq.seq_id] = self._rep_free_slots.popleft()
-            # Reset a (possibly reused) row back to the all-ones baseline
-            # (in bulk below, after ``_grow_rep_pool`` may have rebuilt the
-            # pool via torch.cat).
-            reset_slots.append(slot)
+            owner[row] = seq.seq_id
+            reset_rows.append(row)
             prompt = [token for token in seq.token_ids if token >= 0]
-            new_slots.extend([slot] * len(prompt))
+            new_rows.extend([row] * len(prompt))
             new_tokens.extend(prompt)
-            new_pens.extend([seq.repetition_penalty] * len(prompt))
+            new_pens.extend([float(penalties[i])] * len(prompt))
 
-        # ``self._rep_pool`` is only stable to capture *after* the allocation
-        # loop, since ``_grow_rep_pool`` may have replaced it via torch.cat.
         pool = self._rep_pool
-        if reset_slots:
-            pool[reset_slots] = 1.0
-        if new_slots:
-            slot_t = async_tensor_h2d(new_slots, torch.long, "cuda", True)
+        if reset_rows:
+            pool[reset_rows] = 1.0
+        if new_rows:
+            row_t = async_tensor_h2d(new_rows, torch.long, "cuda", True)
             token_t = async_tensor_h2d(new_tokens, torch.long, "cuda", True)
             pen_t = async_tensor_h2d(new_pens, self.dtype, "cuda", True)
-            pool[slot_t, token_t] = pen_t
-
-        # Requests without a penalty map to the row-0 all-ones sentinel.
-        batch_slots = [self.rep_slot(seq) for seq in seqs]
-        batch_slots_t = async_tensor_h2d(batch_slots, torch.long, "cuda", True)
-        return pool.index_select(0, batch_slots_t)
+            pool[row_t, token_t] = pen_t
+        batch_rows_t = async_tensor_h2d(rows.tolist(), torch.long, "cuda", True)
+        return pool.index_select(0, batch_rows_t)
 
     def apply_resolved_repetition_tokens(self, input_data) -> None:
         """Add overlap-resolved decode tokens to persistent penalty rows.
@@ -1616,17 +1588,12 @@ class MemoryManager:
         if mask is None or num_decodes <= 0:
             return
 
-        rows = []
-        slots = []
-        penalties = []
-        for row, seq in enumerate(input_data.seqs[:num_decodes]):
-            slot = self.rep_slot(seq)
-            if slot:
-                rows.append(row)
-                slots.append(slot)
-                penalties.append(seq.repetition_penalty)
+        pool_rows = np.asarray(input_data.rep_rows[:num_decodes])
+        rows = np.flatnonzero(pool_rows).tolist()
         if not rows:
             return
+        slots = pool_rows[rows].tolist()
+        penalties = np.asarray(input_data.rep_penalties)[rows].tolist()
 
         # Pinned + non_blocking: this runs on ``forward_stream`` right after the
         # forward is enqueued, and a pageable ``as_tensor(..., device=cuda)``

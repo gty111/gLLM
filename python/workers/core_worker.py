@@ -285,6 +285,7 @@ class CoreWorker(Worker):
                 hash_prompt=hash_prompt,
                 prompt_logprobs=bool(seq.prompt_logprobs_enabled),
                 sampling=sampling,
+                repetition_penalty=float(getattr(seq, "repetition_penalty", 1.0)),
                 mrope_delta=int(getattr(seq, "mrope_delta", 0) or 0),
             )
 
@@ -472,7 +473,6 @@ class CoreWorker(Worker):
                 # A plan's own releases reach the later stages with it.
                 self._follower_frees.append(seq.seq_id)
             mr.free_follower_state(seq.seq_id, req)
-            mr.memory_manager.free_rep_slot(seq.seq_id)
             # A speculative completion materializes no state for it.
             seq._core_req = None
 
@@ -484,7 +484,7 @@ class CoreWorker(Worker):
             seq._core_req = req
             self._by_req[req] = seq
             if mr.mtp_enabled:
-                mr._mtp_seeds.admit(req, seq.repetition_penalty)
+                mr._mtp_seeds.admit(req)
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 
@@ -782,7 +782,6 @@ class CoreWorker(Worker):
         if seq is not None:
             if self._by_req.get(seq._req) is seq:
                 del self._by_req[seq._req]
-            mr.memory_manager.free_rep_slot(seq.seq_id)
         mr.free_follower_state(seq_id)
 
     def _follow(self, plan, payload) -> list:

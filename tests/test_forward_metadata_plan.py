@@ -89,17 +89,20 @@ def test_host_rows_encode_as_a_staged_plan():
     meta[:, 3] = [7, 2, 5]          # table row
     meta[:, 4] = [1, 1, 2]          # pages
     ids = np.array([11, 21, 22, 23, 31, 32], dtype=np.int64)
-    sampling = np.empty((3, 3), dtype=np.int32)
+    sampling = np.zeros((5, 3), dtype=np.int32)
     sampling[0].view(np.float32)[:] = [1.0, 0.7, 1.3]
     sampling[1].view(np.float32)[:] = [1.0, 0.9, 0.5]
     sampling[2] = [1, 20, 1000]
+    sampling[3].view(np.float32)[:] = [1.0, 1.2, 1.0]
     plan = Plan(encode_rows(meta, ids, sampling))
     assert plan.staged and plan.num_rows == 3 and plan.num_decode == 0
     assert plan.meta[:, 2].tolist() == [0, 1, 4]
     np.testing.assert_array_equal(plan.meta[:, [0, 1, 3, 4]], meta[:, [0, 1, 3, 4]])
     assert plan.ids.tolist() == ids.tolist()
     assert plan.sampling.tolist() == sampling.reshape(-1).tolist()
+    assert plan.penalty.tolist() == np.float32([1.0, 1.2, 1.0]).tolist()
+    assert plan.penalty_row.tolist() == [0, 0, 0]
     step = DeviceStep(plan, torch.from_numpy(plan.words.copy()))
     assert step.writes is None
     assert step.query_start.tolist() == [0, 1, 4, 6]
-    assert step.sampling[6:].tolist() == [1, 20, 1000]
+    assert step.sampling[6:9].tolist() == [1, 20, 1000]

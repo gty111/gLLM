@@ -1,6 +1,7 @@
 """Overlap decode applies GPU-resolved tokens to repetition penalties without host waits."""
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -16,7 +17,7 @@ def _manager(vocab=64, capacity=4):
     manager.vocab_size = vocab
     manager.max_running_seqs = capacity
     manager._rep_pool = None
-    manager._rep_free_slots = None
+    manager._rep_owner = None
     return manager
 
 
@@ -27,10 +28,15 @@ def test_resolved_tokens_update_pool_and_mask_without_host_sync():
     neutral = GenerationSequence(2, [5], [], output_len=16, repetition_penalty=1.0)
     b = GenerationSequence(3, [9], [], output_len=16, repetition_penalty=0.8)
     seqs = [a, neutral, b]
-    mask = manager.build_repetition_penalty_mask(seqs)
+    # Pool rows as the engine core hands them out: none without a penalty.
+    rows = np.array([1, 0, 2])
+    penalties = np.float32([1.05, 1.0, 0.8])
+    mask = manager.build_repetition_penalty_mask(seqs, rows, penalties)
     # The CPU view holds FutureMap placeholders; the real tokens live on GPU.
     input_data = SimpleNamespace(
         repetition_penalty=mask,
+        rep_rows=rows,
+        rep_penalties=penalties,
         num_decodes=len(seqs),
         seqs=seqs,
         tokens=torch.tensor([13, 17, 19], device="cuda"),
@@ -49,5 +55,5 @@ def test_resolved_tokens_update_pool_and_mask_without_host_sync():
     assert mask[0, 13].cpu() == pen_a and mask[0, 3].cpu() == pen_a
     assert mask[2, 19].cpu() == pen_b and mask[2, 9].cpu() == pen_b
     assert torch.all(mask[1] == 1)
-    assert manager._rep_pool[manager.rep_slot(a), 13].cpu() == pen_a
-    assert manager._rep_pool[manager.rep_slot(b), 19].cpu() == pen_b
+    assert manager._rep_pool[1, 13].cpu() == pen_a
+    assert manager._rep_pool[2, 19].cpu() == pen_b

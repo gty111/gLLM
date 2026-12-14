@@ -27,14 +27,16 @@ def sampling_params(seq, vocab_size: int):
 
 
 def pack_sampling(seqs, vocab_size: int) -> np.ndarray:
-    """``int32 [3, n]`` as a staged step packs it: temperature and top-p
-    (``f32`` bits), then top-k."""
+    """``int32 [5, n]`` as a staged step packs it: temperature and top-p
+    (``f32`` bits), top-k, the repetition penalty (``f32`` bits) and its
+    penalty-pool row (0: rows built on the host hold none)."""
     n = len(seqs)
-    sampling = np.empty((3, n), dtype=np.int32)
+    sampling = np.zeros((5, n), dtype=np.int32)
     values = [sampling_params(seq, vocab_size) for seq in seqs]
     sampling[0].view(np.float32)[:] = [v[0] for v in values]
     sampling[1].view(np.float32)[:] = [v[1] for v in values]
     sampling[2] = [v[2] for v in values]
+    sampling[3].view(np.float32)[:] = [getattr(seq, "repetition_penalty", 1.0) for seq in seqs]
     return sampling
 
 
@@ -250,10 +252,11 @@ class InputData:
     def prepare_sample(self, first_row: int = 0):
         """Sampling inputs of ``seqs``, the staged rows from ``first_row``
         on (a mixed speculative step samples only its prefill rows): the
-        step packed temperature and top-p (f32 bits), then top-k (i32),
-        each a run of its rows."""
+        step packed temperature and top-p (f32 bits), top-k (i32), the
+        repetition penalty (f32 bits) and its pool row, each a run of its
+        rows."""
         sampling = self.staged_dev.sampling
-        rows = sampling.shape[0] // 3
+        rows = sampling.shape[0] // 5
         self.sample_first_row = first_row
         lo, hi = first_row, first_row + len(self.seqs)
         if hi > rows:
@@ -262,9 +265,13 @@ class InputData:
         self.temperature = sampling[lo:hi].view(torch.float32).to(dtype)
         self.top_p = sampling[rows + lo:rows + hi].view(torch.float32).to(dtype)
         self.top_k = sampling[2 * rows + lo:2 * rows + hi]
-        # The per-seq ``[batch, vocab]`` repetition-penalty mask, from the
-        # memory manager's incrementally updated pool.
-        self.repetition_penalty = self.memory_manager.build_repetition_penalty_mask(self.seqs)
+        # The per-seq ``[batch, vocab]`` repetition-penalty mask, gathered
+        # from the memory manager's pool rows, which the engine core hands
+        # out per request.
+        self.rep_rows = self.row_penalty_row_cpu[lo:hi]
+        self.rep_penalties = self.row_penalty_cpu[lo:hi]
+        self.repetition_penalty = self.memory_manager.build_repetition_penalty_mask(
+            self.seqs, self.rep_rows, self.rep_penalties)
         self.needs_repetition_penalty = self.repetition_penalty is not None
 
     def stage_sequences(
@@ -409,6 +416,9 @@ class InputData:
         # Each row's request slot and whether it samples (a host-built step
         # names no requests and samples no row).
         self.row_req_cpu = step.view("req")
+        # Each row's repetition penalty and penalty-pool row.
+        self.row_penalty_cpu = step.penalty
+        self.row_penalty_row_cpu = step.penalty_row
         self.row_samples_cpu = step.view("samples")
         # The token after a row that runs short of its prompt end, else -1.
         self.row_next_cpu = step.view("next")
@@ -742,6 +752,8 @@ class InputData:
         "row_ctx_cpu",
         "row_qlen_cpu",
         "row_req_cpu",
+        "row_penalty_cpu",
+        "row_penalty_row_cpu",
         "row_samples_cpu",
         "row_next_cpu",
         "sample_first_row",
@@ -755,6 +767,8 @@ class InputData:
         "top_p",
         "top_k",
         "repetition_penalty",
+        "rep_rows",
+        "rep_penalties",
         "needs_repetition_penalty",
         "is_mtp_verify",
         "num_mtp_verify_rows",

@@ -1479,9 +1479,10 @@ class MtpMixin:
         # core reserved the pages of the whole window (the draft chain writes
         # ctx .. ctx+k-1, the verify ctx .. ctx+k) before planning it.
         ctx_lens = self._mtp_staged_rows(nd)[:, RowField.CTX].tolist()
+        staged_plan = self._mtp_staged(nd)[0]
         self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(
             self.memory_manager, decode_seqs,
-            self._mtp_seeds.penalty[self._mtp_staged(nd)[0].view("req")[:nd]])
+            staged_plan.penalty_row[:nd], staged_plan.penalty[:nd])
         self._mtp_prep_epoch += 1
 
         # A target bonus is not a verify input, so it has no KV/GDN state yet:

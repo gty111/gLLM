@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -157,10 +158,11 @@ def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
         SimpleNamespace(temperature=0.5, top_k=20, top_p=0.95),
     ]
     data.memory_manager = SimpleNamespace(
-        dtype=torch.float32, vocab_size=32, build_repetition_penalty_mask=lambda seqs: None
+        dtype=torch.float32, vocab_size=32, build_repetition_penalty_mask=lambda seqs, rows, penalties: None
     )
-    sampling = pack_sampling(data.seqs, 32).reshape(-1)
-    data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling).cuda())
+    sampling = pack_sampling(data.seqs, 32)
+    data.row_penalty_cpu, data.row_penalty_row_cpu = sampling[3].view(np.float32), sampling[4]
+    data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling.reshape(-1)).cuda())
     data.prepare_sample()
     assert data.top_k.tolist() == [1, 20]
     assert data.temperature.tolist() == [1.0, 0.5]

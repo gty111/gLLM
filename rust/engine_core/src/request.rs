@@ -24,7 +24,7 @@ pub fn page_hash(prev: u64, tokens: impl IntoIterator<Item = i64>) -> u64 {
 }
 
 /// Optional properties of a request at admission.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Extras {
     /// Prompt ids for prefix hashing, one per prompt token: a multimodal
     /// prompt replaces each item's placeholder run by an id derived from the
@@ -37,9 +37,24 @@ pub struct Extras {
     /// Sampling inputs the runner stages per row: temperature, top-p and
     /// top-k, already resolved (greedy is temperature 1 with top-k 1).
     pub sampling: (f32, f32, i32),
+    /// Repetition penalty the runner applies to the row's logits (1 for
+    /// none).
+    pub repetition_penalty: f32,
     /// Multimodal rotary position offset of the tokens after the prompt
     /// (the front end or the runner computes it from the media grids).
     pub mrope_delta: i64,
+}
+
+impl Default for Extras {
+    fn default() -> Self {
+        Self {
+            hash_prompt: None,
+            prompt_logprobs: false,
+            sampling: (1.0, 1.0, 1),
+            repetition_penalty: 1.0,
+            mrope_delta: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +104,9 @@ pub struct Request {
     /// verify reorders `state`.
     pub state_alloc: Vec<u32>,
     pub extras: Extras,
+    /// Row of the runner's repetition-penalty pool the request holds from
+    /// its first launch until it retires (0: none, or no penalty).
+    pub penalty_row: u32,
     /// Prefill may not go past this position yet (multimodal embeddings
     /// computed elsewhere that have not arrived).
     pub prefill_limit: Option<usize>,
@@ -128,6 +146,7 @@ impl Request {
             state: Vec::new(),
             state_alloc: Vec::new(),
             extras,
+            penalty_row: 0,
             prefill_limit: None,
         }
     }

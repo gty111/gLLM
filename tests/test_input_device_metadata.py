@@ -18,7 +18,7 @@ def _input_data(max_rows=8, max_len=4096):
     mm = SimpleNamespace(
         page_size=PAGE, use_mla=False, use_recurrent_state=False, use_ssm_cache=False,
         dtype=torch.bfloat16, vocab_size=1000, requires_mrope_buffer=True,
-        build_repetition_penalty_mask=lambda seqs: None,
+        build_repetition_penalty_mask=lambda seqs, rows, penalties: None,
     )
     return InputData(True, mm, max_len, max_running_seqs=max_rows)
 

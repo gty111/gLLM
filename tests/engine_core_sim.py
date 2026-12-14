@@ -455,6 +455,11 @@ LIMITS = dict(maxd=8, maxp=64, max_num_batched_tokens=64, minp=1, iterp=1,
               init_new_token_ratio=0.1, min_new_token_ratio=0.1)
 
 
+def penalty_of(seq_id: int) -> float:
+    """Every third request carries a repetition penalty."""
+    return 1.25 if seq_id % 3 == 0 else 1.0
+
+
 class RustDriver:
     """``EngineCore.tick`` with this object as its runner."""
 
@@ -483,6 +488,10 @@ class RustDriver:
         self.seq_of: Dict[int, int] = {}
         # Each launched row's page table, read from the device table.
         self.tables: Dict[int, List[int]] = {}
+        # The repetition-penalty pool row each live request slot holds, and
+        # the most rows ever held at once (rows never go past it).
+        self.penalty_rows: Dict[int, int] = {}
+        self.penalty_peak = 0
         # The runner's device page table, written only by the plans' writes.
         self.device_table: Dict[int, Dict[int, int]] = {}
 
@@ -490,6 +499,7 @@ class RustDriver:
         for r in plan["released"]:
             self.seq_of.pop(r)
             self.tables.pop(r, None)
+            self.penalty_rows.pop(r, None)
         for r, sid in plan["admitted"]:
             assert r not in self.seq_of, "slot reused before release"
             self.seq_of[r] = sid
@@ -537,6 +547,22 @@ class RustDriver:
                 expect.extend(plan["tokens"][at:at + qlen])
                 at += qlen
         assert ids == expect, "staged input ids"
+        # A request with a repetition penalty holds one pool row from its first
+        # row until it is released; no two live requests share one, and rows
+        # are reused rather than grown.
+        for i, r in enumerate(plan["req"]):
+            want = penalty_of(self.seq_of[r])
+            assert plan.penalty[i] == np.float32(want), "row penalty"
+            row = int(plan.penalty_row[i])
+            if want == 1.0:
+                assert row == 0, "a pool row without a penalty"
+            elif r in self.penalty_rows:
+                assert self.penalty_rows[r] == row, "pool row changed while held"
+            else:
+                assert row > 0 and row not in self.penalty_rows.values(), "pool row shared"
+                self.penalty_rows[r] = row
+                self.penalty_peak = max(self.penalty_peak, len(self.penalty_rows))
+                assert row <= self.penalty_peak, "pool rows not compact"
         if plan.state_width:
             # The SSM rows: cached context, and the row-end snapshot block.
             ctx, qlen = plan["ctx"], plan["qlen"]
@@ -592,7 +618,8 @@ class RustDriver:
         self.embed.admit(admits, gates)
         for s in admits:
             self.core.add_request(s.seq_id, list(s.prompt), [EOS], s.output_len, False,
-                                  hash_prompt=s.hash_prompt, prompt_logprobs=s.prompt_logprobs)
+                                  hash_prompt=s.hash_prompt, prompt_logprobs=s.prompt_logprobs,
+                                  repetition_penalty=penalty_of(s.seq_id))
         for sid, limit in gates:
             self.core.set_prefill_limit(sid, limit)
         if aborts:

@@ -210,7 +210,7 @@ class _Runner:
         self.memory_manager = SimpleNamespace(
             cache_arena=arena, num_pages=pages, page_size=PAGE_SIZE, dummy_page=self.dummy,
             vocab_size=1000,
-            free_rep_slot=lambda seq_id: None, ssm_segment=self.ssm, dsv4_state_segment=None,
+            ssm_segment=self.ssm, dsv4_state_segment=None,
             segment=SimpleNamespace(), ssm_snapshot_stride=1,
         )
         # The worker takes the device page table from here at start.

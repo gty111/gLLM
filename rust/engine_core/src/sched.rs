@@ -97,6 +97,10 @@ pub struct Core {
     pub kv: KvCache,
     reqs: Vec<Option<Request>>,
     free_slots: Vec<u32>,
+    /// Repetition-penalty pool rows: returned rows, and how many were ever
+    /// handed out (row 0 is the runner's no-penalty row).
+    free_penalty_rows: Vec<u32>,
+    penalty_rows: u32,
     by_seq: HashMap<u64, u32>,
     /// Unowned device page-table rows, highest first.
     free_rows: Vec<u32>,
@@ -173,6 +177,8 @@ impl Core {
             kv,
             reqs: Vec::new(),
             free_slots: Vec::new(),
+            free_penalty_rows: Vec::new(),
+            penalty_rows: 0,
             by_seq: HashMap::new(),
             free_rows,
             row_owner: vec![None; table_rows],
@@ -314,6 +320,21 @@ impl Core {
             && self.pending_errors.is_empty()
     }
 
+    /// The repetition-penalty pool row of request `r`, handed out on its
+    /// first launch; 0 without a penalty.
+    fn penalty_row(&mut self, r: u32) -> u32 {
+        let req = self.rq(r);
+        if req.extras.repetition_penalty == 1.0 || req.penalty_row > 0 {
+            return req.penalty_row;
+        }
+        let row = self.free_penalty_rows.pop().unwrap_or_else(|| {
+            self.penalty_rows += 1;
+            self.penalty_rows
+        });
+        self.rq_mut(r).penalty_row = row;
+        row
+    }
+
     /// Release a request's pages and recurrent state. A retired request also
     /// gives up its slot.
     fn free_pages(&mut self, r: u32) -> Result<()> {
@@ -330,6 +351,9 @@ impl Core {
             let req = self.reqs[r as usize].take().unwrap();
             self.by_seq.remove(&req.seq_id);
             self.free_slots.push(r);
+            if req.penalty_row > 0 {
+                self.free_penalty_rows.push(req.penalty_row);
+            }
             // The runner only knows slots a plan has admitted.
             if req.sent_epoch.is_some() {
                 self.released.push(r);
@@ -1214,6 +1238,7 @@ impl Core {
                     }
                 };
                 self.row_used[row as usize] = step + 1;
+                let penalty_row = self.penalty_row(r);
                 let req = self.reqs[r as usize].as_mut().unwrap();
                 for (col, &page) in req.page_table.iter().enumerate().skip(req.table_sent) {
                     plan.table_row.push(row);
@@ -1225,6 +1250,8 @@ impl Core {
                 plan.row_pages.push(req.page_table.len() as u32);
                 let (t, top_p, k) = req.extras.sampling;
                 plan.sampling.push((t.to_bits(), top_p.to_bits(), k));
+                plan.penalty.push(req.extras.repetition_penalty.to_bits());
+                plan.penalty_row.push(penalty_row);
                 plan.mrope_delta.push(req.extras.mrope_delta);
                 if plan.state_width > 0 {
                     if req.state.len() != plan.state_width {

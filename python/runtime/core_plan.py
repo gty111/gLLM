@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 HEADER = 16
-VERSION = 7
+VERSION = 8
 ROW_W = 8
 
 # Header word of each count.
@@ -28,7 +28,8 @@ class Plan:
     ``table_writes`` (``[3, m]``: rows, cols, pages), ``slots``
     (``last_token`` slot of each row) and, for a staged step, ``meta``
     (``[rows, ROW_W]``), ``ids``, ``query_start``, ``sampling``
-    (``int32``: temperature and top-p bits, then top-k, each ``rows`` long)
+    (``int32``: temperature and top-p bits, top-k, the repetition penalty
+    bits and its penalty-pool row, each ``rows`` long)
     and ``state`` (``[rows, state_width]`` recurrent-state blocks, the
     first holding the committed state) have fixed offsets within it
     (``*_at`` attributes).
@@ -61,8 +62,8 @@ class Plan:
             at += h[_IDS]
             self.query_start_at = (at, at + n + 1)
             at += n + 1
-            self.sampling_at = (at, at + (3 * n + 1) // 2)
-            at += (3 * n + 1) // 2
+            self.sampling_at = (at, at + (5 * n + 1) // 2)
+            at += (5 * n + 1) // 2
             self.state_at = (at, at + n * self.state_width)
             at += n * self.state_width
             # With recurrent state: per row, whether it starts from cached
@@ -114,7 +115,19 @@ class Plan:
 
     @property
     def sampling(self) -> np.ndarray:
-        return self._dev(self.sampling_at).view(np.int32)[: 3 * self.num_rows]
+        return self._dev(self.sampling_at).view(np.int32)[: 5 * self.num_rows]
+
+    @property
+    def penalty(self) -> np.ndarray:
+        """Each row's repetition penalty (``float32``, 1 for none)."""
+        n = self.num_rows
+        return self.sampling[3 * n:4 * n].view(np.float32)
+
+    @property
+    def penalty_row(self) -> np.ndarray:
+        """Each row's repetition-penalty pool row (0 for none)."""
+        n = self.num_rows
+        return self.sampling[4 * n:5 * n]
 
     @property
     def state(self) -> Optional[np.ndarray]:
@@ -174,7 +187,7 @@ class DeviceStep:
         self.meta = span(plan.meta_at).view(plan.num_rows, ROW_W)
         self.ids = span(plan.ids_at)
         self.query_start = span(plan.query_start_at)
-        self.sampling = span(plan.sampling_at).view(torch.int32)[: 3 * plan.num_rows]
+        self.sampling = span(plan.sampling_at).view(torch.int32)[: 5 * plan.num_rows]
         self.state = (span(plan.state_at).view(plan.num_rows, plan.state_width)
                       if plan.state_width else None)
         self.ssm = span(plan.ssm_at).view(2, plan.num_rows) if plan.state_width else None
@@ -244,8 +257,9 @@ def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
 
     ``meta`` is ``[n, ROW_W]`` (``ctx, qlen, table row, pages`` filled; the
     query starts are derived here), ``ids`` every row's input ids in row
-    order and ``sampling`` ``int32 [3, n]``: temperature and top-p as
-    ``f32`` bits, then top-k; ``state``, when the model keeps recurrent
+    order and ``sampling`` ``int32 [5, n]``: temperature and top-p as
+    ``f32`` bits, top-k, the repetition penalty as ``f32`` bits and its
+    penalty-pool row; ``state``, when the model keeps recurrent
     state, each row's ``[n, width]`` state blocks. The host section names
     no requests. A verify step's ``num_decode`` leading rows are
     ``decode_width`` wide."""
@@ -266,8 +280,8 @@ def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
     query_start = np.zeros(n + 1, dtype=np.int64)
     np.cumsum(rows[:, 1], out=query_start[1:])
     rows[:, 2] = query_start[:-1]
-    halves = np.zeros(2 * ((3 * n + 1) // 2), dtype=np.int32)
-    halves[:3 * n] = np.asarray(sampling, dtype=np.int32).reshape(-1)
+    halves = np.zeros(2 * ((5 * n + 1) // 2), dtype=np.int32)
+    halves[:5 * n] = np.asarray(sampling, dtype=np.int32).reshape(-1)
     return np.concatenate((
         header, np.zeros(n, dtype=np.int64), rows.reshape(-1),
         np.asarray(ids, dtype=np.int64), query_start, halves.view(np.int64),
