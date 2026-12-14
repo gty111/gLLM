@@ -631,7 +631,6 @@ class CoreWorker(Worker):
         if entry.completion is None:
             return self._collect_plain(entry)
         rows = self._collect_speculative(entry)
-        self._note_committed(entry, [row[-1] if row else None for row in rows])
         prompt = self._prompt_logprobs(entry)
         for seq, row, samples in zip(entry.seqs, rows, entry.samples):
             if samples and not row:
@@ -643,7 +642,6 @@ class CoreWorker(Worker):
         entry.copy_done.synchronize()
         mr = self.model_runner
         tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].tolist()
-        self._note_committed(entry, tokens)
         if not self._polls_frontend():
             return tokens
         shipped = None
@@ -655,19 +653,6 @@ class CoreWorker(Worker):
         if logprobs is None and not prompt:
             return tokens
         return tokens, logprobs or [], prompt
-
-    def _note_committed(self, entry: _Launched, last) -> None:
-        """Keep each sampling row's last committed token for a speculative
-        step that starts from the host."""
-        mr = self.model_runner
-        if not mr.mtp_enabled:
-            return
-        reqs, tokens = [], []
-        for seq, token, samples in zip(entry.seqs, last, entry.samples):
-            if samples and token is not None and seq._core_req is not None:
-                reqs.append(seq._core_req)
-                tokens.append(token)
-        mr._mtp_seeds.commit(reqs, tokens)
 
     @staticmethod
     def _row_logprobs(plan):

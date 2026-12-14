@@ -174,12 +174,13 @@ class MtpMixin:
             # context length stay on the GPU.
             return state.relay_tokens[: len(seqs)], state.relay_hidden[: len(seqs)]
         reqs = [s._core_req for s in seqs]
-        ctx = self._mtp_staged_rows(len(seqs))[:, RowField.CTX]
-        ready = self._mtp_seeds.ready(reqs, ctx)
+        rows = self._mtp_staged_rows(len(seqs))
+        ready = self._mtp_seeds.ready(reqs, rows[:, RowField.CTX])
         if not ready.all():
             missing = [s.seq_id for s, ok in zip(seqs, ready) if not ok]
             raise RuntimeError(f"MTP step scheduled without draft seeds for {missing}")
-        return self._mtp_seeds.last[reqs].tolist(), self._mtp_seeds.gather(reqs)
+        # The engine core names each verify row's last committed token.
+        return rows[:, RowField.X1].tolist(), self._mtp_seeds.gather(reqs)
 
     def _mtp_record_relay(self, input_data, hidden) -> None:
         """Remember each sampled row's final hidden state as its draft seed.
@@ -1159,7 +1160,7 @@ class MtpMixin:
             seq = input_data.seqs[row]
             if getattr(seq, "mm_contents", None) is None:
                 continue
-            chunk = chunks.get(seq.seq_id)
+            chunk = chunks.get(row)
             if chunk is None:
                 continue
             start, end, indices, visual = chunk

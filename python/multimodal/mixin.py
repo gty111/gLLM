@@ -234,7 +234,8 @@ class MmMixin:
             seq = seqs[i]
             start, end, ids = rows.span(i)
             finishes = rows.finishes_prompt(i)
-            span = {"seq": seq, "start": start, "end": end, "ids": ids, "finishes": finishes}
+            span = {"seq": seq, "row": i, "start": start, "end": end, "ids": ids,
+                    "finishes": finishes}
             if seq.seq_id in self.disagg_embeds:
                 # Encoder-disaggregation overlap: this seq was
                 # admitted before all its visual embeddings landed. Embed only
@@ -797,9 +798,10 @@ class MmMixin:
         is irrelevant.
         """
         device = self.input_hidden_states.device
-        # Forward-stream-owned references, consumed by the MTP KV refresh
-        # before the next GPU prep. Keep visual rows only, never full prompt
-        # embeddings; the request cache may be released on the final chunk.
+        # Forward-stream-owned references by batch row, consumed by the MTP
+        # KV refresh before the next GPU prep. Keep visual rows only, never
+        # full prompt embeddings; the request cache may be released on the
+        # final chunk.
         self._mtp_prefill_visual = {}
         batch_embeddings: List[torch.Tensor] = []
         # Per-chunk deepstack tensors aligned 1-1 with ``batch_embeddings``.
@@ -897,7 +899,7 @@ class MmMixin:
                 if getattr(self, "mtp_enabled", False) and getattr(
                     getattr(self.model, "mtp", None), "supports_visual_inputs", False
                 ):
-                    self._mtp_prefill_visual[seq.seq_id] = self._mtp_visual_chunk(
+                    self._mtp_prefill_visual[work["row"]] = self._mtp_visual_chunk(
                         seq, embedding_info, visual_start, start, end
                     )
                 if visual_count:

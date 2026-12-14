@@ -309,9 +309,10 @@ class _Runner:
             if self.live is not None and seq.seq_id in self.live:
                 x1 = self.dev_last[req]
             else:
-                # Host relay: the last committed token is the uncached one.
+                # Host relay: the core names the last committed token,
+                # the uncached one.
                 assert self.relay.get(seq.seq_id) == staged_ctx[i], seq.seq_id
-                x1 = int(self._mtp_seeds.last[req])
+                x1 = int(plan.meta[i][5])
                 assert x1 == self.dev_last[req], (seq.seq_id, x1)
             ctx = self.dev_ctx[req]
             # The staged context bounds the device's from above.

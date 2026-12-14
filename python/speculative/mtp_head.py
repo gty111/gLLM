@@ -96,13 +96,14 @@ class MtpHeadDrafter(Drafter):
             return False
         mm_seqs = [s for s in input_data.seqs
                    if getattr(s, "mm_contents", None) is not None]
-        mm_prefills = [s for s in input_data.seqs[input_data.num_decode_rows():]
+        first = input_data.num_decode_rows()
+        mm_prefills = [first + i for i, s in enumerate(input_data.seqs[first:])
                        if getattr(s, "mm_contents", None) is not None]
         visual_chunks = getattr(r, "_mtp_prefill_visual", {})
         if mm_seqs and (
             not is_first_pp_rank()
             or not getattr(r.model.mtp, "supports_visual_inputs", False)
-            or any(visual_chunks.get(s.seq_id) is None for s in mm_prefills)
+            or any(visual_chunks.get(row) is None for row in mm_prefills)
         ):
             # The last PP rank must own the shifted visual rows. Partial
             # encoder delivery may also lack the next chunk's first row.

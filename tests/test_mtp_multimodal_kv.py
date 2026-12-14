@@ -36,7 +36,7 @@ def test_shifted_visual_span_and_final_chunk_release(make_mm_runner, start, end)
     mask, features = install_visual(runner, seq)
     seq.computed_token_num, seq.to_compute_token_num = start, end - start
     runner.mm_prepare_inputs([seq], **staged([seq]))
-    chunk_start, chunk_end, indices, values = runner._mtp_prefill_visual[seq.seq_id]
+    chunk_start, chunk_end, indices, values = runner._mtp_prefill_visual[0]
     assert (chunk_start, chunk_end) == (start, end)
     full = weight[torch.tensor(seq.token_ids)].clone()
     full[mask] = features[:, :4]
@@ -57,7 +57,8 @@ def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
     media.computed_token_num, media.to_compute_token_num = 2, 2
     _, features = install_visual(runner, media)
     chunk = runner._mtp_visual_chunk(media, runner.embedding_cache[media.seq_id], 1, 2, 4)
-    runner._mtp_prefill_visual = {media.seq_id: chunk}
+    # Keyed by the media row of the batch.
+    runner._mtp_prefill_visual = {1: chunk}
     decode = GenerationSequence(1, [1, 2], [], output_len=8)
     decode.computed_token_num = decode.prompt_len
     data = SimpleNamespace(seqs=[decode, media], query_start_loc_cpu=torch.tensor([0, 4, 6]),
