@@ -256,3 +256,60 @@ def test_fp8_kv_banks_halve_the_entry_and_keep_layer_rows_aligned():
     segment = Segment(3, 4, 2, 8, False, cache, index_head_dim=128)
     assert segment.k_cache[1].dtype == segment.v_cache[2].dtype == torch.float8_e4m3fn
     assert segment.k_cache[0].stride(0) % row == 0
+
+
+def _segment_reads(manager, layout):
+    """Build ``manager``'s Segment over ``layout`` and return the banks it reads."""
+    arena, cache = _arena_for(layout, slots=4)
+    read = set()
+    tensor = cache.tensor
+
+    def recording(name):
+        read.add(name)
+        return tensor(name)
+
+    cache.tensor = recording
+    Segment(
+        manager.num_layers, manager.page_size, manager.kv_head_num, manager.kv_head_dim,
+        manager.use_mla, cache, index_head_dim=manager.index_head_dim,
+        qk_rope_head_dim=manager.qk_rope_head_dim, mla_cache_fp8=manager.mla_cache_fp8,
+        index_key_fp8=manager.index_key_fp8,
+    )
+    return read
+
+
+@pytest.mark.parametrize(
+    "kwargs,banks",
+    [
+        # Plain attention: K and V only.
+        (dict(num_layers=4, page_size=16, kv_head_num=8, kv_head_dim=128),
+         {"key", "value"}),
+        # Qwen4 QSA (35B-A3B, 10 + 1 MTP layers): one BF16 index bank and no
+        # FP8 copy, which only DSA's scoring reads.
+        (dict(num_layers=11, page_size=16, kv_head_num=2, kv_head_dim=256,
+              index_head_dim=320, kv_layer_rows_aligned=True),
+         {"key", "value", "index_key", "layer_row_pad"}),
+        # DeepSeek V3.2 (DSA): MLA latent, index keys and their FP8 copy.
+        (dict(num_layers=4, page_size=64, kv_head_num=1, kv_head_dim=576, use_mla=True,
+              index_head_dim=128, index_key_fp8=True, qk_rope_head_dim=64),
+         {"mla", "index_key", "index_key_fp8"}),
+    ],
+)
+def test_kv_entry_holds_only_banks_the_model_reads(kwargs, banks):
+    manager = MemoryManager(0.9, dtype=torch.bfloat16, vocab_size=32, **kwargs)
+    layout = manager._kv_cache_layout()
+    declared = {tensor.name for tensor in layout.tensors}
+    assert declared == banks
+    # Every bank but alignment padding is exposed to the model.
+    assert declared - {"layer_row_pad"} <= _segment_reads(manager, layout)
+
+
+@pytest.mark.parametrize("kv_dtype,kb_per_token", [(torch.bfloat16, 29.0), (torch.float8_e4m3fn, 18.0)])
+def test_qwen4_kv_bytes_per_token(kv_dtype, kb_per_token):
+    # Qwen4-35B-A3B: 11 QSA layers x (K, V: 2 heads x 256) + a 320-wide index row.
+    manager = MemoryManager(
+        0.9, num_layers=11, dtype=torch.bfloat16, page_size=16, kv_head_num=2,
+        kv_head_dim=256, vocab_size=32, index_head_dim=320, kv_layer_rows_aligned=True,
+        kv_dtype=kv_dtype,
+    )
+    assert manager._kv_cache_layout().entry_bytes / (16 * 1024) == kb_per_token

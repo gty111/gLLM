@@ -686,6 +686,7 @@ class Segment:
         qk_rope_head_dim: int = 0,
         mla_cache_fp8: bool = False,
         dsv4_kv_cache_config: Optional[DeepseekV4KVCacheConfig] = None,
+        index_key_fp8: bool = False,
     ):
         """``num_layers`` here is the number of layers that *actually consume
         KV pages*. For text-only / non-hybrid models that's the full decoder
@@ -699,7 +700,8 @@ class Segment:
         post-norm+rope key is a single-head ``index_head_dim`` (128) vector per
         token that cannot be derived from the MLA latent (it comes from a
         separate ``wk`` projection), so it needs its own paged cache written by
-        the same ``slot_mapping`` as the MLA latent.
+        the same ``slot_mapping`` as the MLA latent. ``index_key_fp8`` adds
+        the packed FP8 copy that DSA's FP8 scoring reads.
         """
         self.num_layers = num_layers
         self.num_pages = cache.num_slots
@@ -761,16 +763,18 @@ class Segment:
         if index_head_dim > 0 and dsv4_kv_cache_config is None:
             index = cache.tensor("index_key")
             self.index_k_cache = [index[:, layer] for layer in range(num_layers)]
-            # DSA FP8 indexer scoring: a parallel paged FP8 index-K cache in the
-            # 132-byte block-contiguous layout the deep_gemm paged-MQA-logits
-            # kernel reads (per page: [page_size*index_head_dim fp8][page_size*
-            # (index_head_dim/128)*4 scale]). ``index_head_dim`` (128) => 128 fp8
-            # + 4 scale = 132 bytes/token.
-            index_fp8 = cache.tensor("index_key_fp8")
-            self.index_fp8_bytes = index_fp8.shape[-1] // page_size
-            self.index_k_fp8_cache = [
-                index_fp8[:, layer] for layer in range(num_layers)
-            ]
+            self.index_k_fp8_cache = None
+            if index_key_fp8:
+                # DSA FP8 indexer scoring: a parallel paged FP8 index-K cache in
+                # the 132-byte block-contiguous layout the deep_gemm paged-MQA-
+                # logits kernel reads (per page: [page_size*index_head_dim fp8]
+                # [page_size*(index_head_dim/128)*4 scale]). ``index_head_dim``
+                # (128) => 128 fp8 + 4 scale = 132 bytes/token.
+                index_fp8 = cache.tensor("index_key_fp8")
+                self.index_fp8_bytes = index_fp8.shape[-1] // page_size
+                self.index_k_fp8_cache = [
+                    index_fp8[:, layer] for layer in range(num_layers)
+                ]
         else:
             self.index_k_cache = None
             self.index_k_fp8_cache = None
@@ -877,6 +881,7 @@ class MemoryManager:
         dsv4_kv_cache_config: Optional[DeepseekV4KVCacheConfig] = None,
         max_running_seqs: int = 256,
         index_head_dim: int = 0,
+        index_key_fp8: bool = False,
         qk_rope_head_dim: int = 0,
         mla_cache_fp8: bool = False,
         speculative_num_draft_tokens: int = 0,
@@ -905,6 +910,9 @@ class MemoryManager:
                 whole number of one layer's K page, so a single page-major
                 view addresses every layer's K (or V) page as one row.
             kv_dtype: dtype of the explicit K/V banks (``None``: ``dtype``).
+            index_head_dim: width of a per-layer indexer key bank (0: none).
+            index_key_fp8: also keep DSA's packed FP8 copy of that bank. Each
+                optional bank is allocated only when its model asks for it.
         """
         self.gpu_memory_util = gpu_memory_util
         self.num_layers = num_layers
@@ -915,8 +923,10 @@ class MemoryManager:
         self.kv_dtype = dtype if kv_dtype is None else kv_dtype
         self.vocab_size = vocab_size
         self.use_mla = use_mla
-        # DeepSeek Sparse Attention indexer key cache head dim (0 = disabled).
+        # Indexer key cache head dim (0 = disabled), and whether DSA's packed
+        # FP8 copy is kept beside it.
         self.index_head_dim = index_head_dim
+        self.index_key_fp8 = index_head_dim > 0 and index_key_fp8
         # MLA rope head dim, needed to size the native FP8 MLA cache layout.
         self.qk_rope_head_dim = qk_rope_head_dim
         # Whether the MLA latent cache is stored natively in FP8 (DSA). Default
@@ -1046,6 +1056,7 @@ class MemoryManager:
             qk_rope_head_dim=self.qk_rope_head_dim,
             mla_cache_fp8=self.mla_cache_fp8,
             dsv4_kv_cache_config=self.dsv4_kv_cache_config,
+            index_key_fp8=self.index_key_fp8,
         )
 
         if self.ssm_cache_config is not None:
@@ -1097,7 +1108,7 @@ class MemoryManager:
         cache_names = ", ".join(arena.allocator.cache_type_names)
         logger.info(
             "%s cache arena: %.2f GiB, physical page %.2f KB; registered caches: "
-            "%s; KV=%d pages (%d tokens/page, %.2f KB/token)",
+            "%s; KV=%d pages (%d tokens/page, %.2f KB/token: %s)",
             "Warmup",
             committed_bytes / (1 << 30),
             physical_page_bytes / 1024,
@@ -1105,6 +1116,7 @@ class MemoryManager:
             self.num_pages,
             self.page_size,
             kv_slot_bytes / (1024 * self.page_size),
+            self.kv_bank_summary(kv_layout),
         )
         if usable_ssm_slots is not None:
             logger.info(
@@ -1131,6 +1143,14 @@ class MemoryManager:
         self.kv_cache_dtype = "auto"
         self.k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
         self.v_scale = self.k_scale
+
+    def kv_bank_summary(self, layout: CacheLayout) -> str:
+        """Each K/V-page bank's share of a token, so an allocated but unused
+        bank shows in the startup log."""
+        return ", ".join(
+            f"{tensor.name} {tensor.nbytes / (1024 * self.page_size):.2f} KB"
+            for tensor in layout.tensors
+        )
 
     @staticmethod
     def _agree_page_grid(layouts) -> Tuple[int, Dict[str, int]]:
@@ -1368,31 +1388,29 @@ class MemoryManager:
                 )
 
         if self.index_head_dim > 0 and self.dsv4_kv_cache_config is None:
-            if self.index_head_dim % _DSA_FP8_TILE:
-                raise ValueError(
-                    f"index_head_dim {self.index_head_dim} must be divisible by "
-                    f"{_DSA_FP8_TILE}"
+            tensors.append(
+                CacheTensorLayout(
+                    "index_key",
+                    self.dtype,
+                    (self.num_layers, self.page_size, self.index_head_dim),
                 )
-            index_fp8_bytes = self.index_head_dim + (
-                self.index_head_dim // _DSA_FP8_TILE
-            ) * 4
-            tensors.extend(
-                (
-                    CacheTensorLayout(
-                        "index_key",
-                        self.dtype,
-                        (self.num_layers, self.page_size, self.index_head_dim),
-                    ),
+            )
+            if self.index_key_fp8:
+                if self.index_head_dim % _DSA_FP8_TILE:
+                    raise ValueError(
+                        f"index_head_dim {self.index_head_dim} must be divisible by "
+                        f"{_DSA_FP8_TILE}"
+                    )
+                index_fp8_bytes = self.index_head_dim + (
+                    self.index_head_dim // _DSA_FP8_TILE
+                ) * 4
+                tensors.append(
                     CacheTensorLayout(
                         "index_key_fp8",
                         torch.uint8,
-                        (
-                            self.num_layers,
-                            self.page_size * index_fp8_bytes,
-                        ),
-                    ),
+                        (self.num_layers, self.page_size * index_fp8_bytes),
+                    )
                 )
-            )
         if self.kv_layer_rows_aligned and self.dsv4_kv_cache_config is None:
             # K and V banks start at multiples of one layer's page (row); a
             # trailing pad makes the entry a multiple too, so row r of layer l

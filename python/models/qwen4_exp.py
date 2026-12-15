@@ -805,9 +805,9 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
             for layer in self.model.layers
             if layer.self_attn is not None
         )
-        self.index_head_dim = (
-            (2 * parsed.indexer_head_dim + attn.rotary_emb.rotary_dim + 127) // 128
-        ) * 128
+        # Index cache entry: raw key, compressed key, then the rotary cos/sin
+        # of the block's first token.
+        self.index_head_dim = 2 * parsed.indexer_head_dim + attn.rotary_emb.rotary_dim
         self.requires_mrope_buffer = bool(
             getattr(attn.rotary_emb, "mrope_section", None)
         )

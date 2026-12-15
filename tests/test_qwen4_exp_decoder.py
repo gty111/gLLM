@@ -166,6 +166,8 @@ def make_inputs(model, speculative_num_draft_tokens=0):
     manager.kv_head_num = model.num_kv_heads
     manager.kv_head_dim = model.head_dim
     manager.index_head_dim = model.index_head_dim
+    manager.index_key_fp8 = False
+    manager.kv_dtype = torch.bfloat16
     manager.use_mla = False
     manager.kv_layer_rows_aligned = model.kv_layer_rows_aligned
     manager.dsv4_kv_cache_config = manager.dsv4_state_cache_config = None

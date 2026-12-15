@@ -715,9 +715,11 @@ class ModelRunner(
             dsv4_state_cache_config=dsv4_state_cache_config,
             dsv4_kv_cache_config=dsv4_kv_cache_config,
             max_running_seqs=self.max_running_seqs,
-            # DeepSeek Sparse Attention (V3.2): non-zero => allocate a parallel
-            # paged indexer key cache. 0 for every other model.
+            # Indexer key cache width (DSA, Qwen4 QSA): non-zero => allocate a
+            # parallel paged indexer key cache. 0 for every other model.
             index_head_dim=getattr(self.model, "index_head_dim", 0),
+            # DSA's packed FP8 copy of the indexer key cache, on request only.
+            index_key_fp8=getattr(self.model, "index_key_fp8", False),
             # MLA rope head dim (needed to size the native FP8 MLA cache for DSA).
             qk_rope_head_dim=getattr(self.model, "qk_rope_head_dim", 0),
             # Sparse attention kernels that bind one K/V view for every layer.
