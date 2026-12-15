@@ -406,7 +406,10 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
             return QsaForwardMetadata(None, None, direct_prefix=True)
         page_size = segment.page_size
         capturing = torch.cuda.is_current_stream_capturing()
-        search_context = None if capturing else input_data.block_table_cols * page_size
+        search_context = (
+            None if capturing or getattr(input_data, "full_width_selection", False)
+            else input_data.block_table_cols * page_size
+        )
         lens = plan.query_lens
         if not lens:
             return QsaForwardMetadata(None, search_context)
@@ -494,7 +497,9 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
     def search_context(self, metadata, input_data, page_size):
         if metadata is not None:
             return metadata.search_context
-        if torch.cuda.is_current_stream_capturing():
+        if torch.cuda.is_current_stream_capturing() or getattr(
+            input_data, "full_width_selection", False
+        ):
             return None
         return input_data.block_table_cols * page_size
 

@@ -1000,6 +1000,10 @@ class ModelRunner(
         # graph-capture blocks, which stay in the graph pools (already out of
         # the free memory) or are never needed again.
         transient_peak, reserve_growth = self._measure_peak(self.profile_run)
+        logger.info(
+            "Forward profile: %.2f GiB transient peak, %.2f GiB allocator growth",
+            transient_peak / (1 << 30), reserve_growth / (1 << 30),
+        )
         if self.use_mm and is_first_pp_rank() and self.config.disagg_config is None:
             # A step encodes its media before its forward, so the larger of
             # the two peaks bounds it.
@@ -1161,6 +1165,9 @@ class ModelRunner(
         stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullcontext()
         # The startup profile also covers a speculative step's own tensors.
         step_ctx = self.mtp_profile_step() if stream is None else _nullcontext()
+        # It also holds the selection scratch of a step with the longest
+        # history, which a dummy prefill from an empty prefix never reaches.
+        self.input_data.full_width_selection = stream is None
         with stream_ctx, step_ctx:
             self._prepare_attention_metadata(self.input_data)
             if is_first_pp_rank():
@@ -1171,6 +1178,7 @@ class ModelRunner(
                     self.input_hidden_states[:num_cal_tokens],
                     self.input_residual[:num_cal_tokens],
                 )
+        self.input_data.full_width_selection = False
         # Wait for the dummy forward to finish before returning so all lazy
         # init has completed (required by the capture-stream warmup) and the
         # startup memory profile reflects the real peak.

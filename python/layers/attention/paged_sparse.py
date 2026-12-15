@@ -519,51 +519,19 @@ def selection_extent(max_context, search_context, *, page_size, ratio, budget):
     return context, min(budget // ratio, max(1, triton.cdiv(context, ratio)))
 
 
-def select_paged_query(
-    query,
-    cache,
-    table,
-    positions,
-    requests,
-    *,
-    max_context,
-    page_size,
-    ratio,
-    budget,
-    search_context=None,
-    block_ids=False,
-    prefill_layout=None,
+# Selection scores are fp32 ``[rows, blocks]``; a step whose rows and context
+# would need more than this scores in row slices.
+_SCORES_BYTES = 512 << 20
+
+
+def _choose_blocks(
+    query, cache, table, positions, requests, prefill_layout,
+    *, blocks, count, max_context, page_size, ratio, windowed_rows,
 ):
-    """Return each query's selected logical tokens, -1 padded.
+    """The ``count`` top-scoring visible blocks of each query row.
 
-    ``prefill_layout`` is ``(query_start_loc, max_query_len)`` for a ragged
-    eager batch whose rows are grouped by request; scoring then shares key
-    loads across each request's rows.
-
-    With ``block_ids`` it returns the selected completed blocks instead, as
-    int32 ``[queries, count]`` with the valid IDs first; the caller appends
-    the open block's causal tail itself.
+    ``windowed_rows``: the step has rows enough for the windowed top-k.
     """
-    context, count = selection_extent(
-        max_context, search_context, page_size=page_size, ratio=ratio, budget=budget
-    )
-    blocks = max(1, triton.cdiv(context, ratio))
-    width = count * ratio + ratio - 1
-    if block_ids and search_context is not None and context <= budget:
-        # Every completed visible block fits the budget, in order.
-        ids = torch.arange(count, device=query.device, dtype=torch.int32)
-        visible = (positions[:, None] + 1) // ratio
-        return torch.where(ids[None, :] < visible, ids[None, :], -1).to(torch.int32)
-    selected = torch.empty(
-        (query.shape[0], width), device=query.device, dtype=torch.int64
-    )
-    if search_context is not None and context <= budget:
-        # Every visible token fits. Scores cannot remove any key, so skip the
-        # index GEMM/top-k and emit the complete causal prefix directly.
-        _select_visible_tokens[(query.shape[0], triton.cdiv(width, 256))](
-            positions, selected, width, 256
-        )
-        return selected
     scores = torch.empty(
         query.shape[0], blocks, device=query.device, dtype=torch.float32
     )
@@ -641,11 +609,9 @@ def select_paged_query(
             tile,
             use_dot,
         )
-    # The windowed engine has a fixed cost (~40 us) and only wins from about
-    # a thousand rows; small mixed steps stay on the ragged kernel.
     windowed = (
         _windowed_topk(count, triton.cdiv(max_context, ratio))
-        if prefill_layout is not None and blocks % 4 == 0 and query.shape[0] >= 1024
+        if prefill_layout is not None and blocks % 4 == 0 and windowed_rows
         else None
     )
     if windowed is not None:
@@ -666,6 +632,87 @@ def select_paged_query(
             tie_break=1,
             dsa_graph_safe=True,
         )
+    return chosen
+
+
+def select_paged_query(
+    query,
+    cache,
+    table,
+    positions,
+    requests,
+    *,
+    max_context,
+    page_size,
+    ratio,
+    budget,
+    search_context=None,
+    block_ids=False,
+    prefill_layout=None,
+):
+    """Return each query's selected logical tokens, -1 padded.
+
+    ``prefill_layout`` is ``(query_start_loc, max_query_len)`` for a ragged
+    eager batch whose rows are grouped by request; scoring then shares key
+    loads across each request's rows.
+
+    With ``block_ids`` it returns the selected completed blocks instead, as
+    int32 ``[queries, count]`` with the valid IDs first; the caller appends
+    the open block's causal tail itself.
+    """
+    context, count = selection_extent(
+        max_context, search_context, page_size=page_size, ratio=ratio, budget=budget
+    )
+    blocks = max(1, triton.cdiv(context, ratio))
+    width = count * ratio + ratio - 1
+    if block_ids and search_context is not None and context <= budget:
+        # Every completed visible block fits the budget, in order.
+        ids = torch.arange(count, device=query.device, dtype=torch.int32)
+        visible = (positions[:, None] + 1) // ratio
+        return torch.where(ids[None, :] < visible, ids[None, :], -1).to(torch.int32)
+    selected = torch.empty(
+        (query.shape[0], width), device=query.device, dtype=torch.int64
+    )
+    if search_context is not None and context <= budget:
+        # Every visible token fits. Scores cannot remove any key, so skip the
+        # index GEMM/top-k and emit the complete causal prefix directly.
+        _select_visible_tokens[(query.shape[0], triton.cdiv(width, 256))](
+            positions, selected, width, 256
+        )
+        return selected
+    rows = query.shape[0]
+    # The windowed engine has a fixed cost (~40 us) and only wins from about
+    # a thousand rows; small mixed steps stay on the ragged kernel. Decided
+    # for the whole step, so row slices pick (and break ties) as one pass.
+    windowed_rows = rows >= 1024
+    step = rows
+    if rows * blocks * 4 > _SCORES_BYTES:
+        step = max(64, _SCORES_BYTES // (blocks * 4) // 64 * 64)
+    if step >= rows:
+        chosen = _choose_blocks(
+            query, cache, table, positions, requests, prefill_layout,
+            blocks=blocks, count=count, max_context=max_context, page_size=page_size, ratio=ratio,
+            windowed_rows=windowed_rows,
+        )
+    else:
+        # A long context scores in row slices: rows are independent, and the
+        # fp32 scores stay bounded whatever the context length.
+        chosen = None
+        for first in range(0, rows, step):
+            last = min(rows, first + step)
+            layout = None
+            if prefill_layout is not None:
+                starts, longest = prefill_layout
+                layout = (starts.clamp(first, last) - first, min(longest, last - first))
+            part = _choose_blocks(
+                query[first:last], cache, table, positions[first:last],
+                None if requests is None else requests[first:last], layout,
+                blocks=blocks, count=count, max_context=max_context, page_size=page_size, ratio=ratio,
+                windowed_rows=windowed_rows,
+            )
+            if chosen is None:
+                chosen = part.new_empty((rows, part.shape[1]))
+            chosen[first:last] = part
     if block_ids:
         return chosen.to(torch.int32).contiguous()
     _expand_selected_blocks[(query.shape[0], triton.cdiv(width, 256))](
