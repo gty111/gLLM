@@ -727,6 +727,47 @@ def test_qsa_backend_plans_the_selection_width_of_short_batches():
 
 
 @_SM100
+@torch.inference_mode()
+def test_qsa_backend_profiles_full_width_selection():
+    """The startup profile scores the whole context window, as the longest
+    history does; the forward's plan then takes the full selection width."""
+    from types import SimpleNamespace
+
+    from gllm.layers.attention.sparse.qsa import QsaSparseAttentionBackend
+
+    reqs, page, ratio, budget = [(0, 40), (3, 6), (20, 1)], 16, 4, 2048
+    case = _block_sparse_case(reqs)
+    query, table = case["query"], case["table"]
+    backend = QsaSparseAttentionBackend(
+        heads=query.shape[1], kv_heads=case["keys"].shape[3], dim=query.shape[2],
+        ratio=ratio, budget=budget, max_context=32768, dtype=query.dtype,
+    )
+    input_data = SimpleNamespace(
+        memory_manager=SimpleNamespace(segment=SimpleNamespace(page_size=page)),
+        block_table_cols=table.shape[1], block_table=table, seq_lens=case["lengths"],
+        full_width_selection=True,
+    )
+    metadata = backend.prepare_metadata(
+        input_data, SimpleNamespace(query_lens=[q for _, q in reqs])
+    )
+    assert metadata.search_context is None
+    assert backend.search_context(None, input_data, page) is None
+    # The plan key holds its selection width (count).
+    assert metadata.plan is not None and metadata.plan.key[5] == budget // ratio
+    scale = query.shape[2] ** -0.5
+    keys, values = case["keys"][:, 0], case["values"][:, 0]
+    actual = backend.attend(
+        metadata, query, keys, values, table, case["block_ids"], case["requests"],
+        case["positions"], page_size=page, scale=scale, layer=0,
+    )
+    expected = paged_sparse_attention(
+        query, keys, values, table, _expanded_selection(case), case["requests"],
+        page_size=page, scale=scale,
+    )
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+@_SM100
 @pytest.mark.parametrize("rows_each", [1, 4])
 @torch.inference_mode()
 def test_block_sparse_uniform_plan_replays_in_cuda_graph(rows_each):

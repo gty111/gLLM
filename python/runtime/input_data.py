@@ -141,6 +141,9 @@ class InputData:
         # splits from their own staging buffers.
         self.forward_metadata_plan: Optional[ForwardMetadataPlan] = None
         self.qsa_verify_direct_prefix = False
+        # Set by the startup profile: sparse selection scores the whole
+        # context window, as a step with the longest history does.
+        self.full_width_selection = False
 
         if self.use_mla:
             self.chunked_prefill_workspace_size = 128 * 1024
