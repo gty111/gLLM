@@ -806,3 +806,43 @@ def test_block_id_selection_expands_to_token_selection(search):
     torch.testing.assert_close(
         expanded.sort(-1).values, tokens.sort(-1).values, atol=0, rtol=0
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize("ragged", [False, True])
+@pytest.mark.parametrize("block_ids", [False, True])
+@pytest.mark.parametrize("lens,contexts,pages,budget", [
+    ([3, 300, 1, 250], [100, 2000, 3500, 600], 256, 256),
+    # Rows enough for the windowed top-k, which slices must keep using.
+    ([1100], [12000], 1024, 2048),
+])
+@torch.inference_mode()
+def test_row_sliced_scoring_selects_the_same_blocks(lens, contexts, pages, budget, ragged, block_ids, monkeypatch):
+    """A long context scores in row slices (bounded fp32 scores); every row,
+    padding included, must select what one pass selects."""
+    from gllm.layers.attention import paged_sparse
+
+    torch.manual_seed(53)
+    heads, dim, page, ratio, pad = 4, 128, 16, 4, 7
+    rows = sum(lens) + pad
+    q = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
+    cache = torch.randn(pages, page, 1, dim * 2, device="cuda", dtype=q.dtype)
+    table = torch.stack([torch.randperm(pages, device="cuda").int() for _ in lens]).contiguous()
+    requests = torch.cat(
+        [torch.full((n,), r) for r, n in enumerate(lens)] + [torch.zeros(pad)]
+    ).to(device="cuda", dtype=torch.int64)
+    positions = torch.cat(
+        [torch.arange(c, c + n) for c, n in zip(contexts, lens)] + [torch.zeros(pad)]
+    ).to(device="cuda", dtype=torch.int32)
+    starts = torch.tensor([0] + lens, device="cuda").cumsum(0).int()
+    kwargs = dict(max_context=pages * page, page_size=page, ratio=ratio, budget=budget,
+                  search_context=pages * page, block_ids=block_ids,
+                  prefill_layout=(starts, max(lens)) if ragged else None)
+    expected = select_paged_query(q, cache, table, positions, requests, **kwargs)
+    blocks = pages * page // ratio
+    # 64-row slices: several per request, and a request split across slices.
+    monkeypatch.setattr(paged_sparse, "_SCORES_BYTES", 64 * blocks * 4)
+    actual = select_paged_query(q, cache, table, positions, requests, **kwargs)
+    torch.testing.assert_close(actual.sort(-1).values, expected.sort(-1).values, atol=0, rtol=0)
+    if ragged and block_ids:
+        assert (actual[sum(lens):] == -1).all()
