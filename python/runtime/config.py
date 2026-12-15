@@ -59,6 +59,7 @@ class EngineConfig:
     ple_cpu_offload: bool = False
     ssm_snapshot_stride_tokens: int = 256
     mla_cache_dtype: str = "bf16"
+    kv_cache_dtype: str = "auto"
     # CUDA graphs
     disable_cuda_graph: bool = False
     piecewise_cuda_graph: Optional[bool] = True

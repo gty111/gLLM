@@ -871,6 +871,7 @@ class MemoryManager:
         kv_head_dim: int,
         vocab_size: int,
         use_mla: bool = False,
+        kv_dtype: Optional[torch.dtype] = None,
         ssm_cache_config: Optional[SSMCacheConfig] = None,
         dsv4_state_cache_config: Optional[DeepseekV4StateCacheConfig] = None,
         dsv4_kv_cache_config: Optional[DeepseekV4KVCacheConfig] = None,
@@ -903,6 +904,7 @@ class MemoryManager:
             kv_layer_rows_aligned: pad each explicit K/V cache entry to a
                 whole number of one layer's K page, so a single page-major
                 view addresses every layer's K (or V) page as one row.
+            kv_dtype: dtype of the explicit K/V banks (``None``: ``dtype``).
         """
         self.gpu_memory_util = gpu_memory_util
         self.num_layers = num_layers
@@ -910,6 +912,7 @@ class MemoryManager:
         self.kv_head_num = kv_head_num
         self.kv_head_dim = kv_head_dim
         self.dtype = dtype
+        self.kv_dtype = dtype if kv_dtype is None else kv_dtype
         self.vocab_size = vocab_size
         self.use_mla = use_mla
         # DeepSeek Sparse Attention indexer key cache head dim (0 = disabled).
@@ -1330,8 +1333,8 @@ class MemoryManager:
             )
             tensors.extend(
                 (
-                    CacheTensorLayout("key", self.dtype, shape),
-                    CacheTensorLayout("value", self.dtype, shape),
+                    CacheTensorLayout("key", self.kv_dtype, shape),
+                    CacheTensorLayout("value", self.kv_dtype, shape),
                 )
             )
         else:
@@ -1394,7 +1397,7 @@ class MemoryManager:
             # K and V banks start at multiples of one layer's page (row); a
             # trailing pad makes the entry a multiple too, so row r of layer l
             # in entry p is row ``p * rows_per_entry + l`` of a row view.
-            row = self.page_size * self.kv_head_num * self.kv_head_dim * get_dtype_bytes(self.dtype)
+            row = self.page_size * self.kv_head_num * self.kv_head_dim * get_dtype_bytes(self.kv_dtype)
             used = CacheLayout("kv_cache", tuple(tensors)).entry_bytes
             pad = -used % row
             if pad:

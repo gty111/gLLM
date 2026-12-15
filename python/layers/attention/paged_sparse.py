@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 from flashinfer import top_k_ragged_transform
 
+from gllm.layers.ops.fp8_e4m3 import E4M3_HALF_SCALE, e4m3_to_half
+
 
 @triton.jit
 def _compress_index(
@@ -331,6 +333,9 @@ def _paged_gqa(
     BM: tl.constexpr,
     BN: tl.constexpr,
     DIRECT_PREFIX: tl.constexpr = False,
+    K_SCALE=1.0,
+    V_SCALE=1.0,
+    FP8: tl.constexpr = False,
 ):
     row, kv_head, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     h = kv_head * GROUP + tl.arange(0, BM)
@@ -383,7 +388,13 @@ def _paged_gqa(
                 valid[:, None],
                 0,
             )
+            if FP8:
+                # K_SCALE / V_SCALE carry the cache scales and the decode's 256.
+                k = e4m3_to_half(k).to(q.dtype)
+                v = e4m3_to_half(v).to(q.dtype)
             scores = tl.dot(q, k) * (SCALE * 1.4426950408889634)
+            if FP8:
+                scores = scores * K_SCALE
             scores = tl.where(valid[None, :], scores, -1.0e30)
             updated = tl.maximum(maximum, tl.max(scores, 1))
             alpha = tl.exp2(maximum - updated)
@@ -395,6 +406,8 @@ def _paged_gqa(
             )
             denominator = denominator * alpha + tl.sum(probability, 1)
             maximum = updated
+    if FP8:
+        accumulator = accumulator * V_SCALE
     if SPLITS == 1:
         tl.store(
             O + row * Q0 + h[:, None] * Q1 + d[None, :],
@@ -723,11 +736,17 @@ def select_paged_query(
 
 def paged_sparse_attention(
     query, keys, values, table, selected, requests, *, page_size, scale,
-    prefill_num_warps=4, causal_positions=None,
+    prefill_num_warps=4, causal_positions=None, k_scale=1.0, v_scale=1.0,
 ):
-    """Attend sparse token indices or read a complete causal prefix from the page table."""
+    """Attend sparse token indices or read a complete causal prefix from the page table.
+
+    ``float8_e4m3fn`` K/V hold each value divided by ``k_scale`` / ``v_scale``.
+    """
     query = query.contiguous()
     output = torch.empty_like(query)
+    fp8 = keys.dtype == torch.float8_e4m3fn
+    if fp8:
+        keys, values = keys.view(torch.uint8), values.view(torch.uint8)
     if query.dtype in (torch.bfloat16, torch.float16) and query.shape[2] in (
         64,
         128,
@@ -795,6 +814,9 @@ def paged_sparse_attention(
             max(16, triton.next_power_of_2(heads // kv_heads)),
             64,
             DIRECT_PREFIX=direct_prefix,
+            K_SCALE=k_scale * E4M3_HALF_SCALE,
+            V_SCALE=v_scale * E4M3_HALF_SCALE,
+            FP8=fp8,
             num_warps=prefill_num_warps if splits == 1 else 4,
         )
         if splits > 1:
@@ -812,6 +834,8 @@ def paged_sparse_attention(
         return output
     if causal_positions is not None:
         raise ValueError("Direct-prefix GQA requires a supported FP16 or BF16 head dimension")
+    if fp8:
+        raise ValueError("FP8 K/V requires a BF16 or FP16 query with head dimension 64, 128 or 256")
     _paged_sparse[(query.shape[0], query.shape[1])](
         query,
         keys,

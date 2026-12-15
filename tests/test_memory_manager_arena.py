@@ -235,3 +235,24 @@ def test_recurrent_request_bound_covers_what_the_arena_can_run():
     arena = CacheArena(torch.empty(budget, dtype=torch.uint8),
                        physical_page_bytes=state.entry_bytes)
     assert arena.register_cache(state).num_slots // 4 <= 10
+
+
+def test_fp8_kv_banks_halve_the_entry_and_keep_layer_rows_aligned():
+    kwargs = dict(num_layers=3, dtype=torch.bfloat16, page_size=4, kv_head_num=2,
+                  kv_head_dim=8, vocab_size=32, index_head_dim=128,
+                  kv_layer_rows_aligned=True)
+    bf16 = MemoryManager(0.9, **kwargs)._kv_cache_layout()
+    manager = MemoryManager(0.9, kv_dtype=torch.float8_e4m3fn, **kwargs)
+    fp8 = manager._kv_cache_layout()
+    bank = 3 * 4 * 2 * 8  # layers x page x heads x dim elements
+    sizes = {t.name: (t.dtype, t.nbytes) for t in fp8.tensors}
+    assert sizes["key"] == sizes["value"] == (torch.float8_e4m3fn, bank)
+    assert {t.name: t.nbytes for t in bf16.tensors}["key"] == 2 * bank
+    assert fp8.entry_bytes < bf16.entry_bytes
+    # Every layer's K (or V) page is a row of a page-major view.
+    row = 4 * 2 * 8
+    assert fp8.entry_bytes % row == 0
+    arena, cache = _arena_for(fp8)
+    segment = Segment(3, 4, 2, 8, False, cache, index_head_dim=128)
+    assert segment.k_cache[1].dtype == segment.v_cache[2].dtype == torch.float8_e4m3fn
+    assert segment.k_cache[0].stride(0) % row == 0

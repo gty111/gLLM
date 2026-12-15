@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from gllm.layers.ops.fp8_e4m3 import float_to_e4m3
+
 
 @triton.jit
 def _norm_rope(
@@ -93,6 +95,9 @@ def _prepare_qsa(
     BD: tl.constexpr,
     BI: tl.constexpr,
     BE: tl.constexpr,
+    K_INV,
+    V_INV,
+    FP8: tl.constexpr,
 ):
     row, head = tl.program_id(0), tl.program_id(1)
     if head < HEADS:
@@ -143,6 +148,10 @@ def _prepare_qsa(
             d < DIM,
             0,
         )
+        if FP8:
+            # Byte views of float8_e4m3fn banks, stored over the cache scales.
+            k = float_to_e4m3(k * K_INV)
+            v = float_to_e4m3(v.to(tl.float32) * V_INV)
         tl.store(KCache + page * K0 + offset * K1 + head * K2 + d, k, (d < DIM) & live)
         tl.store(VCache + page * V0 + offset * V1 + head * V2 + d, v, (d < DIM) & live)
     if head < INDEX_HEADS:
@@ -216,9 +225,17 @@ def prepare_qsa(
     rotary_dim,
     eps,
     page_size,
+    k_scale=1.0,
+    v_scale=1.0,
 ):
-    """Publish raw caches before the separate compressed-index update launch."""
+    """Publish raw caches before the separate compressed-index update launch.
+
+    ``float8_e4m3fn`` K/V banks store each value divided by its cache scale.
+    """
     rows = qkv.shape[0]
+    fp8 = keys.dtype == torch.float8_e4m3fn
+    if fp8:
+        keys, values = keys.view(torch.uint8), values.view(torch.uint8)
     q = qkv.new_empty((rows, heads, head_dim))
     iq = index.new_empty((rows, index_heads, index_dim))
     requests = torch.empty(rows, device=qkv.device, dtype=torch.int32)
@@ -260,6 +277,9 @@ def prepare_qsa(
         triton.next_power_of_2(head_dim),
         triton.next_power_of_2(index_dim),
         triton.next_power_of_2(index_cache.shape[-1]),
+        1.0 / k_scale,
+        1.0 / v_scale,
+        fp8,
         num_warps=4,
         enable_fp_fusion=False,
     )
