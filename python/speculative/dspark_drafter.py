@@ -203,7 +203,7 @@ class DSparkDrafter(Drafter):
         nd = len(decode_seqs)
         dev = req.x1_gpu.device
         if sampled:
-            temps, top_ks, top_ps = r._mtp_sample_params(decode_seqs, dev)
+            temps, top_ks, top_ps = r._mtp_sample_params(nd)
             graphs = self.sampled_graphs if sparse else {}
         else:
             graphs = self.greedy_graphs
@@ -248,7 +248,7 @@ class DSparkDrafter(Drafter):
             return DraftResult(drafts_gpu=self.propose(anchors, context_lens, block_table))
         if sparse:
             record = []
-            pick = self._sparse_pick(temps, top_ks, top_ps, r._mtp_kpad(decode_seqs), record)
+            pick = self._sparse_pick(temps, top_ks, top_ps, r._mtp_kpad(nd), record)
             drafts = self.propose_with(anchors, context_lens, block_table, pick)
             return DraftResult(drafts_gpu=drafts, q=r._q_sparse(
                 *(torch.stack(part, dim=1) for part in zip(*record))))

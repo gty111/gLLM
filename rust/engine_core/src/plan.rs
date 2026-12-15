@@ -17,6 +17,8 @@ pub struct BatchPlan {
     pub chain: bool,
     /// Request slot of each row.
     pub req: Vec<u32>,
+    /// Request id of each row.
+    pub seq: Vec<u64>,
     /// Device page-table row of each row and the pages it holds (empty
     /// when the runner owns rows).
     pub row: Vec<u32>,
@@ -186,7 +188,7 @@ impl Output {
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
 pub const PLAN_HEADER: usize = 19;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 12;
+pub const PLAN_VERSION: i64 = 13;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -218,7 +220,7 @@ impl BatchPlan {
     /// `ctx` with the accepted length, on the device.
     ///
     /// Then the host section: req, row, ctx, qlen, device_input, samples, next,
-    /// logprobs, prompt logprobs, prev row, tokens, admitted `(req, seq_id)` pairs, state ops
+    /// logprobs, prompt logprobs, prev row, seq, tokens, admitted `(req, seq_id)` pairs, state ops
     /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released,
     /// media encodes (`req, item, n, n slots` each), media reads (`req,
     /// items`, then `n, n slots` per item), media zeroes.
@@ -331,6 +333,7 @@ impl BatchPlan {
         w.extend(self.logprobs.iter().map(|&x| x as i64));
         w.extend(self.prompt_logprobs.iter().map(|&x| x as i64));
         w.extend(self.prev_row.iter().map(|&x| x as i64));
+        w.extend(self.seq.iter().map(|&x| x as i64));
         w.extend(self.tokens.iter().map(|&x| x as i64));
         for &(req, seq_id) in &self.admitted {
             w.extend_from_slice(&[req as i64, seq_id as i64]);

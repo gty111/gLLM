@@ -307,8 +307,8 @@ class MtpHeadDrafter(Drafter):
             def sample_step(logits):
                 return logits.argmax(dim=-1).to(torch.int64)
         elif sparse:
-            temps, top_ks, top_ps = r._mtp_sample_params(decode_seqs, dev)
-            k_pad = r._mtp_kpad(decode_seqs)
+            temps, top_ks, top_ps = r._mtp_sample_params(nd)
+            k_pad = r._mtp_kpad(nd)
 
             def sample_step(logits):
                 qv, qi = r._mtp_sparse_probs(logits, temps, top_ks, top_ps, k_pad)
@@ -324,7 +324,7 @@ class MtpHeadDrafter(Drafter):
                 return tok
         else:
             def sample_step(logits):
-                q = r._mtp_probs_from_logits(logits, decode_seqs)  # [nd, vocab]
+                q = r._mtp_probs_from_logits(logits, nd)  # [nd, vocab]
                 tok = (
                     torch.multinomial(q, num_samples=1, generator=gen)
                     .squeeze(1)
@@ -463,11 +463,9 @@ class MtpHeadDrafter(Drafter):
         if bucket > nd:
             self._d_hidden[nd:bucket].zero_()
         if sampled:
-            # Fill per-seq sampling params into the static buffers the graph
-            # reads. Via the pinned staging (D2D copies here) -- the previous
-            # ``torch.tensor(list, device=cuda)`` form was three pageable H2Ds,
-            # i.e. three implicit stream syncs per draft chain.
-            _temps, _top_ks, _top_ps = r._mtp_sample_params(decode_seqs, dev)
+            # Copy the plan's sampling inputs, already on the device, into the
+            # static buffers the graph reads.
+            _temps, _top_ks, _top_ps = r._mtp_sample_params(nd)
             self._d_temp[:nd, 0].copy_(_temps.squeeze(1))
             self._d_topk[:nd].copy_(_top_ks)
             self._d_topp[:nd].copy_(_top_ps)

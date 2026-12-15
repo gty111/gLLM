@@ -77,13 +77,14 @@ pub trait Runner {
     /// row the committed tokens (empty for a row that samples nothing) and
     /// any logprobs the row's request asked for.
     fn collect(&mut self, step: u64) -> Result<Collected>;
-    /// Whether the decode rows `seq_ids`, with `ctx` cached tokens each,
-    /// speculate this step. Asked only when the core reserved the verify
-    /// window for them.
-    fn speculate(&mut self, seq_ids: &[u64], ctx: &[usize]) -> Result<bool>;
-    /// Whether the speculative step for `seq_ids` can continue the one in
-    /// flight on the device; otherwise the core collects it first.
-    fn can_chain(&mut self, seq_ids: &[u64]) -> Result<bool>;
+    /// Whether the decode rows `seq_ids`, in request slots `reqs` with
+    /// `ctx` cached tokens each, speculate this step. Asked only when the
+    /// core reserved the verify window for them.
+    fn speculate(&mut self, seq_ids: &[u64], reqs: &[u32], ctx: &[usize]) -> Result<bool>;
+    /// Whether the speculative step for decode rows `seq_ids`, of resolved
+    /// top-k `top_ks` (1 for greedy rows), can continue the one in flight
+    /// on the device; otherwise the core collects it first.
+    fn can_chain(&mut self, seq_ids: &[u64], top_ks: &[i32]) -> Result<bool>;
 }
 
 /// Where a retired request's pages go.
@@ -1443,6 +1444,7 @@ impl Core {
             }
             let req = self.reqs[r as usize].as_mut().unwrap();
             plan.req.push(r);
+            plan.seq.push(req.seq_id);
             plan.ctx.push(ctx as u32);
             plan.qlen.push(qlen as u32);
             plan.device_input.push(device);
@@ -1624,10 +1626,27 @@ impl Core {
                 self.reqs[r.req as usize].as_ref().filter(|q| q.seq_id == r.seq_id)
                     .is_none_or(|q| q.extras.logprobs < 0 && (i < n || !q.owes_prompt_logprobs()))
             });
-        Ok((fits && rn.speculate(&ids, &ctx)?).then_some(ids))
+        let reqs: Vec<u32> = batch.rows[..n].iter().map(|r| r.req).collect();
+        Ok((fits && rn.speculate(&ids, &reqs, &ctx)?).then_some(ids))
     }
 
     /// Leading rows of the prefetched step that belong to `ids`.
+    /// Resolved top-k of the prefetched step's first `n` rows, as the plan
+    /// stages them.
+    fn top_ks(&self, n: usize) -> Vec<i32> {
+        self.running.front().map_or_else(Vec::new, |b| {
+            b.rows[..n]
+                .iter()
+                .map(|r| {
+                    self.reqs[r.req as usize]
+                        .as_ref()
+                        .filter(|q| q.seq_id == r.seq_id)
+                        .map_or(1, |q| q.extras.sampling.2)
+                })
+                .collect()
+        })
+    }
+
     fn verify_rows(&self, ids: &[u64]) -> usize {
         self.running
             .front()
@@ -1665,7 +1684,7 @@ impl Core {
             self.running.front().unwrap().rows[..verify].iter().all(|r| prev.cohort.contains(&r.req))
         });
         let has_prev = !self.spec_flight.is_empty();
-        let chain = has_prev && rn.can_chain(&decode_ids)? && members;
+        let chain = has_prev && rn.can_chain(&decode_ids, &self.top_ks(verify))? && members;
         if has_prev && !chain {
             self.drain_spec(rn)?;
             self.refresh_prefetched();

@@ -263,7 +263,7 @@ class _Runner:
 
     # ---- speculation --------------------------------------------------
 
-    def mtp_begin_iter(self, n, *, seqs=None, ctx=None):
+    def mtp_begin_iter(self, n, *, seq_ids=None, reqs=None, ctx=None):
         if not n:
             return False
         # Now and then a plain step, as past the batch-size crossover.
@@ -271,21 +271,22 @@ class _Runner:
         if self.begin_calls % 7 == 0:
             return False
         live = self.live or ()
-        return all(s.seq_id in live or self.relay.get(s.seq_id) == c
-                   for s, c in zip(seqs, ctx))
+        return all(seq_id in live or self.relay.get(seq_id) == c
+                   for seq_id, c in zip(seq_ids, ctx))
 
-    def mtp_async_can_chain(self, seqs):
-        # Now and then a bucket miss: the predecessor drains first.
+    def mtp_async_can_chain(self, top_ks):
+        # Now and then a bucket miss: the predecessor drains first. The core
+        # itself chains only rows of the cohort in flight.
         self.spec_steps += 1
-        return (self.live is not None and self.spec_steps % 5 != 0
-                and {s.seq_id for s in seqs} <= self.live)
+        return self.live is not None and self.spec_steps % 5 != 0
 
-    def mtp_publish_last_tokens(self, req_of):
-        for seq_id in self.live:
-            self.future_map.last[req_of[seq_id]] = self.dev_last[req_of[seq_id]]
+    def mtp_publish_last_tokens(self):
+        for req in self.live_reqs:
+            self.future_map.last[req] = self.dev_last[req]
 
-    def mtp_async_remap(self, seqs):
-        assert self.live is not None and {s.seq_id for s in seqs} <= self.live
+    def mtp_async_remap(self, nd):
+        seq_ids = self._mtp_staged_step[0].view("seq")[:nd].tolist()
+        assert self.live is not None and set(seq_ids) <= self.live
         self.chained += 1
 
     def prepare_input_mtp(self, seqs):
@@ -337,7 +338,11 @@ class _Runner:
         _stage_rows(prefill, plan, first=len(decode))
         for seq in prefill:
             rows.append([self._run_row(seq, seq._core_req, scatter=False)])
-        self.live = {s.seq_id for s in decode} | {s.seq_id for s in prefill if _SAMPLES[s.seq_id]}
+        live = decode + [s for s in prefill if _SAMPLES[s.seq_id]]
+        self.live = {s.seq_id for s in live}
+        self.live_reqs = [s._core_req for s in live]
+        # The plan names each row's request.
+        assert plan.view("seq").tolist() == [s.seq_id for s in decode + prefill]
         ids = tuple(s.seq_id for s in decode)
         return _Completion(ids, ids + tuple(s.seq_id for s in prefill), rows)
 

@@ -74,7 +74,8 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
     the worker hands it to the runner: ``width`` ids per row, the context
     before each row's uncached last token (``ctx``, default the records')
     and the rows' sampling parameters, and the records' recurrent-state
-    blocks when they hold any. Page-table rows are 0."""
+    blocks when they hold any; the host section names the records' ids and
+    request slots. Page-table rows are 0."""
     n = len(seqs)
     meta = np.zeros((n, ROW_W), dtype=np.int64)
     meta[:, RowField.CTX] = [len(s.token_ids) - 1 for s in seqs] if ctx is None else ctx
@@ -83,10 +84,14 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
     blocks = [getattr(s, "state_blocks", None) for s in seqs]
     state = (np.asarray(blocks, dtype=np.int64)
              if blocks and all(b is not None for b in blocks) else None)
-    plan = Plan(encode_rows(
+    words = np.frombuffer(encode_rows(
         meta, np.zeros(n * width, dtype=np.int64), pack_sampling(seqs, vocab_size),
         num_decode=n, decode_width=width, state=state,
-    ))
+    ), dtype=np.int64).copy()
+    plan = Plan(None, words)
+    # The rows' requests, as the engine core names them.
+    plan.view("seq")[:] = [getattr(s, "seq_id", 0) for s in seqs]
+    plan.view("req")[:] = [getattr(s, "_core_req", None) or 0 for s in seqs]
     return plan, DeviceStep(plan, torch.from_numpy(plan.words.copy()).to(device))
 
 

@@ -926,12 +926,6 @@ class ModelRunner(
         # draft / verify input arrays with persistent pinned staging + a few
         # vectorized CUDA ops writing straight into the static graph buffers.
         self._mtp_gpu_prep = None
-        # Persistent pinned/device staging for the per-seq sampling params (see
-        # ``_mtp_sample_params``); lazily allocated on first use.
-        self._sp_host_f = None
-        self._sp_host_k = None
-        self._sp_dev_f = None
-        self._sp_dev_k = None
         if self.mtp_enabled:
             self._mtp_gpu_prep = MtpGpuPrep(
                 max_bs=max(self.max_running_seqs, 1),

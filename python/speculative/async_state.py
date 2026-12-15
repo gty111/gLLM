@@ -146,6 +146,8 @@ class MtpAsyncBatchState:
         self.width = 1 + k
         self.device = device
         self.seq_ids: Tuple[int, ...] = ()
+        # Each live row's request slot (the engine core's), as ``seq_ids``.
+        self.reqs: Tuple[int, ...] = ()
         self.batch_size = 0
 
         self.context_lens = torch.zeros(
@@ -230,6 +232,7 @@ class MtpAsyncBatchState:
     def install(
         self,
         seq_ids: SequenceType[int],
+        reqs: SequenceType[int],
         context_lens: torch.Tensor,
         relay_tokens: torch.Tensor,
         relay_hidden: torch.Tensor,
@@ -241,6 +244,9 @@ class MtpAsyncBatchState:
         if any(self._busy):
             raise RuntimeError("cannot replace MTP async batch with pending completions")
         self.seq_ids = tuple(int(x) for x in seq_ids)
+        self.reqs = tuple(int(x) for x in reqs)
+        if len(self.reqs) != n:
+            raise ValueError(f"{n} MTP async rows with {len(self.reqs)} request slots")
         self.batch_size = n
         self.context_lens[:n].copy_(context_lens[:n], non_blocking=True)
         self.relay_tokens[:n].copy_(relay_tokens[:n])
@@ -268,6 +274,7 @@ class MtpAsyncBatchState:
         if not n or len(set(rows)) != n or not all(0 <= r < self.batch_size for r in rows):
             raise ValueError(f"cannot remap MTP async rows {rows} of {self.batch_size}")
         ids = tuple(self.seq_ids[r] for r in rows)
+        reqs = tuple(self.reqs[r] for r in rows)
         # A successor remap may be submitted while the predecessor's index
         # H2D is still queued. Preserve the pinned source until that copy ends.
         slot = self._remap_host_next
@@ -328,6 +335,7 @@ class MtpAsyncBatchState:
             self.resume_num_accepted,
         )
         self.seq_ids = ids
+        self.reqs = reqs
         self.batch_size = n
         return True
 
@@ -345,6 +353,7 @@ class MtpAsyncBatchState:
         extra_tokens: torch.Tensor | None = None,
         extra_seq_ids: SequenceType[int] = (),
         new_state_seq_ids: SequenceType[int] = (),
+        new_state_reqs: SequenceType[int] = (),
         new_state_context_lens: torch.Tensor | None = None,
         new_state_tokens: torch.Tensor | None = None,
         new_state_hidden: torch.Tensor | None = None,
@@ -418,6 +427,9 @@ class MtpAsyncBatchState:
             self.relay_hidden[sl].copy_(new_state_hidden[:nn])
             self.resume_num_accepted[sl].fill_(1)
             self.seq_ids = self.seq_ids + new_ids
+            self.reqs = self.reqs + tuple(int(x) for x in new_state_reqs)
+            if len(self.reqs) != n + nn:
+                raise ValueError("new MTP state rows need their request slots")
             self.batch_size = n + nn
 
         extra_ids = tuple(int(x) for x in extra_seq_ids)
@@ -455,4 +467,5 @@ class MtpAsyncBatchState:
         if any(self._busy):
             raise RuntimeError("drain MTP async completions before reset")
         self.seq_ids = ()
+        self.reqs = ()
         self.batch_size = 0

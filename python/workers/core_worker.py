@@ -628,14 +628,14 @@ class CoreWorker(Worker):
             forward_stream.wait_stream(default_stream)
             mr._mtp_staged_step = (plan, self._upload(plan))
             if plan["chain"]:
-                mr.mtp_async_remap(decode)
+                mr.mtp_async_remap(num_decode)
             if prefill:
                 completion = mr.step_once_mtp_mixed(decode, prefill, async_publish=True)
             else:
                 mr.prepare_input_mtp(decode)
                 completion = mr.step_once_mtp_async()
             # A plain step that follows reads each row's last committed token.
-            mr.mtp_publish_last_tokens({s.seq_id: s._core_req for s in seqs})
+            mr.mtp_publish_last_tokens()
             mr._mtp_staged_step = None
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
@@ -742,13 +742,12 @@ class CoreWorker(Worker):
             raise RuntimeError(f"speculative step {entry.step} completed other requests")
         return [[int(t) for t in committed[i]] if s else [] for i, s in enumerate(entry.samples)]
 
-    def speculate(self, seq_ids, ctx) -> bool:
-        mr = self.model_runner
-        seqs = [self._waiting[i] for i in seq_ids]
-        return bool(mr.mtp_begin_iter(len(seqs), seqs=seqs, ctx=ctx))
+    def speculate(self, seq_ids, reqs, ctx) -> bool:
+        return bool(self.model_runner.mtp_begin_iter(
+            len(seq_ids), seq_ids=seq_ids, reqs=reqs, ctx=ctx))
 
-    def can_chain(self, seq_ids) -> bool:
-        return bool(self.model_runner.mtp_async_can_chain([self._waiting[i] for i in seq_ids]))
+    def can_chain(self, seq_ids, top_ks) -> bool:
+        return bool(self.model_runner.mtp_async_can_chain(top_ks))
 
     # ---- later pipeline stages ------------------------------------------
 

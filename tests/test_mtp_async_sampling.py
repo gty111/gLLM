@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from gllm.runtime.input_data import sampling_params
 from gllm.speculative import mtp as mtp_module
 from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter
@@ -143,9 +144,9 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     from gllm.layers.sampler import Sampler
 
     runner = MtpMixin()
-    seqs = [SimpleNamespace(seq_id=1, temperature=temperature, top_k=top_k)]
+    seqs = [SimpleNamespace(seq_id=1, temperature=temperature, top_k=top_k, top_p=1.0)]
     if sampled_peer:
-        seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2))
+        seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2, top_p=1.0))
     runner._mtp_can_sample = True
     runner._mtp_async_state = SimpleNamespace(batch_size=len(seqs))
     runner._mtp_draft_graph = runner._mtp_verify_graph = True
@@ -155,7 +156,9 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     runner._drafter.greedy_graphs = {4: object()}
     runner._verify_size_to_graph = {4: object()}
     flags = Sampler._get_sampling_flags(SimpleNamespace(seqs=seqs))
-    assert runner.mtp_async_can_chain(seqs) == flags["is_all_greedy"]
+    # The engine core passes each row's top-k as the plan stages it.
+    top_ks = [sampling_params(seq, 1024)[2] for seq in seqs]
+    assert runner.mtp_async_can_chain(top_ks) == flags["is_all_greedy"]
 
 
 @cuda

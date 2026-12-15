@@ -796,10 +796,10 @@ class RustDriver:
         self.on_slots.add(s.seq_id)
         return dict(media=[(key, len(rows), start, end) for key, rows, start, end in items])
 
-    def speculate(self, seq_ids, ctx):
+    def speculate(self, seq_ids, reqs, ctx):
         return self.policy.speculate(seq_ids)
 
-    def can_chain(self, seq_ids):
+    def can_chain(self, seq_ids, top_ks):
         return self.policy.can_chain(seq_ids, self.gpu.cohort)
 
     # ---- driver ----

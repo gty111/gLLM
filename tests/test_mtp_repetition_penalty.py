@@ -152,7 +152,7 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
         _prepare_attention_metadata=lambda inputs: None,
         _mtp_staged=lambda nd: (SimpleNamespace(meta=np.zeros((nd, 8), dtype=np.int64), state=None), None),
         _mtp_bcast_tp=lambda token: token,
-        _mtp_probs_from_logits=lambda logits, seqs: logits.softmax(-1),
+        _mtp_probs_from_logits=lambda logits, nd: logits.softmax(-1),
         _q_dense=ModelRunner._q_dense,
     )
     # History [0, 1]: one cached token before the uncached x1 = 1.
