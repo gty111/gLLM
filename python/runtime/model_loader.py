@@ -454,6 +454,8 @@ SERVING_CONFIG_FIELDS: Tuple[str, ...] = (
     "mamba_ssm_cache_dtype",
     # Where n-gram embedding (PLE) tables live; read when loading weights.
     "ple_cpu_offload",
+    # Attention K/V cache precision; models build their kernels for it.
+    "kv_cache_dtype",
 )
 
 

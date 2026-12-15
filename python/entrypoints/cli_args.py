@@ -173,6 +173,18 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
         ),
     )
     p.add_argument(
+        "--kv-cache-dtype",
+        type=str,
+        choices=["auto", "fp8"],
+        default="auto",
+        help=(
+            "Attention K/V cache precision. 'auto' (default) stores the model's "
+            "activation dtype; 'fp8' stores float8_e4m3fn, dequantized by the "
+            "checkpoint's per-layer k_scale / v_scale (1.0 when absent). "
+            "Supported by Qwen4 (QSA) models."
+        ),
+    )
+    p.add_argument(
         "--mla-cache-dtype",
         type=str,
         choices=["bf16", "fp8"],

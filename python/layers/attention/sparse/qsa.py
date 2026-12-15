@@ -91,6 +91,7 @@ class BlockSparsePlan:
         max_context,
         table_cols,
         device,
+        kv_dtype=torch.bfloat16,
         uniform=None,
         routes=None,
     ):
@@ -102,7 +103,7 @@ class BlockSparsePlan:
             layout = ("routes", routes[0].data_ptr(), routes[0].numel(), routes[1])
         else:
             layout = uniform if uniform is not None else query_start_cpu.numpy().tobytes()
-        key = (heads, kv_heads, dim, ratio, page_size, count, max_kv, layout)
+        key = (heads, kv_heads, dim, ratio, page_size, count, max_kv, layout, kv_dtype)
         # Sequence lengths stay on the device: a chained speculative step only
         # knows them there, and the host copy may lag the accepted tokens.
         self.seq_lens = seq_lens
@@ -126,10 +127,12 @@ class BlockSparsePlan:
             )
             self.qo_indptr = qo_indptr.pin_memory().to(device, non_blocking=True)
         # Workspace size depends only on shapes, so placeholders stand in.
-        placeholder_q = torch.empty((1, 1, 1), dtype=torch.bfloat16, device=device).expand(
+        # The kernel reads FP8 K/V only with an FP8 query.
+        q_dtype = kv_dtype if kv_dtype == torch.float8_e4m3fn else torch.bfloat16
+        placeholder_q = torch.empty((1, 1, 1), dtype=q_dtype, device=device).expand(
             rows, heads, dim
         )
-        placeholder_k = torch.empty((1, kv_heads, page_size, dim), dtype=torch.bfloat16, device=device)
+        placeholder_k = torch.empty((1, kv_heads, page_size, dim), dtype=kv_dtype, device=device)
         placeholder_table = torch.empty((1, 1), dtype=torch.int32, device=device).expand(
             seq_lens.shape[0], triton.cdiv(max_kv, page_size)
         )
@@ -165,8 +168,8 @@ class BlockSparsePlan:
             group_size=group,
             packed_query=True,
             split_kv=False,
-            q_dtype=torch.bfloat16,
-            kv_dtype=torch.bfloat16,
+            q_dtype=q_dtype,
+            kv_dtype=kv_dtype,
             out_dtype=torch.bfloat16,
         )
         self.rows = rows
@@ -217,10 +220,13 @@ def block_sparse_attention(
     scale,
     layer,
     memo=None,
+    k_scale=1.0,
+    v_scale=1.0,
 ):
     """Attend each group of a request's rows over the union of their selected
     blocks plus the open block's causal tail. Rows beyond the plan (graph
-    padding) produce zeros.
+    padding) produce zeros. ``float8_e4m3fn`` K/V hold each value divided by
+    ``k_scale`` / ``v_scale``; the kernel then also reads the query in FP8.
 
     ``layer`` is the slice index of ``keys``/``values`` in their page-major
     cache. The kernel binds K/V storage when a plan first runs, so every layer
@@ -231,9 +237,10 @@ def block_sparse_attention(
     independent page-table and position conversions to one launch."""
     # The kernel loads whole blocks: unwritten slots of the open block must
     # hold finite values, and arena pages may carry any bytes.
+    fp8 = keys.dtype == torch.float8_e4m3fn
     _zero_open_block_tails[(plan.seq_lens.shape[0],)](
-        keys,
-        values,
+        keys.view(torch.uint8) if fp8 else keys,
+        values.view(torch.uint8) if fp8 else values,
         table,
         plan.seq_lens,
         *keys.stride()[:3],
@@ -277,6 +284,9 @@ def block_sparse_attention(
     row_positions = memo.get(key)
     if row_positions is None:
         row_positions = memo[key] = positions[:rows].to(torch.int32)
+    if fp8:
+        # FP8 K/V take an FP8 query, at unit scale (beyond 448 saturates).
+        query = query[:rows].clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
     plan.wrapper.run(
         query[:rows].contiguous(),
         (all_keys.permute(0, 2, 1, 3), all_values.permute(0, 2, 1, 3)),
@@ -285,7 +295,8 @@ def block_sparse_attention(
         requests[:rows],
         row_positions,
         qo_indptr=plan.qo_indptr,
-        sm_scale=scale,
+        sm_scale=scale * k_scale,
+        v_scale=v_scale,
         out=output[:rows],
     )
     if plan.captured:
@@ -330,7 +341,10 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
 
     name = "qsa"
 
-    def __init__(self, *, heads, kv_heads, dim, ratio, budget, max_context, dtype, device=None):
+    def __init__(
+        self, *, heads, kv_heads, dim, ratio, budget, max_context, dtype, device=None,
+        kv_dtype=torch.bfloat16,
+    ):
         self.heads = heads
         self.kv_heads = kv_heads
         self.dim = dim
@@ -342,6 +356,7 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
         self.layers = None
         self.max_context = max_context
         self.dtype = dtype
+        self.kv_dtype = kv_dtype
         self.device = torch.device("cuda", torch.cuda.current_device()) if device is None else device
         self._tune_sm80_prefill = (
             self.device.type == "cuda"
@@ -396,6 +411,7 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
             max_context=self.max_context,
             table_cols=input_data.block_table.shape[1],
             device=self.device,
+            kv_dtype=self.kv_dtype,
         )
 
     def prepare_metadata(self, input_data, plan):
@@ -504,13 +520,15 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
         return input_data.block_table_cols * page_size
 
     def attend(
-        self, metadata, query, keys, values, table, selected, requests, positions, *, page_size, scale, layer
+        self, metadata, query, keys, values, table, selected, requests, positions, *, page_size, scale, layer,
+        k_scale=1.0, v_scale=1.0,
     ):
         if metadata is None or metadata.plan is None:
             return paged_sparse_attention(
                 query, keys, values, table, selected, requests, page_size=page_size, scale=scale,
                 prefill_num_warps=4 if metadata is None else metadata.prefill_num_warps,
                 causal_positions=positions if metadata is not None and metadata.direct_prefix else None,
+                k_scale=k_scale, v_scale=v_scale,
             )
         return block_sparse_attention(
             query,
@@ -526,6 +544,8 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
             scale=scale,
             layer=layer,
             memo=self._memo(metadata),
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
     def _memo(self, metadata):

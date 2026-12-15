@@ -166,6 +166,8 @@ def make_inputs(model, speculative_num_draft_tokens=0):
     manager.kv_head_num = model.num_kv_heads
     manager.kv_head_dim = model.head_dim
     manager.index_head_dim = model.index_head_dim
+    manager.index_key_fp8 = False
+    manager.kv_dtype = torch.bfloat16
     manager.use_mla = False
     manager.kv_layer_rows_aligned = model.kv_layer_rows_aligned
     manager.dsv4_kv_cache_config = manager.dsv4_state_cache_config = None
@@ -197,6 +199,8 @@ def make_inputs(model, speculative_num_draft_tokens=0):
 
 def make_request(manager, seq_id, tokens):
     seq = GenerationSequence(seq_id, list(tokens), [], output_len=8)
+    # The span this test stages next (the engine core keeps it in serving).
+    seq.computed_token_num = 0
     seq.page_table = take_pages(manager, 4)
     seq.state_blocks = take_blocks(manager.ssm_segment, 1)
     seq.state_slot = seq.state_blocks[0]
@@ -440,7 +444,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
     for length in (11, 7):
         decode.to_compute_token_num = 1
         prefill.to_compute_token_num = length
-        data.stage_and_set_input([decode, prefill])
+        data.stage_and_set_input([decode, prefill], num_decodes=1)
         assert data.num_decodes == 1
         embedded = model.model.embed_tokens(data.get_tokens())
         baseline = [tensor.clone() for tensor in tensors]

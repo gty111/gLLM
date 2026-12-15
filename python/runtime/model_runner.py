@@ -241,6 +241,12 @@ class ModelRunner(
             )
         self.model_loader.config.mamba_ssm_cache_dtype = self.mamba_ssm_cache_dtype
         self.model_loader.config.ple_cpu_offload = bool(config.ple_cpu_offload)
+        self.kv_cache_dtype = (config.kv_cache_dtype or "auto").lower()
+        if self.kv_cache_dtype not in ("auto", "fp8"):
+            raise ValueError(
+                f"kv_cache_dtype must be 'auto' or 'fp8', got {self.kv_cache_dtype!r}."
+            )
+        self.model_loader.config.kv_cache_dtype = self.kv_cache_dtype
         # Stamp the resolved preference + final page size onto the model config
         # so ``MLAAttention`` can pick them up at construction time.
         self.model_loader.config.mla_decode_backend = (
@@ -702,15 +708,18 @@ class ModelRunner(
             # KV budget computation downstream.
             kv_head_num=max(1, self.model.num_kv_heads // get_tp_size()),
             kv_head_dim=self.model.head_dim,
+            kv_dtype=self._kv_cache_torch_dtype(),
             vocab_size=self.model_loader.vocab_size,
             use_mla=self.model_loader.use_mla,
             ssm_cache_config=ssm_cache_config,
             dsv4_state_cache_config=dsv4_state_cache_config,
             dsv4_kv_cache_config=dsv4_kv_cache_config,
             max_running_seqs=self.max_running_seqs,
-            # DeepSeek Sparse Attention (V3.2): non-zero => allocate a parallel
-            # paged indexer key cache. 0 for every other model.
+            # Indexer key cache width (DSA, Qwen4 QSA): non-zero => allocate a
+            # parallel paged indexer key cache. 0 for every other model.
             index_head_dim=getattr(self.model, "index_head_dim", 0),
+            # DSA's packed FP8 copy of the indexer key cache, on request only.
+            index_key_fp8=getattr(self.model, "index_key_fp8", False),
             # MLA rope head dim (needed to size the native FP8 MLA cache for DSA).
             qk_rope_head_dim=getattr(self.model, "qk_rope_head_dim", 0),
             # Sparse attention kernels that bind one K/V view for every layer.
@@ -1019,6 +1028,17 @@ class ModelRunner(
                 reserve_growth = max(reserve_growth, encoder_growth)
         self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
         self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
+
+    def _kv_cache_torch_dtype(self) -> Optional[torch.dtype]:
+        """The K/V bank dtype ``--kv-cache-dtype`` asks for (``None``: the
+        activation dtype)."""
+        if self.kv_cache_dtype == "auto":
+            return None
+        if not getattr(self.model, "supports_fp8_kv_cache", False):
+            raise ValueError(
+                f"--kv-cache-dtype fp8 is not supported by {type(self.model).__name__}"
+            )
+        return torch.float8_e4m3fn
 
     @staticmethod
     def _measure_peak(run) -> Tuple[int, int]:

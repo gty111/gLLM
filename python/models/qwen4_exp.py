@@ -42,7 +42,11 @@ from gllm.models.qwen2_moe import Qwen2MoeSparseMoeBlock
 from gllm.models.qwen3_5 import Qwen3_5GatedDeltaNet, _build_rope
 from gllm.models.qwen3_5_moe import Qwen3_5MoeLLMForCausalLM
 from gllm.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from gllm.models.weight_utils import ShardedEmbeddingLookup, get_tensor_from_dict
+from gllm.models.weight_utils import (
+    ShardedEmbeddingLookup,
+    get_tensor_from_dict,
+    has_tensor_in_dict,
+)
 from gllm.runtime.piecewise_cuda_graph import (
     PiecewiseRuntime,
     piecewise_dynamic_tensor,
@@ -177,6 +181,20 @@ def validate_tp_config(config, size: int) -> None:
         raise ValueError("KV heads must divide or be divided by TP size")
 
 
+def _load_kv_scales(attention, weights, prefix):
+    """Per-layer FP8 K/V dequantization scales of ``prefix``, when the
+    checkpoint has them (``k_scale``/``v_scale``, or one shared ``kv_scale``)."""
+    for name, attr in (("kv_scale", ("k_scale", "v_scale")), ("k_scale", ("k_scale",)),
+                       ("v_scale", ("v_scale",))):
+        key = f"{prefix}.{name}"
+        if has_tensor_in_dict(weights, key):
+            value = float(get_tensor_from_dict(weights, key).float().reshape(-1)[0])
+            if not value > 0:
+                raise ValueError(f"{key} must be positive, got {value}")
+            for field in attr:
+                setattr(attention, field, value)
+
+
 def _sequence_layout():
     """The mixed-step layout when capturing per-sequence layers in a graph."""
     layout = getattr(PiecewiseRuntime.current(), "mixed_graph", None)
@@ -266,6 +284,8 @@ class Qwen4ExpAttention(nn.Module):
         self.q_norm = GemmaRMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, config.rms_norm_eps)
         self.indexer = QSAIndexer(config)
+        # Dequantization scales of an FP8 K/V cache (checkpoint values or 1).
+        self.k_scale = self.v_scale = 1.0
         self.budget = config.indexer_budget
         self.ratio = config.indexer_compress_ratio
         self.max_context = min(
@@ -355,6 +375,8 @@ class Qwen4ExpAttention(nn.Module):
             rotary_dim=self.rotary_emb.rotary_dim,
             eps=self.q_norm.variance_epsilon,
             page_size=segment.page_size,
+            k_scale=self.k_scale,
+            v_scale=self.v_scale,
         )
         logical_positions = input_data.positions[: q.shape[0]]
         table = input_data.get_block_table()
@@ -424,6 +446,8 @@ class Qwen4ExpAttention(nn.Module):
             page_size=segment.page_size,
             scale=self.scaling,
             layer=self.kv_layer_id,
+            k_scale=self.k_scale,
+            v_scale=self.v_scale,
         )
         return sigmoid_output_gate(output, gate)
 
@@ -677,6 +701,7 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
     supports_full_cuda_graph = True
     supports_piecewise_cuda_graph = True
     supports_mtp_verify_cuda_graph = True
+    supports_fp8_kv_cache = True
 
     @property
     def mixed_graph_sequences(self) -> bool:
@@ -780,9 +805,9 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
             for layer in self.model.layers
             if layer.self_attn is not None
         )
-        self.index_head_dim = (
-            (2 * parsed.indexer_head_dim + attn.rotary_emb.rotary_dim + 127) // 128
-        ) * 128
+        # Index cache entry: raw key, compressed key, then the rotary cos/sin
+        # of the block's first token.
+        self.index_head_dim = 2 * parsed.indexer_head_dim + attn.rotary_emb.rotary_dim
         self.requires_mrope_buffer = bool(
             getattr(attn.rotary_emb, "mrope_section", None)
         )
@@ -820,6 +845,11 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
             budget=attn.budget,
             max_context=attn.max_context,
             dtype=torch.bfloat16,
+            kv_dtype=(
+                torch.float8_e4m3fn
+                if getattr(config, "kv_cache_dtype", "auto") == "fp8"
+                else torch.bfloat16
+            ),
         )
         self.kv_layer_rows_aligned = True
         layers = 0
@@ -840,6 +870,15 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
         for module in self.modules():
             if isinstance(module, GatedResidual):
                 module.process_weights_after_loading()
+        attentions = [
+            (f"model.layers.{layer.layer_id}.self_attn", layer.self_attn)
+            for layer in self.model.layers
+            if layer.self_attn is not None
+        ]
+        if self.mtp is not None:
+            attentions.append(("mtp.layers.0.self_attn", self.mtp.mtp_block.self_attn))
+        for prefix, attention in attentions:
+            _load_kv_scales(attention, weights, prefix)
         for layer in self.model.layers:
             if layer.ple is None:
                 continue
@@ -940,6 +979,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     supports_full_cuda_graph = True
     supports_piecewise_cuda_graph = True
     supports_mtp_verify_cuda_graph = True
+    supports_fp8_kv_cache = True
 
     def __init__(self, config):
         config.text_config.checkpoint_path = getattr(config, "checkpoint_path", None)
