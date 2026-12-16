@@ -336,12 +336,15 @@ def _paged_gqa(
     K_SCALE=1.0,
     V_SCALE=1.0,
     FP8: tl.constexpr = False,
+    STAGED_FP8: tl.constexpr = False,
 ):
     row, kv_head, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     h = kv_head * GROUP + tl.arange(0, BM)
     d = tl.arange(0, DIM)
     n = tl.arange(0, BN)
     request = tl.load(Requests + row)
+    if STAGED_FP8:
+        page_base = tl.load(Table + request)
     q = tl.load(
         Q + row * Q0 + h[:, None] * Q1 + d[None, :],
         tl.arange(0, BM)[:, None] < GROUP,
@@ -366,9 +369,11 @@ def _paged_gqa(
         # Every tile in a direct prefix has visible K/V; sparse selections
         # can contain entire padding tiles before the open block's tail.
         if DIRECT_PREFIX or tl.max(logical) >= 0:
-            page = tl.load(
-                Table + request * TS + tl.maximum(logical, 0) // PAGE, valid, 0
-            ).to(tl.int64)
+            logical_page = tl.maximum(logical, 0) // PAGE
+            if STAGED_FP8:
+                page = (page_base + logical_page).to(tl.int64)
+            else:
+                page = tl.load(Table + request * TS + logical_page, valid, 0).to(tl.int64)
             offset = tl.maximum(logical, 0) % PAGE
             k = tl.load(
                 K
@@ -393,7 +398,7 @@ def _paged_gqa(
                 k = e4m3_to_half(k).to(q.dtype)
                 v = e4m3_to_half(v).to(q.dtype)
             scores = tl.dot(q, k) * (SCALE * 1.4426950408889634)
-            if FP8:
+            if FP8 or STAGED_FP8:
                 scores = scores * K_SCALE
             scores = tl.where(valid[None, :], scores, -1.0e30)
             updated = tl.maximum(maximum, tl.max(scores, 1))
@@ -406,7 +411,7 @@ def _paged_gqa(
             )
             denominator = denominator * alpha + tl.sum(probability, 1)
             maximum = updated
-    if FP8:
+    if FP8 or STAGED_FP8:
         accumulator = accumulator * V_SCALE
     if SPLITS == 1:
         tl.store(
@@ -734,9 +739,73 @@ def select_paged_query(
     return selected
 
 
+_QSA_FP8_STAGING_BYTES = 64 * 1024 * 1024
+
+
+@triton.jit
+def _stage_fp8_kv(
+    K, V, Table, PageOffsets, StagedK, StagedV,
+    TABLE_STRIDE: tl.constexpr, REQUESTS: tl.constexpr, REQUEST_BLOCK: tl.constexpr,
+    K_PAGE_STRIDE: tl.constexpr, V_PAGE_STRIDE: tl.constexpr,
+    PAGE_ELEMENTS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    destination = tl.program_id(0)
+    rows = tl.arange(0, REQUEST_BLOCK)
+    ends = tl.load(PageOffsets + rows + 1, rows < REQUESTS, other=0)
+    row = tl.sum(((rows < REQUESTS) & (ends <= destination)).to(tl.int32), 0)
+    column = destination - tl.load(PageOffsets + row)
+    page = tl.load(Table + row * TABLE_STRIDE + column)
+    chunk = tl.program_id(1)
+
+    offset = chunk * BLOCK + tl.arange(0, BLOCK)
+    in_page = offset < PAGE_ELEMENTS
+    valid = in_page & (page >= 0)
+    source = page.to(tl.int64)
+    key = tl.load(K + source * K_PAGE_STRIDE + offset, valid, other=0)
+    value = tl.load(V + source * V_PAGE_STRIDE + offset, valid, other=0)
+    target = destination * PAGE_ELEMENTS + offset
+    tl.store(StagedK + target, e4m3_to_half(key).to(tl.bfloat16), in_page)
+    tl.store(StagedV + target, e4m3_to_half(value).to(tl.bfloat16), in_page)
+
+
+def fp8_prefill_staging_pages(page_size, kv_heads, dim):
+    return _QSA_FP8_STAGING_BYTES // (4 * page_size * kv_heads * dim)
+
+
+def stage_prefill_fp8_kv(keys, values, table, page_offsets, pages):
+    """Unpack live pages once so each prefill query can read staged BF16 K/V."""
+    page_size, heads, dim = keys.shape[1:]
+    page_elements = page_size * heads * dim
+    page_strides = (heads * dim, dim, 1)
+    max_pages = fp8_prefill_staging_pages(page_size, heads, dim)
+    requests = table.shape[0]
+    if (
+        page_offsets.numel() != requests + 1
+        or not 0 < pages <= max_pages
+        or keys.stride()[1:] != page_strides
+        or values.stride()[1:] != page_strides
+        or table.stride(1) != 1
+    ):
+        return None
+
+    # Give the startup profile the same workspace bound as later prefills.
+    staged_keys = torch.empty(
+        (max_pages, page_size, heads, dim), device=keys.device, dtype=torch.bfloat16
+    )
+    staged_values = torch.empty_like(staged_keys)
+    block = 2048
+    _stage_fp8_kv[(pages, triton.cdiv(page_elements, block))](
+        keys.view(torch.uint8), values.view(torch.uint8), table, page_offsets,
+        staged_keys, staged_values, table.stride(0), requests, triton.next_power_of_2(requests),
+        keys.stride(0), values.stride(0),
+        page_elements, block,
+    )
+    return staged_keys, staged_values
+
+
 def paged_sparse_attention(
     query, keys, values, table, selected, requests, *, page_size, scale,
-    prefill_num_warps=4, causal_positions=None, k_scale=1.0, v_scale=1.0,
+    prefill_num_warps=4, causal_positions=None, k_scale=1.0, v_scale=1.0, staged_page_offsets=None,
 ):
     """Attend sparse token indices or read a complete causal prefix from the page table.
 
@@ -791,7 +860,7 @@ def paged_sparse_attention(
             query,
             keys,
             values,
-            table,
+            table if staged_page_offsets is None else staged_page_offsets,
             indices,
             requests,
             output,
@@ -817,6 +886,7 @@ def paged_sparse_attention(
             K_SCALE=k_scale * E4M3_HALF_SCALE,
             V_SCALE=v_scale * E4M3_HALF_SCALE,
             FP8=fp8,
+            STAGED_FP8=staged_page_offsets is not None,
             num_warps=prefill_num_warps if splits == 1 else 4,
         )
         if splits > 1:
