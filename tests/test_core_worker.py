@@ -32,6 +32,7 @@ from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
 from gllm.workers.core_worker import CoreWorker  # noqa: E402
 from gllm.speculative.relay import DraftSeeds  # noqa: E402
+from gllm.layers.sampler import Sampler  # noqa: E402
 
 
 
@@ -229,6 +230,7 @@ class _Runner:
         # Host draft seeds: the position of the token each one predicts.
         self.relay = {}
         self._mtp_seeds = DraftSeeds(64, "cpu")
+        self.sampler = Sampler()
         # Requests whose acceptance stays on the device for a successor.
         self.live = None
         self.mtp_decode = None
@@ -254,6 +256,8 @@ class _Runner:
 
     def free_follower_state(self, seq_id, req=None):
         self.freed.append(seq_id)
+        if req is not None:
+            self.sampler.release(req)
 
     def prepare_input_cpu(self, input_data):
         self.input_data = input_data
@@ -346,9 +350,10 @@ class _Runner:
         ids = tuple(s.seq_id for s in decode)
         return _Completion(ids, ids + tuple(s.seq_id for s in prefill), rows)
 
-    def finalize_mtp_async(self, completion, seqs, *, materialize_state=True,
+    def finalize_mtp_async(self, completion, seqs, seq_ids, *, materialize_state=True,
                            materialize_seqs=None):
-        assert tuple(s.seq_id for s in seqs) == completion.seq_ids
+        # The plan's ids name the records the step ran.
+        assert tuple(s.seq_id for s in seqs) == tuple(seq_ids) == completion.seq_ids
         if materialize_state:
             for seq in materialize_seqs:
                 if seq.seq_id in self.live and seq._core_req is not None:

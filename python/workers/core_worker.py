@@ -91,6 +91,8 @@ class _Launched:
     # A speculative step: its device completion and decode rows.
     completion: object = None
     decode: list = field(default_factory=list)
+    # A speculative step's request ids, per row, from the plan.
+    seq_ids: tuple = ()
 
 
 class _Frontdoor:
@@ -500,6 +502,7 @@ class CoreWorker(Worker):
             seq = self._waiting[seq_id]
             seq._core_req = req
             self._by_req[req] = seq
+            mr.sampler.bind(req, seq)
             if mr.mtp_enabled:
                 mr._mtp_seeds.admit(req)
         # In order before the forward: zero released media slots, apply the
@@ -640,6 +643,7 @@ class CoreWorker(Worker):
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
             *self._row_logprobs(plan), completion=completion, decode=decode,
+            seq_ids=tuple(plan.view("seq").tolist()),
         )
 
     def collect(self, step: int):
@@ -650,9 +654,9 @@ class CoreWorker(Worker):
             return self._collect_plain(entry)
         rows = self._collect_speculative(entry)
         prompt = self._prompt_logprobs(entry)
-        for seq, row, samples in zip(entry.seqs, rows, entry.samples):
+        for seq_id, row, samples in zip(entry.seq_ids, rows, entry.samples):
             if samples and not row:
-                raise RuntimeError(f"step {step} committed nothing for request {seq.seq_id}")
+                raise RuntimeError(f"step {step} committed nothing for request {seq_id}")
         # Speculative rows carry no generation logprobs.
         return (rows, [], prompt) if prompt else rows
 
@@ -732,13 +736,13 @@ class CoreWorker(Worker):
         mr = self.model_runner
         # A step collected while its successor runs no longer describes the
         # device state of the successor's requests.
-        newer = {s.seq_id for e in self._launched if e.completion is not None for s in e.seqs}
+        newer = any(e.completion is not None for e in self._launched)
         committed = mr.finalize_mtp_async(
-            entry.completion, entry.decode,
+            entry.completion, entry.decode, entry.seq_ids[:len(entry.decode)],
             materialize_state=not newer, materialize_seqs=entry.seqs,
         )
         output_ids = getattr(entry.completion, "output_seq_ids", ())
-        if output_ids and tuple(s.seq_id for s in entry.seqs) != tuple(output_ids):
+        if output_ids and entry.seq_ids != tuple(output_ids):
             raise RuntimeError(f"speculative step {entry.step} completed other requests")
         return [[int(t) for t in committed[i]] if s else [] for i, s in enumerate(entry.samples)]
 
@@ -807,6 +811,7 @@ class CoreWorker(Worker):
             seq = self.follower_store.get(seq_id)
             seq._req = req
             by_req[req] = seq
+            self.model_runner.sampler.bind(req, seq)
         return [by_req[req] for req in plan.view("req").tolist()]
 
     def _stage_follower(self, seqs, plan, payload) -> InputData:

@@ -1558,11 +1558,13 @@ class MemoryManager:
             owner[:have] = self._rep_owner
         self._rep_owner = owner
 
-    def build_repetition_penalty_mask(self, seqs: List[GenerationSequence], rows, penalties):
+    def build_repetition_penalty_mask(self, seqs: List[GenerationSequence], seq_ids, rows,
+                                      penalties):
         """Return a ``[batch, vocab]`` scaling-penalty mask, or ``None``.
 
-        ``rows`` gives each seq's pool row and ``penalties`` its penalty, as
-        the engine core packed them (row 0, the all-ones row, for none).
+        ``seq_ids``, ``rows`` and ``penalties`` give each row's request, pool
+        row and penalty, as the engine core packed them (row 0, the all-ones
+        row, for none); a record of ``seqs`` is read only to seed a row.
         Persistent: a row is seeded with its request's prompt (the record as
         admitted) the first time the request is seen there; its outputs
         reach the row on the device, as the next step's inputs
@@ -1579,10 +1581,11 @@ class MemoryManager:
         new_pens: List[float] = []
         reset_rows: List[int] = []
         for i in np.flatnonzero(rows).tolist():
-            row, seq = int(rows[i]), seqs[i]
-            if owner[row] == seq.seq_id:
+            row, seq_id = int(rows[i]), int(seq_ids[i])
+            if owner[row] == seq_id:
                 continue
-            owner[row] = seq.seq_id
+            owner[row] = seq_id
+            seq = seqs[i]
             reset_rows.append(row)
             prompt = [token for token in seq.token_ids if token >= 0]
             new_rows.extend([row] * len(prompt))

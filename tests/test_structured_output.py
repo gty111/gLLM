@@ -10,6 +10,7 @@ import gllm.structured_output as so
 from staged_rows import staged, structured_mask, structured_rows
 from gllm.layers.sampler import Sampler
 from gllm.runtime.sequence import GenerationSequence
+from staged_steps import sample_rows
 
 pytestmark = pytest.mark.core
 
@@ -170,10 +171,11 @@ def test_sampler_greedy_cannot_bypass_mask(backend):
     a.top_k = 1
     sampler = Sampler()
     sampler._structured = backend
+    sampler.bind(0, a)
     logits = torch.zeros(1, 131)
     logits[0, ord('x')] = 100
     logits[0, ord('{')] = 10
-    data = SimpleNamespace(seqs=[a], sample_first_row=0,
+    data = SimpleNamespace(seqs=[a], **sample_rows([a], 131),
                            staged_rows=lambda: staged([a])["rows"])
     tokens, lp = sampler.forward_gpu(logits, data, True, 20)
     assert tokens.tolist() == [ord('{')]
@@ -241,7 +243,9 @@ def test_no_grammar_gpu_work_for_ordinary_requests(monkeypatch):
     a.structured_output = None
     a.top_k = 1
     monkeypatch.setattr(so.StructuredSampler, "__init__", lambda *a: pytest.fail("ordinary request initialized grammar"))
-    result = sampler.forward_gpu(torch.tensor([[0., 1.]]), SimpleNamespace(seqs=[a]))
+    sampler.bind(0, a)
+    result = sampler.forward_gpu(torch.tensor([[0., 1.]]),
+                                 SimpleNamespace(seqs=[a], **sample_rows([a], 2)))
     assert result.tolist() == [1]
 
 

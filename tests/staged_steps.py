@@ -3,8 +3,21 @@ import numpy as np
 import torch
 
 from gllm.runtime.core_plan import DeviceStep, Plan, encode_rows
-from gllm.runtime.input_data import InputData, RowLayout, pack_sampling
+from gllm.runtime.input_data import InputData, RowLayout, pack_sampling, sample_flags
 from gllm.runtime.input_kernels import ROW_W, RowField
+
+
+def sample_rows(seqs, vocab_size=1 << 16, reqs=None):
+    """The host fields the sampler reads for ``seqs``, as one staged step
+    of sampling rows names them: their packed flags, request slots
+    (``reqs``, ``0..n-1`` by default) and that each row samples."""
+    n = len(seqs)
+    sampling = pack_sampling(seqs, vocab_size).reshape(-1)
+    return dict(
+        sample_flags=sample_flags(sampling, 0, n), sample_first_row=0,
+        row_req_cpu=np.asarray(range(n) if reqs is None else reqs, dtype=np.int64),
+        row_samples_cpu=np.ones(n, dtype=np.int64), needs_repetition_penalty=False,
+    )
 
 
 def recorded_state(seqs, width):

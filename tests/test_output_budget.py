@@ -9,6 +9,7 @@ import torch
 from gllm.layers import sampler as sampler_module
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sequence import GenerationSequence, resolve_output_len
+from staged_steps import sample_rows
 
 pytestmark = pytest.mark.core
 
@@ -105,7 +106,7 @@ def test_disagg_rejects_budget_that_no_longer_fits(requested, image_tokens):
 def test_zero_temperature_uses_argmax_without_sampling(monkeypatch, device):
     seq = GenerationSequence(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0.95)
     assert seq.top_k == 1
-    data = SimpleNamespace(seqs=[seq])
+    data = SimpleNamespace(seqs=[seq], **sample_rows([seq]))
     logits = torch.tensor([[2.0, 5.0, 1.0]], device=device)
 
     def unexpected_sampling(*args):
@@ -126,7 +127,7 @@ def test_mixed_batch_keeps_zero_temperature_rows_greedy(monkeypatch, device):
         GenerationSequence(2, [1], [], output_len=4, temperature=0.5, top_k=3, top_p=0.7),
     ]
     data = SimpleNamespace(
-        seqs=seqs,
+        seqs=seqs, **sample_rows(seqs),
         temperature=torch.tensor([1.0, 0.5], device=device),
         top_k=torch.tensor([seq.top_k for seq in seqs], device=device),
         top_p=torch.tensor([seq.top_p for seq in seqs], device=device),
@@ -158,10 +159,12 @@ def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
         SimpleNamespace(temperature=0.5, top_k=20, top_p=0.95),
     ]
     data.memory_manager = SimpleNamespace(
-        dtype=torch.float32, vocab_size=32, build_repetition_penalty_mask=lambda seqs, rows, penalties: None
+        dtype=torch.float32, vocab_size=32, build_repetition_penalty_mask=lambda seqs, ids, rows, penalties: None
     )
     sampling = pack_sampling(data.seqs, 32)
     data.row_penalty_cpu, data.row_penalty_row_cpu = sampling[3].view(np.float32), sampling[4]
+    data.row_sampling_cpu = sampling.reshape(-1)
+    data.row_seq_cpu = np.zeros(len(data.seqs), dtype=np.int64)
     data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling.reshape(-1)).cuda())
     data.prepare_sample()
     assert data.top_k.tolist() == [1, 20]

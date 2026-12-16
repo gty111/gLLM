@@ -469,7 +469,7 @@ class MtpMixin:
         """Target p's inputs: ``(temps, top_ks, top_ps)`` on the device, and
         the host routing of the batch -- whether a row is greedy, the compact
         support capacity (``None`` for dense) and whether any row scales by
-        temperature (as ``Sampler._get_sampling_flags``, resolved once so
+        temperature (as :func:`~gllm.runtime.input_data.sample_flags`, resolved once so
         chunking cannot change a row's transform)."""
         host_temps, host_ks, temps, top_ks, top_ps = self._mtp_staged_sampling(nd)
         capacity = None
@@ -1306,6 +1306,7 @@ class MtpMixin:
                 and (plan.penalty[nd:num_rows] == 1.0).all()
             )
             if mixed_greedy:
+                self.input_data.prepare_sample_flags(first_row=nd)
                 self.input_data.needs_repetition_penalty = False
             else:
                 self.input_data.prepare_sample(first_row=nd)
@@ -1315,8 +1316,7 @@ class MtpMixin:
             if get_tp_size() > 1:
                 self._mtp_bcast_tp(prefill_tokens_gpu)
             self.sampler.stage_structured_feedback(
-                prefill_tokens_gpu, extra_prefill_seqs,
-                stream=self.copy_stream if async_accept else None,
+                prefill_tokens_gpu, stream=self.copy_stream if async_accept else None,
             )
 
             # The prefill rows whose prompt completes sample a token; the
@@ -1444,7 +1444,7 @@ class MtpMixin:
         ctx_lens = self._mtp_staged_rows(nd)[:, RowField.CTX].tolist()
         staged_plan = self._mtp_staged(nd)[0]
         self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(
-            self.memory_manager, decode_seqs,
+            self.memory_manager, decode_seqs, staged_plan.view("seq")[:nd],
             staged_plan.penalty_row[:nd], staged_plan.penalty[:nd])
         self._mtp_prep_epoch += 1
 
@@ -1482,7 +1482,7 @@ class MtpMixin:
         # --- 2. Verify: one base forward over [x1, d1..dk] per seq. ---
         kk = (k if drafts is None else len(drafts[0])) if nd else 0
         structured_inputs = None
-        if any(getattr(s, "structured_output", None) is not None for s in decode_seqs):
+        if self.sampler.any_structured(staged_plan.view("req")[:nd]):
             dg = self._drafts_gpu
             if dg is None:
                 dg = torch.tensor(drafts, dtype=torch.int64, device=dev)
@@ -1830,6 +1830,7 @@ class MtpMixin:
         self,
         completion: MtpAsyncCompletion,
         seqs,
+        seq_ids,
         *,
         materialize_state=True,
         materialize_seqs=None,
@@ -1840,12 +1841,13 @@ class MtpMixin:
         successor has already launched.  Mutating the CPU block table for such
         an intermediate completion would make it describe an obsolete GPU
         checkpoint.  The latest completion is materialized only when the MTP
-        pipeline drains or changes cohort.
+        pipeline drains or changes cohort. ``seq_ids`` are the request ids
+        of ``seqs``, as the step's plan names them.
         """
         if self.sampler._structured is not None:
             self.sampler._structured.finish_speculative(seqs, completion)
         valid, committed = completion.collect()
-        if tuple(s.seq_id for s in seqs) != completion.seq_ids:
+        if tuple(seq_ids) != completion.seq_ids:
             raise RuntimeError("MTP async completion no longer matches its cohort")
         state = completion.owner
         if materialize_state:

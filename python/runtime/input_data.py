@@ -40,6 +40,26 @@ def pack_sampling(seqs, vocab_size: int) -> np.ndarray:
     return sampling
 
 
+class SampleFlags(NamedTuple):
+    """What a step's sampling rows need, read off their packed settings."""
+
+    all_greedy: bool
+    has_greedy: bool
+    temperature: bool
+
+
+def sample_flags(sampling: np.ndarray, lo: int, hi: int) -> SampleFlags:
+    """The flags of rows ``lo..hi`` of a packed ``int32 [5 * rows]``
+    sampling section (see :func:`pack_sampling`): a row is greedy when its
+    resolved top-k is 1 (temperature 0 resolves to it), and scales its
+    logits when its resolved temperature is not 1."""
+    rows = sampling.shape[0] // 5
+    greedy = sampling[2 * rows + lo:2 * rows + hi] == 1
+    temperature = sampling[lo:hi].view(np.float32)
+    return SampleFlags(bool(greedy.all()), bool(greedy.any()),
+                       bool((np.abs(temperature - 1.0) > 1e-5).any()))
+
+
 class RowLayout(NamedTuple):
     """Where a host-built step's rows live: each row's device page-table
     row and page count, and its recurrent-state blocks (``[n, w]``, or
@@ -258,12 +278,9 @@ class InputData:
         step packed temperature and top-p (f32 bits), top-k (i32), the
         repetition penalty (f32 bits) and its pool row, each a run of its
         rows."""
+        lo, hi = self.prepare_sample_flags(first_row)
         sampling = self.staged_dev.sampling
         rows = sampling.shape[0] // 5
-        self.sample_first_row = first_row
-        lo, hi = first_row, first_row + len(self.seqs)
-        if hi > rows:
-            raise RuntimeError(f"sampling rows {lo}..{hi} of a {rows}-row step")
         dtype = self.memory_manager.dtype
         self.temperature = sampling[lo:hi].view(torch.float32).to(dtype)
         self.top_p = sampling[rows + lo:rows + hi].view(torch.float32).to(dtype)
@@ -274,8 +291,21 @@ class InputData:
         self.rep_rows = self.row_penalty_row_cpu[lo:hi]
         self.rep_penalties = self.row_penalty_cpu[lo:hi]
         self.repetition_penalty = self.memory_manager.build_repetition_penalty_mask(
-            self.seqs, self.rep_rows, self.rep_penalties)
+            self.seqs, self.row_seq_cpu[lo:hi], self.rep_rows, self.rep_penalties)
         self.needs_repetition_penalty = self.repetition_penalty is not None
+
+    def prepare_sample_flags(self, first_row: int = 0):
+        """The host half of :meth:`prepare_sample`: the sampling rows' span
+        ``(lo, hi)`` and their :class:`SampleFlags`, from the plan's packed
+        settings."""
+        sampling = self.row_sampling_cpu
+        rows = sampling.shape[0] // 5
+        lo, hi = first_row, first_row + len(self.seqs)
+        if hi > rows:
+            raise RuntimeError(f"sampling rows {lo}..{hi} of a {rows}-row step")
+        self.sample_first_row = first_row
+        self.sample_flags = sample_flags(sampling, lo, hi)
+        return lo, hi
 
     def stage_sequences(
         self, seqs: List[GenerationSequence], rows, *, num_decodes: int = 0,
@@ -419,6 +449,9 @@ class InputData:
         # Each row's request slot and whether it samples (a host-built step
         # names no requests and samples no row).
         self.row_req_cpu = step.view("req")
+        self.row_seq_cpu = step.view("seq")
+        # Each row's packed sampling settings (see ``pack_sampling``).
+        self.row_sampling_cpu = step.sampling
         # Each row's repetition penalty and penalty-pool row.
         self.row_penalty_cpu = step.penalty
         self.row_penalty_row_cpu = step.penalty_row
@@ -760,6 +793,8 @@ class InputData:
         "row_ctx_cpu",
         "row_qlen_cpu",
         "row_req_cpu",
+        "row_seq_cpu",
+        "row_sampling_cpu",
         "row_penalty_cpu",
         "row_penalty_row_cpu",
         "row_samples_cpu",

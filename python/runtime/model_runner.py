@@ -1451,6 +1451,7 @@ class ModelRunner(
             # and travels with ``next_tokens`` -- including back to rank 0 over
             # the token socket under PP>1, where the sampling rank is a follower.
             seqs = self.input_data.seqs
+            structured = self.sampler.structured_step(self.input_data)
             self._last_logprobs = None
             tops = self.input_data.row_logprobs_cpu
             if is_output_rank() and (tops >= 0).any():
@@ -1459,18 +1460,18 @@ class ModelRunner(
                 )
                 self._last_logprobs = self._build_logprob_rows(tops.tolist(), logprobs)
                 next_tokens = next_tokens_gpu.cpu().tolist()
-            elif any(getattr(s, "structured_output", None) is not None for s in seqs):
+            elif structured:
                 next_tokens_gpu = self.sampler.forward_gpu(logits, self.input_data)
                 next_tokens = None
             else:
                 next_tokens = self.sampler.forward(logits, self.input_data)
-            if any(getattr(s, "structured_output", None) is not None for s in seqs):
+            if structured:
                 # Matchers on all sampling ranks must consume the same token.
                 # Preserve the tensor identity retained by StructuredSampler.
                 if get_tp_size() > 1:
                     src = get_rank() - get_tp_rank() if is_dp_attn() else get_output_rank()
                     dist.broadcast(next_tokens_gpu, src=src, group=get_tp_group())
-                self.sampler.stage_structured_feedback(next_tokens_gpu, seqs)
+                self.sampler.stage_structured_feedback(next_tokens_gpu)
                 next_tokens = next_tokens_gpu.cpu().tolist()
             # Prompt logprobs re-enter the LM head (a TP all-gather), so this
             # runs on ALL last-PP TP ranks (not just the output rank) to keep
@@ -1504,6 +1505,7 @@ class ModelRunner(
         encoder-disaggregation state.
         """
         if req is not None:
+            self.sampler.release(req)
             self._prompt_logprobs.pop(req, None)
             self._prompt_logprobs_ready.pop(req, None)
             if self.mtp_enabled:
@@ -1853,15 +1855,12 @@ class OverlapModelRunner(ModelRunner):
             # All ranks therefore run the sampler for timing symmetry; the
             # broadcast below keeps the output rank's draw authoritative for
             # correctness (sampling amplifies fp all-reduce epsilon).
-            _all_greedy = all(s.top_k == 1 for s in self.input_data.seqs)
             # MTP verifies on every TP rank, including greedy batches. Keep
             # grammar histories alive on all ranks already during prefill and
             # ordinary decode, so entering MTP never starts a fresh matcher
             # after tokens have been emitted on the output rank.
-            _sample_here = (is_output_rank() or not _all_greedy or any(
-                getattr(s, "structured_output", None) is not None
-                for s in self.input_data.seqs
-            ))
+            _sample_here = (is_output_rank() or not self.input_data.sample_flags.all_greedy
+                            or self.sampler.structured_step(self.input_data))
             if _sample_here:
                 # The current forward is already enqueued. Advance grammar
                 # from the previous authoritative D2H result while it runs;
@@ -1916,9 +1915,7 @@ class OverlapModelRunner(ModelRunner):
                     group=get_tp_group(),
                 )
             if next_tokens_gpu is not None:
-                self.sampler.stage_structured_feedback(
-                    next_tokens_gpu, self.input_data.seqs, stream=self.copy_stream
-                )
+                self.sampler.stage_structured_feedback(next_tokens_gpu, stream=self.copy_stream)
             # Same MTP head KV maintenance as the synchronous ``step_once``:
             # this is the non-speculative overlap step (pure prefill, an MTP
             # batch-size crossover, ...), and without it those tokens leave a

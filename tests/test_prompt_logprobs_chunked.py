@@ -6,6 +6,7 @@ import torch
 
 import gllm.runtime.model_runner as model_runner_module
 from gllm.runtime.model_runner import ModelRunner
+from gllm.layers.sampler import Sampler
 from staged_rows import staged
 
 pytestmark = pytest.mark.core
@@ -46,6 +47,7 @@ def _runner():
     runner = ModelRunner.__new__(ModelRunner)
     runner._prompt_logprobs, runner._prompt_logprobs_ready = {}, {}
     runner.mtp_enabled = runner.use_mm = False
+    runner.sampler = Sampler()
     return runner
 
 
