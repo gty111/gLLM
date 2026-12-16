@@ -165,6 +165,8 @@ def _mrope_spec(model_runner):
 
 def ready_info(config, model_runner, ipc_prefix: str) -> dict:
     """The ``GLLM_READY`` payload the front end configures itself from."""
+    import torch
+
     gen = model_runner.model_loader.generation_config
     eos = gen.eos_token_id
     disagg = config.disagg_config
@@ -184,6 +186,7 @@ def ready_info(config, model_runner, ipc_prefix: str) -> dict:
         # Sleep level 2 stops and restarts the workers, so the front end must
         # own every one of them.
         "full_sleep": bool(config.supports_full_sleep),
+        "cuda": torch.version.cuda is not None,
         # Models with multimodal rotary positions: the front end computes each
         # media prompt's segment table from these.
         "mrope": _mrope_spec(model_runner),

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, watch};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub const ALL_TAGS: [&str; 2] = ["kv_cache", "weights"];
 
@@ -43,6 +43,8 @@ pub trait MemoryCommand: Send + Sync {
     /// Send a memory command to every replica and return their acks.
     async fn memory_command(&self, name: &str, tags: Vec<String>) -> anyhow::Result<Vec<Value>>;
     async fn abort_all(&self);
+    /// Suspend or restore the local worker's CUDA state in place.
+    async fn toggle_checkpoint(&self) -> anyhow::Result<f64>;
     /// Level 2: stop the engine and wait until its workers are gone.
     async fn stop_workers(&self) -> anyhow::Result<()>;
     /// Level 2 wake-up: start the engine again and reconnect to its workers.
@@ -53,6 +55,8 @@ pub struct SleepCtl {
     enabled: bool,
     /// Level 2 is available (the engine's workers are all local).
     full_sleep: bool,
+    checkpoint_enabled: AtomicBool,
+    checkpointed: AtomicBool,
     idle_level: u32,
     /// Level 2: the workers are stopped.
     stopped: AtomicBool,
@@ -117,10 +121,12 @@ impl Drop for Waiting<'_> {
 }
 
 impl SleepCtl {
-    pub fn new(enabled: bool, full_sleep: bool, idle_level: u32, in_flight: Arc<AtomicUsize>) -> Arc<Self> {
+    pub fn new(enabled: bool, full_sleep: bool, checkpoint_enabled: bool, idle_level: u32, in_flight: Arc<AtomicUsize>) -> Arc<Self> {
         Arc::new(Self {
             enabled,
             full_sleep,
+            checkpoint_enabled: AtomicBool::new(checkpoint_enabled),
+            checkpointed: AtomicBool::new(false),
             idle_level,
             stopped: AtomicBool::new(false),
             transition: Mutex::new(()),
@@ -137,6 +143,10 @@ impl SleepCtl {
         self.sleeping.lock().unwrap().iter().cloned().collect()
     }
 
+    pub fn checkpointed(&self) -> bool {
+        self.checkpointed.load(Ordering::SeqCst)
+    }
+
     /// 0 awake, 1 some tags released, 2 workers stopped.
     pub fn level(&self) -> u32 {
         if self.stopped.load(Ordering::SeqCst) {
@@ -149,6 +159,7 @@ impl SleepCtl {
     fn finish(&self, mut result: Value) -> Value {
         result["sleeping_tags"] = json!(self.sleeping_tags());
         result["level"] = json!(self.level());
+        result["checkpointed"] = json!(self.checkpointed());
         result
     }
 
@@ -289,13 +300,35 @@ impl SleepCtl {
             result = summarize(&acks, &todo);
             info!("engine asleep ({}): {}", self.sleeping_tags().join(","), result);
         }
+        let mut checkpoint_error = None;
+        if self.checkpoint_enabled.load(Ordering::SeqCst)
+            && !todo.is_empty() && self.sleeping_tags().len() == ALL_TAGS.len()
+        {
+            match engine.toggle_checkpoint().await {
+                Ok(seconds) => {
+                    self.checkpointed.store(true, Ordering::SeqCst);
+                    result["checkpoint_seconds"] = json!(seconds);
+                    info!("worker CUDA state checkpointed in {seconds:.2}s");
+                }
+                Err(err) => {
+                    // A failed toggle leaves the CUDA state ambiguous. Do not
+                    // issue another toggle or send a memory command to this PID.
+                    self.checkpoint_enabled.store(false, Ordering::SeqCst);
+                    let recovery = match self.stop_asleep_workers(engine.as_ref()).await {
+                        Ok(()) => "worker stopped (level 2)".to_owned(),
+                        Err(stop) => stop.to_string(),
+                    };
+                    checkpoint_error = Some(SleepError::Failed(format!("CUDA checkpoint failed: {err:#}; {recovery}")));
+                }
+            }
+        }
         let waiting = self.waiting.load(Ordering::SeqCst) > 0;
         drop(_guard);
         if waiting {
             // Requests that arrived while falling asleep.
             self.ensure_wake(engine.clone());
         }
-        Ok(self.finish(result))
+        checkpoint_error.map_or_else(|| Ok(self.finish(result)), Err)
     }
 
     /// Level 2: drain (or abort), then stop the engine. Called under the
@@ -309,14 +342,19 @@ impl SleepCtl {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let start = Instant::now();
-        // From here on the workers may be gone, whatever the outcome; waking
-        // up starts a fresh engine either way.
-        self.stopped.store(true, Ordering::SeqCst);
-        self.sleeping.lock().unwrap().extend(ALL_TAGS.iter().map(|t| t.to_string()));
-        engine.stop_workers().await.map_err(|e| SleepError::Failed(format!("sleep level 2 failed: {e:#}")))?;
+        self.stop_asleep_workers(engine.as_ref()).await?;
         let seconds = (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         info!("engine asleep (level 2): workers stopped in {seconds:.2}s");
         Ok(json!({"tags": self.sleeping_tags(), "gib": {}, "seconds": seconds}))
+    }
+
+    async fn stop_asleep_workers(&self, engine: &dyn MemoryCommand) -> Result<(), SleepError> {
+        // From here on the workers may be gone, whatever the outcome; waking
+        // up starts a fresh engine either way.
+        self.stopped.store(true, Ordering::SeqCst);
+        self.checkpointed.store(false, Ordering::SeqCst);
+        self.sleeping.lock().unwrap().extend(ALL_TAGS.iter().map(|t| t.to_string()));
+        engine.stop_workers().await.map_err(|e| SleepError::Failed(format!("sleep level 2 failed: {e:#}")))
     }
 
     pub async fn wake_up(&self, engine: &dyn MemoryCommand, tags: Option<Vec<String>>) -> Result<Value, SleepError> {
@@ -330,6 +368,21 @@ impl SleepCtl {
             tags.iter().filter(|t| sleeping.contains(*t)).cloned().collect()
         };
         let mut result = json!({"tags": [], "gib": {}, "seconds": 0.0});
+        let mut restore_seconds = None;
+        if self.checkpointed() && !todo.is_empty() {
+            match engine.toggle_checkpoint().await {
+                Ok(seconds) => {
+                    self.checkpointed.store(false, Ordering::SeqCst);
+                    restore_seconds = Some(seconds);
+                    info!("worker CUDA state restored in {seconds:.2}s");
+                }
+                Err(err) => {
+                    self.checkpoint_enabled.store(false, Ordering::SeqCst);
+                    warn!("CUDA restore failed; disabling checkpoint and falling back to a cold wake: {err:#}");
+                    self.stop_asleep_workers(engine).await?;
+                }
+            }
+        }
         if self.stopped.load(Ordering::SeqCst) {
             if tags.len() != ALL_TAGS.len() {
                 return Err(SleepError::BadRequest("waking from sleep level 2 requires all tags".into()));
@@ -360,6 +413,9 @@ impl SleepCtl {
         if self.sleeping.lock().unwrap().is_empty() {
             self.set_holding(false);
             self.touch();
+        }
+        if let Some(seconds) = restore_seconds {
+            result["restore_seconds"] = json!(seconds);
         }
         Ok(self.finish(result))
     }
@@ -405,6 +461,7 @@ mod tests {
     struct Fake {
         events: std::sync::Mutex<Vec<String>>,
         start_fails: AtomicBool,
+        checkpoint_fails: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -415,6 +472,11 @@ mod tests {
         }
         async fn abort_all(&self) {
             self.events.lock().unwrap().push("abort".into());
+        }
+        async fn toggle_checkpoint(&self) -> anyhow::Result<f64> {
+            self.events.lock().unwrap().push("toggle".into());
+            anyhow::ensure!(!self.checkpoint_fails.load(Ordering::SeqCst), "toggle failed");
+            Ok(0.25)
         }
         async fn stop_workers(&self) -> anyhow::Result<()> {
             self.events.lock().unwrap().push("stop".into());
@@ -427,7 +489,7 @@ mod tests {
     }
 
     fn setup(full_sleep: bool) -> (Arc<SleepCtl>, Arc<Fake>, Arc<dyn MemoryCommand>) {
-        let ctl = SleepCtl::new(true, full_sleep, 1, Arc::new(AtomicUsize::new(0)));
+        let ctl = SleepCtl::new(true, full_sleep, false, 1, Arc::new(AtomicUsize::new(0)));
         let fake = Arc::new(Fake::default());
         let engine: Arc<dyn MemoryCommand> = fake.clone();
         (ctl, fake, engine)
@@ -465,6 +527,55 @@ mod tests {
         assert!(ctl.admit(engine.clone()).await.is_err());
         fake.start_fails.store(false, Ordering::SeqCst);
         assert_eq!(ctl.wake_up(engine.as_ref(), None).await.unwrap()["level"], 0);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_full_sleep_and_restores_before_waking_tags() {
+        let ctl = SleepCtl::new(true, true, true, 1, Arc::new(AtomicUsize::new(0)));
+        let fake = Arc::new(Fake::default());
+        let engine: Arc<dyn MemoryCommand> = fake.clone();
+        let partial = ctl.sleep(&engine, tags(&["weights"]), false, 1).await.unwrap();
+        assert_eq!(partial["checkpointed"], false);
+        let asleep = ctl.sleep(&engine, None, false, 1).await.unwrap();
+        assert_eq!(asleep["checkpointed"], true);
+        assert_eq!(asleep["checkpoint_seconds"], 0.25);
+        assert_eq!(ctl.sleep(&engine, None, false, 1).await.unwrap()["level"], 1);
+        let waking = ctl.wake_up(engine.as_ref(), tags(&["weights"])).await.unwrap();
+        assert_eq!(waking["checkpointed"], false);
+        assert_eq!(waking["restore_seconds"], 0.25);
+        assert_eq!(waking["sleeping_tags"], json!(["kv_cache"]));
+        ctl.admit(engine.clone()).await.unwrap();
+        ctl.unadmit();
+        assert_eq!(*fake.events.lock().unwrap(), ["sleep:weights", "sleep:kv_cache", "toggle", "toggle", "wake_up:weights", "wake_up:kv_cache"]);
+    }
+
+    #[tokio::test]
+    async fn failed_checkpoint_is_followed_by_a_cold_wake() {
+        let ctl = SleepCtl::new(true, true, true, 1, Arc::new(AtomicUsize::new(0)));
+        let fake = Arc::new(Fake::default());
+        let engine: Arc<dyn MemoryCommand> = fake.clone();
+        fake.checkpoint_fails.store(true, Ordering::SeqCst);
+        assert!(ctl.sleep(&engine, None, false, 1).await.is_err());
+        assert_eq!(ctl.level(), 2);
+        assert!(!ctl.checkpointed());
+        assert_eq!(ctl.wake_up(engine.as_ref(), None).await.unwrap()["level"], 0);
+        assert_eq!(*fake.events.lock().unwrap(), ["sleep:kv_cache,weights", "toggle", "stop", "start"]);
+    }
+
+    #[tokio::test]
+    async fn failed_restore_restarts_without_sending_a_wake_command() {
+        let ctl = SleepCtl::new(true, true, true, 1, Arc::new(AtomicUsize::new(0)));
+        let fake = Arc::new(Fake::default());
+        let engine: Arc<dyn MemoryCommand> = fake.clone();
+        ctl.sleep(&engine, None, false, 1).await.unwrap();
+        fake.checkpoint_fails.store(true, Ordering::SeqCst);
+        let awake = ctl.wake_up(engine.as_ref(), None).await.unwrap();
+        assert_eq!(awake["level"], 0);
+        assert_eq!(awake["checkpointed"], false);
+        let asleep = ctl.sleep(&engine, None, false, 1).await.unwrap();
+        assert_eq!(asleep["level"], 1);
+        assert_eq!(asleep["checkpointed"], false);
+        assert_eq!(*fake.events.lock().unwrap(), ["sleep:kv_cache,weights", "toggle", "toggle", "stop", "start", "sleep:kv_cache,weights"]);
     }
 
     #[tokio::test]

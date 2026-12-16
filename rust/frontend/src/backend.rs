@@ -85,6 +85,11 @@ impl MemoryCommand for Handle {
         let _ = self.cmd.send(Cmd::Abort { external_ids: Vec::new() });
     }
 
+    async fn toggle_checkpoint(&self) -> Result<f64> {
+        self.launcher.as_ref().context("the engine was not started by this front end")?
+            .toggle_checkpoint().await
+    }
+
     async fn stop_workers(&self) -> Result<()> {
         let launcher = self.launcher.as_ref().context("the engine was not started by this front end")?;
         let (reply, done) = oneshot::channel();
@@ -136,6 +141,8 @@ pub struct EngineReady {
     /// Sleep level 2 is supported: every worker is local to this front end.
     #[serde(default)]
     pub full_sleep: bool,
+    #[serde(default)]
+    pub cuda: bool,
     /// LM node of encoder disaggregation: prompts are skeletons with one
     /// placeholder per media item, and items travel as raw references.
     #[serde(default)]
@@ -230,7 +237,11 @@ impl GllmLlm {
         let ids = Arc::new(std::sync::Mutex::new(IdPool { free: VecDeque::new(), next: 0 }));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let full_sleep = ready.full_sleep && launcher.is_some();
-        let sleep = SleepCtl::new(ready.sleep_mode, full_sleep, ready.sleep_idle_level, in_flight.clone());
+        let checkpoint = match &launcher {
+            Some(launcher) => launcher.checkpoint_enabled().await,
+            None => false,
+        };
+        let sleep = SleepCtl::new(ready.sleep_mode, full_sleep, checkpoint, ready.sleep_idle_level, in_flight.clone());
         let handle: Arc<dyn MemoryCommand> =
             Arc::new(Handle { cmd: cmd_tx.clone(), launcher, dp_size: ready.dp_size });
         sleep.spawn_idle_watcher(handle.clone(), Duration::from_secs_f64(ready.sleep_idle_timeout.max(0.0)));
@@ -278,6 +289,9 @@ impl GllmLlm {
     pub async fn control(&self, cmd: &str) -> Result<()> {
         if self.sleep.level() == 2 {
             bail!("the workers are stopped (sleep level 2); wake the server first");
+        }
+        if self.sleep.checkpointed() {
+            bail!("the worker's CUDA state is checkpointed; wake the server first");
         }
         control(&self.cmd, cmd, None).await.map(|_| ())
     }
