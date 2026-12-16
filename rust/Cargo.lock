@@ -1343,6 +1343,7 @@ dependencies = [
  "clap",
  "futures",
  "icu_properties",
+ "indexmap 2.13.0",
  "libc",
  "libloading",
  "llm-multimodal",

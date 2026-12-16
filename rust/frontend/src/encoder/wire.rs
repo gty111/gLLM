@@ -92,7 +92,7 @@ impl<'de> Deserialize<'de> for JobMessage {
 
 /// Encoder -> LM (meta channel): an item's token count, grid and hash,
 /// sent before its embedding.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmItemMeta {
     pub seq_id: u64,
     pub item_idx: u32,

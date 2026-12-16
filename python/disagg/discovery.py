@@ -1,118 +1,33 @@
-"""Dynamic discovery for encoder disaggregation.
+"""Discovery registry for encoder disaggregation.
 
 The Encoder and LM servers are fully decoupled processes: neither knows the
 other's address at launch. They find each other through a shared *registry*
-(the ``--discovery-endpoint``) onto which each ``publish``-es its own NIXL agent
-metadata + ZMQ control address + a ``processor_config_hash``, and from which
-each ``watch``-es the peer role. Watch events (ADD / UPDATE / REMOVE) drive the
-runtime NIXL handshake and teardown, so:
+(the ``--discovery-endpoint``, :class:`DiscoveryServer`) onto which each
+publishes its NIXL agent metadata + ZMQ control address + a
+``processor_config_hash`` under a lease, and from which each watches the peer
+role. The clients are Rust (``rust/frontend/src/encoder/discovery.rs``), in
+the encoder service and in the LM's coordinator, so:
 
   * either side may start first (publish + watch are symmetric);
-  * killing an encoder lets its lease expire -> peers get REMOVE and drop it;
-  * a restarted encoder re-publishes -> peers get ADD and reconnect;
-  * a processor-config mismatch is rejected at connect time (§5.4.4).
+  * killing an encoder lets its lease expire -> peers drop it;
+  * a restarted encoder re-publishes -> peers reconnect;
+  * a processor-config mismatch is rejected at connect time.
 
-Discovery is network-only: :class:`NetworkDiscovery` talks to a standalone
-:class:`DiscoveryServer` over ZMQ DEALER/ROUTER (TCP). Pure network, no shared
-filesystem. This is the etcd stand-in for single-/cross-node bring up without an
-etcd dependency.
-
-Lease semantics: a publisher renews every ``ttl_ms/3``; a member whose lease is
-not renewed within ``ttl_ms`` is reaped and surfaces as a REMOVE on the next
-``poll_events``.
+The registry speaks JSON over ZMQ ROUTER (TCP); every op (``register``,
+``renew``, ``revoke``, ``list``) is idempotent. This is the etcd stand-in for
+single-/cross-node bring up without an etcd dependency. A member whose lease
+is not renewed within its ``ttl_ms`` is reaped.
 """
 
 from __future__ import annotations
 
-import base64
 import json
 import socket
-import threading
 import time
-from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 import zmq
 from logger import logger
-
-
-# ----------------------------------------------------------------------------
-# Events + peer payload
-# ----------------------------------------------------------------------------
-@dataclass
-class Event:
-    """A change observed by ``poll_events`` for a watched role."""
-
-    kind: str  # "ADD" | "UPDATE" | "REMOVE"
-    identity: str
-    payload: dict
-
-
-def make_payload(
-    *,
-    role: str,
-    agent_name: Optional[str] = None,
-    nixl_meta: Optional[bytes] = None,
-    zmq_addr: str,
-    feat_dim: int = 0,
-    processor_config_hash: str = "",
-    extra: Optional[dict] = None,
-    agent_names: Optional[List[str]] = None,
-    nixl_metas: Optional[List[bytes]] = None,
-) -> dict:
-    """Build the discovery payload dict published for a role member.
-
-    A single NIXL agent (the common case: encoder, or a ``tp_size==1`` LM) is
-    published via ``agent_name`` + ``nixl_meta``. An LM with ``tp_size>1``
-    publishes *one agent per TP rank* via ``agent_names`` + ``nixl_metas`` (rank
-    order; index 0 == TP0). Both forms are always emitted (the single-agent keys
-    mirror element 0) so a peer can read either ``payload_nixl_meta`` (first
-    agent) or ``payload_nixl_metas`` (all agents) regardless of how it was
-    built. ``zmq_addr`` is always the single control endpoint (TP0 for an LM).
-    """
-    if nixl_metas is None:
-        assert nixl_meta is not None, "make_payload needs nixl_meta or nixl_metas"
-        nixl_metas = [nixl_meta]
-    if agent_names is None:
-        assert agent_name is not None, "make_payload needs agent_name or agent_names"
-        agent_names = [agent_name]
-    assert len(agent_names) == len(nixl_metas), (
-        f"agent_names ({len(agent_names)}) != nixl_metas ({len(nixl_metas)})"
-    )
-    metas_b64 = [base64.b64encode(m).decode() for m in nixl_metas]
-    return {
-        "role": role,
-        # Single-agent (back-compat) view == element 0.
-        "agent_name": agent_names[0],
-        "nixl_meta_b64": metas_b64[0],
-        # Multi-agent (TP) view: one NIXL agent meta per LM TP rank.
-        "agent_names": list(agent_names),
-        "nixl_metas_b64": metas_b64,
-        "zmq_addr": zmq_addr,
-        "feat_dim": int(feat_dim),
-        "processor_config_hash": processor_config_hash,
-        "extra": extra or {},
-    }
-
-
-def payload_nixl_meta(payload: dict) -> bytes:
-    return base64.b64decode(payload["nixl_meta_b64"])
-
-
-def payload_nixl_metas(payload: dict) -> List[bytes]:
-    """All per-rank NIXL agent metas (falls back to the single-agent key)."""
-    metas_b64 = payload.get("nixl_metas_b64")
-    if metas_b64 is None:
-        return [base64.b64decode(payload["nixl_meta_b64"])]
-    return [base64.b64decode(m) for m in metas_b64]
-
-
-def payload_agent_names(payload: dict) -> List[str]:
-    """All per-rank NIXL agent names (falls back to the single-agent key)."""
-    names = payload.get("agent_names")
-    if names is None:
-        return [payload["agent_name"]]
-    return list(names)
 
 
 def _now_ms() -> float:
@@ -253,157 +168,3 @@ class DiscoveryServer:
 
     def stop(self) -> None:
         self._stop = True
-
-
-# ----------------------------------------------------------------------------
-# Network client
-# ----------------------------------------------------------------------------
-class NetworkDiscovery:
-    """Client to a :class:`DiscoveryServer`. Publish + heartbeat + watch."""
-
-    def __init__(
-        self,
-        endpoint: str,
-        *,
-        ttl_ms: int = 10000,
-        rpc_timeout_ms: int = 3000,
-        ctx: Optional[zmq.Context] = None,
-    ):
-        self.endpoint = _normalize_tcp(endpoint)
-        self.ttl_ms = ttl_ms
-        self.rpc_timeout_ms = rpc_timeout_ms
-        self.ctx = ctx or zmq.Context.instance()
-        self._ctrl_lock = threading.Lock()
-        self._ctrl = self._new_sock()
-        self._identity: Optional[str] = None
-        self._role: Optional[str] = None
-        self._payload: Optional[dict] = None
-        self._hb_thread: Optional[threading.Thread] = None
-        self._hb_stop = threading.Event()
-        # role -> {identity: payload} snapshot for event diffing.
-        self._seen: Dict[str, Dict[str, dict]] = {}
-
-    # -- low level ----------------------------------------------------------
-    def _new_sock(self) -> zmq.Socket:
-        s = self.ctx.socket(zmq.DEALER)
-        s.setsockopt(zmq.LINGER, 0)
-        s.connect(self.endpoint)
-        return s
-
-    def _do_rpc(self, sock: zmq.Socket, msg: dict, retries: int = 5):
-        """Send ``msg`` and await a reply, reopening the socket on timeout.
-
-        Returns ``(sock, reply)`` because the socket may be replaced. All ops
-        are idempotent, so a resend after timeout is safe.
-        """
-        poller = zmq.Poller()
-        poller.register(sock, zmq.POLLIN)
-        for _ in range(retries):
-            sock.send(json.dumps(msg).encode())
-            if dict(poller.poll(timeout=self.rpc_timeout_ms)).get(sock):
-                return sock, json.loads(sock.recv().decode())
-            # Timed out: drop the stuck socket and retry on a fresh one.
-            poller.unregister(sock)
-            sock.close(0)
-            sock = self._new_sock()
-            poller.register(sock, zmq.POLLIN)
-        raise TimeoutError(
-            f"discovery RPC '{msg.get('op')}' timed out against {self.endpoint}"
-        )
-
-    def _ctrl_rpc(self, msg: dict) -> dict:
-        with self._ctrl_lock:
-            self._ctrl, reply = self._do_rpc(self._ctrl, msg)
-            return reply
-
-    # -- publish / heartbeat ------------------------------------------------
-    def publish(
-        self, role: str, identity: str, payload: dict, ttl_ms: Optional[int] = None
-    ) -> None:
-        ttl = int(ttl_ms or self.ttl_ms)
-        self._role, self._identity, self._payload = role, identity, payload
-        self._ctrl_rpc(
-            {
-                "op": "register",
-                "role": role,
-                "identity": identity,
-                "payload": payload,
-                "ttl_ms": ttl,
-            }
-        )
-        self._hb_thread = threading.Thread(
-            target=self._heartbeat, args=(ttl,), name="disc-heartbeat", daemon=True
-        )
-        self._hb_thread.start()
-        logger.info(
-            f"[discovery] published {role}/{identity} -> {self.endpoint} (ttl={ttl}ms)"
-        )
-
-    def _heartbeat(self, ttl_ms: int) -> None:
-        sock = self._new_sock()
-        interval = max(0.5, ttl_ms / 3000.0)
-        while not self._hb_stop.wait(interval):
-            try:
-                sock, reply = self._do_rpc(
-                    sock, {"op": "renew", "identity": self._identity, "ttl_ms": ttl_ms}
-                )
-                if reply and not reply.get("known", True):
-                    # Registry restarted / lease lost -> re-register ourselves.
-                    sock, _ = self._do_rpc(
-                        sock,
-                        {
-                            "op": "register",
-                            "role": self._role,
-                            "identity": self._identity,
-                            "payload": self._payload,
-                            "ttl_ms": ttl_ms,
-                        },
-                    )
-            except Exception as e:  # pragma: no cover - operational
-                logger.warning(f"[discovery] heartbeat renew failed: {e}")
-        sock.close(0)
-
-    # -- watch --------------------------------------------------------------
-    def list(self, role: str) -> List[dict]:
-        reply = self._ctrl_rpc({"op": "list", "role": role})
-        return reply.get("members", [])
-
-    def poll_events(self, role: str) -> List[Event]:
-        members = {m["identity"]: m["payload"] for m in self.list(role)}
-        prev = self._seen.get(role, {})
-        events: List[Event] = []
-        for ident, payload in members.items():
-            if ident not in prev:
-                events.append(Event("ADD", ident, payload))
-            elif payload != prev[ident]:
-                events.append(Event("UPDATE", ident, payload))
-        for ident, payload in prev.items():
-            if ident not in members:
-                events.append(Event("REMOVE", ident, payload))
-        self._seen[role] = members
-        return events
-
-    # -- teardown -----------------------------------------------------------
-    def revoke(self) -> None:
-        self._hb_stop.set()
-        if self._identity is not None:
-            try:
-                self._ctrl_rpc({"op": "revoke", "identity": self._identity})
-            except Exception:
-                pass
-
-    def close(self) -> None:
-        self.revoke()
-        with self._ctrl_lock:
-            try:
-                self._ctrl.close(0)
-            except Exception:
-                pass
-
-
-# ----------------------------------------------------------------------------
-# Factory
-# ----------------------------------------------------------------------------
-def make_discovery(endpoint: str, *, ttl_ms: int = 10000) -> NetworkDiscovery:
-    """Construct the (network) discovery client for ``endpoint`` (HOST:PORT)."""
-    return NetworkDiscovery(endpoint, ttl_ms=ttl_ms)

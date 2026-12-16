@@ -46,14 +46,14 @@ vision-light workloads.
 | Component | Entry point | Role |
 |-----------|-------------|------|
 | **Discovery registry** | `gllm.entrypoints.discovery_server` | A tiny ZMQ rendezvous service. The LM and encoders register with it and discover each other (TTL leases, heartbeats, ADD/REMOVE events). |
-| **LM node** | `gllm-frontend ... -- --skip-visual` | Front end + scheduler + PP0 worker + KV/SSM cache, **without the vision tower**. Serves the OpenAI-compatible API. |
+| **LM node** | `gllm-frontend ... -- --skip-visual` | Front end + scheduler + PP0 worker + KV/SSM cache, **without the vision tower**. Serves the OpenAI-compatible API. Its encoder control plane (discovery, job dispatch, metadata intake, page claims, re-dispatch watchdog) runs in Rust inside the TP0 worker; the worker keeps the NIXL endpoint. |
 | **Encoder node** | `gllm-encoder` | **Vision tower only**. A Rust control-plane process (discovery, job intake, image decoding and preprocessing, per-item metadata) driving one Python GPU worker (`gllm.entrypoints.encoder_worker`, started by it) that runs the ViT and writes embeddings back to the LM over NIXL. One encoder per GPU; run several replicas. |
 
 Two planes:
 
 - **Control plane (ZMQ, msgpack):** the LM pushes `EncoderJob`s to encoders;
   encoders push `MmItemMeta` (per-item metadata) back to the LM, which replies
-  with the cache-arena pages for the item's rows (`EmbTarget`). Images are
+  with the cache-arena pages for the item's rows (a `target` message). Images are
   decoded and preprocessed in the encoder's Rust process and handed to its GPU
   worker through shared memory; videos are decoded by the worker (NVDEC).
 - **Data plane (NIXL/UCX):** visual embedding rows go GPU→GPU directly, from
@@ -206,7 +206,10 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 
 JPEGs are preprocessed in the Rust process only when `libturbojpeg.so.0` can be
 loaded (it decodes them exactly as Pillow does); otherwise the encoder logs a
-warning and leaves JPEGs to the GPU worker's Python image processor.
+warning and leaves JPEGs to the GPU worker's Python image processor. The
+library is looked up in the `lib/` directory of the `--python` interpreter's
+environment (e.g. libjpeg-turbo installed in that conda environment), then in
+the system paths.
 
 ### Video decoding (encoder)
 

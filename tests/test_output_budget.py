@@ -53,21 +53,14 @@ def test_default_budget_survives_cache_progress_and_preemption():
     assert seq.output_len == 4
 
 
-@pytest.mark.parametrize("requested,expected", [(None, 2), (1, 1), (2, 2)])
-def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expected):
-    from gllm.disagg.lm_manager import DisaggCoordinator, DisaggEvents, _PendingSeq
+def _disagg_admit(seq, image_tokens):
+    """Admit ``seq`` (skeleton ``[1, image, 2]``) as the coordinator does once
+    its image's meta says ``image_tokens`` rows; the control plane
+    (rust/frontend/src/encoder/coordinator.rs) expands the skeleton."""
+    from gllm.disagg.lm_manager import DisaggCoordinator
     from gllm.multimodal.mixin import MmMixin
-    from gllm.runtime.model_runner import ModelRunner
 
-    seq = make_seq([1, 126, 2], requested, context=8)
-    pending = _PendingSeq(seq, [SimpleNamespace(
-        item_idx=0, modality="image",
-        meta=SimpleNamespace(num_tokens=4, grid_thw=(1, 2, 2), content_hash="image"),
-        pages=[0],
-    )])
     coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
-    coordinator.image_token_id = 126
-    coordinator.video_token_id = 127
     mr = coordinator.mr = SimpleNamespace(uses_mrope=True, model=SimpleNamespace(
         config=SimpleNamespace(
             image_token_id=126, video_token_id=127,
@@ -75,31 +68,33 @@ def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expect
         get_mm_placeholder_token_ids=lambda: [126, 127],
     ))
     mr._mm_set_mrope = lambda *args: MmMixin._mm_set_mrope(mr, *args)
+    expanded = [1] + [126] * image_tokens + [2]
+    return coordinator._admit(
+        seq, expanded, [(1, 1 + image_tokens)], ["image"], [[1, 2, 2]], [b"image"])
+
+
+@pytest.mark.parametrize("requested,expected", [(None, 2), (1, 1), (2, 2)])
+def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expected):
+    from gllm.runtime.model_runner import ModelRunner
+
+    seq = make_seq([1, 126, 2], requested, context=8)
     monkeypatch.setattr(ModelRunner, "_splice_mm_pad_ids", lambda *args: args[0])
-    events = DisaggEvents()
-    coordinator._admit_meta_complete(pending, events)
+    admitted, state = _disagg_admit(seq, 4)
+    assert admitted is seq
     assert seq.token_ids == [1, 126, 126, 126, 126, 2]
     assert seq.raw_prompt_len == 6
     assert seq.output_len == expected
     # The image is a 2x2 grid at offset 1; text after it resumes at 3.
     assert seq.mrope_table.tolist() == [[1, 1, 2, 2, 0]] and seq.mrope_delta == -2
-    assert len(events.admits) == 1
+    assert state.item_span == [(1, 5)] and state.prompt_len == 6
 
 
 @pytest.mark.parametrize("requested,image_tokens", [(None, 6), (None, 7), (3, 4)])
 def test_disagg_rejects_budget_that_no_longer_fits(requested, image_tokens):
-    from gllm.disagg.lm_manager import DisaggCoordinator, DisaggEvents, _PendingSeq
-
     seq = make_seq([1, 126, 2], requested, context=8)
-    pending = _PendingSeq(seq, [SimpleNamespace(meta=SimpleNamespace(num_tokens=image_tokens))])
-    coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
-    coordinator.image_token_id = 126
-    coordinator.video_token_id = 127
-    events = DisaggEvents()
     with pytest.raises(ValueError):
-        coordinator._admit_meta_complete(pending, events)
-    assert not events.admits
-    assert not pending.admitted
+        _disagg_admit(seq, image_tokens)
+    assert seq.token_ids == [1, 126, 2]
 
 
 @pytest.mark.parametrize("device", ["cpu"])

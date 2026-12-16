@@ -1,6 +1,6 @@
 //! Client of the discovery registry (`gllm.entrypoints.discovery_server`):
-//! JSON requests over a DEALER socket, one reply each. Publishes this
-//! encoder under a renewed lease and watches the LM role.
+//! JSON requests over a DEALER socket, one reply each. Publishes a member
+//! (an encoder, or an LM) under a renewed lease and watches the peer role.
 
 use std::collections::HashMap;
 use std::net::UdpSocket;
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 
@@ -86,30 +86,63 @@ pub enum Change {
 /// when the registry forgot it (restarted).
 pub async fn publish(endpoint: &str, role: &str, identity: &str, payload: Value) -> Result<()> {
     let url = tcp_url(endpoint);
-    let register = json!({"op": "register", "role": role, "identity": identity, "payload": payload, "ttl_ms": TTL_MS});
-    Rpc::connect(&url).await?.call(&register).await?;
+    Rpc::connect(&url).await?.call(&register_msg(role, identity, &payload)).await?;
     info!("[discovery] published {role}/{identity} -> {url} (ttl={TTL_MS}ms)");
-    tokio::spawn(async move {
-        let renew = json!({"op": "renew", "identity": register["identity"], "ttl_ms": TTL_MS});
-        let mut rpc = None;
-        loop {
-            tokio::time::sleep(Duration::from_millis(TTL_MS / 3)).await;
-            if rpc.is_none() {
-                rpc = Rpc::connect(&url).await.ok();
-            }
-            let Some(r) = rpc.as_mut() else { continue };
-            match r.call(&renew).await {
-                Ok(reply) if reply["known"] == Value::Bool(false) => {
-                    if let Err(e) = r.call(&register).await {
-                        warn!("[discovery] re-register failed: {e}");
-                    }
+    // The sender drops at once: the payload never changes.
+    let (_, payloads) = watch::channel(payload);
+    tokio::spawn(keep_published(url, role.to_owned(), identity.to_owned(), payloads, false));
+    Ok(())
+}
+
+/// Keep `identity` registered under `role` with the latest payload from
+/// `payloads`, which may change (it is registered again at once). Never
+/// gives up: a registry that is down is retried every renew period.
+pub async fn keep_published(
+    url: String,
+    role: String,
+    identity: String,
+    mut payloads: watch::Receiver<Value>,
+    mut register: bool,
+) {
+    let renew = json!({"op": "renew", "identity": identity, "ttl_ms": TTL_MS});
+    let mut rpc: Option<Rpc> = None;
+    let mut changes_open = true;
+    loop {
+        if rpc.is_none() {
+            rpc = Rpc::connect(&url).await.ok();
+        }
+        if let Some(r) = rpc.as_mut() {
+            let msg = register_msg(&role, &identity, &payloads.borrow_and_update());
+            let result = if register { r.call(&msg).await } else { r.call(&renew).await };
+            match result {
+                Ok(reply) if !register && reply["known"] == Value::Bool(false) => {
+                    register = true;
+                    continue;
                 }
-                Ok(_) => {}
-                Err(e) => warn!("[discovery] heartbeat renew failed: {e}"),
+                Ok(_) => {
+                    if register {
+                        info!("[discovery] published {role}/{identity} -> {url} (ttl={TTL_MS}ms)");
+                    }
+                    register = false;
+                }
+                Err(e) => {
+                    warn!("[discovery] {} of {role}/{identity} failed: {e}", if register { "register" } else { "renew" });
+                    rpc = None;
+                }
             }
         }
-    });
-    Ok(())
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(TTL_MS / 3)) => {}
+            changed = payloads.changed(), if changes_open => match changed {
+                Ok(()) => register = true,
+                Err(_) => changes_open = false,
+            },
+        }
+    }
+}
+
+fn register_msg(role: &str, identity: &str, payload: &Value) -> Value {
+    json!({"op": "register", "role": role, "identity": identity, "payload": payload, "ttl_ms": TTL_MS})
 }
 
 /// Poll `role`'s members and send each change; a failed poll is retried on
