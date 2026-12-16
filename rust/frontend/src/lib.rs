@@ -8,6 +8,8 @@ pub mod server;
 pub mod sleep;
 pub mod wire;
 pub mod chat_input;
+pub mod encoder;
+pub mod image_prep;
 
 #[cfg(feature = "python")]
 mod literals;
@@ -17,5 +19,3 @@ mod python;
 mod python_engine;
 #[cfg(feature = "python")]
 mod reasoning;
-#[cfg(feature = "python")]
-mod image_prep;

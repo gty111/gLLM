@@ -16,12 +16,9 @@ exact processor + content-hash helpers from :mod:`gllm.runtime.model_runner`.
 
 from __future__ import annotations
 
-import base64
 import hashlib
-import os
 from typing import Dict, Optional, Tuple
 
-import httpx
 import torch
 from logger import logger
 from transformers import AutoProcessor
@@ -39,45 +36,6 @@ from gllm.runtime.model_runner import (
     _build_item_content_hash,
     apply_mm_processor_pixels,
 )
-
-
-def _rust_image_preprocessor(model_path, min_pixels, max_pixels):
-    """The Rust image preprocessor for a local checkpoint, or ``None`` to
-    keep the Python processor."""
-    if not os.path.isdir(model_path):
-        logger.info("Image preprocessing in Python: checkpoint is not a local directory")
-        return None
-    from gllm._offline_tokenizer import ImagePreprocessor
-
-    try:
-        prep = ImagePreprocessor(model_path, min_pixels=min_pixels, max_pixels=max_pixels)
-    except ValueError as e:
-        logger.info(f"Image preprocessing in Python: {e}")
-        return None
-    if not prep.turbojpeg:
-        logger.warning(
-            "libturbojpeg not found: JPEGs are preprocessed in Python, "
-            "other images in Rust"
-        )
-    logger.info("Image preprocessing in Rust")
-    return prep
-
-
-def _reference_bytes(ref: str) -> bytes:
-    """The encoded bytes an image reference names, read the way
-    ``transformers.image_utils.load_image`` reads it: an http(s) URL, a file
-    path, or (data-URL wrapped) base64."""
-    if ref.startswith("http://") or ref.startswith("https://"):
-        return httpx.get(ref, follow_redirects=True).content
-    if os.path.isfile(ref):
-        with open(ref, "rb") as f:
-            return f.read()
-    if ref.startswith("data:image/"):
-        ref = ref.split(",")[1]
-    try:
-        return base64.decodebytes(ref.encode())
-    except Exception as e:
-        raise ValueError(f"Incorrect image source {ref[:64]!r}: {e}") from e
 
 
 class VisionEncoderRunner:
@@ -126,9 +84,6 @@ class VisionEncoderRunner:
             min_pixels=mm_processor_min_pixels,
             max_pixels=mm_processor_max_pixels,
         )
-        self.image_prep = _rust_image_preprocessor(
-            model_path, mm_processor_min_pixels, mm_processor_max_pixels
-        )
         # The encoder owns its GPU (no KV cache, no LM), so video decoding
         # defaults to NVDEC with frames kept on-device for the processor.
         self.video_loader = VideoLoader(
@@ -176,13 +131,6 @@ class VisionEncoderRunner:
         tensor (CPU).
         """
         if modality == "image":
-            if self.image_prep is not None and isinstance(content, str):
-                data = _reference_bytes(content)
-                rust = self._rust_image(data)
-                if rust is not None:
-                    return rust
-                # Read once: the Python loader takes the same bytes.
-                content = base64.b64encode(data).decode()
             images = load_images([content])
             out = self.image_processor(images=images)
             grid_thw = out["image_grid_thw"]
@@ -213,20 +161,6 @@ class VisionEncoderRunner:
                     mm_input[k] = out[k]
             return mm_input, grid_thw
         raise ValueError(f"unknown modality {modality!r}")
-
-    def _rust_image(self, data: bytes) -> Optional[Tuple[Dict, torch.Tensor]]:
-        """Decode and preprocess an encoded image in Rust; ``None`` leaves it
-        to the Python processor (a JPEG without libturbojpeg)."""
-        out = self.image_prep.preprocess(data)
-        if out is None:
-            return None
-        pixels, shape, grid = out
-        grid_thw = torch.tensor([grid], dtype=torch.int64)
-        mm_input = {
-            "pixel_values": torch.frombuffer(pixels, dtype=torch.float32).view(shape),
-            "image_grid_thw": grid_thw,
-        }
-        return mm_input, grid_thw
 
     def num_vis_tokens(self, grid_thw: torch.Tensor) -> int:
         """N_vis = prod(grid_thw) / spatial_merge_size**2."""

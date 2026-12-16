@@ -47,13 +47,15 @@ vision-light workloads.
 |-----------|-------------|------|
 | **Discovery registry** | `gllm.entrypoints.discovery_server` | A tiny ZMQ rendezvous service. The LM and encoders register with it and discover each other (TTL leases, heartbeats, ADD/REMOVE events). |
 | **LM node** | `gllm-frontend ... -- --skip-visual` | Front end + scheduler + PP0 worker + KV/SSM cache, **without the vision tower**. Serves the OpenAI-compatible API. |
-| **Encoder node** | `gllm.entrypoints.encoder_server` | **Vision tower only**. Runs the ViT per item and writes embeddings back to the LM over NIXL. One process per GPU; run several replicas. |
+| **Encoder node** | `gllm-encoder` | **Vision tower only**. A Rust control-plane process (discovery, job intake, image decoding and preprocessing, per-item metadata) driving one Python GPU worker (`gllm.entrypoints.encoder_worker`, started by it) that runs the ViT and writes embeddings back to the LM over NIXL. One encoder per GPU; run several replicas. |
 
 Two planes:
 
-- **Control plane (ZMQ):** the LM pushes `EncoderJob`s to encoders; encoders
-  push `MmItemMeta` (per-item metadata) back to the LM, which replies with the
-  cache-arena pages for the item's rows (`EmbTarget`).
+- **Control plane (ZMQ, msgpack):** the LM pushes `EncoderJob`s to encoders;
+  encoders push `MmItemMeta` (per-item metadata) back to the LM, which replies
+  with the cache-arena pages for the item's rows (`EmbTarget`). Images are
+  decoded and preprocessed in the encoder's Rust process and handed to its GPU
+  worker through shared memory; videos are decoded by the worker (NVDEC).
 - **Data plane (NIXL/UCX):** visual embedding rows go GPU→GPU directly, from
   the encoder's paged send buffer into those pages of the LM's cache arena
   (on every LM TP rank). Prefill reads them in place.
@@ -91,7 +93,7 @@ see section 6.1). Verified:
 
 - NIXL (UCX backend) available for GPU→GPU transfer.
 - **One GPU per process:** each encoder/LM binds a single card via
-  `--encoder-gpu` on the encoder (it sets `CUDA_VISIBLE_DEVICES` internally);
+  `--encoder-gpu` on the encoder (its GPU worker selects that device);
   pin the LM node with `CUDA_VISIBLE_DEVICES` (one ordinal per TP rank).
   Make sure the target card is free.
 - Keep the LM↔encoder NIXL traffic within the same NUMA domain (cross-NUMA UCX
@@ -127,8 +129,7 @@ CUDA_VISIBLE_DEVICES=2 gllm-frontend --model-path $MODEL --port 8100 -- \
     --skip-visual --discovery-endpoint $DISC &
 
 # 3) Encoder node (vision only)
-python -m gllm.entrypoints.encoder_server \
-    --model-path $MODEL --encoder-gpu 3 \
+gllm-encoder --model-path $MODEL --encoder-gpu 3 \
     --discovery-endpoint $DISC &
 ```
 
@@ -140,7 +141,7 @@ Readiness:
 
 - LM log shows `serving on http://0.0.0.0:8100` and
   `encoder ... connected; live encoders=N`.
-- Encoder log shows `READY; entering job loop` / `serving jobs`.
+- Encoder log shows `job intake at ...` / `serving jobs`.
 
 Send a request (OpenAI-compatible, against the LM port):
 
@@ -199,6 +200,13 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 | `--zmq-listen` (encoder) | `0.0.0.0:0` | Job control-plane port (ephemeral by default). |
 | `--max-vis-tokens` (encoder) | `16384` | Rows of the paged send buffer; one image or video segment must fit. |
 | `--mm-embed-cache-size` (encoder) | `256` (MB) | Per-replica content_hash→embedding dedup cache. |
+| `--python` (encoder) | `python` next to `gllm-encoder`, else on `PATH` | Interpreter that runs the GPU worker. |
+| `--media-arena-gb` (encoder) | `2` | Shared memory for preprocessed pixels on their way to the GPU worker. |
+| `--prep-threads` (encoder) | `8` | Images decoded and preprocessed at once. |
+
+JPEGs are preprocessed in the Rust process only when `libturbojpeg.so.0` can be
+loaded (it decodes them exactly as Pillow does); otherwise the encoder logs a
+warning and leaves JPEGs to the GPU worker's Python image processor.
 
 ### Video decoding (encoder)
 
@@ -291,8 +299,7 @@ CUDA_VISIBLE_DEVICES=4 gllm-frontend --model-path $MODEL --port 8100 -- \
     --skip-visual --discovery-endpoint $DISC --encoder-dp 3 --maxd 64 &
 
 for g in 5 6 7; do
-  python -m gllm.entrypoints.encoder_server \
-      --model-path $MODEL --encoder-gpu $g \
+  gllm-encoder --model-path $MODEL --encoder-gpu $g \
       --discovery-endpoint $DISC &
 done
 ```
@@ -429,7 +436,7 @@ not byte-identical (different decoder, see section 6.1).
 
 ```bash
 # Kill the stack (LM / encoder / discovery / monolith) and clean up stray workers
-ps -eo pid,cmd | grep -E "gllm-frontend|gllm.entrypoints.worker|encoder_server|discovery_server" \
+ps -eo pid,cmd | grep -E "gllm-frontend|gllm.entrypoints.worker|gllm-encoder|encoder_worker|discovery_server" \
   | grep -v grep | awk '{print $1}' | xargs -r kill -9
 for w in $(ps -eo pid,ppid,cmd | grep multiprocessing | grep -v grep | awk '$2==1{print $1}'); do
   kill -9 $w

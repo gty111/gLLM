@@ -32,7 +32,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 from logger import logger
@@ -141,6 +141,8 @@ class WorkItem:
     notified_rows: int = 0
     failed: bool = False
     t_arrive: float = 0.0
+    # Called once the GPU stage no longer reads ``mm_input`` (shared memory).
+    on_consumed: Optional[Callable[[], None]] = None
 
     @property
     def num_segments(self) -> int:
@@ -171,6 +173,13 @@ def video_segment_rows(plan: dict, bounds, runner) -> List[Tuple[int, int]]:
         out.append((off, off + n))
         off += n
     return out
+
+
+def _consumed(w: WorkItem) -> None:
+    """Hand ``w``'s input memory back, once."""
+    if w.on_consumed is not None:
+        done, w.on_consumed = w.on_consumed, None
+        done()
 
 
 class EncoderPipeline:
@@ -220,6 +229,10 @@ class EncoderPipeline:
     # ------------------------------------------------------------------
     # main thread API
     # ------------------------------------------------------------------
+    def next_order(self) -> int:
+        """Arrival order (FCFS priority) of an item started without a plan."""
+        return next(self._order)
+
     def submit(self, job) -> None:
         """Start planning a job (container open / image processor)."""
         self._planned.append((job, self._plan_pool.submit(self._plan, job)))
@@ -372,6 +385,7 @@ class EncoderPipeline:
                     else:
                         vis = self.runner.encode(w.mm_input, w.chash)
                         w.mm_input = None
+                        _consumed(w)
                     lo, hi = w.seg_rows[seg]
                     if vis.shape[0] != hi - lo:
                         raise RuntimeError(
@@ -397,6 +411,7 @@ class EncoderPipeline:
                 except Exception as e:
                     self._fail(w, f"encode segment {seg}", e)
                 finally:
+                    _consumed(w)
                     if budgeted:
                         self._ready_budget.release()
                     self._segment_left_pipeline()

@@ -1,5 +1,6 @@
 //! Image preprocessing for the encoder service: decode an encoded image and
-//! run the checkpoint's vision processor in Rust, off the GIL.
+//! run the checkpoint's vision processor in Rust (off the GIL when called
+//! from Python).
 
 use std::fs;
 use std::path::Path;
@@ -10,15 +11,9 @@ use llm_multimodal::{
     ModelRegistry, ModelSpecificValue, PreProcessorConfig, TransparencyPolicy,
     VisionPreProcessor,
 };
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use pyo3::types::PyByteArray;
 use llm_multimodal::jpeg_turbo::{is_jpeg, turbojpeg_available};
 use serde_json::{Map, Value};
-
-fn value_error(error: impl std::fmt::Display) -> PyErr {
-    PyValueError::new_err(error.to_string())
-}
+use sha2::{Digest as _, Sha256};
 
 /// The registry matches a spec on the model id and `config.json`; vision
 /// processors need no vocabulary.
@@ -86,11 +81,11 @@ fn apply_pixels(config: &mut Map<String, Value>, min_pixels: Option<usize>, max_
 pub type Preprocessed<P> = (P, Vec<usize>, Vec<i64>);
 
 /// A decode this module matches the Python loader on bit for bit.
-fn exact_decode(data: &[u8]) -> bool {
+pub fn exact_decode(data: &[u8]) -> bool {
     !is_jpeg(data) || turbojpeg_available()
 }
 
-#[pyclass(frozen, module = "gllm._offline_tokenizer")]
+#[cfg_attr(feature = "python", pyo3::pyclass(frozen, module = "gllm._offline_tokenizer"))]
 pub struct ImagePreprocessor {
     processor: Box<dyn VisionPreProcessor>,
 }
@@ -147,34 +142,90 @@ impl ImagePreprocessor {
     }
 }
 
-#[pymethods]
-impl ImagePreprocessor {
-    #[new]
-    #[pyo3(signature = (model_dir, min_pixels=None, max_pixels=None))]
-    fn new(py: Python<'_>, model_dir: String, min_pixels: Option<usize>, max_pixels: Option<usize>) -> PyResult<Self> {
-        py.detach(|| Self::load(Path::new(&model_dir), min_pixels, max_pixels)).map_err(value_error)
-    }
-
-    /// `(pixel_values as float32 bytes, pixel_values shape, grid_thw)` of one
-    /// encoded image (PNG, JPEG, WebP, ...), or `None` for a JPEG when
-    /// libturbojpeg is not loadable: the pure-Rust JPEG decoder is a few
-    /// levels off the Python loader's, so the caller keeps its own path.
-    fn preprocess<'py>(
-        &self,
-        py: Python<'py>,
-        data: &[u8],
-    ) -> PyResult<Option<Preprocessed<Bound<'py, PyByteArray>>>> {
-        if !exact_decode(data) {
-            return Ok(None);
+/// The per-item content hash the Python side computes over
+/// `(pixel_values, grid_thw[0])` (`gllm.multimodal.mixin._hash_tensor_bytes`):
+/// SHA-256 over each tensor's dtype name, shape tuple repr and raw bytes.
+pub fn content_hash(pixels: &[u8], shape: &[usize], grid: &[i64]) -> Vec<u8> {
+    fn shape_repr(shape: &[usize]) -> String {
+        match shape {
+            [one] => format!("({one},)"),
+            _ => format!("({})", shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ")),
         }
-        let (pixels, shape, grid) = py.detach(|| self.run(data)).map_err(value_error)?;
-        Ok(Some((PyByteArray::new(py, &pixels), shape, grid)))
+    }
+    let mut h = Sha256::new();
+    h.update(b"torch.float32");
+    h.update(shape_repr(shape).as_bytes());
+    h.update(pixels);
+    h.update(b"torch.int64");
+    h.update(shape_repr(&[grid.len()]).as_bytes());
+    for g in grid {
+        h.update(g.to_le_bytes());
+    }
+    h.finalize().to_vec()
+}
+
+/// The encoder's preprocessing exposed to Python, where tests check it
+/// against the Python image processors.
+#[cfg(feature = "python")]
+mod python {
+    use std::path::Path;
+
+    use llm_multimodal::jpeg_turbo::turbojpeg_available;
+    use pyo3::exceptions::PyValueError;
+    use pyo3::prelude::*;
+    use pyo3::types::{PyByteArray, PyBytes};
+
+    use super::{ImagePreprocessor, content_hash, exact_decode};
+
+    fn value_error(error: impl std::fmt::Display) -> PyErr {
+        PyValueError::new_err(error.to_string())
     }
 
-    /// Whether JPEGs decode through libturbojpeg (bit-exact with the Python
-    /// loader) rather than falling back to the caller.
-    #[getter]
-    fn turbojpeg(&self) -> bool {
-        turbojpeg_available()
+    type Output<'py> = (Bound<'py, PyByteArray>, Vec<usize>, Vec<i64>, Bound<'py, PyBytes>);
+
+    #[pymethods]
+    impl ImagePreprocessor {
+        #[new]
+        #[pyo3(signature = (model_dir, min_pixels=None, max_pixels=None))]
+        fn new(py: Python<'_>, model_dir: String, min_pixels: Option<usize>, max_pixels: Option<usize>) -> PyResult<Self> {
+            py.detach(|| Self::load(Path::new(&model_dir), min_pixels, max_pixels)).map_err(value_error)
+        }
+
+        /// `(float32 pixel_values bytes, their shape, grid_thw, content hash)`
+        /// of one encoded image, as the encoder sends it; `None` for a JPEG
+        /// the encoder leaves to the worker (libturbojpeg not loadable).
+        fn preprocess<'py>(&self, py: Python<'py>, data: &[u8]) -> PyResult<Option<Output<'py>>> {
+            if !exact_decode(data) {
+                return Ok(None);
+            }
+            let ((pixels, shape, grid), hash) = py
+                .detach(|| {
+                    let out = self.run(data)?;
+                    let hash = content_hash(&out.0, &out.1, &out.2);
+                    Ok::<_, String>((out, hash))
+                })
+                .map_err(value_error)?;
+            Ok(Some((PyByteArray::new(py, &pixels), shape, grid, PyBytes::new(py, &hash))))
+        }
+
+        /// Whether JPEGs decode through libturbojpeg (bit-exact with the
+        /// Python loader).
+        #[getter]
+        fn turbojpeg(&self) -> bool {
+            turbojpeg_available()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_hash;
+
+    #[test]
+    fn content_hash_matches_python() {
+        // `_build_item_content_hash(arange(6).reshape(2, 3) / 7, [[1, 2, 3]])`.
+        let pixels: Vec<u8> = (0..6).flat_map(|i| (i as f32 / 7.0).to_le_bytes()).collect();
+        let hex: String = content_hash(&pixels, &[2, 3], &[1, 2, 3]).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "edddd12901aa62107de55a8a62d965abc41a05d6a4844a49c989e85ecd5231bf");
     }
 }

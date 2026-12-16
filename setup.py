@@ -114,6 +114,13 @@ setup(
             path="rust/frontend/Cargo.toml",
             debug=False,
         ),
+        # The encoder service of encoder disaggregation (rust/frontend), which
+        # starts its GPU worker with the Python interpreter it is installed next to.
+        RustBin(
+            "gllm-encoder",
+            path="rust/frontend/Cargo.toml",
+            debug=False,
+        ),
     ],
     zip_safe=False,
     options={"bdist_wheel": {"py_limited_api": "cp39"}},

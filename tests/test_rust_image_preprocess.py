@@ -1,11 +1,10 @@
 """The encoder's Rust image preprocessing matches the Python processor bit for
-bit: same ``pixel_values`` (dtype included), same ``image_grid_thw``, so the
-content hash an encoder reports does not depend on which path ran."""
+bit: same ``pixel_values`` (dtype included), same ``image_grid_thw``, and the
+content hash it sends equals the one the Python path computes, so prefix-cache
+keys do not depend on which side preprocessed an image."""
 
-import base64
 import glob
 import io
-import os
 
 import numpy as np
 import pytest
@@ -14,11 +13,6 @@ from PIL import Image
 
 from gllm.multimodal.mixin import _build_item_content_hash
 from gllm.runtime.model_runner import apply_mm_processor_pixels
-from gllm.runtime.vision_encoder_runner import (
-    VisionEncoderRunner,
-    _reference_bytes,
-    _rust_image_preprocessor,
-)
 
 HUB = "/mnt/lustre/hf-models/hub"
 
@@ -57,73 +51,36 @@ def _images():
     }
 
 
-def _python_runner(min_pixels, max_pixels):
-    """A runner without the vision tower, holding both processors."""
-    from transformers import AutoProcessor
-
-    runner = VisionEncoderRunner.__new__(VisionEncoderRunner)
-    proc = AutoProcessor.from_pretrained(MODEL, use_fast=True)
-    runner.image_processor = proc.image_processor
-    apply_mm_processor_pixels(
-        proc.image_processor, proc.video_processor,
-        min_pixels=min_pixels, max_pixels=max_pixels,
-    )
-    return runner
-
-
 @pytest.mark.parametrize(
     "min_pixels,max_pixels",
     [(None, None), (None, 256 * 28 * 28), (64 * 28 * 28, 512 * 32 * 32)],
 )
 def test_rust_preprocess_matches_python(tmp_path, min_pixels, max_pixels):
-    runner = _python_runner(min_pixels, max_pixels)
-    prep = _rust_image_preprocessor(MODEL, min_pixels, max_pixels)
-    assert prep is not None
+    from transformers import AutoProcessor
+    from transformers.image_utils import load_images
+
+    from gllm._offline_tokenizer import ImagePreprocessor
+
+    proc = AutoProcessor.from_pretrained(MODEL, use_fast=True)
+    apply_mm_processor_pixels(
+        proc.image_processor, proc.video_processor,
+        min_pixels=min_pixels, max_pixels=max_pixels,
+    )
+    prep = ImagePreprocessor(MODEL, min_pixels=min_pixels, max_pixels=max_pixels)
     for name, data in _images().items():
         path = tmp_path / name
         path.write_bytes(data)
-        runner.image_prep = None
-        ref, ref_grid = runner.run_processor(str(path), "image")
-        runner.image_prep = prep
-        got = runner._rust_image(data)
+        ref = proc.image_processor(images=load_images([str(path)]))
+        got = prep.preprocess(data)
         if name.endswith(".jpg") and not prep.turbojpeg:
-            # The pure-Rust JPEG decoder is off by a few levels: such an
-            # image must stay on the Python path, and read the same bytes.
+            # The pure-Rust JPEG decoder is off by a few levels: the encoder
+            # leaves such an image to the worker's Python processor.
             assert got is None, name
-            mm, grid = runner.run_processor(str(path), "image")
-            assert torch.equal(mm["pixel_values"], ref["pixel_values"]), name
             continue
-        mm, grid = got
-        # The reference path through run_processor takes the Rust result.
-        assert torch.equal(runner.run_processor(str(path), "image")[0]["pixel_values"],
-                           mm["pixel_values"]), name
-        assert torch.equal(grid, ref_grid.to(torch.int64)), name
-        assert mm["pixel_values"].dtype == ref["pixel_values"].dtype, name
-        assert torch.equal(mm["pixel_values"], ref["pixel_values"]), name
-        assert _build_item_content_hash(mm["pixel_values"], grid) == \
-            _build_item_content_hash(ref["pixel_values"], ref_grid), name
-
-
-def test_reference_forms_read_the_same_bytes(tmp_path):
-    data = _images()["rgb.png"]
-    path = tmp_path / "a.png"
-    path.write_bytes(data)
-    b64 = base64.b64encode(data).decode()
-    assert _reference_bytes(str(path)) == data
-    assert _reference_bytes(b64) == data
-    assert _reference_bytes(f"data:image/png;base64,{b64}") == data
-    with pytest.raises(ValueError):
-        _reference_bytes("not an image §")
-
-
-def test_non_string_items_stay_in_python():
-    runner = _python_runner(None, None)
-    runner.image_prep = _rust_image_preprocessor(MODEL, None, None)
-    image = Image.new("RGB", (32, 32))
-    mm, grid = runner.run_processor(image, "image")
-    assert grid.shape == (1, 3) and mm["pixel_values"].shape[0] == int(grid.prod())
-
-
-def test_hub_ids_stay_in_python():
-    assert not os.path.isdir("Qwen/Qwen3.5-0.8B")
-    assert _rust_image_preprocessor("Qwen/Qwen3.5-0.8B", None, None) is None
+        pixels, shape, grid, chash = got
+        pixels = torch.frombuffer(pixels, dtype=torch.float32).view(shape)
+        ref_grid = ref["image_grid_thw"]
+        assert grid == ref_grid.flatten().tolist(), name
+        assert ref["pixel_values"].dtype == torch.float32, name
+        assert torch.equal(pixels, ref["pixel_values"]), name
+        assert chash == _build_item_content_hash(ref["pixel_values"], ref_grid), name

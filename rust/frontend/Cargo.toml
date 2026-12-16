@@ -10,6 +10,10 @@ description = "OpenAI-compatible HTTP front end for gLLM workers"
 name = "gllm-frontend"
 path = "src/main.rs"
 
+[[bin]]
+name = "gllm-encoder"
+path = "src/encoder_main.rs"
+
 [lib]
 name = "_offline_tokenizer"
 crate-type = ["rlib", "cdylib"]
@@ -49,6 +53,7 @@ bytes = "1.12.0"
 memmap2 = "0.9"
 serde_bytes = "0.11"
 blake3 = "1.8"
+sha2 = "0.10"
 thiserror = "2.0.16"
 uuid = { version = "1.22.0", features = ["v4"] }
 zeromq = { git = "https://github.com/zeromq/zmq.rs", rev = "67dcba97559ebe8e8206dab753710d8b9cb07591", default-features = false, features = ["tokio-runtime", "all-transport"] }
