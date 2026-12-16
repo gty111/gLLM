@@ -294,8 +294,8 @@ impl EngineCore {
             .collect()
     }
 
-    /// Forget the prefix cache (its memory is about to be discarded); only
-    /// on an idle core. Returns the number of pages dropped.
+    /// Forget the prefix cache and cached media items (their memory is about
+    /// to be discarded); only on an idle core. Returns the slots dropped.
     fn drop_cached_contents(&mut self) -> PyResult<usize> {
         self.core.drop_cached_contents().map_err(err)
     }

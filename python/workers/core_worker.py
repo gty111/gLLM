@@ -346,10 +346,10 @@ class CoreWorker(Worker):
         # The first stage's core owns the prefix index for every stage.
         if (is_first_pp_rank() and KV_CACHE_TAG in tags
                 and not allocator.is_sleeping(KV_CACHE_TAG)):
-            # The arena contents are discarded: no prefix may hit them.
+            # The arena contents are discarded: no prefix or media may hit them.
             dropped = self.core.drop_cached_contents()
             if dropped:
-                logger.info("Sleep mode: dropped %d cached prefix pages", dropped)
+                logger.info("Sleep mode: dropped %d cached prefix/media slots", dropped)
         return Worker._sleep_memory(self, allocator, tags)
 
     def check_abort_seqs(self):

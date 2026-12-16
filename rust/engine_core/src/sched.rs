@@ -323,8 +323,8 @@ impl Core {
         std::mem::take(&mut self.outbox)
     }
 
-    /// Drop the prefix cache before the arena's memory is discarded. Only
-    /// when no request is live.
+    /// Drop the prefix cache and cached media before the arena's memory is
+    /// discarded. Only when no request is live.
     pub fn drop_cached_contents(&mut self) -> Result<usize> {
         if self.num_live_requests() != 0 || self.num_launched() != 0 {
             bail!("cannot drop cached pages while requests are live");
