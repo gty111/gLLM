@@ -23,7 +23,6 @@ All ZMQ and NIXL calls stay on the main (serve) thread.
 from __future__ import annotations
 
 import os
-import pickle
 import time
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
@@ -38,6 +37,7 @@ from gllm.disagg.discovery import (
     payload_nixl_metas,
 )
 from gllm.disagg.paging import copy_runs, num_pages, rows_per_page
+from gllm.disagg import protocol
 from gllm.disagg.protocol import (
     EmbCancel,
     EmbTarget,
@@ -246,10 +246,10 @@ class Encoder:
             modality=job.modality,
             num_tokens=num_tokens,
             feat_dim=self.feat_dim,
-            grid_thw=tuple(int(x) for x in grid_thw.flatten().tolist()),
+            grid_thw=[int(x) for x in grid_thw.flatten().tolist()],
             content_hash=chash,
         )
-        self.meta_sock.send(pickle.dumps(meta))
+        self.meta_sock.send(protocol.encode(meta))
 
     def _reconnect_lm(self) -> None:
         """Drop + re-add the LM remote agent to rebuild a stale UCX endpoint."""
@@ -282,7 +282,7 @@ class Encoder:
                 raw = self.job_sock.recv(flags=zmq.NOBLOCK)
             except zmq.Again:
                 return batch
-            msg = pickle.loads(raw)
+            msg = protocol.decode_job(raw)
             if isinstance(msg, EmbTarget):
                 self._targets[(msg.seq_id, msg.item_idx)] = msg.pages
                 # Targets of items this replica never finishes (dropped jobs,

@@ -1,23 +1,33 @@
 """Wire formats for the encoder-disaggregation control plane.
 
-All messages are plain dataclasses shipped as pickled python objects over ZMQ
-PUSH/PULL sockets. They are intentionally tiny -- the bulk payload (the visual
-embedding tensor) never travels the control plane; it goes GPU->GPU over NIXL
-(:mod:`gllm.transfer.nixl_transfer`). Keep these picklable and dependency-free
-(no torch tensors) so the encoder and LM can exchange them without importing
-each other's heavy modules.
+Messages are msgpack over ZMQ PUSH/PULL: msgspec structs encoded as arrays in
+field order, so the encoder service need not be Python. They are tiny -- the
+bulk payload (the visual embedding tensor) never travels the control plane;
+it goes GPU->GPU over NIXL (:mod:`gllm.transfer.nixl_transfer`).
+
+The job channel (LM -> encoder) carries a tagged union: each message is
+``[tag, field, ...]`` with tag ``"job"``, ``"target"`` or ``"cancel"``. The
+meta channel (encoder -> LM) carries :class:`MmItemMeta` alone. Append new
+fields at the end with a default so older senders stay decodable.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
-from gllm.transfer.nixl_transfer import RemoteRegion
+import msgspec
 
 
-@dataclass
-class EncoderJob:
+class Region(msgspec.Struct, array_like=True):
+    """One LM TP rank's registered arena, as the encoder writes into it."""
+
+    agent_name: str  # NIXL agent name of the region's owner
+    base_addr: int  # device pointer of the region start (bytes)
+    length: int  # region length in bytes
+    dev_id: int  # CUDA device ordinal on the owner
+
+
+class EncoderJob(msgspec.Struct, array_like=True, tag="job"):
     """LM PP0 -> Encoder: "encode this one mm item".
 
     ``content`` is the *raw* mm reference (image URL / path / base64 / video
@@ -40,21 +50,21 @@ class EncoderJob:
     # modality interleaving.
     item_idx: int
     modality: str  # "image" | "video"
-    content: object
+    content: str
     # Each LM TP rank's whole registered arena, plus its embedding page layout
     # (identical across ranks): page ``p`` row ``r`` is at byte
     # ``p * dst_page_stride + r * row_bytes`` of the region.
-    dst_regions: List[RemoteRegion] = field(default_factory=list)
+    dst_regions: List[Region] = []
     dst_page_stride: int = 0
     dst_rows_per_page: int = 0
     # LM meta-channel (TP0) + per-rank NIXL agent names so a freshly discovered
-    # encoder can reply without a separate registry round-trip. ``lm_agent_names[0]`` is TP0 and is the single notification target.
+    # encoder can reply without a separate registry round-trip.
+    # ``lm_agent_names[0]`` is TP0 and is the single notification target.
     lm_meta_addr: str = ""
-    lm_agent_names: List[str] = field(default_factory=list)
+    lm_agent_names: List[str] = []
 
 
-@dataclass
-class EmbTarget:
+class EmbTarget(msgspec.Struct, array_like=True, tag="target"):
     """LM PP0 -> Encoder (job channel): the arena pages, in row order, that
     rows of item ``(seq_id, item_idx)`` must be written to on every LM rank."""
 
@@ -63,8 +73,7 @@ class EmbTarget:
     pages: List[int]
 
 
-@dataclass
-class EmbCancel:
+class EmbCancel(msgspec.Struct, array_like=True, tag="cancel"):
     """LM PP0 -> Encoder (job channel): stop working on (and writing) item
     ``(seq_id, item_idx)``: it was re-dispatched to another encoder, or its
     rows are cached on the LM already. A later job for it is new work."""
@@ -73,8 +82,10 @@ class EmbCancel:
     item_idx: int
 
 
-@dataclass
-class MmItemMeta:
+JobMessage = Union[EncoderJob, EmbTarget, EmbCancel]
+
+
+class MmItemMeta(msgspec.Struct, array_like=True):
     """Encoder -> LM PP0: per-item position/shape/hash, sent *before* the ViT.
 
     This is the control-plane half of the per-item channel: it
@@ -89,10 +100,27 @@ class MmItemMeta:
     modality: str
     num_tokens: int  # N_vis_i = prod(grid_thw)/merge**2
     feat_dim: int
-    grid_thw: Tuple[int, ...]
+    grid_thw: List[int]
     content_hash: bytes
     # Optional carry-through for video m-rope timing (unused for images).
     second_per_grid_ts: Optional[float] = None
+
+
+_encoder = msgspec.msgpack.Encoder()
+_job_decoder = msgspec.msgpack.Decoder(JobMessage)
+_meta_decoder = msgspec.msgpack.Decoder(MmItemMeta)
+
+
+def encode(msg: Union[JobMessage, MmItemMeta]) -> bytes:
+    return _encoder.encode(msg)
+
+
+def decode_job(raw: bytes) -> JobMessage:
+    return _job_decoder.decode(raw)
+
+
+def decode_meta(raw: bytes) -> MmItemMeta:
+    return _meta_decoder.decode(raw)
 
 
 def emb_notif(seq_id: int, item_idx: int) -> bytes:

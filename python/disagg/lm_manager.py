@@ -36,7 +36,6 @@ advance, not *what* is computed.
 from __future__ import annotations
 
 import os
-import pickle
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
@@ -46,6 +45,7 @@ from logger import logger
 
 from gllm.disagg.discovery import make_discovery, make_payload, payload_nixl_meta
 from gllm.disagg.paging import num_pages
+from gllm.disagg import protocol
 from gllm.disagg.protocol import (
     EmbCancel,
     EmbTarget,
@@ -66,6 +66,11 @@ from gllm.transfer.nixl_transfer import NixlEndpoint, RemoteRegion
 MAX_INFLIGHT_ITEMS = 32
 # Largest share of the cache arena that embedding pages may hold.
 MM_PAGE_FRACTION = 0.25
+
+
+def _job_regions(regions: List[RemoteRegion]) -> List[protocol.Region]:
+    """The rank regions as an :class:`EncoderJob` carries them."""
+    return [protocol.Region(r.agent_name, r.base_addr, r.length, r.dev_id) for r in regions]
 
 
 @dataclass
@@ -349,6 +354,7 @@ class DisaggCoordinator:
         # Per-rank registered arena regions (rank order; index 0 == TP0)
         # gathered at setup; every EncoderJob carries all of them.
         self.rank_regions: List[RemoteRegion] = [h["region"] for h in rank_handshakes]
+        self.job_regions = _job_regions(self.rank_regions)
         self.rank_agent_names: List[str] = [h["agent_name"] for h in rank_handshakes]
         self.rank_metas: List[bytes] = [h["nixl_meta"] for h in rank_handshakes]
         self.num_ranks = len(rank_handshakes)
@@ -471,6 +477,7 @@ class DisaggCoordinator:
         fails, reconnects from discovery and retries.
         """
         self.rank_regions = [h["region"] for h in rank_handshakes]
+        self.job_regions = _job_regions(self.rank_regions)
         self.rank_agent_names = [h["agent_name"] for h in rank_handshakes]
         self.rank_metas = [h["nixl_meta"] for h in rank_handshakes]
         self._publish()
@@ -601,15 +608,15 @@ class DisaggCoordinator:
             item_idx=item.item_idx,
             modality=item.modality,
             content=item.content,
-            dst_regions=self.rank_regions,
+            dst_regions=self.job_regions,
             dst_page_stride=self.recv.page_stride,
             dst_rows_per_page=self.recv.rows_per_page,
             lm_meta_addr=self.meta_addr,
             lm_agent_names=list(self.rank_agent_names),
         )
-        conn.job_sock.send(pickle.dumps(job))
+        conn.job_sock.send(protocol.encode(job))
         if item.gate_open:
-            conn.job_sock.send(pickle.dumps(EmbTarget(seq_id, item.item_idx, item.pages)))
+            conn.job_sock.send(protocol.encode(EmbTarget(seq_id, item.item_idx, item.pages)))
             item.target_sent = True
         item.encoder_identity = conn.identity
         item.dispatched_at = time.monotonic()
@@ -694,7 +701,7 @@ class DisaggCoordinator:
                 raw = self.meta_sock.recv(flags=self._zmq.NOBLOCK)
             except self._zmq.Again:
                 break
-            self._apply_meta(pickle.loads(raw))
+            self._apply_meta(protocol.decode_meta(raw))
 
     def _apply_meta(self, meta: MmItemMeta) -> None:
         ps = self._pending.get(meta.seq_id)
@@ -803,7 +810,7 @@ class DisaggCoordinator:
                 item.embedding_ready = True
                 conn = self._encoders.get(item.encoder_identity or "")
                 if conn is not None:
-                    conn.job_sock.send(pickle.dumps(EmbCancel(seq_id, item_idx)))
+                    conn.job_sock.send(protocol.encode(EmbCancel(seq_id, item_idx)))
                 if not ps.admitted:
                     # Held for the seq until it is admitted (or dropped by
                     # an unpin once it is aborted).
@@ -836,7 +843,7 @@ class DisaggCoordinator:
                 conn = self._encoders.get(item.encoder_identity or "")
                 if conn is None:
                     continue
-                conn.job_sock.send(pickle.dumps(EmbTarget(seq_id, item.item_idx, item.pages)))
+                conn.job_sock.send(protocol.encode(EmbTarget(seq_id, item.item_idx, item.pages)))
                 item.target_sent = True
                 # Waiting for pages is not encoder silence.
                 item.dispatched_at = now
@@ -882,7 +889,7 @@ class DisaggCoordinator:
             old = self._encoders.get(item.encoder_identity or "")
             if old is not None:
                 # Lets that replica take the job again.
-                old.job_sock.send(pickle.dumps(EmbCancel(seq_id, item_idx)))
+                old.job_sock.send(protocol.encode(EmbCancel(seq_id, item_idx)))
             self._send_job(seq_id, item)
             self._page_q.append((seq_id, item_idx))
             self._refetched.append((seq_id, item_idx))
@@ -996,7 +1003,7 @@ class DisaggCoordinator:
                         # A slow (not dead) replica must not keep writing
                         # pages the new one now owns.
                         previous.job_sock.send(
-                            pickle.dumps(EmbCancel(seq_id, item.item_idx))
+                            protocol.encode(EmbCancel(seq_id, item.item_idx))
                         )
                     logger.warning(
                         f"[lm-disagg {self.lm_id}] re-dispatched seq={seq_id} "
