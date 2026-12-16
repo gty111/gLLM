@@ -1344,6 +1344,7 @@ dependencies = [
  "futures",
  "icu_properties",
  "libc",
+ "libloading",
  "llm-multimodal",
  "memmap2",
  "pyo3",

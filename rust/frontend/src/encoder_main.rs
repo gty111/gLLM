@@ -108,6 +108,7 @@ async fn main() -> Result<()> {
     events.bind(&evt_addr).await?;
 
     let python = args.python.clone().unwrap_or_else(server::default_python);
+    preload_turbojpeg(&python);
     let mut command = Command::new(&python);
     command
         .args(["-m", "gllm.entrypoints.encoder_worker", "--model-path", &args.model_path])
@@ -166,4 +167,33 @@ async fn main() -> Result<()> {
     // SAFETY: plain kill(2) on the worker's process group.
     unsafe { libc::kill(-group, libc::SIGTERM) };
     result
+}
+
+/// Load libturbojpeg by full path from the worker's environment (or the one
+/// this binary is installed in). The image decoder later dlopens it by bare
+/// soname, which only searches the system paths; a conda environment's `lib/`
+/// is reachable from its own python (RPATH) but not from this binary. Once
+/// loaded here, that soname lookup reuses the loaded copy.
+fn preload_turbojpeg(python: &str) {
+    let python = if python.contains('/') {
+        Some(PathBuf::from(python))
+    } else {
+        std::env::var_os("PATH")
+            .and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join(python)).find(|p| p.is_file()))
+    };
+    let prefixes = [python.and_then(|p| p.canonicalize().ok()), std::env::current_exe().ok()];
+    for lib in prefixes.into_iter().flatten().filter_map(|bin| Some(bin.parent()?.parent()?.join("lib/libturbojpeg.so.0"))) {
+        if !lib.is_file() {
+            continue;
+        }
+        // SAFETY: libturbojpeg's initializers have no preconditions.
+        match unsafe { libloading::Library::new(&lib) } {
+            Ok(handle) => {
+                info!("loaded {}", lib.display());
+                std::mem::forget(handle);
+                return;
+            }
+            Err(e) => tracing::warn!("loading {}: {e}", lib.display()),
+        }
+    }
 }
