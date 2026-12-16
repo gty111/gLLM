@@ -18,8 +18,10 @@ from logger import logger
 
 from gllm.layers.attention.paged_sparse import (
     _zero_open_block_tails,
+    fp8_prefill_staging_pages,
     paged_sparse_attention,
     selection_extent,
+    stage_prefill_fp8_kv,
 )
 from gllm.layers.attention.sparse.base import ShapePlanCache, SparseAttentionBackend
 
@@ -326,6 +328,7 @@ class QsaForwardMetadata:
     prefill_layout: Optional[tuple] = None
     prefill_num_warps: int = 4
     direct_prefix: bool = False
+    staging_layout: Optional[tuple[torch.Tensor, int]] = None
     memo: dict = field(default_factory=dict, repr=False)
     _prepare: Optional[Callable[[], BlockSparsePlan]] = field(default=None, repr=False)
 
@@ -452,10 +455,26 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
                     page_size=page_size, ratio=self.ratio, budget=self.budget,
                 )
                 direct_prefix = context <= self.budget
+            staging_layout = None
+            if (
+                tuned_prefill and not direct_prefix and rows_each >= 4096
+                and self.kv_dtype == torch.float8_e4m3fn
+            ):
+                # The startup profile scans the full selection width, but only
+                # the pages held by the current requests need staging.
+                offsets = np.zeros(requests + 1, dtype=np.int32)
+                np.cumsum(input_data.row_pages_cpu, out=offsets[1:])
+                pages = int(offsets[-1])
+                if 0 < pages <= fp8_prefill_staging_pages(page_size, self.kv_heads, self.dim):
+                    staging_layout = (
+                        torch.from_numpy(offsets).pin_memory().to(self.device, non_blocking=True),
+                        pages,
+                    )
             return QsaForwardMetadata(
                 None, search_context, None if starts is None else layout,
                 prefill_num_warps=2 if tuned_prefill else 4,
                 direct_prefix=direct_prefix,
+                staging_layout=staging_layout,
             )
         seq_lens = input_data.seq_lens[:requests]
         if uniform:
@@ -524,11 +543,24 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
         k_scale=1.0, v_scale=1.0,
     ):
         if metadata is None or metadata.plan is None:
+            # The fused FP8 reader uses four warps for K/V unpacking.
+            prefill_warps = 4
+            staged_page_offsets = None
+            if metadata is not None and keys.dtype != torch.float8_e4m3fn:
+                prefill_warps = metadata.prefill_num_warps
+            elif metadata is not None and metadata.staging_layout is not None:
+                offsets, pages = metadata.staging_layout
+                staging = stage_prefill_fp8_kv(keys, values, table, offsets, pages)
+                if staging is not None:
+                    keys, values = staging
+                    prefill_warps = metadata.prefill_num_warps
+                    staged_page_offsets = offsets
             return paged_sparse_attention(
                 query, keys, values, table, selected, requests, page_size=page_size, scale=scale,
-                prefill_num_warps=4 if metadata is None else metadata.prefill_num_warps,
+                prefill_num_warps=prefill_warps,
                 causal_positions=positions if metadata is not None and metadata.direct_prefix else None,
                 k_scale=k_scale, v_scale=v_scale,
+                staged_page_offsets=staged_page_offsets,
             )
         return block_sparse_attention(
             query,

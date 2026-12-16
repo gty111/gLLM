@@ -7,7 +7,11 @@ import triton.language as tl
 
 from test_sparse_attention_fused import reference
 
-from gllm.layers.attention.paged_sparse import paged_sparse_attention
+from gllm.layers.attention.paged_sparse import (
+    fp8_prefill_staging_pages,
+    paged_sparse_attention,
+    stage_prefill_fp8_kv,
+)
 from gllm.layers.ops.fp8_e4m3 import E4M3_HALF_SCALE, e4m3_to_half, float_to_e4m3
 
 _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -91,6 +95,55 @@ def test_sparse_gqa_reads_fp8_cache(rows, heads, kv_heads, dim, width, k_scale, 
     torch.testing.assert_close(
         actual, reference(q, k32, v32, table, prefix, requests), atol=2e-3, rtol=1e-2
     )
+
+
+@_CUDA
+@torch.inference_mode()
+def test_qsa_stages_ragged_fp8_pages():
+    torch.manual_seed(33)
+    page_size, kv_heads, dim = 16, 2, 256
+    page_counts = (1024, 256, 256, 256)
+    pages = sum(page_counts)
+    capacity = fp8_prefill_staging_pages(page_size, kv_heads, dim)
+    assert pages <= capacity < len(page_counts) * max(page_counts)
+
+    shape = (pages, page_size, kv_heads, dim)
+    k_scale, v_scale = 0.5, 0.25
+    keys = _quantize(torch.randn(shape, device="cuda", dtype=torch.bfloat16), k_scale)
+    values = _quantize(torch.randn(shape, device="cuda", dtype=torch.bfloat16), v_scale)
+    table = torch.full((4, 1056), -1, dtype=torch.int32, device="cuda")[:, :1024]
+    physical_pages = torch.randperm(pages, device="cuda", dtype=torch.int32)
+    offsets = [0]
+    for row, count in enumerate(page_counts):
+        table[row, :count] = physical_pages[offsets[-1]:offsets[-1] + count]
+        offsets.append(offsets[-1] + count)
+    page_offsets = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    staged = stage_prefill_fp8_kv(keys, values, table, page_offsets, pages)
+    assert staged is not None
+    assert stage_prefill_fp8_kv(keys, values, table, page_offsets, capacity + 1) is None
+    boundaries = torch.tensor(offsets[:-1] + [end - 1 for end in offsets[1:]], device="cuda")
+    sources = physical_pages[boundaries].long()
+    for packed, original in zip(staged, (keys, values)):
+        expected = original.view(torch.uint8)[sources].view(FP8).to(torch.bfloat16)
+        torch.testing.assert_close(
+            packed[boundaries] * E4M3_HALF_SCALE, expected, atol=0, rtol=0
+        )
+
+    rows_per_request = 64
+    requests = torch.arange(4, device="cuda", dtype=torch.int32).repeat_interleave(rows_per_request)
+    query = torch.randn((requests.numel(), 16, dim), dtype=torch.bfloat16, device="cuda")
+    selected = torch.vstack([
+        torch.randint(0, count * page_size, (rows_per_request, 131), device="cuda")
+        for count in page_counts
+    ])
+    selected[:, -1] = -1
+    kwargs = dict(page_size=page_size, scale=dim**-0.5, k_scale=k_scale, v_scale=v_scale)
+    reference_fp8 = paged_sparse_attention(query, keys, values, table, selected, requests, **kwargs)
+    actual = paged_sparse_attention(
+        query, *staged, table, selected, requests, prefill_num_warps=2,
+        staged_page_offsets=page_offsets, **kwargs,
+    )
+    torch.testing.assert_close(actual, reference_fp8, atol=1e-3, rtol=1e-2)
 
 
 @_CUDA
