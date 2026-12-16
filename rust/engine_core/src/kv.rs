@@ -218,6 +218,11 @@ impl KvCache {
         Ok(())
     }
 
+    /// Encoded media rows a slot holds (1 without media slots).
+    pub fn mm_rows_per_slot(&self) -> usize {
+        self.mm.as_ref().map_or(1, |m| m.rows_per_slot)
+    }
+
     /// Media slots in use: held by an item some request holds (or an
     /// encoder writes). Cached items no request holds are reclaimable and
     /// not counted.

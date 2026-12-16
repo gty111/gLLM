@@ -34,7 +34,7 @@ def test_shifted_visual_span(make_mm_runner, start, end):
     seq = image_seq()
     mask, features = install_visual(runner, seq)
     seq.computed_token_num, seq.to_compute_token_num = start, end - start
-    runner.mm_prepare_inputs([seq], **staged([seq]))
+    runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
     chunk_start, chunk_end, indices, values = runner._mtp_prefill_visual[0]
     assert (chunk_start, chunk_end) == (start, end)
     full = weight[torch.tensor(seq.token_ids)].clone()
@@ -61,7 +61,7 @@ def test_shifted_visual_waits_for_a_disaggregated_lookahead_row(make_mm_runner):
         input_ids_cpu=torch.tensor(seq.token_ids), is_multimodal_cpu=mask,
         prompt_len=len(seq.token_ids), item_rows=[3, 0]))
     seq.computed_token_num, seq.to_compute_token_num = 3, 2
-    runner.mm_prepare_inputs([seq], **staged([seq]))
+    runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
     assert runner._mtp_prefill_visual.get(0) is None
 
 
@@ -76,7 +76,7 @@ def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
     decode = GenerationSequence(1, [1, 2, 3], [], output_len=8)
     decode.prompt_len = decode.computed_token_num = 2
     decode.to_compute_token_num = 1
-    runner.mm_prepare_inputs([decode, media], **staged([decode, media], 1))
+    runner.mm_prepare_inputs([decode, media], **staged([decode, media], 1, runner=runner))
     # Keyed by the media row of the batch.
     assert set(runner._mtp_prefill_visual) == {1}
     data = SimpleNamespace(seqs=[decode, media], query_start_loc_cpu=torch.tensor([0, 1, 3]),

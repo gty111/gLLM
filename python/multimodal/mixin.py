@@ -19,7 +19,7 @@ from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
 from gllm.multimodal import mrope
 from gllm.disagg.paging import PagedRows
 from gllm.multimodal.batching import pack_media_items, split_media_items
-from gllm.multimodal.media import PromptMedia, local_media
+from gllm.multimodal.media import local_media
 from gllm.runtime.sequence import GenerationSequence
 
 
@@ -31,36 +31,6 @@ from gllm.runtime.sequence import GenerationSequence
 # with overwhelming probability.
 _MM_PAD_ID_BASE = 1 << 30
 _MM_PAD_ID_MASK = _MM_PAD_ID_BASE - 1
-
-
-def _concat_mrope_positions_pinned(
-    positions: List[torch.Tensor],
-) -> torch.Tensor:
-    """Concatenate ``[3, tokens]`` MRoPE positions into pinned CPU memory.
-
-    ``torch.concat`` returns pageable memory even when every input is on the
-    CPU.  The following H2D copy is therefore synchronizing despite being
-    requested with ``non_blocking=True``.  Materializing the final layout
-    directly in pinned memory keeps that metadata upload asynchronous with the
-    preceding model forward.
-    """
-    if not positions:
-        return torch.empty(
-            (3, 0), dtype=torch.long, device="cpu", pin_memory=True
-        )
-    total_tokens = sum(int(position.shape[1]) for position in positions)
-    output = torch.empty(
-        (3, total_tokens),
-        dtype=positions[0].dtype,
-        device="cpu",
-        pin_memory=True,
-    )
-    offset = 0
-    for position in positions:
-        num_tokens = int(position.shape[1])
-        output[:, offset : offset + num_tokens].copy_(position)
-        offset += num_tokens
-    return output
 
 
 def _mm_pad_id_from_hash(mm_hash: bytes) -> int:
@@ -188,14 +158,12 @@ def _leaf_rows(embeddings):
 class MmMixin:
     # Arena slots holding encoded media rows (``mm_attach_arena``): the
     # ``[slots, rows, width]`` view and rows per slot. Each plan names the
-    # media items to encode (``_mm_encodes``: ``(seq, item, slots)``) and the
-    # slots of every item its prefill rows read (``_mm_reads``: request ->
-    # slots per item, empty for an item not held). Both are replaced with
-    # each plan, never mutated.
+    # media items to encode (``_mm_encodes``: ``(seq, item, slots)``),
+    # replaced with each plan, never mutated; its media rows say where every
+    # prefill row reads them.
     _mm_pool: Optional[torch.Tensor] = None
     _mm_rows_per_slot = 0
     _mm_encodes: List = []
-    _mm_reads: Dict[int, List[List[int]]] = {}
 
     # ---- media rows in arena slots ------------------------------------------
 
@@ -282,37 +250,27 @@ class MmMixin:
         if at != num_rows:
             raise ValueError(f"Expected {num_rows} visual embedding rows, got more or fewer")
 
-    def _mm_paged(self, seq, media: PromptMedia, reads, first: int, count: int):
-        """Slot and row-in-slot of a prompt's visual rows ``[first, first +
-        count)``, from the slots the plan names."""
-        got = None if reads is None else media.paged(reads, first, count, self._mm_rows_per_slot)
-        if got is None:
-            raise RuntimeError(
-                f"request {seq.seq_id}: media rows [{first}, {first + count}) without slots")
-        return got
+    def mm_rows_config(self) -> Tuple[List[int], bool, float, bool]:
+        """How the engine core describes each step's prefill rows: the
+        placeholder ids, whether positions are three-axis rotary ones,
+        video frames per rotary time step, and whether the MTP head embeds
+        media rows."""
+        vision = getattr(self.model.config, "vision_config", None)
+        tokens_per_second = float(getattr(vision, "tokens_per_second", None) or 1.0)
+        return (list(map(int, self.model.get_mm_placeholder_token_ids())), bool(self.uses_mrope),
+                tokens_per_second, self._mm_mtp_visual())
 
     def _mm_mtp_visual(self) -> bool:
         return bool(getattr(self, "mtp_enabled", False)) and getattr(
             getattr(self.model, "mtp", None), "supports_visual_inputs", False)
 
-    def _mm_mtp_chunk(self, seq, media: PromptMedia, reads, start: int, end: int):
-        """Visual replacements for the MTP input shifted one token left:
-        ``(start, end, indices, rows)``, ``rows`` as :meth:`_mm_paged` gives
-        them. Includes the *next* chunk's first visual row when the boundary
-        splits an image; ``None`` while a disaggregated encoder has not
-        supplied it yet. Deepstack residuals belong to the target layers, not
-        to the MTP head's input embedding."""
-        n = media.mask.numel()
-        shifted_end = min(end + 1, n)
-        st = self.disagg_embeds.get(seq.seq_id)
-        if st is not None and shifted_end > self._disagg_ready_len(st):
-            return None
-        lo = min(start + 1, n)
-        indices = media.mask[lo:shifted_end].nonzero(as_tuple=True)[0]
-        if not indices.numel():
-            return start, end, indices, None
-        first, count = media.visual_slice(lo, shifted_end)
-        return start, end, indices, self._mm_paged(seq, media, reads, first, count)
+    @staticmethod
+    def _mm_slots(seq, slot: np.ndarray, off: np.ndarray):
+        """``(slot, row in slot)`` of visual rows the plan names; every one
+        must have a slot."""
+        if slot.shape[0] and int(slot.min()) < 0:
+            raise RuntimeError(f"request {seq.seq_id}: media rows without slots")
+        return slot, off
 
     @torch.inference_mode()
     def _mm_prepare_cpu(
@@ -324,14 +282,16 @@ class MmMixin:
         each row as staged and its leading ``num_decodes`` rows are decode
         (or verify) rows: a request's record need not follow its progress.
 
-        Computes mrope positions and, per prefill row, its placeholder mask
-        and where its visual rows live: in the slots of the prompt's media
-        items the plan names (written by the plan's encodes, run first in
-        :meth:`_mm_prepare_gpu`, or earlier by a disaggregated encoder).
-        Decode rows only contribute positions and a token count: their
-        embedding rows are re-written in one fused call by
-        :meth:`OverlapModelRunner._fixup_vl_decode_embeddings` on the forward
-        stream, so we skip the per-seq ``embed_input_ids`` launch entirely.
+        The engine core describes what each prefill row embeds
+        (``rows.mm``): its placeholder mask, where its visual rows live (in
+        the slots of the prompt's media items, written by the plan's
+        encodes, run first in :meth:`_mm_prepare_gpu`, or earlier by a
+        disaggregated encoder) and, with mrope, every row's positions.
+        Decode rows only contribute a token count: their embedding rows are
+        re-written in one fused call by
+        :meth:`OverlapModelRunner._fixup_vl_decode_embeddings` on the
+        forward stream, so we skip the per-seq ``embed_input_ids`` launch
+        entirely.
 
         Returning a context dict (instead of going straight to GPU work) lets
         the overlap scheduler run this phase concurrently with the previous
@@ -341,97 +301,70 @@ class MmMixin:
             raise ValueError("decode partition is outside the current batch")
         # Encoded once, by the step whose plan named them.
         encodes, self._mm_encodes = self._mm_encodes, []
-        if not encodes and self._mm_text_only(seqs, num_decodes):
-            # No row carries media: the forward embeds every token from its
-            # id and derives the positions on the device.
-            return {
-                "prefill_works": [],
-                "encodes": [],
-                "mrope_positions": None,
-                "num_decode_tokens": int(rows.qsl[num_decodes]),
-                "num_text_tokens": int(rows.qsl[-1]),
-            }
-        batch_positions: List[torch.Tensor] = []
+        num_decode_tokens = int(rows.qsl[num_decodes])
+        mm = rows.mm
+        if mm is None:
+            if encodes or any(getattr(seq, "_media", None) is not None
+                              for seq in seqs[num_decodes:]):
+                raise RuntimeError("media prefill rows without the plan's media rows")
+            if self.uses_mrope:
+                # The forward embeds every token from its id and derives
+                # the positions on the device.
+                return {
+                    "prefill_works": [],
+                    "encodes": [],
+                    "mrope_positions": None,
+                    "num_decode_tokens": num_decode_tokens,
+                    "num_text_tokens": int(rows.qsl[-1]),
+                }
+            # A step built on the host: text rows only.
+            works = [{"seq": seqs[i], "row": i, "ids": ids, "visual": None, "mtp": None,
+                      "mask": self._mm_placeholder_mask(ids)}
+                     for i in range(num_decodes, len(seqs)) for _, _, ids in (rows.span(i),)]
+            return {"prefill_works": works, "encodes": [], "mrope_positions": None,
+                    "num_decode_tokens": num_decode_tokens}
+
+        mask = torch.from_numpy(mm.mask)
+        vis_at = np.zeros(mm.visual.shape[0] + 1, dtype=np.int64)
+        np.cumsum(mm.visual, out=vis_at[1:])
+        mtp_at = np.zeros(mm.mtp.shape[0] + 1, dtype=np.int64)
+        np.cumsum(np.maximum(mm.mtp, 0), out=mtp_at[1:])
+        base = num_decode_tokens
         prefill_works: List[Dict] = []
-        num_decode_tokens = 0
-
-        if num_decodes:
-            # Decode tokens: positions only; embed is deferred to fixup.
-            decode_positions, num_decode_tokens = self._mm_decode_positions(
-                rows.ctx[:num_decodes], rows.qlen[:num_decodes], rows.delta[:num_decodes],
-            )
-            batch_positions.append(decode_positions)
-
-        mtp = self._mm_mtp_visual()
-        for i in range(num_decodes, len(seqs)):
+        for j, i in enumerate(range(num_decodes, len(seqs))):
             seq = seqs[i]
             start, end, ids = rows.span(i)
-            work = {"seq": seq, "row": i, "ids": ids, "visual": None, "mtp": None}
-            media = getattr(seq, "_media", None)
-            if media is None:
-                # Text: only the scheduled span is materialized.
-                positions = torch.arange(start, end, device="cpu")
-                batch_positions.append(
-                    positions.unsqueeze(0).expand(3, -1) if self.uses_mrope else positions)
-                work["mask"] = self._mm_placeholder_mask(ids)
-                prefill_works.append(work)
-                continue
-            batch_positions.append(self._mm_positions(seq, start, end))
-            work["mask"] = media.span_mask(start, end)
-            # Sliced by placeholder ordinal: chunks and prefix hits may start
-            # in the middle of an item.
-            first, count = media.visual_slice(start, end)
-            reads = self._mm_reads.get(getattr(seq, "_core_req", None))
-            if count:
-                work["visual"] = self._mm_paged(seq, media, reads, first, count)
-            if mtp:
-                work["mtp"] = self._mm_mtp_chunk(seq, media, reads, start, end)
+            lo = int(rows.qsl[i]) - base
+            work = {"seq": seq, "row": i, "ids": ids, "mask": mask[lo:lo + end - start],
+                    "visual": None, "mtp": None}
+            a, b = vis_at[j], vis_at[j + 1]
+            if b > a:
+                work["visual"] = self._mm_slots(seq, mm.slot[a:b], mm.off[a:b])
+            if mm.mtp[j] >= 0:
+                work["mtp"] = self._mm_mtp_chunk(seq, mm, mtp_at[j], mtp_at[j + 1], start, end)
             prefill_works.append(work)
-
-        # Qwen-VL packs positions as (3, N) and concatenates on the token axis
-        # (dim=1); Kimi uses 1-D positions (dim=0). Kimi's result is discarded
-        # by callers (``set_mrope_position`` is skipped) but we still build a
-        # well-formed tensor.
-        if self.uses_mrope:
-            mrope_positions = _concat_mrope_positions_pinned(batch_positions)
-        elif batch_positions:
-            mrope_positions = torch.concat(batch_positions, dim=0)
-        else:
-            mrope_positions = None
         return {
             "prefill_works": prefill_works,
             "encodes": encodes,
-            "mrope_positions": mrope_positions,
+            # Qwen-VL's ``[3, N]`` positions; Kimi keeps plain positions.
+            "mrope_positions": rows.positions if self.uses_mrope else None,
             "num_decode_tokens": num_decode_tokens,
         }
 
-    def _mm_text_only(self, seqs, num_decodes: int) -> bool:
-        """Whether no prefill row of the step carries media, for a Qwen-VL
-        model, whose text embedding is the token embedding."""
-        if not self.uses_mrope:
-            return False
-        return all(getattr(seq, "_media", None) is None for seq in seqs[num_decodes:])
-
-    def _mm_decode_positions(self, ctx, qlen, delta):
-        """Positions of decode rows with ``ctx`` cached and ``qlen`` query
-        tokens each, built in one pass.
-
-        mrope (Qwen-VL) rows are the text position plus the request's rotary
-        offset ``delta``, which the engine core stages per row, on all three
-        components. Kimi uses plain positions, discarded by the caller.
-        """
-        starts = np.asarray(ctx, dtype=np.int64).copy()
-        counts = np.asarray(qlen, dtype=np.int64)
-        if self.uses_mrope:
-            starts += np.asarray(delta, dtype=np.int64)
-        total = int(counts.sum())
-        # positions[t] = start[row(t)] + (t - first token of row(t))
-        offsets = np.cumsum(counts) - counts
-        positions = np.arange(total, dtype=np.int64) + np.repeat(starts - offsets, counts)
-        positions = torch.from_numpy(positions)
-        if self.uses_mrope:
-            positions = positions.unsqueeze(0).expand(3, -1)
-        return positions, total
+    def _mm_mtp_chunk(self, seq, mm, a: int, b: int, start: int, end: int):
+        """Visual replacements for the MTP input shifted one token left:
+        ``(start, end, indices, rows)``, ``rows`` as ``(slot, row in
+        slot)``. Includes the *next* chunk's first visual row when the
+        boundary splits an image; ``None`` while a disaggregated encoder has
+        not supplied it yet. Deepstack residuals belong to the target
+        layers, not to the MTP head's input embedding."""
+        st = self.disagg_embeds.get(seq.seq_id)
+        if st is not None and min(end + 1, seq._media.mask.numel()) > self._disagg_ready_len(st):
+            return None
+        indices = torch.from_numpy(mm.mtp_idx[a:b])
+        if b == a:
+            return start, end, indices, None
+        return start, end, indices, self._mm_slots(seq, mm.mtp_slot[a:b], mm.mtp_off[a:b])
 
     def _mm_set_mrope(self, seq, image_grid_thw, video_grid_thw) -> None:
         """Give ``seq`` its prompt's rotary segment table and offset."""
@@ -448,16 +381,6 @@ class MmMixin:
             tokens_per_second=(getattr(vision, "tokens_per_second", None) or 1.0),
             per_frame_video=getattr(self.model, "mrope_per_frame_video", False),
         )
-
-    def _mm_positions(self, seq, start: int, end: int) -> torch.Tensor:
-        """Positions ``[start, end)`` of ``seq``: from its rotary segment
-        table for mrope (``[3, n]``), else plain (Kimi)."""
-        if not self.uses_mrope:
-            return torch.arange(start, end, device="cpu")
-        vision = self.model.config.vision_config
-        return torch.from_numpy(mrope.span_positions(
-            seq.mrope_table, start, end,
-            tokens_per_second=(getattr(vision, "tokens_per_second", None) or 1.0)))
 
     def _mm_placeholder_ids(self) -> torch.Tensor:
         """The model's media placeholder ids, on the device."""

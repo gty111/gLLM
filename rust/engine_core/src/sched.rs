@@ -6,6 +6,7 @@
 
 use crate::config::{Config, ScheduleMethod};
 use crate::kv::{KvCache, MediaClaim};
+use crate::mm_rows::{self, MmRowsConfig, RowRef};
 use crate::plan::{BatchPlan, Collected, LogprobRow, Output, PromptLogprob};
 use crate::request::{Extras, Request};
 use crate::{bail, Result};
@@ -147,6 +148,9 @@ pub struct Core {
     /// Snapshots written by the step being launched: `(page, block)`.
     captures: Vec<(u32, u32)>,
     outbox: Vec<Output>,
+    /// Set for a multimodal model: plans then carry what each prefill row
+    /// embeds (see [`BatchPlan::mm`]).
+    mm_rows: Option<MmRowsConfig>,
 }
 
 const NEW_TOKEN_RATIO_STEP: f64 = 0.05;
@@ -226,6 +230,7 @@ impl Core {
             dropped: Vec::new(),
             captures: Vec::new(),
             outbox: Vec::new(),
+            mm_rows: None,
         })
     }
 
@@ -269,6 +274,17 @@ impl Core {
         if extras.media.iter().any(|&(_, rows, start, end)| rows == 0 || start >= end || end > tokens.len()) {
             bail!("request {seq_id}: a media item is empty or outside the prompt");
         }
+        let layout = &extras.layout;
+        if layout.item.len() != layout.pos.len() || layout.row.len() != layout.pos.len()
+            || !layout.pos.windows(2).all(|w| w[0] < w[1])
+            || layout.pos.last().is_some_and(|&p| p as usize >= tokens.len())
+            || layout.item.iter().zip(&layout.row).any(|(&i, &row)| {
+                extras.media.get(i as usize).is_none_or(|m| row as usize >= m.1)
+            })
+            || !layout.segments.len().is_multiple_of(mm_rows::SEGMENT_W)
+        {
+            bail!("request {seq_id}: media layout does not match its items");
+        }
         let mut req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
         self.kv.attach_media(&mut req)?;
         let r = match self.free_slots.pop() {
@@ -284,6 +300,11 @@ impl Core {
         self.by_seq.insert(seq_id, r);
         self.prefill.push_back(r);
         Ok(())
+    }
+
+    /// Describe each step's multimodal prefill rows in its plan.
+    pub fn set_mm_rows(&mut self, cfg: MmRowsConfig) {
+        self.mm_rows = Some(cfg);
     }
 
     /// Bound how far a request's prefill may advance, or lift the bound.
@@ -1350,6 +1371,8 @@ impl Core {
         };
         let mut capture = Vec::new();
         let mut read_mm = Vec::new();
+        // Per prefill row with media held: the slots of each item.
+        let mut reads: Vec<(usize, Vec<Vec<u32>>)> = Vec::new();
         let checkpoint_grid = self.kv.snapshot_stride().filter(|&stride| {
             self.can_export_in_chunk_snapshot(0, stride)
         });
@@ -1436,7 +1459,7 @@ impl Core {
                 let finishes = ctx + qlen >= req.prompt_len;
                 self.reqs[r as usize] = Some(req);
                 plan.mm_alloc.extend(encode.into_iter().map(|(i, slots)| (r, i, slots)));
-                plan.mm_read.push((r, read));
+                reads.push((i, read));
                 if finishes {
                     // The prompt is computed by this step, the last to read them.
                     read_mm.push(r);
@@ -1465,6 +1488,27 @@ impl Core {
                     self.captures.push((page, block));
                 }
             }
+        }
+        // Only prefill rows embed anything but their ids.
+        if let Some(cfg) = self.mm_rows.as_ref().filter(|_| plan.num_decode < rows.len()) {
+            let mut at = 0;
+            let views: Vec<RowRef<'_>> = rows.iter().enumerate().map(|(i, row)| {
+                let reads = match reads.get(at) {
+                    Some((j, read)) if *j == i => {
+                        at += 1;
+                        Some(read.as_slice())
+                    }
+                    _ => None,
+                };
+                RowRef {
+                    req: self.reqs[row.req as usize].as_ref().unwrap(),
+                    ctx: plan.ctx[i] as usize,
+                    qlen: plan.qlen[i] as usize,
+                    reads,
+                }
+            }).collect();
+            plan.mm = mm_rows::build(cfg, &views, plan.num_decode, &plan.tokens,
+                                     !plan.mm_alloc.is_empty(), self.kv.mm_rows_per_slot());
         }
         // Last: reserving a snapshot may reclaim one, whose reset belongs to
         // this step.

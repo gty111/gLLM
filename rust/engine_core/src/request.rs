@@ -1,5 +1,7 @@
 //! One request's progress. Only the core mutates it.
 
+use crate::mm_rows::MediaLayout;
+
 /// Tokens compared on a prefix-cache hit, guarding against hash collisions.
 pub const CANARY_LEN: usize = 8;
 
@@ -50,6 +52,9 @@ pub struct Extras {
     /// The prompt's media items in prompt order: content key, encoded rows
     /// (one per placeholder token) and the item's span `[start, end)`.
     pub media: Vec<(u64, usize, usize, usize)>,
+    /// Where the prompt's placeholders take their media rows, and its
+    /// rotary segment table.
+    pub layout: MediaLayout,
 }
 
 impl Default for Extras {
@@ -62,6 +67,7 @@ impl Default for Extras {
             repetition_penalty: 1.0,
             mrope_delta: 0,
             media: Vec::new(),
+            layout: MediaLayout::default(),
         }
     }
 }

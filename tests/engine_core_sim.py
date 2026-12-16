@@ -42,6 +42,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import numpy as np
+
 EOS = 2
 # Image placeholder token and the embedding a row reads before it arrived.
 PAD = 1
@@ -561,8 +563,9 @@ class RustDriver:
         self.remote = bool(mm_rows_per_slot and remote_media)
         if mm_rows_per_slot:
             self.core.register_mm(MM_SPAN, mm_rows_per_slot, remote=self.remote)
-        # The slots each prefill row reads in the current step, per item.
-        self.mm_reads: Dict[int, List[List[int]]] = {}
+            self.core.set_mm_rows([PAD], False)
+        # What each prefill row of the current step embeds.
+        self.mm_rows = None
         self.mm_claims = 0
         self.mm_hits = 0
         # Requests waiting for their claims, the item indices claimed so far,
@@ -619,7 +622,6 @@ class RustDriver:
     def _check_staging(self, plan):
         """Each row's device page-table row holds every page the row names,
         and the packed step input agrees with the plan."""
-        import numpy as np
 
         writes = plan.get("table_writes")
         if writes is not None:
@@ -729,7 +731,7 @@ class RustDriver:
                 inputs = None
             else:
                 inputs = self.embed(self.seq_of[r], ctx, plan["tokens"][at:at + qlen],
-                                    self._media_reader(r))
+                                    self._media_reader(plan, i, r, ctx, qlen))
                 at += qlen
             snapshot = plan["snapshot"][i] if plan["snapshot"] else -1
             snapshot_end = plan["snapshot_end"][i] if plan["snapshot"] else 0
@@ -744,33 +746,53 @@ class RustDriver:
             if plan["prompt_logprobs"][i] >= 0 and plan["samples"][i]]
 
     def _media(self, plan):
-        """Encode the items the plan names into their slots, and note the
-        slots each prefill row reads."""
+        """Encode the items the plan names into their slots, and note what
+        each prefill row reads."""
         for r, idx, slots in plan.mm_alloc():
             assert self.mm_per_slot and not self.remote, "local encode without local media"
             _, rows, _, _ = media_items(self.embed.specs[self.seq_of[r]])[idx]
             assert len(slots) == -(-len(rows) // self.mm_per_slot), "media slot count"
             self.gpu.write_mm(slots, rows, self.mm_per_slot)
             self.mm_claims += 1
-        self.mm_reads = plan.mm_read()
+        self.mm_rows = mm = plan.mm_rows()
+        n = plan.num_rows - plan.num_decode
+        if not self.mm_per_slot:
+            assert mm is None, "media rows without media slots"
+            return
+        assert (mm is None) == (n == 0), "media rows of every step with prefill rows"
+        if mm is not None:
+            self.mm_at = np.concatenate(([0], np.cumsum(mm.visual)))
+            self.mm_tok = np.concatenate(([0], np.cumsum(plan.view("qlen")[plan.num_decode:])))
 
-    def _media_reader(self, r):
-        """How row ``r`` reads image row ``j``: from the slots of the item
-        holding it, as the plan names them."""
-        sid = self.seq_of[r]
-        if sid not in self.on_slots:
+    def _media_reader(self, plan, i, r, ctx, qlen):
+        """How prefill row ``i`` (of request ``r``) reads image row ``j``:
+        from the slot the plan names for each of its placeholders."""
+        mm = self.mm_rows
+        if mm is None:
             return None
-        reads = self.mm_reads.get(r)
-        if reads is None:
-            return lambda j: MISSING
-        where = []
-        for idx, (_, rows, _, _) in enumerate(media_items(self.embed.specs[sid])):
-            where += [(idx, k) for k in range(len(rows))]
+        sid = self.seq_of[r]
+        prompt = self.embed.specs[sid].prompt
+        j = i - plan.num_decode
+        mask = mm.mask[self.mm_tok[j]:self.mm_tok[j + 1]].tolist()
+        if sid not in self.on_slots:
+            # Without a layout, a placeholder is any placeholder id.
+            tokens = plan.view("tokens")[self.mm_tok[j]:self.mm_tok[j + 1]].tolist()
+            assert mask == [t == PAD for t in tokens], "placeholder mask"
+            assert mm.visual[j] == 0, "media rows of a prompt without media slots"
+            return None
+        want = [p < len(prompt) and prompt[p] == PAD for p in range(ctx, ctx + qlen)]
+        assert mask == want, "placeholder mask"
+        a, count = int(self.mm_at[j]), int(mm.visual[j])
+        assert count == sum(want), "a row's media rows"
+        first = prompt[:ctx].count(PAD)
 
-        def read(j):
-            idx, k = where[j]
-            slots = reads[idx]
-            return self.gpu.read_mm(slots, k, self.mm_per_slot)[0] if slots else MISSING
+        def read(k):
+            q = k - first
+            assert 0 <= q < count, "media row outside the row"
+            slot = int(mm.slot[a + q])
+            if slot < 0:
+                return MISSING
+            return self.gpu.read_mm([slot], int(mm.off[a + q]), self.mm_per_slot)[0]
         return read
 
     def collect(self, step):
@@ -794,7 +816,13 @@ class RustDriver:
         if not items or need > self.mm_capacity:
             return {}
         self.on_slots.add(s.seq_id)
-        return dict(media=[(key, len(rows), start, end) for key, rows, start, end in items])
+        pos, item, row = [], [], []
+        for idx, (_, rows, start, end) in enumerate(items):
+            pos += range(start, end)
+            item += [idx] * len(rows)
+            row += range(len(rows))
+        return dict(media=[(key, len(rows), start, end) for key, rows, start, end in items],
+                    placeholders=(pos, item, row))
 
     def speculate(self, seq_ids, reqs, ctx):
         return self.policy.speculate(seq_ids)

@@ -48,7 +48,6 @@ from gllm.multimodal.mixin import MmMixin
 # these helpers from their historical ``gllm.runtime.model_runner`` location.
 from gllm.multimodal.mixin import (  # noqa: F401
     _build_item_content_hash as _build_item_content_hash,
-    _concat_mrope_positions_pinned as _concat_mrope_positions_pinned,
 )
 # Re-exported from its historical location for callers and tests.
 from gllm.disagg.runner_mixin import DisaggSeqState as DisaggSeqState  # noqa: F401
@@ -1568,11 +1567,6 @@ class OverlapModelRunner(ModelRunner):
     @property
     def lp_topid_bufs(self):
         return self._lp_topid_bufs
-
-    @property
-    def pending_mm_ctx(self):
-        """mm prep context carried between the CPU and GPU input-prep phases."""
-        return self._pending_mm_ctx
 
     def _init_overlap_buffers(self, num_prefill_chunks: int = 256) -> None:
         device = self.forward_stream.device

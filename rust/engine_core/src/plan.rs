@@ -1,6 +1,7 @@
 //! What the core hands the runner each step, and what it reports to clients.
 
 pub use crate::kv::StateOp;
+use crate::mm_rows::MmRows;
 
 /// One step of work. Rows are the decode prefix followed by the prefill
 /// suffix. Columns are per row.
@@ -87,9 +88,11 @@ pub struct BatchPlan {
     /// the request's prompt, its row `j` at row `j % rows_per_slot` of slot
     /// `slots[j / rows_per_slot]`. The runner writes them before the forward.
     pub mm_alloc: Vec<(u32, u32, Vec<u32>)>,
-    /// For each prefill row with media: `(req, slots per item)`, empty for
-    /// an item the row's prefill no longer reads.
-    pub mm_read: Vec<(u32, Vec<Vec<u32>>)>,
+    /// For a multimodal model's step with prefill rows: the rotary
+    /// positions, placeholder masks and media slots its rows read. `None`
+    /// when the runner embeds every token from its id (see
+    /// [`crate::mm_rows::build`]).
+    pub mm: Option<MmRows>,
     /// Media slots to zero, released after earlier steps read them. Before
     /// the forward the runner zeroes them, then applies `state_ops` (a
     /// restore may land on their pages), then encodes `mm_alloc` (a reset
@@ -186,9 +189,9 @@ impl Output {
 }
 
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
-pub const PLAN_HEADER: usize = 19;
+pub const PLAN_HEADER: usize = 20;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 13;
+pub const PLAN_VERSION: i64 = 14;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -197,7 +200,7 @@ impl BatchPlan {
     /// decode_width, chain, rows, host tokens, staged (0/1), staged ids,
     /// table writes, admitted, state ops,
     /// snapshots, released, table rows, state width, media-encode words,
-    /// media-read words, media zeroes.
+    /// media-row words, media zeroes, rotary-position words.
     ///
     /// Then the device section, one contiguous run the runner uploads as
     /// is: the table writes (`rows, cols, pages`), each row's
@@ -212,7 +215,8 @@ impl BatchPlan {
     /// each row's `state width` recurrent-state blocks and, with recurrent
     /// state, two runs of rows: whether the row starts from cached context,
     /// and the snapshot block that receives its state at the row end (-1
-    /// for none, or for a snapshot inside the row).
+    /// for none, or for a snapshot inside the row). Last, with media rows
+    /// and mrope, the `[3, tokens]` rotary positions of every row.
     ///
     /// A step is staged when the core names device page-table rows.
     /// A verify row's ids are `-(req + 1)` and `width - 1` zeros: the
@@ -222,8 +226,13 @@ impl BatchPlan {
     /// Then the host section: req, row, ctx, qlen, device_input, samples, next,
     /// logprobs, prompt logprobs, prev row, seq, tokens, admitted `(req, seq_id)` pairs, state ops
     /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released,
-    /// media encodes (`req, item, n, n slots` each), media reads (`req,
-    /// items`, then `n, n slots` per item), media zeroes.
+    /// media encodes (`req, item, n, n slots` each), media rows, media
+    /// zeroes. Media rows (see [`MmRows`]), present with prefill rows to
+    /// embed: the placeholder mask of the prefill tokens packed a byte per
+    /// token, eight to a word; per prefill row its placeholders, then its
+    /// MTP input's (-1: none); per placeholder its slot, then per
+    /// placeholder its row in the slot; per MTP placeholder its index,
+    /// slot and row in the slot, each a run.
     pub fn encode(&self) -> Vec<u8> {
         let n = self.req.len();
         let verify = if self.decode_width > 1 { self.num_decode } else { 0 };
@@ -257,11 +266,11 @@ impl BatchPlan {
             self.row.len() as i64,
             if staged { self.state_width as i64 } else { 0 },
             self.mm_alloc.iter().map(|(_, _, s)| 3 + s.len()).sum::<usize>() as i64,
-            self.mm_read
-                .iter()
-                .map(|(_, items)| 2 + items.iter().map(|s| 1 + s.len()).sum::<usize>())
-                .sum::<usize>() as i64,
+            self.mm.as_ref().map_or(0, |m| {
+                m.mask.len().div_ceil(8) + 2 * m.visual.len() + 2 * m.slot.len() + 3 * m.mtp_idx.len()
+            }) as i64,
             self.mm_zero.len() as i64,
+            self.mm.as_ref().map_or(0, |m| m.positions.len()) as i64,
         ]);
         debug_assert_eq!(w.len(), PLAN_HEADER);
         // Device section.
@@ -322,6 +331,9 @@ impl BatchPlan {
                 }));
             }
         }
+        if let Some(mm) = &self.mm {
+            w.extend_from_slice(&mm.positions);
+        }
         // Host section.
         w.extend(self.req.iter().map(|&x| x as i64));
         w.extend(self.row.iter().map(|&x| x as i64));
@@ -352,11 +364,14 @@ impl BatchPlan {
             w.extend_from_slice(&[*req as i64, *item as i64, slots.len() as i64]);
             w.extend(slots.iter().map(|&x| x as i64));
         }
-        for (req, items) in &self.mm_read {
-            w.extend_from_slice(&[*req as i64, items.len() as i64]);
-            for slots in items {
-                w.push(slots.len() as i64);
-                w.extend(slots.iter().map(|&x| x as i64));
+        if let Some(mm) = &self.mm {
+            w.extend(mm.mask.chunks(8).map(|c| {
+                let mut b = [0u8; 8];
+                b[..c.len()].copy_from_slice(c);
+                i64::from_le_bytes(b)
+            }));
+            for run in [&mm.visual, &mm.mtp, &mm.slot, &mm.off, &mm.mtp_idx, &mm.mtp_slot, &mm.mtp_off] {
+                w.extend_from_slice(run);
             }
         }
         w.extend(self.mm_zero.iter().map(|&x| x as i64));

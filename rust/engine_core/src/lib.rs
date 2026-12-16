@@ -8,6 +8,7 @@
 pub mod arena;
 pub mod config;
 pub mod kv;
+pub mod mm_rows;
 pub mod plan;
 pub mod request;
 pub mod sched;

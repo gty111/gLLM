@@ -110,7 +110,10 @@ class StagedRows(NamedTuple):
     """Per row of a staged step: cached context, query length, input ids
     (``ids[qsl[i]:qsl[i + 1]]``), whether it samples, the token after a
     prefill chunk that stops short of its prompt end (else -1), and the
-    request's multimodal rotary offset."""
+    request's multimodal rotary offset; for a multimodal step whose
+    prefill rows the engine core described, what they embed
+    (:class:`~gllm.runtime.core_plan.MmRows`) and, with mrope, every row's
+    ``[3, tokens]`` positions."""
 
     ctx: np.ndarray
     qlen: np.ndarray
@@ -119,6 +122,8 @@ class StagedRows(NamedTuple):
     samples: np.ndarray
     next: np.ndarray
     delta: np.ndarray
+    mm: Optional[object] = None
+    positions: Optional[torch.Tensor] = None
 
     def span(self, i: int):
         """Row ``i``'s ``(start, end, ids)``."""
@@ -407,7 +412,8 @@ class InputData:
         """The staged rows, which describe a step without its records."""
         return StagedRows(self.row_ctx_cpu, self.row_qlen_cpu, self.tokens_cpu,
                           self.query_start_loc_cpu, self.row_samples_cpu, self.row_next_cpu,
-                          self.row_meta_cpu[:, RowField.DELTA])
+                          self.row_meta_cpu[:, RowField.DELTA], self.row_mm_cpu,
+                          getattr(self.staged_dev, "mrope", None))
 
     def num_decode_rows(self) -> int:
         """Leading rows whose prompt is computed (decode or verify rows)."""
@@ -450,6 +456,9 @@ class InputData:
         # names no requests and samples no row).
         self.row_req_cpu = step.view("req")
         self.row_seq_cpu = step.view("seq")
+        # What a multimodal step's prefill rows embed (``None``: every
+        # token from its id).
+        self.row_mm_cpu = step.mm_rows()
         # Each row's packed sampling settings (see ``pack_sampling``).
         self.row_sampling_cpu = step.sampling
         # Each row's repetition penalty and penalty-pool row.
@@ -794,6 +803,7 @@ class InputData:
         "row_qlen_cpu",
         "row_req_cpu",
         "row_seq_cpu",
+        "row_mm_cpu",
         "row_sampling_cpu",
         "row_penalty_cpu",
         "row_penalty_row_cpu",

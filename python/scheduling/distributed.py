@@ -30,7 +30,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-import torch
 
 from gllm.runtime.sequence import GenerationSequence
 
@@ -83,8 +82,6 @@ class SchedulePayload:
     registers: List[SeqRegister] = field(default_factory=list)
     # Requests released since the last plan.
     frees: List[int] = field(default_factory=list)
-    # The step's m-rope positions, which only the first stage computes.
-    mrope_positions: Optional[torch.Tensor] = None
     control_cmd: int = 0
     control_data: Any = None
     # DP+PP coordination (``pp_size > 1`` and ``dp_size > 1`` only). The stage-0
@@ -104,7 +101,6 @@ class SchedulePayload:
             self.plan is None
             and not self.registers
             and not self.frees
-            and self.mrope_positions is None
             and self.control_cmd == 0
             and self.dp_counts is None
             and self.dp_dummy_size == 0

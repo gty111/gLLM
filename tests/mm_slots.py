@@ -14,8 +14,8 @@ def media_of(seq, spans):
 
 def place(runner, seq, features, slots=None):
     """Store each of ``seq``'s items' rows (``features``, in placeholder
-    order) in slots and name them as the plan's reads; ``slots`` per item,
-    else consecutive from 0."""
+    order) in slots and name them as the slots the plan reads
+    (``runner.plan_reads``); ``slots`` per item, else consecutive from 0."""
     media = seq._media
     per = runner._mm_rows_per_slot
     reads, at, nxt = [], 0, 0
@@ -28,5 +28,5 @@ def place(runner, seq, features, slots=None):
         runner._mm_store_rows(padded, mine, rows)
         reads.append(mine)
         at += rows
-    runner._mm_reads = {**runner._mm_reads, seq._core_req: reads}
+    runner.plan_reads = {**getattr(runner, 'plan_reads', {}), seq._core_req: reads}
     return reads

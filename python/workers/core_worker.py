@@ -142,6 +142,7 @@ class CoreWorker(Worker):
         cache = mr.mm_attach_arena()
         self.core.register_mm(cache.slot_bytes // arena.physical_page_bytes,
                               mr._mm_rows_per_slot, self._disagg_recv is not None)
+        self.core.set_mm_rows(*mr.mm_rows_config())
         if self._disagg_coord is not None:
             self._disagg_coord.media_slots = self.core.media_slots
 
@@ -311,6 +312,7 @@ class CoreWorker(Worker):
                 repetition_penalty=float(getattr(seq, "repetition_penalty", 1.0)),
                 mrope_delta=int(getattr(seq, "mrope_delta", 0) or 0),
                 media=self._media_items(seq),
+                **self._media_layout(seq),
             )
 
     @staticmethod
@@ -318,6 +320,19 @@ class CoreWorker(Worker):
         """The prompt's media items, for the core to cache by content."""
         media = getattr(seq, "_media", None)
         return media.core_items() if media is not None else []
+
+    @staticmethod
+    def _media_layout(seq) -> dict:
+        """Where the prompt's placeholders read their media rows, and its
+        rotary segment table, for the core to describe each prefill row."""
+        media = getattr(seq, "_media", None)
+        if media is None:
+            return {}
+        table = getattr(seq, "mrope_table", None)
+        return {
+            "placeholders": media.core_placeholders(),
+            "segments": [] if table is None else np.asarray(table, dtype=np.int64).ravel().tolist(),
+        }
 
     def _ready_for_memory_cmd(self) -> bool:
         ready = (
@@ -513,7 +528,6 @@ class CoreWorker(Worker):
         if plan.view("mm_alloc").shape[0]:
             by_req = self._by_req
             mr._mm_encodes = [(by_req[req], idx, slots) for req, idx, slots in plan.mm_alloc()]
-        mr._mm_reads = plan.mm_read() if plan.view("mm_read").shape[0] else {}
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 
@@ -608,10 +622,6 @@ class CoreWorker(Worker):
             dp_counts=dp_counts,
             dp_padded_size=dp_padded_size,
         )
-        # Later stages do not run the multimodal CPU prep.
-        ctx = mr.pending_mm_ctx
-        if ctx is not None and mr.uses_mrope:
-            payload.mrope_positions = ctx["mrope_positions"]
         self.comm.send_schedule_payload(payload)
 
     def _send_frees(self) -> None:
@@ -827,8 +837,10 @@ class CoreWorker(Worker):
         step = self._upload(plan)
         input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
         mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
-        if payload.mrope_positions is not None:
-            input_data.set_mrope_position(payload.mrope_positions)
+        # A step with media rows carries its rotary positions; a later
+        # stage does not run the multimodal prep.
+        if step.mrope is not None:
+            input_data.set_mrope_position(step.mrope)
         return input_data
 
     def run_other(self):

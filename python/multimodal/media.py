@@ -8,7 +8,7 @@ from the slots the plan names.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -39,44 +39,17 @@ class PromptMedia:
     mask: torch.Tensor
     item_of: np.ndarray
     row_of: np.ndarray
-    # Placeholders before each prompt position: ``before[p]`` is the
-    # ordinal of the first visual row at or after ``p``.
-    before: np.ndarray
     encode: Optional[List[Optional[int]]] = None
 
     def core_items(self) -> List[Tuple[int, int, int, int]]:
         """``(key, rows, start, end)`` per item, for the engine core."""
         return [(k, r, s, e) for k, r, (s, e) in zip(self.keys, self.rows, self.spans)]
 
-    def span_mask(self, start: int, end: int) -> torch.Tensor:
-        """The placeholder mask of ``[start, end)``; past the prompt (outputs
-        prefilled again) come text tokens."""
-        mask = self.mask[start:end]
-        if mask.numel() < end - start:
-            mask = torch.cat((mask, torch.zeros(end - start - mask.numel(), dtype=mask.dtype)))
-        return mask
-
-    def visual_slice(self, start: int, end: int) -> Tuple[int, int]:
-        """The visual rows ``[first, first + count)`` within ``[start, end)``."""
-        n = self.mask.numel()
-        first = int(self.before[min(start, n)])
-        return first, int(self.before[min(end, n)]) - first
-
-    def paged(self, reads: Sequence[Sequence[int]], first: int, count: int,
-              rows_per_slot: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        """Slot and row-in-slot of visual rows ``[first, first + count)``
-        from the slots each item holds (``reads``); ``None`` when one of them
-        is not held."""
-        items = self.item_of[first:first + count]
-        rows = self.row_of[first:first + count]
-        page = np.empty(count, dtype=np.int64)
-        for i in np.unique(items):
-            slots = reads[int(i)]
-            if not slots:
-                return None
-            at = items == i
-            page[at] = np.asarray(slots, dtype=np.int64)[rows[at] // rows_per_slot]
-        return page, rows % rows_per_slot
+    def core_placeholders(self) -> Tuple[List[int], List[int], List[int]]:
+        """Each placeholder's prompt position, item and row in the item,
+        for the engine core."""
+        return (np.flatnonzero(self.mask.numpy()).tolist(), self.item_of.tolist(),
+                self.row_of.tolist())
 
 
 def _layout(mask: torch.Tensor, positions_items: List[np.ndarray], keys: List[int],
@@ -86,6 +59,7 @@ def _layout(mask: torch.Tensor, positions_items: List[np.ndarray], keys: List[in
     n_visual = int(mask.sum())
     item_of = np.empty(n_visual, dtype=np.int64)
     row_of = np.empty(n_visual, dtype=np.int64)
+    # Ordinal of the first placeholder at or after each prompt position.
     before = np.zeros(mask.numel() + 1, dtype=np.int64)
     before[1:] = np.cumsum(mask.numpy())
     spans = []
@@ -102,7 +76,6 @@ def _layout(mask: torch.Tensor, positions_items: List[np.ndarray], keys: List[in
         mask=mask,
         item_of=item_of,
         row_of=row_of,
-        before=before,
         encode=None if encode is None else [encode[i] for i in order],
     )
 

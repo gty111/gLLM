@@ -7,6 +7,7 @@ import pytest
 
 from gllm.layers.rotary_embedding import MRotaryEmbedding
 from gllm.multimodal import mrope
+from mm_reference import span_positions
 
 IMG, VID = 151655, 151656
 
@@ -43,14 +44,14 @@ def test_segments_match_full_prompt_positions(tps):
             spatial_merge_size=2, tokens_per_second=tps)
         assert got_delta == delta
         n = len(tokens)
-        full = mrope.span_positions(table, 0, n + 5, tokens_per_second=tps)
+        full = span_positions(table, 0, n + 5, tokens_per_second=tps)
         assert np.array_equal(full[:, :n], ref.numpy())
         # Past the prompt (outputs prefilled again) text keeps the offset.
         assert (full[:, n:] == np.arange(n, n + 5) + delta).all()
         start = rng.randint(0, n)
         end = rng.randint(start, n + 5)
         assert np.array_equal(
-            mrope.span_positions(table, start, end, tokens_per_second=tps), full[:, start:end])
+            span_positions(table, start, end, tokens_per_second=tps), full[:, start:end])
 
 
 def _timestamped_prompt(rng):
@@ -94,7 +95,7 @@ def test_timestamped_video_frames_match_qwen3_vl_positions():
         table, delta = mrope.segments(tokens, images, videos, image_token_id=IMG, video_token_id=VID,
                                       spatial_merge_size=2, per_frame_video=True)
         assert delta == int(ref_delta)
-        assert np.array_equal(mrope.span_positions(table, 0, len(tokens)), ref[:, 0].numpy())
+        assert np.array_equal(span_positions(table, 0, len(tokens)), ref[:, 0].numpy())
 
 
 def test_missing_placeholder_is_an_error():

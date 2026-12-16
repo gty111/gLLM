@@ -32,7 +32,7 @@ def _make_mm_runner(uses_mrope, tuple_output):
     # Media rows live in arena slots of 2 rows (``mm_slots.place`` fills them).
     runner._mm_pool = torch.zeros((16, 2, 8))
     runner._mm_rows_per_slot = 2
-    runner._mm_encodes, runner._mm_reads = [], {}
+    runner._mm_encodes, runner.plan_reads = [], {}
     runner.max_num_batched_tokens = 1 << 20
     weight = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4)
     calls = []

@@ -3,10 +3,12 @@ import numpy as np
 import torch
 
 
-def staged(seqs, num_decodes=0):
+def staged(seqs, num_decodes=0, runner=None):
     """``num_decodes`` and ``rows`` for the multimodal prep, as the engine
     core would stage each record's ``computed_token_num`` /
-    ``to_compute_token_num`` span; the leading ``num_decodes`` rows decode."""
+    ``to_compute_token_num`` span; the leading ``num_decodes`` rows decode.
+    With a multimodal ``runner``, the rows carry the media rows the core
+    would describe (``mm_reference.runner_media_rows``)."""
     from gllm.runtime.input_data import StagedRows
 
     ctx = np.array([s.computed_token_num for s in seqs], dtype=np.int64)
@@ -22,6 +24,11 @@ def staged(seqs, num_decodes=0):
     delta = np.array([int(getattr(s, "mrope_delta", 0) or 0) for s in seqs], dtype=np.int64)
     rows = StagedRows(ctx, qlen, torch.tensor(ids, dtype=torch.long), qsl,
                       np.array(samples), np.array(nxt), delta)
+    if runner is not None:
+        from mm_reference import runner_media_rows
+
+        mm, positions = runner_media_rows(runner, seqs, rows, num_decodes)
+        rows = rows._replace(mm=mm, positions=positions)
     return {"num_decodes": num_decodes, "rows": rows}
 
 

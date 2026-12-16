@@ -1,6 +1,7 @@
 //! Python bindings: `gllm._engine_core.EngineCore`.
 
 use crate::config::{Config, ScheduleMethod, StateConfig, StateKind};
+use crate::mm_rows::{MediaLayout, MmRowsConfig};
 use crate::request::Extras;
 use crate::plan::{BatchPlan, Collected, LogprobRow, PromptLogprob};
 use crate::sched::{Core, Runner};
@@ -173,7 +174,8 @@ impl EngineCore {
     }
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, sampling=(1.0, 1.0, 1), repetition_penalty=1.0, mrope_delta=0, media=Vec::new()))]
+        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, sampling=(1.0, 1.0, 1), repetition_penalty=1.0, mrope_delta=0, media=Vec::new(),
+        placeholders=None, segments=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -189,8 +191,12 @@ impl EngineCore {
         repetition_penalty: f32,
         mrope_delta: i64,
         media: Vec<(u64, usize, usize, usize)>,
+        placeholders: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
+        segments: Vec<i64>,
     ) -> PyResult<()> {
-        let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, media };
+        let (pos, item, row) = placeholders.unwrap_or_default();
+        let layout = MediaLayout { pos, item, row, segments };
+        let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, media, layout };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -200,6 +206,15 @@ impl EngineCore {
     #[pyo3(signature = (seq_id, limit))]
     fn set_prefill_limit(&mut self, seq_id: u64, limit: Option<usize>) {
         self.core.set_prefill_limit(seq_id, limit);
+    }
+
+    /// Describe each step's multimodal prefill rows in its plan: which ids
+    /// are media placeholders, whether positions are three-axis rotary
+    /// ones, video frames per rotary time step, and whether the MTP head
+    /// embeds media rows too.
+    #[pyo3(signature = (placeholders, mrope, tokens_per_second=1.0, mtp=false))]
+    fn set_mm_rows(&mut self, placeholders: Vec<i32>, mrope: bool, tokens_per_second: f64, mtp: bool) {
+        self.core.set_mm_rows(MmRowsConfig { placeholders, mrope, tokens_per_second, mtp });
     }
 
     /// Register the group whose slots hold encoded media rows, `rows` per
