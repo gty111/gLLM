@@ -1466,6 +1466,7 @@ impl Core {
                 }
             }
             let req = self.reqs[r as usize].as_mut().unwrap();
+            plan.media_rows += !req.extras.media.is_empty() as usize;
             plan.req.push(r);
             plan.seq.push(req.seq_id);
             plan.ctx.push(ctx as u32);

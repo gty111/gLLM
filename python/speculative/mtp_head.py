@@ -24,12 +24,6 @@ from gllm.speculative.repetition_penalty import apply_speculative_penalties
 
 
 
-def _has_media(seq) -> bool:
-    """Whether a request's prompt carries media (on a later pipeline stage
-    only its media inputs are known)."""
-    return (getattr(seq, "_media", None) is not None
-            or getattr(seq, "mm_contents", None) is not None)
-
 class MtpHeadDrafter(Drafter):
     def __init__(self, runner):
         self.attach(runner)
@@ -101,9 +95,8 @@ class MtpHeadDrafter(Drafter):
         r = self.runner
         if getattr(r.model, "mtp", None) is None:
             return False
-        mm_seqs = [s for s in input_data.seqs if _has_media(s)]
         visual = getattr(r, "_mtp_prefill_visual", None)
-        if mm_seqs and (
+        if input_data.media_rows and (
             not is_first_pp_rank()
             or not getattr(r.model.mtp, "supports_visual_inputs", False)
             or (visual is not None and not visual.ready)

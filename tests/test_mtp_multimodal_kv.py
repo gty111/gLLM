@@ -85,3 +85,23 @@ def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
     data.tokens_cpu = torch.zeros(4, dtype=torch.long)
     with pytest.raises(RuntimeError, match='do not match the batch'):
         runner._mtp_shifted_visual_inputs(data)
+
+
+def test_kv_sync_reads_the_plans_media_rows(monkeypatch):
+    """The MTP head keeps its KV in sync unless the step shows media it
+    cannot embed: the plan counts media rows, decode rows included."""
+    import gllm.speculative.mtp_head as mtp_head
+
+    monkeypatch.setattr(mtp_head, "is_first_pp_rank", lambda: True)
+    runner = SimpleNamespace(model=SimpleNamespace(mtp=SimpleNamespace(supports_visual_inputs=True)),
+                             _mtp_prefill_visual=None, _mtp_kv_sync_mm_warned=True)
+    drafter = mtp_head.MtpHeadDrafter.__new__(mtp_head.MtpHeadDrafter)
+    drafter.runner = runner
+    assert drafter.kv_sync_active(SimpleNamespace(media_rows=0))
+    assert drafter.kv_sync_active(SimpleNamespace(media_rows=2))
+    runner._mtp_prefill_visual = SimpleNamespace(ready=False)
+    assert not drafter.kv_sync_active(SimpleNamespace(media_rows=1))
+    assert drafter.kv_sync_active(SimpleNamespace(media_rows=0))
+    runner._mtp_prefill_visual = None
+    runner.model.mtp.supports_visual_inputs = False
+    assert not drafter.kv_sync_active(SimpleNamespace(media_rows=1))

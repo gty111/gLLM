@@ -107,6 +107,7 @@ class _Runner:
             tokens_per_second=self.tps, mtp=self.mtp, reads=reads, rows_per_slot=PER_SLOT,
             encodes=bool(plan.mm_alloc()), ready=self.limits)
         assert_media_rows_equal(plan.mm_rows(), want)
+        assert plan.media_rows == sum(s._media is not None for s in seqs)
         lo, hi = plan.mrope_at
         got = plan.words[lo:hi].reshape(3, -1) if hi > lo else None
         if positions is None:

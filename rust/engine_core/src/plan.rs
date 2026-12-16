@@ -93,6 +93,8 @@ pub struct BatchPlan {
     /// when the runner embeds every token from its id (see
     /// [`crate::mm_rows::build`]).
     pub mm: Option<MmRows>,
+    /// Rows whose request's prompt shows media, decode rows included.
+    pub media_rows: usize,
     /// Media slots to zero, released after earlier steps read them. Before
     /// the forward the runner zeroes them, then applies `state_ops` (a
     /// restore may land on their pages), then encodes `mm_alloc` (a reset
@@ -189,9 +191,9 @@ impl Output {
 }
 
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
-pub const PLAN_HEADER: usize = 21;
+pub const PLAN_HEADER: usize = 22;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 15;
+pub const PLAN_VERSION: i64 = 16;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -201,7 +203,7 @@ impl BatchPlan {
     /// table writes, admitted, state ops,
     /// snapshots, released, table rows, state width, media-encode words,
     /// media-row words, media zeroes, rotary-position words, media-input
-    /// words.
+    /// words, rows of requests with media.
     ///
     /// Then the device section, one contiguous run the runner uploads as
     /// is: the table writes (`rows, cols, pages`), each row's
@@ -278,6 +280,7 @@ impl BatchPlan {
             self.mm.as_ref().map_or(0, |m| {
                 m.mask.len().div_ceil(8) + 2 * m.slot.len() + 3 * m.mtp_idx.len()
             }) as i64,
+            self.media_rows as i64,
         ]);
         debug_assert_eq!(w.len(), PLAN_HEADER);
         // Device section.

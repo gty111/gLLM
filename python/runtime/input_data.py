@@ -461,6 +461,8 @@ class InputData:
         self.row_seq_cpu = step.view("seq")
         # What a multimodal step's prefill rows embed (``None``: every
         # token from its id).
+        # Rows whose request's prompt shows media, decode rows included.
+        self.media_rows = step.media_rows
         self.row_mm = step.mm_rows(device if isinstance(device, DeviceStep) else None)
         # Each row's packed sampling settings (see ``pack_sampling``).
         self.row_sampling_cpu = step.sampling
@@ -807,6 +809,7 @@ class InputData:
         "row_req_cpu",
         "row_seq_cpu",
         "row_mm",
+        "media_rows",
         "row_sampling_cpu",
         "row_penalty_cpu",
         "row_penalty_row_cpu",

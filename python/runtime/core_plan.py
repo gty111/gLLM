@@ -12,14 +12,14 @@ from typing import NamedTuple, Optional
 import numpy as np
 import torch
 
-HEADER = 21
-VERSION = 15
+HEADER = 22
+VERSION = 16
 ROW_W = 8
 
 # Header word of each count.
 (_VERSION, _STEP, _NUM_DECODE, _WIDTH, _CHAIN, _ROWS, _TOKENS, _STAGED, _IDS,
  _WRITES, _ADMITTED, _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS, _STATE_WIDTH,
- _MM_ALLOC, _MM_ROWS, _MM_ZERO, _MM_POS, _MM_DEV) = range(HEADER)
+ _MM_ALLOC, _MM_ROWS, _MM_ZERO, _MM_POS, _MM_DEV, _MEDIA_ROWS) = range(HEADER)
 
 
 # Media-row flags and mask bytes (``BatchPlan::mm``).
@@ -99,6 +99,8 @@ class Plan:
         n = self.num_rows = h[_ROWS]
         self.staged = bool(h[_STAGED])
         self.state_width = h[_STATE_WIDTH]
+        # Rows whose request's prompt shows media, decode rows included.
+        self.media_rows = h[_MEDIA_ROWS]
         m = h[_WRITES]
         at = HEADER
         self.device_start = at
