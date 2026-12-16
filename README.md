@@ -216,6 +216,18 @@ series = {SC '25}
 ```
 
 ```
+@misc{guo2025rserveoverlappingencodingprefill,
+title={RServe: Overlapping Encoding and Prefill for Efficient LMM Inference},
+author={Tianyu Guo and Tianming Xu and Xianjie Chen and Junru Chen and Nong Xiao and Xianwei Zhang},
+year={2025},
+eprint={2509.24381},
+archivePrefix={arXiv},
+primaryClass={cs.DC},
+url={https://arxiv.org/abs/2509.24381}
+}
+```
+
+```
 @inproceedings{
 xu2025dynapipe,
 title={DynaPipe: Dynamic Layer Redistribution for Efficient Serving of {LLM}s with Pipeline Parallelism},
