@@ -12,54 +12,64 @@ from typing import NamedTuple, Optional
 import numpy as np
 import torch
 
-HEADER = 20
-VERSION = 14
+HEADER = 21
+VERSION = 15
 ROW_W = 8
 
 # Header word of each count.
 (_VERSION, _STEP, _NUM_DECODE, _WIDTH, _CHAIN, _ROWS, _TOKENS, _STAGED, _IDS,
  _WRITES, _ADMITTED, _STATE_OPS, _SNAPSHOT, _RELEASED, _TABLE_ROWS, _STATE_WIDTH,
- _MM_ALLOC, _MM_ROWS, _MM_ZERO, _MM_POS) = range(HEADER)
+ _MM_ALLOC, _MM_ROWS, _MM_ZERO, _MM_POS, _MM_DEV) = range(HEADER)
+
+
+# Media-row flags and mask bytes (``BatchPlan::mm``).
+MM_WAITING, MM_MISSING, MM_STRAY, MM_MTP = 1, 2, 4, 8
+MASK_MEDIA, MASK_STRAY = 1, 2
 
 
 class MmRows(NamedTuple):
     """What a multimodal step's prefill rows embed (``BatchPlan::mm``).
 
-    ``mask`` marks the placeholders among the prefill tokens. Per prefill
-    row, ``visual`` counts its placeholders and ``mtp`` those of its MTP
-    input (the row shifted one token left; -1 when the MTP head reads no
-    media for it). Per placeholder, in row order, ``slot`` (-1 when its
-    item holds no slots) and ``off`` locate its encoded row; per MTP
-    placeholder, ``mtp_idx`` is its index in the MTP input."""
+    ``mask`` holds a byte per prefill token: ``MASK_MEDIA`` for a
+    placeholder that takes a media row, ``MASK_STRAY`` for a placeholder id
+    in a prompt without media (embedded as id 0). Per placeholder, in batch
+    order, ``slot`` (-1 when its item holds no slots) and ``off`` locate
+    its encoded row; per MTP placeholder, ``mtp_idx`` is its batch position
+    in the MTP input (each row's tokens one on). These are host arrays or,
+    for a staged step, device tensors. Per prefill row (host), ``visual``
+    counts its placeholders and ``mtp`` those of its MTP input (-1: none,
+    -2: waiting for an encoder); ``flags`` are ``MM_*`` bits.
+    """
 
-    mask: np.ndarray
+    mask: object
+    slot: object
+    off: object
+    mtp_idx: object
+    mtp_slot: object
+    mtp_off: object
     visual: np.ndarray
     mtp: np.ndarray
-    slot: np.ndarray
-    off: np.ndarray
-    mtp_idx: np.ndarray
-    mtp_slot: np.ndarray
-    mtp_off: np.ndarray
+    flags: int
 
     @classmethod
-    def parse(cls, words: np.ndarray, num_tokens: int, num_rows: int) -> "MmRows":
-        """From the plan's media-row words, for ``num_rows`` prefill rows
-        of ``num_tokens`` tokens."""
+    def parse(cls, host: np.ndarray, dev, num_tokens: int) -> "MmRows":
+        """From the plan's host media-row words and its media-input words
+        (``dev``, host or device) for ``num_tokens`` prefill tokens."""
+        v, m, flags = (int(x) for x in host[:3])
+        rows = (host.shape[0] - 3) // 2
         at = -(-num_tokens // 8)
-        mask = words[:at].view(np.uint8)[:num_tokens].view(np.bool_)
-        visual = words[at:at + num_rows]
-        at += num_rows
-        mtp = words[at:at + num_rows]
-        at += num_rows
-        v = int(visual.sum())
-        m = int(np.maximum(mtp, 0).sum())
+        packed = dev[:at]
+        if isinstance(packed, np.ndarray):
+            mask = packed.view(np.uint8)[:num_tokens]
+        else:
+            mask = packed.view(torch.uint8)[:num_tokens]
         runs = []
         for size in (v, v, m, m, m):
-            runs.append(words[at:at + size])
+            runs.append(dev[at:at + size])
             at += size
-        if at != words.shape[0]:
-            raise RuntimeError(f"media rows of {words.shape[0]} words, layout needs {at}")
-        return cls(mask, visual, mtp, *runs)
+        if at != dev.shape[0]:
+            raise RuntimeError(f"media inputs of {dev.shape[0]} words, layout needs {at}")
+        return cls(mask, *runs, host[3:3 + rows], host[3 + rows:3 + 2 * rows], flags)
 
 
 class Plan:
@@ -115,6 +125,9 @@ class Plan:
         # Every row's ``[3, tokens]`` rotary positions, with media rows.
         self.mrope_at = (at, at + h[_MM_POS])
         at += h[_MM_POS]
+        # What the prefill rows embed (see :class:`MmRows`).
+        self.mm_at = (at, at + h[_MM_DEV])
+        at += h[_MM_DEV]
         self.device_end = at
         self._host = {}
         for name, size in (
@@ -202,15 +215,18 @@ class Plan:
             i += 3 + n
         return out
 
-    def mm_rows(self) -> Optional[MmRows]:
-        """The media rows of the step's prefill rows; ``None`` when the
-        runner embeds every token from its id."""
-        words = self.view("mm_rows")
-        if not words.shape[0]:
+    def mm_rows(self, dev=None) -> Optional[MmRows]:
+        """The media rows of the step's prefill rows, their inputs viewed
+        in ``dev`` (a :class:`DeviceStep`) or else in the host words;
+        ``None`` when the runner embeds every token from its id."""
+        host = self.view("mm_rows")
+        if not host.shape[0]:
             return None
         nd = self.num_decode
-        qlen = self.view("qlen")[nd:]
-        return MmRows.parse(words, int(qlen.sum()), self.num_rows - nd)
+        num_tokens = int(self.view("qlen")[nd:].sum())
+        lo, hi = self.mm_at
+        words = self.words[lo:hi] if dev is None else dev.mm
+        return MmRows.parse(host, words, num_tokens)
 
     # ---- the field names, as lists ----------------------------------------
 
@@ -246,7 +262,7 @@ class DeviceStep:
     """A staged step's device-section views (see :class:`Plan`)."""
 
     __slots__ = ("writes", "slots", "meta", "ids", "query_start", "sampling", "state", "ssm",
-                 "mrope")
+                 "mrope", "mm")
 
     def __init__(self, plan: Plan, dev):
         def span(at):
@@ -264,6 +280,7 @@ class DeviceStep:
         self.ssm = span(plan.ssm_at).view(2, plan.num_rows) if plan.state_width else None
         lo, hi = plan.mrope_at
         self.mrope = span(plan.mrope_at).view(3, -1) if hi > lo else None
+        self.mm = span(plan.mm_at)
 
 
 class PlanStaging:

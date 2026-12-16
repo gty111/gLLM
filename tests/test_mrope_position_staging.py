@@ -88,11 +88,12 @@ def test_steps_without_media_skip_the_host_pass():
     owner = _text_owner()
     media = SimpleNamespace(seq_id=1, _media=object())
     text = SimpleNamespace(seq_id=2, _media=None)
-    rows = SimpleNamespace(qsl=torch.tensor([0, 2, 9, 14]), mm=None)
+    rows = SimpleNamespace(qsl=torch.tensor([0, 2, 9, 14]), mm=None,
+                           ids=torch.zeros(14, dtype=torch.long), dev_ids=None)
     # A media request's decode row does not count.
     ctx = MmMixin._mm_prepare_cpu(owner, [media, text, text], num_decodes=1, rows=rows)
     assert ctx["num_text_tokens"] == 14 and ctx["num_decode_tokens"] == 2
-    assert ctx["mrope_positions"] is None and ctx["prefill_works"] == []
+    assert ctx["mrope_positions"] is None and ctx["encodes"] == []
     with pytest.raises(RuntimeError, match="without the plan's media rows"):
         MmMixin._mm_prepare_cpu(owner, [text, media], num_decodes=1, rows=rows)
 

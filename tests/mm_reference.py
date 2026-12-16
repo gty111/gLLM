@@ -6,7 +6,8 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 import torch
 
-from gllm.runtime.core_plan import MmRows
+from gllm.runtime.core_plan import (MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, MM_STRAY,
+                                     MM_WAITING, MmRows)
 
 
 def span_positions(table: np.ndarray, start: int, end: int, *,
@@ -65,11 +66,14 @@ def paged(media, reads: Optional[Sequence[Sequence[int]]], first: int, count: in
 
 def media_rows(seqs, rows, num_decodes: int, *, placeholders: List[int], mrope: bool,
                tokens_per_second: float, mtp: bool, reads: Dict[int, List[List[int]]],
-               rows_per_slot: int, encodes: bool = False):
+               rows_per_slot: int, encodes: bool = False,
+               ready: Optional[Dict[int, int]] = None):
     """``(MmRows, positions)`` of a step's ``rows`` (a ``StagedRows``) over
     ``seqs``; ``reads`` maps a request slot (``seq._core_req``) to the
-    slots of each of its items. ``(None, None)`` when the runner embeds
-    every token from its id."""
+    slots of each of its items, ``ready`` a disaggregated request's id to
+    the prompt prefix its encoder supplied. ``(None, None)`` when the
+    runner embeds every token from its id."""
+    ready = ready or {}
     prefill = range(num_decodes, len(seqs))
     if not len(prefill) or (mrope and not encodes and all(
             getattr(seqs[i], "_media", None) is None for i in prefill)):
@@ -95,15 +99,15 @@ def media_rows(seqs, rows, num_decodes: int, *, placeholders: List[int], mrope: 
         start, end, ids = rows.span(i)
         media = getattr(seq, "_media", None)
         if media is None:
-            mask.append(np.isin(np.asarray(ids), placeholders))
+            mask.append(np.isin(np.asarray(ids), placeholders).astype(np.uint8) * MASK_STRAY)
             visual.append(0)
             mtp_n.append(-1)
             continue
         pmask = media.mask.numpy().astype(bool)
         n = pmask.shape[0]
         before = np.concatenate(([0], np.cumsum(pmask)))
-        m = np.zeros(end - start, dtype=bool)
-        m[:max(0, min(end, n) - start)] = pmask[start:min(end, n)]
+        m = np.zeros(end - start, dtype=np.uint8)
+        m[:max(0, min(end, n) - start)] = pmask[start:min(end, n)] * MASK_MEDIA
         mask.append(m)
         first = int(before[min(start, n)])
         count = int(before[min(end, n)]) - first
@@ -116,10 +120,14 @@ def media_rows(seqs, rows, num_decodes: int, *, placeholders: List[int], mrope: 
             mtp_n.append(-1)
             continue
         lo, hi = min(start + 1, n), min(end + 1, n)
+        if seq.seq_id in ready and hi > ready[seq.seq_id]:
+            mtp_n.append(-2)
+            continue
         first = int(before[lo])
         count = int(before[hi]) - first
         mtp_n.append(count)
-        mtp_idx.append(np.flatnonzero(pmask[lo:hi]))
+        # Batch positions: the row's MTP input is its tokens one on.
+        mtp_idx.append(int(rows.qsl[i]) + np.flatnonzero(pmask[lo:hi]))
         s, o = paged(media, held, first, count, rows_per_slot)
         mtp_slot.append(s)
         mtp_off.append(o)
@@ -127,9 +135,14 @@ def media_rows(seqs, rows, num_decodes: int, *, placeholders: List[int], mrope: 
     def cat(parts):
         return np.concatenate(parts).astype(np.int64) if parts else np.zeros(0, dtype=np.int64)
 
-    mm = MmRows(np.concatenate(mask) if mask else np.zeros(0, dtype=bool),
-                np.array(visual, dtype=np.int64), np.array(mtp_n, dtype=np.int64),
-                cat(slot), cat(off), cat(mtp_idx), cat(mtp_slot), cat(mtp_off))
+    mask = np.concatenate(mask) if mask else np.zeros(0, dtype=np.uint8)
+    slot, mtp_slot, mtp_n = cat(slot), cat(mtp_slot), np.array(mtp_n, dtype=np.int64)
+    flags = ((MM_WAITING if (mtp_n == -2).any() else 0)
+             | (MM_MISSING if (slot < 0).any() or (mtp_slot < 0).any() else 0)
+             | (MM_STRAY if (mask == MASK_STRAY).any() else 0)
+             | (MM_MTP if (mtp_n != -1).any() else 0))
+    mm = MmRows(mask, slot, cat(off), cat(mtp_idx), mtp_slot, cat(mtp_off),
+                np.array(visual, dtype=np.int64), mtp_n, flags)
     return mm, positions
 
 
@@ -137,11 +150,12 @@ def runner_media_rows(runner, seqs, rows, num_decodes: int):
     """:func:`media_rows` as the engine core describes them for ``runner``
     (a stub multimodal runner whose plan reads are ``runner.plan_reads``)."""
     cfg = runner.mm_rows_config()
+    ready = {sid: runner._disagg_ready_len(st) for sid, st in runner.disagg_embeds.items()}
     return media_rows(seqs, rows, num_decodes, placeholders=cfg[0], mrope=cfg[1],
                       tokens_per_second=cfg[2], mtp=cfg[3],
                       reads=getattr(runner, "plan_reads", {}),
                       rows_per_slot=runner._mm_rows_per_slot,
-                      encodes=bool(runner._mm_encodes))
+                      encodes=bool(runner._mm_encodes), ready=ready)
 
 
 def assert_media_rows_equal(got: Optional[MmRows], want: Optional[MmRows]) -> None:
@@ -151,3 +165,4 @@ def assert_media_rows_equal(got: Optional[MmRows], want: Optional[MmRows]) -> No
     for name in MmRows._fields:
         np.testing.assert_array_equal(np.asarray(getattr(got, name)),
                                       np.asarray(getattr(want, name)), err_msg=name)
+    assert np.asarray(got.mask).dtype == np.uint8

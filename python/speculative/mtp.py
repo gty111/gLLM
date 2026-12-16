@@ -1121,31 +1121,14 @@ class MtpMixin:
         )
 
     def _mtp_shifted_visual_inputs(self, input_data):
-        """Pack per-request visual patches into this batch's shifted layout."""
-        chunks = getattr(self, "_mtp_prefill_visual", {})
-        if not chunks:
+        """The batch's shifted media rows: ``(batch positions, rows)``, or
+        ``None`` without any."""
+        visual = getattr(self, "_mtp_prefill_visual", None)
+        if visual is None or visual.rows is None:
             return None
-        offsets, values = [], []
-        for row in range(input_data.num_decode_rows(), len(input_data.seqs)):
-            seq = input_data.seqs[row]
-            if getattr(seq, "_media", None) is None:
-                continue
-            chunk = chunks.get(row)
-            if chunk is None:
-                continue
-            start, end, indices, visual = chunk
-            if (start, end) != input_data.row_span(row):
-                raise RuntimeError("MTP visual inputs do not match the scheduled prefill span")
-            if indices.numel():
-                offsets.append(indices + int(input_data.query_start_loc_cpu[row]))
-                values.append(visual)
-        if not offsets:
-            return None
-        indices = torch.cat(offsets)
-        if input_data.tokens.is_cuda:
-            indices = indices.pin_memory()
-        return (indices.to(input_data.tokens.device, non_blocking=True),
-                torch.cat(values))
+        if visual.tokens != input_data.tokens_cpu.shape[0]:
+            raise RuntimeError("MTP visual inputs do not match the batch")
+        return visual.indices, visual.rows
 
     def _drafts_host(self, drafts, nd: int, kk: int):
         """Host-side ``[nd][kk]`` draft token ids, materializing on demand.

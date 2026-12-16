@@ -45,23 +45,31 @@ impl MediaLayout {
     }
 }
 
+/// A prefill token that takes a media row.
+pub const MEDIA: u8 = 1;
+/// A placeholder id in a prompt without media: no row, embedded as id 0.
+pub const STRAY: u8 = 2;
+
 /// See [`crate::plan::BatchPlan::mm`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MmRows {
     /// `[3, tokens]` rotary positions of every row (with mrope).
     pub positions: Vec<i64>,
-    /// Per prefill token: a placeholder.
+    /// Per prefill token: [`MEDIA`] for a placeholder that takes a media
+    /// row, [`STRAY`] for a placeholder id in a prompt without media.
     pub mask: Vec<u8>,
     /// Per prefill row: its placeholders, and those of its MTP input (one
-    /// token on; -1 when the MTP head reads no media for the row).
+    /// token on; -1 when the MTP head reads no media for the row, -2 while
+    /// a disaggregated encoder has not supplied them).
     pub visual: Vec<i64>,
     pub mtp: Vec<i64>,
     /// Per placeholder of the rows, in row order: media slot (-1 when the
     /// request holds no slots for its item) and row in the slot.
     pub slot: Vec<i64>,
     pub off: Vec<i64>,
-    /// Per placeholder of the MTP inputs: its index in the input from its
-    /// first token, media slot and row in the slot.
+    /// Per placeholder of the MTP inputs: its batch position (the input of
+    /// a row is its tokens one on, at the row's positions), media slot and
+    /// row in the slot.
     pub mtp_idx: Vec<i64>,
     pub mtp_slot: Vec<i64>,
     pub mtp_off: Vec<i64>,
@@ -175,14 +183,21 @@ pub fn build(
         }
     }
     let mut at = 0;
+    // Batch position of the row's first token.
+    let mut first = rows[..num_decode].iter().map(|r| r.qlen).sum::<usize>();
     for r in prefill {
         let (start, end) = (r.ctx, r.ctx + r.qlen);
+        let row_first = first;
+        first += r.qlen;
         let layout = &r.req.extras.layout;
         let base = mm.mask.len();
         mm.mask.resize(base + r.qlen, 0);
         if layout.is_empty() {
+            // A placeholder id in a prompt without media embeds as id 0.
             for (j, t) in tokens[at..at + r.qlen].iter().enumerate() {
-                mm.mask[base + j] = cfg.placeholders.contains(t) as u8;
+                if cfg.placeholders.contains(t) {
+                    mm.mask[base + j] = STRAY;
+                }
             }
             mm.visual.push(0);
             mm.mtp.push(-1);
@@ -193,7 +208,7 @@ pub fn build(
         let ks = layout.range(start, end);
         mm.visual.push(ks.len() as i64);
         for k in ks {
-            mm.mask[base + layout.pos[k] as usize - start] = 1;
+            mm.mask[base + layout.pos[k] as usize - start] = MEDIA;
             let (slot, off) = slot_of(r.reads, layout.item[k], layout.row[k], per);
             mm.slot.push(slot);
             mm.off.push(off);
@@ -205,12 +220,20 @@ pub fn build(
         // The MTP input is the row's tokens shifted one left, the next
         // chunk's first token included.
         let n = r.req.raw_prompt_len;
-        let lo = (start + 1).min(n);
-        let ks = layout.range(lo, (end + 1).min(n));
+        let (lo, hi) = ((start + 1).min(n), (end + 1).min(n));
+        if r.req.prefill_limit.is_some_and(|limit| hi > limit) {
+            // A disaggregated encoder has not supplied the next chunk's
+            // first rows yet.
+            mm.mtp.push(-2);
+            continue;
+        }
+        let ks = layout.range(lo, hi);
         mm.mtp.push(ks.len() as i64);
         for k in ks {
             let (slot, off) = slot_of(r.reads, layout.item[k], layout.row[k], per);
-            mm.mtp_idx.push(layout.pos[k] as i64 - lo as i64);
+            // Input `t` of the row's MTP input is its token `lo + t`, at
+            // the row's own batch positions.
+            mm.mtp_idx.push((row_first + layout.pos[k] as usize - lo) as i64);
             mm.mtp_slot.push(slot);
             mm.mtp_off.push(off);
         }

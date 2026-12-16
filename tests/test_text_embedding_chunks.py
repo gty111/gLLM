@@ -19,7 +19,7 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, u
         # A Qwen-VL step without media embeds and positions on the device.
         seq.computed_token_num, seq.to_compute_token_num = 3, 4
         ctx = runner._mm_prepare_cpu([seq], **staged([seq], runner=runner))
-        assert ctx['prefill_works'] == [] and ctx['mrope_positions'] is None
+        assert ctx['num_text_tokens'] == 4 and ctx['mrope_positions'] is None
         output = runner._mm_prepare_gpu(ctx)
         assert output.shape == (4, weight.shape[1]) and runner._vl_text_tokens == (4, 0)
         assert calls == []
@@ -30,7 +30,7 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, u
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
         ctx = runner._mm_prepare_cpu([seq], **staged([seq], runner=runner))
-        assert ctx['prefill_works'][0]['ids'].tolist() == tokens[start:end]
+        assert ctx['ids'].tolist() == tokens[start:end]
         output = runner._mm_prepare_gpu(ctx)
         torch.testing.assert_close(output, reference[start:end])
         # Plain positions are the forward's own.
@@ -47,7 +47,7 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, u
     seq.computed_token_num = seq.prompt_len
     seq.to_compute_token_num = 1
     decode = runner._mm_prepare_cpu([seq], **staged([seq], 1, runner=runner))
-    assert decode['prefill_works'] == []
+    assert decode['ids'].numel() == 0
     assert decode['mrope_positions'] is None
     # Preempted: the whole history is prefilled again.
     seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
@@ -87,10 +87,14 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
     # The image is one row of two tokens at prompt offset 1.
     want = torch.tensor([[7, 2, 3, 1, 1], [7, 2, 3, 1, 1], [7, 2, 3, 1, 2]])
     torch.testing.assert_close(positions, want)
-    assert [x.tolist() for x in calls] == [[22, 23], [126, 126]]
+    # Every prefill token in one embed.
+    assert [x.tolist() for x in calls] == [[22, 23, 126, 126]]
     assert cleared == [5]
-    assert len(written) == 1 and written[0][1] == 3
-    torch.testing.assert_close(written[0][0], deepstack[:, 1:3])
+    # The prefill tokens' residuals, after the decode row; text has none.
+    assert len(written) == 1 and written[0][1] == 1
+    want_deepstack = torch.zeros(1, 4, 4)
+    want_deepstack[:, 2:] = deepstack[:, 1:3]
+    torch.testing.assert_close(written[0][0], want_deepstack)
 
 
 @torch.inference_mode()

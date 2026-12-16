@@ -102,14 +102,11 @@ class MtpHeadDrafter(Drafter):
         if getattr(r.model, "mtp", None) is None:
             return False
         mm_seqs = [s for s in input_data.seqs if _has_media(s)]
-        first = input_data.num_decode_rows()
-        mm_prefills = [first + i for i, s in enumerate(input_data.seqs[first:])
-                       if _has_media(s)]
-        visual_chunks = getattr(r, "_mtp_prefill_visual", {})
+        visual = getattr(r, "_mtp_prefill_visual", None)
         if mm_seqs and (
             not is_first_pp_rank()
             or not getattr(r.model.mtp, "supports_visual_inputs", False)
-            or any(visual_chunks.get(row) is None for row in mm_prefills)
+            or (visual is not None and not visual.ready)
         ):
             # The last PP rank must own the shifted visual rows. Partial
             # encoder delivery may also lack the next chunk's first row.
@@ -191,7 +188,7 @@ class MtpHeadDrafter(Drafter):
         head = r.model.mtp
         write_kv = getattr(head, "write_kv", None)
         visual_inputs = r._mtp_shifted_visual_inputs(input_data)
-        r._mtp_prefill_visual = {}
+        r._mtp_prefill_visual = None
         if visual_inputs is None and self._replay_kv(input_data, target_hidden[:ntok]):
             return
         if write_kv is None:

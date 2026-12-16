@@ -7,7 +7,7 @@ import torch
 
 from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
 from gllm.runtime.input_kernels import ROW_W, RowField, derive_token_metadata
-from gllm.runtime.core_plan import encode_rows, shared_host_plan_staging
+from gllm.runtime.core_plan import DeviceStep, encode_rows, shared_host_plan_staging
 from gllm.runtime.device_page_table import shared_device_page_tables
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.sequence import GenerationSequence
@@ -113,7 +113,8 @@ class StagedRows(NamedTuple):
     request's multimodal rotary offset; for a multimodal step whose
     prefill rows the engine core described, what they embed
     (:class:`~gllm.runtime.core_plan.MmRows`) and, with mrope, every row's
-    ``[3, tokens]`` positions."""
+    ``[3, tokens]`` positions; for a staged step, the input ids on the
+    device."""
 
     ctx: np.ndarray
     qlen: np.ndarray
@@ -124,6 +125,7 @@ class StagedRows(NamedTuple):
     delta: np.ndarray
     mm: Optional[object] = None
     positions: Optional[torch.Tensor] = None
+    dev_ids: Optional[torch.Tensor] = None
 
     def span(self, i: int):
         """Row ``i``'s ``(start, end, ids)``."""
@@ -412,8 +414,9 @@ class InputData:
         """The staged rows, which describe a step without its records."""
         return StagedRows(self.row_ctx_cpu, self.row_qlen_cpu, self.tokens_cpu,
                           self.query_start_loc_cpu, self.row_samples_cpu, self.row_next_cpu,
-                          self.row_meta_cpu[:, RowField.DELTA], self.row_mm_cpu,
-                          getattr(self.staged_dev, "mrope", None))
+                          self.row_meta_cpu[:, RowField.DELTA], self.row_mm,
+                          getattr(self.staged_dev, "mrope", None),
+                          getattr(self.staged_dev, "ids", None))
 
     def num_decode_rows(self) -> int:
         """Leading rows whose prompt is computed (decode or verify rows)."""
@@ -458,7 +461,7 @@ class InputData:
         self.row_seq_cpu = step.view("seq")
         # What a multimodal step's prefill rows embed (``None``: every
         # token from its id).
-        self.row_mm_cpu = step.mm_rows()
+        self.row_mm = step.mm_rows(device if isinstance(device, DeviceStep) else None)
         # Each row's packed sampling settings (see ``pack_sampling``).
         self.row_sampling_cpu = step.sampling
         # Each row's repetition penalty and penalty-pool row.
@@ -803,7 +806,7 @@ class InputData:
         "row_qlen_cpu",
         "row_req_cpu",
         "row_seq_cpu",
-        "row_mm_cpu",
+        "row_mm",
         "row_sampling_cpu",
         "row_penalty_cpu",
         "row_penalty_row_cpu",

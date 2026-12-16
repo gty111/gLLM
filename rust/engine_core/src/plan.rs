@@ -189,9 +189,9 @@ impl Output {
 }
 
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
-pub const PLAN_HEADER: usize = 20;
+pub const PLAN_HEADER: usize = 21;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 14;
+pub const PLAN_VERSION: i64 = 15;
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -200,7 +200,8 @@ impl BatchPlan {
     /// decode_width, chain, rows, host tokens, staged (0/1), staged ids,
     /// table writes, admitted, state ops,
     /// snapshots, released, table rows, state width, media-encode words,
-    /// media-row words, media zeroes, rotary-position words.
+    /// media-row words, media zeroes, rotary-position words, media-input
+    /// words.
     ///
     /// Then the device section, one contiguous run the runner uploads as
     /// is: the table writes (`rows, cols, pages`), each row's
@@ -216,7 +217,11 @@ impl BatchPlan {
     /// state, two runs of rows: whether the row starts from cached context,
     /// and the snapshot block that receives its state at the row end (-1
     /// for none, or for a snapshot inside the row). Last, with media rows
-    /// and mrope, the `[3, tokens]` rotary positions of every row.
+    /// (see [`MmRows`]): with mrope, the `[3, tokens]` rotary positions of
+    /// every row; then the placeholder mask of the prefill tokens, a byte
+    /// per token (`MEDIA`, `STRAY` or 0), eight to a word; each placeholder's media slot, then its
+    /// row in the slot; each MTP placeholder's batch position, slot and row
+    /// in the slot, each a run.
     ///
     /// A step is staged when the core names device page-table rows.
     /// A verify row's ids are `-(req + 1)` and `width - 1` zeros: the
@@ -227,12 +232,13 @@ impl BatchPlan {
     /// logprobs, prompt logprobs, prev row, seq, tokens, admitted `(req, seq_id)` pairs, state ops
     /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released,
     /// media encodes (`req, item, n, n slots` each), media rows, media
-    /// zeroes. Media rows (see [`MmRows`]), present with prefill rows to
-    /// embed: the placeholder mask of the prefill tokens packed a byte per
-    /// token, eight to a word; per prefill row its placeholders, then its
-    /// MTP input's (-1: none); per placeholder its slot, then per
-    /// placeholder its row in the slot; per MTP placeholder its index,
-    /// slot and row in the slot, each a run.
+    /// zeroes. Media rows, present with prefill rows to embed: the
+    /// placeholders and MTP placeholders of the step, flags (1: an MTP
+    /// input waits for an encoder, 2: a placeholder's item holds no slots,
+    /// 4: a prompt without media shows a placeholder id, 8: the MTP head
+    /// reads media rows),
+    /// then per prefill row its placeholders, then its MTP input's (-1:
+    /// none, -2: waiting).
     pub fn encode(&self) -> Vec<u8> {
         let n = self.req.len();
         let verify = if self.decode_width > 1 { self.num_decode } else { 0 };
@@ -266,11 +272,12 @@ impl BatchPlan {
             self.row.len() as i64,
             if staged { self.state_width as i64 } else { 0 },
             self.mm_alloc.iter().map(|(_, _, s)| 3 + s.len()).sum::<usize>() as i64,
-            self.mm.as_ref().map_or(0, |m| {
-                m.mask.len().div_ceil(8) + 2 * m.visual.len() + 2 * m.slot.len() + 3 * m.mtp_idx.len()
-            }) as i64,
+            self.mm.as_ref().map_or(0, |m| 3 + 2 * m.visual.len()) as i64,
             self.mm_zero.len() as i64,
             self.mm.as_ref().map_or(0, |m| m.positions.len()) as i64,
+            self.mm.as_ref().map_or(0, |m| {
+                m.mask.len().div_ceil(8) + 2 * m.slot.len() + 3 * m.mtp_idx.len()
+            }) as i64,
         ]);
         debug_assert_eq!(w.len(), PLAN_HEADER);
         // Device section.
@@ -333,6 +340,14 @@ impl BatchPlan {
         }
         if let Some(mm) = &self.mm {
             w.extend_from_slice(&mm.positions);
+            w.extend(mm.mask.chunks(8).map(|c| {
+                let mut b = [0u8; 8];
+                b[..c.len()].copy_from_slice(c);
+                i64::from_le_bytes(b)
+            }));
+            for run in [&mm.slot, &mm.off, &mm.mtp_idx, &mm.mtp_slot, &mm.mtp_off] {
+                w.extend_from_slice(run);
+            }
         }
         // Host section.
         w.extend(self.req.iter().map(|&x| x as i64));
@@ -365,14 +380,14 @@ impl BatchPlan {
             w.extend(slots.iter().map(|&x| x as i64));
         }
         if let Some(mm) = &self.mm {
-            w.extend(mm.mask.chunks(8).map(|c| {
-                let mut b = [0u8; 8];
-                b[..c.len()].copy_from_slice(c);
-                i64::from_le_bytes(b)
-            }));
-            for run in [&mm.visual, &mm.mtp, &mm.slot, &mm.off, &mm.mtp_idx, &mm.mtp_slot, &mm.mtp_off] {
-                w.extend_from_slice(run);
-            }
+            let waiting = mm.mtp.contains(&-2) as i64;
+            let missing = (mm.slot.contains(&-1) || mm.mtp_slot.contains(&-1)) as i64;
+            let stray = mm.mask.contains(&crate::mm_rows::STRAY) as i64;
+            let mtp = mm.mtp.iter().any(|&c| c != -1) as i64;
+            w.extend_from_slice(&[mm.slot.len() as i64, mm.mtp_idx.len() as i64,
+                                  waiting | missing << 1 | stray << 2 | mtp << 3]);
+            w.extend_from_slice(&mm.visual);
+            w.extend_from_slice(&mm.mtp);
         }
         w.extend(self.mm_zero.iter().map(|&x| x as i64));
         let mut out = Vec::with_capacity(8 * w.len());

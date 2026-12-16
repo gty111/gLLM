@@ -75,7 +75,9 @@ class _Runner:
         # Each item's slots, by content key, as the plans encode them.
         self.slots = {}
         self.pending = {}
-        self.checked = self.with_media = 0
+        self.checked = self.with_media = self.waiting = 0
+        # Prefill limits, as a disaggregated encoder's progress sets them.
+        self.limits = {}
 
     def launch(self, data):
         plan = Plan(data)
@@ -93,6 +95,7 @@ class _Runner:
         qsl = torch.tensor(np.concatenate(([0], np.cumsum(qlen))))
         ids = torch.zeros(int(qsl[-1]), dtype=torch.long)
         ids[int(qsl[nd]):] = torch.tensor(plan["tokens"], dtype=torch.long)
+        # The core's view of the request's encoder progress.
         rows = StagedRows(ctx, qlen, ids, qsl, np.array(plan["samples"]),
                           np.array(plan["next"]), meta[:, 6].copy())
         reads = {}
@@ -102,7 +105,7 @@ class _Runner:
         want, positions = media_rows(
             seqs, rows, nd, placeholders=[IMG, VID], mrope=self.mrope,
             tokens_per_second=self.tps, mtp=self.mtp, reads=reads, rows_per_slot=PER_SLOT,
-            encodes=bool(plan.mm_alloc()))
+            encodes=bool(plan.mm_alloc()), ready=self.limits)
         assert_media_rows_equal(plan.mm_rows(), want)
         lo, hi = plan.mrope_at
         got = plan.words[lo:hi].reshape(3, -1) if hi > lo else None
@@ -112,6 +115,7 @@ class _Runner:
             np.testing.assert_array_equal(got, positions.numpy())
         self.checked += n > nd
         self.with_media += want is not None and bool(want.visual.sum())
+        self.waiting += want is not None and bool((want.mtp == -2).any())
         self.pending[plan["step"]] = [[7] if s else [] for s in plan["samples"]]
 
     def collect(self, step):
@@ -150,12 +154,22 @@ def test_plan_media_rows_match_the_reference(seed, mrope, mtp):
             core.add_request(seq.seq_id, seq.token_ids, [2], seq.output_len, True,
                              mrope_delta=int(getattr(seq, "mrope_delta", 0)) if mrope else 0,
                              **layout)
+            if media is not None and rng.random() < 0.6:
+                # Only the first item's first rows have arrived.
+                limit = media.spans[0][0] + 1
+                core.set_prefill_limit(seq.seq_id, limit)
+                runner.limits[seq.seq_id] = limit
             pending.remove(seq)
         core.tick(runner)
+        for sid in list(runner.limits):
+            if rng.random() < 0.1:
+                core.set_prefill_limit(sid, None)
+                del runner.limits[sid]
         if not pending and core.num_live_requests() == 0:
             break
     assert not pending and core.num_live_requests() == 0
     assert runner.checked and runner.with_media
+    assert runner.waiting or not mtp
 
 
 def test_layout_must_match_the_items():

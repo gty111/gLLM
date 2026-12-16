@@ -777,10 +777,10 @@ class RustDriver:
         if sid not in self.on_slots:
             # Without a layout, a placeholder is any placeholder id.
             tokens = plan.view("tokens")[self.mm_tok[j]:self.mm_tok[j + 1]].tolist()
-            assert mask == [t == PAD for t in tokens], "placeholder mask"
+            assert mask == [2 * (t == PAD) for t in tokens], "placeholder mask"
             assert mm.visual[j] == 0, "media rows of a prompt without media slots"
             return None
-        want = [p < len(prompt) and prompt[p] == PAD for p in range(ctx, ctx + qlen)]
+        want = [int(p < len(prompt) and prompt[p] == PAD) for p in range(ctx, ctx + qlen)]
         assert mask == want, "placeholder mask"
         a, count = int(self.mm_at[j]), int(mm.visual[j])
         assert count == sum(want), "a row's media rows"
