@@ -297,5 +297,8 @@ async fn wake_up(State(state): State<Arc<AppState>>, RawQuery(raw): RawQuery) ->
 async fn is_sleeping(State(state): State<Arc<AppState>>) -> Json<Value> {
     let sleep = &state.engine().sleep;
     let tags = sleep.sleeping_tags();
-    Json(json!({"is_sleeping": !tags.is_empty(), "sleeping_tags": tags, "level": sleep.level()}))
+    Json(json!({
+        "is_sleeping": !tags.is_empty(), "sleeping_tags": tags,
+        "level": sleep.level(), "checkpointed": sleep.checkpointed(),
+    }))
 }
