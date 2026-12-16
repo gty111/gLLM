@@ -17,3 +17,5 @@ mod python;
 mod python_engine;
 #[cfg(feature = "python")]
 mod reasoning;
+#[cfg(feature = "python")]
+mod image_prep;
