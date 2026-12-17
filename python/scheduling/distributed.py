@@ -8,7 +8,8 @@ growth and resets, recurrent-state blocks and commands, each row's context,
 query length and input tokens, and the step's packed device input. A later
 stage applies those deltas to its own records (the engine core's
 ``Followers`` table of ``FollowerSeq``) exactly as
-the first stage applies them to its ``GenerationSequence`` records.
+the first stage applies them to its records (the decoded front-end requests,
+``WireRequest``).
 
 What a plan does not carry rides along in a :class:`SchedulePayload`:
 
@@ -20,7 +21,7 @@ What a plan does not carry rides along in a :class:`SchedulePayload`:
 * m-rope positions, which only the first stage computes, and the DP
   coordination of idle replicas.
 
-A ``FollowerSeq`` duck-types ``GenerationSequence`` for every attribute
+A ``FollowerSeq`` duck-types the first stage's record for every attribute
 the sampler and prompt logprobs read on a later stage. It keeps the prompt
 ``token_ids`` only for the repetition penalty, which seeds its mask from
 them; the plans move nothing on it.
@@ -32,14 +33,11 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 
-from gllm.runtime.sequence import GenerationSequence
-
-
 @dataclass(slots=True)
 class SeqRegister:
     """One-time per-seq registration sent to a follower group.
 
-    Carries every field of ``GenerationSequence`` that the follower will need
+    Carries every field of the request record that the follower will need
     across the seq's lifetime *and* that is either fully immutable or
     bootstrap-only (the prompt token_ids are mutated only by the
     follower itself if it has to accumulate decode tokens for
@@ -109,7 +107,7 @@ class SchedulePayload:
 
 
 # Each ``SeqRegister`` field, in declaration order: how the first stage reads
-# it off a ``GenerationSequence``. ``None`` copies the attribute of that name.
+# it off its record. ``None`` copies the attribute of that name.
 _REGISTER_FIELDS = {
     "seq_id": None,
     # ``list(...)``: detached from the record, which keeps changing.
@@ -131,7 +129,7 @@ _REGISTER_FIELDS = {
 assert list(_REGISTER_FIELDS) == list(SeqRegister.__dataclass_fields__), "SeqRegister drift"
 
 
-def build_register(seq: GenerationSequence, use_mm: bool = False) -> SeqRegister:
+def build_register(seq, use_mm: bool = False) -> SeqRegister:
     return SeqRegister(**{
         name: getattr(seq, name) if get is None else get(seq, use_mm)
         for name, get in _REGISTER_FIELDS.items()

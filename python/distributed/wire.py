@@ -2,9 +2,10 @@
 
 The front end and the driver worker of each DP replica exchange these messages
 over ZMQ instead of pickled Python objects, so a front end written in another
-language can drive the workers. Everything past the driver's receive point
-(scheduler, TP/PP fan-out) keeps working on :class:`GenerationSequence` and
-:class:`IPCPackage`; the conversions live here.
+language can drive the workers. The engine core decodes the input message
+into one record per request (``gllm._engine_core.WireRequest``, read like a
+:class:`GenerationSequence`) and admits each from it; this module prepares a
+record's output constraint and media, and encodes the messages Python sends.
 
 Structs are encoded as msgpack arrays in field order. Append new fields at the
 end with a default so older senders stay decodable.
@@ -14,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import msgspec
 
+from gllm._engine_core import decode_input as _decode_input
 from gllm.runtime.sequence import GenerationSequence
 
 
@@ -117,7 +119,6 @@ class Output(msgspec.Struct, array_like=True):
 
 
 _encoder = msgspec.msgpack.Encoder()
-_input_decoder = msgspec.msgpack.Decoder(Input)
 _output_decoder = msgspec.msgpack.Decoder(Output)
 
 
@@ -198,25 +199,27 @@ def media_arena():
     return _arena
 
 
-def _tensor(t: Tensor):
+def _tensor(t):
+    """A decoded tensor ``(name, dtype, shape, batched, data, offset)``."""
     import math
 
     import torch
 
-    name = _TORCH_DTYPES.get(t.dtype)
+    _, dtype_name, shape, _, data, offset = t
+    name = _TORCH_DTYPES.get(dtype_name)
     if name is None:
-        raise ValueError(f"unsupported tensor dtype {t.dtype}")
+        raise ValueError(f"unsupported tensor dtype {dtype_name}")
     dtype = getattr(torch, name)
-    if t.offset is not None:
-        count = math.prod(t.shape)
+    if offset is not None:
+        count = math.prod(shape)
         if count == 0:
-            return torch.empty(t.shape, dtype=dtype)
+            return torch.empty(shape, dtype=dtype)
         # A view of shared memory; the front end keeps it until the request ends.
-        return torch.frombuffer(media_arena(), dtype=dtype, count=count, offset=t.offset).reshape(t.shape)
-    if not t.data:
-        return torch.empty(t.shape, dtype=dtype)
-    # A writable copy: the receive buffer is read-only.
-    return torch.frombuffer(bytearray(t.data), dtype=dtype).reshape(t.shape)
+        return torch.frombuffer(media_arena(), dtype=dtype, count=count, offset=offset).reshape(shape)
+    if not data:
+        return torch.empty(shape, dtype=dtype)
+    # A writable copy: the decoded bytes are immutable.
+    return torch.frombuffer(bytearray(data), dtype=dtype).reshape(shape)
 
 
 # Processor outputs the vision towers consume; others (front-end bookkeeping
@@ -227,82 +230,66 @@ _MODEL_INPUTS = frozenset({
 })
 
 
-def _preprocessed(items: List[MediaItem]) -> Dict[str, Any]:
+def _preprocessed(items) -> Dict[str, Any]:
     """Merge per-item processor outputs into one batch, in prompt order."""
     import torch
 
     parts: Dict[str, list] = {}
     batched: Dict[str, bool] = {}
-    for item in items:
-        if not item.tensors:
+    for _, _, tensors, _ in items:
+        if not tensors:
             raise ValueError("a request cannot mix preprocessed and raw media")
-        for t in item.tensors:
-            if t.name not in _MODEL_INPUTS:
+        for t in tensors:
+            if t[0] not in _MODEL_INPUTS:
                 continue
-            parts.setdefault(t.name, []).append(_tensor(t))
-            batched[t.name] = t.batched
+            parts.setdefault(t[0], []).append(_tensor(t))
+            batched[t[0]] = t[3]
     return {
         name: torch.stack(ts) if batched[name] else torch.cat(ts, dim=0)
         for name, ts in parts.items()
     }
 
 
-def seq_from_request(req: Request) -> GenerationSequence:
-    structured_output = None
-    if req.structured is not None:
+def _prepare(req) -> None:
+    """Give a decoded request its output constraint and media inputs."""
+    spec = req.structured
+    if spec is not None:
         from gllm.structured_output import StructuredOutput
 
-        s = req.structured
-        structured_output = StructuredOutput(
-            s.schema, think_start=s.think_start, think_end=s.think_end,
-            thinking=s.thinking, allow_think_start=s.allow_think_start,
-            prefix_tail=tuple(s.prefix_tail), tag=s.tag,
+        schema, tag, think_start, think_end, thinking, allow_think_start, tail = spec
+        req.structured_output = StructuredOutput(
+            schema, think_start=think_start, think_end=think_end,
+            thinking=thinking, allow_think_start=allow_think_start,
+            prefix_tail=tuple(tail), tag=tag,
         )
-    mm_contents = None
-    if req.media:
-        mm_contents = {"image": [], "video": []}
-        if req.media_tensors:
-            mm_contents["preprocessed"] = {
-                t.name: _tensor(t) for t in req.media_tensors if t.name in _MODEL_INPUTS
-            }
-        elif any(item.tensors for item in req.media):
-            mm_contents["preprocessed"] = _preprocessed(req.media)
-        else:
-            for item in req.media:
-                mm_contents[item.modality].append(item.ref)
-    seq = GenerationSequence(
-        req.seq_id,
-        req.token_ids,
-        req.finish_tokens,
-        req.output_len,
-        req.ignore_eos,
-        req.temperature,
-        req.top_p,
-        req.top_k,
-        req.repetition_penalty,
-        mm_contents,
-        req.logprobs is not None,
-        req.logprobs or 0,
-        req.prompt_logprobs is not None,
-        req.prompt_logprobs or 0,
-        structured_output=structured_output,
-    )
-    seq.mm_items = (
-        [(item.modality, item.ref) for item in req.disagg_items] if req.disagg_items else None
-    )
-    seq.hash_token_ids = req.hash_token_ids
-    if req.mrope is not None:
+    mrope = req.mrope
+    if mrope is not None:
         import numpy as np
 
-        seq.mrope_table = np.array(req.mrope.table, dtype=np.int64).reshape(-1, 5)
-        seq.mrope_delta = req.mrope.delta
-    seq.mm_item_hashes = (
-        [item.hash for item in req.media]
-        if req.media and all(item.hash for item in req.media) else None
-    )
-    seq.requested_output_len = req.requested_output_len
-    seq.model_max_length = req.model_max_length
-    return seq
+        req.mrope_table = np.array(mrope[0], dtype=np.int64).reshape(-1, 5)
+        req.mrope_delta = mrope[1]
+    if not req.has_media:
+        return
+    media = req.media
+    if media:
+        mm_contents = {"image": [], "video": []}
+        tensors = req.media_tensors
+        if tensors:
+            mm_contents["preprocessed"] = {
+                t[0]: _tensor(t) for t in tensors if t[0] in _MODEL_INPUTS
+            }
+        elif any(item[2] for item in media):
+            mm_contents["preprocessed"] = _preprocessed(media)
+        else:
+            for modality, ref, _, _ in media:
+                mm_contents[modality].append(ref)
+        req.mm_contents = mm_contents
+        hashes = [item[3] for item in media]
+        if all(hashes):
+            req.mm_item_hashes = hashes
+    disagg = req.disagg_items
+    if disagg:
+        req.mm_items = [(modality, ref) for modality, ref, _, _ in disagg]
 
 
 def encode_input(pkg) -> bytes:
@@ -330,17 +317,20 @@ def decode_raw(data):
     return msgspec.msgpack.decode(data)
 
 
-def decode_input(data: bytes):
+def decode_input(data):
     """Decode into the :class:`IPCPackage` the driver worker consumes."""
     from gllm.distributed.comm import IPCPackage
 
-    msg = _input_decoder.decode(data)
-    pkg = IPCPackage([seq_from_request(r) for r in msg.requests])
-    pkg.abort_ids = msg.aborts
-    pkg.log = msg.log
-    if msg.control is not None:
-        c = msg.control
-        pkg.control_cmd = (c.cmd, tuple(c.tags or ())) if c.cmd in ("sleep", "wake_up") else c.cmd
+    # Frames arrive as memoryviews; ``bytes`` of bytes is the same object.
+    requests, aborts, control, log = _decode_input(bytes(data))
+    for req in requests:
+        _prepare(req)
+    pkg = IPCPackage(requests)
+    pkg.abort_ids = aborts
+    pkg.log = log
+    if control is not None:
+        cmd, tags = control
+        pkg.control_cmd = (cmd, tuple(tags or ())) if cmd in ("sleep", "wake_up") else cmd
     return pkg
 
 

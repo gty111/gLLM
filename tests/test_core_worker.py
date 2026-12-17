@@ -26,7 +26,8 @@ from engine_core_sim import (  # noqa: E402
     EOS, PAGE_SIZE, S0, draft, fold, fold_all, model, oracle, repeat_workload, workload,
 )
 
-from gllm.distributed.wire import decode_output  # noqa: E402
+from gllm.distributed.comm import IPCPackage  # noqa: E402
+from gllm.distributed.wire import decode_input, decode_output, encode_input  # noqa: E402
 from gllm.runtime.sequence import GenerationSequence  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
@@ -608,6 +609,11 @@ def _worker(pages, hybrid=False, spec_k=0):
     return w
 
 
+def _wire(seqs):
+    """The requests as the driver receives them from the front end."""
+    return decode_input(encode_input(IPCPackage(seqs))).schedule_lists
+
+
 def _run(w, specs):
     arrivals = deque(sorted(specs, key=lambda s: s.arrive))
     aborts = {s.seq_id: s.abort for s in specs if s.abort is not None}
@@ -619,7 +625,7 @@ def _run(w, specs):
             new.append(GenerationSequence(s.seq_id, list(s.prompt), [EOS], s.output_len,
                                           temperature=0))
         if new:
-            w.scheduler.add_new_requests(new)
+            w.scheduler.add_new_requests(_wire(new))
         due = [sid for sid, t in aborts.items() if t == tick]
         if due:
             w.scheduler.add_abort_ids(due)
@@ -724,8 +730,8 @@ def _check(w, specs, aborts):
     assert w._ready_for_memory_cmd()
     assert w.core.drop_cached_contents() > 0
     _, hits = w.core.cache_stats
-    w.scheduler.add_new_requests([GenerationSequence(999, list(specs[0].prompt), [EOS], 4,
-                                                     temperature=0)])
+    w.scheduler.add_new_requests(_wire([GenerationSequence(999, list(specs[0].prompt), [EOS], 4,
+                                                           temperature=0)]))
     while not w.core.idle() or w._launched or w.core.num_live_requests():
         w.core.tick(w)
         w._publish()

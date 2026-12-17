@@ -1327,6 +1327,9 @@ name = "gllm-engine-core"
 version = "0.0.7"
 dependencies = [
  "pyo3",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
 ]
 
 [[package]]

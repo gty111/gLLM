@@ -19,6 +19,8 @@ import torch
 import zmq
 
 from gllm.disagg import protocol
+from gllm.distributed import wire
+from gllm.distributed.comm import IPCPackage
 from gllm.disagg.lm_manager import DisaggCoordinator
 from gllm.runtime.sequence import GenerationSequence, resolve_output_len
 from gllm.transfer.nixl_transfer import RemoteRegion
@@ -157,10 +159,11 @@ def lm(monkeypatch):
 
 
 def _seq(seq_id, tokens, items):
+    """The request as the driver decodes it from the front end."""
     seq = GenerationSequence(seq_id, list(tokens), [99], resolve_output_len(len(tokens), None, 64))
     seq.requested_output_len, seq.model_max_length = None, 64
     seq.mm_items = items
-    return seq
+    return wire.decode_input(wire.encode_input(IPCPackage([seq]))).schedule_lists[0]
 
 
 def test_image_request_from_job_to_admission(lm):

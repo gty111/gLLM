@@ -21,7 +21,7 @@ Determinism (column-driver model): the coordinator runs only on TP0 (== rank
 0), and its per-iteration :class:`DisaggEvents` are fanned out to every PP0 TP
 rank alongside the normal ``send_input_to_tp`` input. Each rank applies the
 *same* events in the *same* iteration -- ``ADMIT`` adds the expanded
-``GenerationSequence`` to the scheduler, ``ALLOC`` / ``UNPIN`` change every
+request record to the scheduler, ``ALLOC`` / ``UNPIN`` change every
 rank's engine core identically -- so every column's scheduler / model runner /
 arena stays in lockstep. The encoder writes all N ranks then sends a *single*
 notification to TP0, so TP0's embedding-ready gate implies "every rank's write
@@ -61,7 +61,7 @@ class DisaggEvents:
     iteration -- the basis of column-driver determinism under TP>1.
     """
 
-    # (expanded ``GenerationSequence``, freshly-built :class:`DisaggSeqState`):
+    # (expanded request record, freshly-built :class:`DisaggSeqState`):
     # register the state + add the seq to the scheduler.
     admits: List[Tuple[object, DisaggSeqState]] = field(default_factory=list)
     # (seq_id, item_idx, key, num_pages): claim media slots for an item

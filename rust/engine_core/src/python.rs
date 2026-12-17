@@ -6,6 +6,7 @@ use crate::request::Extras;
 use crate::plan::{BatchPlan, Collected, LogprobRow, PromptLogprob};
 use crate::sched::{Core, Runner};
 use crate::EngineError;
+use crate::python_wire::WireRequest;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
@@ -200,6 +201,19 @@ fn with_runner(
     }
 }
 
+impl EngineCore {
+    /// A request's resolved sampling settings, rejecting a top-k that keeps
+    /// no token.
+    fn sampling(&self, seq_id: u64, temperature: f64, top_p: f64, top_k: i64) -> PyResult<(f32, f32, i32)> {
+        let sampling = crate::sampling::resolve(temperature, top_p, top_k, self.vocab_size);
+        if sampling.2 < 1 {
+            return Err(PyValueError::new_err(format!(
+                "request {seq_id}: top-k {top_k} with a vocabulary of {}", self.vocab_size)));
+        }
+        Ok(sampling)
+    }
+}
+
 #[pymethods]
 impl EngineCore {
     #[new]
@@ -294,16 +308,44 @@ impl EngineCore {
         placeholders: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
         segments: Vec<i64>,
     ) -> PyResult<()> {
-        let sampling = crate::sampling::resolve(temperature, top_p, top_k, self.vocab_size);
-        if sampling.2 < 1 {
-            return Err(PyValueError::new_err(format!(
-                "request {seq_id}: top-k {top_k} with a vocabulary of {}", self.vocab_size)));
-        }
+        let sampling = self.sampling(seq_id, temperature, top_p, top_k)?;
         let (pos, item, row) = placeholders.unwrap_or_default();
         let layout = MediaLayout { pos, item, row, segments };
         let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, media, layout };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
+            .map_err(err)
+    }
+
+    /// Admit a decoded front-end request straight from its record: no Python
+    /// copy of its prompt. A request with media passes its prepared layout
+    /// as `add_request` takes it.
+    #[pyo3(signature = (req, *, mrope_delta=0, media=Vec::new(), placeholders=None, segments=Vec::new()))]
+    fn add_wire_request(
+        &mut self,
+        req: PyRef<'_, WireRequest>,
+        mrope_delta: i64,
+        media: Vec<(u64, usize, usize, usize)>,
+        placeholders: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
+        segments: Vec<i64>,
+    ) -> PyResult<()> {
+        let r = &req.req;
+        let (pos, item, row) = placeholders.unwrap_or_default();
+        let extras = Extras {
+            hash_prompt: r.hash_token_ids.clone(),
+            logprobs: r.logprobs.map_or(-1, |n| n as i32),
+            prompt_logprobs: r.prompt_logprobs.map_or(-1, |n| n as i32),
+            sampling: self.sampling(r.seq_id, r.temperature, r.top_p, req.top_k())?,
+            repetition_penalty: r.repetition_penalty as f32,
+            mrope_delta,
+            media,
+            layout: MediaLayout { pos, item, row, segments },
+        };
+        self.core
+            .add_request(
+                r.seq_id, r.token_ids.clone(), r.finish_tokens.clone(), r.output_len as usize,
+                r.ignore_eos, extras,
+            )
             .map_err(err)
     }
 
@@ -485,5 +527,7 @@ fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crate::python_staging::pack_sampling, m)?)?;
     m.add_function(wrap_pyfunction!(crate::python_staging::sampling_params, m)?)?;
     m.add_function(wrap_pyfunction!(encode_output, m)?)?;
+    m.add_class::<WireRequest>()?;
+    m.add_function(wrap_pyfunction!(crate::python_wire::decode_input, m)?)?;
     Ok(())
 }

@@ -19,8 +19,8 @@ the step's ``req`` column. A speculative step keeps its acceptance on the
 device for its successor, and scatters each row's last committed token into
 ``LastTokens`` on the device for a plain step that may follow.
 
-Runner records are the frontend's ``GenerationSequence`` objects, left as
-admitted: they hold what the model needs per request (prompt, sampling
+Runner records are the decoded front-end requests
+(``gllm._engine_core.WireRequest``), left as admitted: they hold what the model needs per request (prompt, sampling
 parameters, structured-output and logprob settings). Everything that
 changes per step (staged input, prompt logprobs targets, where a grammar
 or the repetition penalty stands) follows the plan or the device.
@@ -45,7 +45,7 @@ import numpy as np
 import torch
 from logger import logger
 
-from gllm._engine_core import EngineCore
+from gllm._engine_core import EngineCore, WireRequest
 from gllm.distributed.parallel_state import (
     get_pp_size,
     get_world_size,
@@ -59,7 +59,6 @@ from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
-from gllm.runtime.sequence import GenerationSequence
 from gllm.scheduling.distributed import (
     SchedulePayload,
     build_register,
@@ -236,8 +235,8 @@ class CoreWorker(Worker):
         mr.future_map = LastTokens(
             mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
         )
-        self._waiting: Dict[int, GenerationSequence] = {}
-        self._by_req: Dict[int, GenerationSequence] = {}
+        self._waiting: Dict[int, WireRequest] = {}
+        self._by_req: Dict[int, WireRequest] = {}
         # Released since the last publish.
         self._released: List[int] = []
         self._launched: deque = deque()
@@ -288,33 +287,20 @@ class CoreWorker(Worker):
 
     # ---- frontend -------------------------------------------------------
 
-    def admit(self, seqs) -> None:
+    def admit(self, reqs) -> None:
+        """Admit decoded front-end requests (``WireRequest`` records)."""
         mr = self.model_runner
-        for seq in seqs:
-            self._waiting[seq.seq_id] = seq
+        for req in reqs:
+            self._waiting[req.seq_id] = req
             # Content-derived ids for the prefix cache, so prompts that differ
             # only in their images never share pages.
-            mr._mm_precompute_hash(seq)
-            hash_prompt = getattr(seq, "hash_token_ids", None)
-            # The core converts the id sequences itself (any integer type);
-            # a Python-level copy here cost ~40 us per 1k prompt tokens.
-            self.core.add_request(
-                seq.seq_id,
-                seq.token_ids,
-                seq.finish_tokens,
-                int(seq.output_len),
-                bool(seq.ignore_eos),
-                hash_prompt=hash_prompt,
-                logprobs=int(seq.num_top_logprobs) if seq.logprobs_enabled else -1,
-                prompt_logprobs=(
-                    int(seq.num_prompt_logprobs) if seq.prompt_logprobs_enabled else -1),
-                temperature=float(seq.temperature),
-                top_p=float(seq.top_p),
-                top_k=int(seq.top_k),
-                repetition_penalty=float(getattr(seq, "repetition_penalty", 1.0)),
-                mrope_delta=int(getattr(seq, "mrope_delta", 0) or 0),
-                media=self._media_items(seq),
-                **self._media_layout(seq),
+            mr._mm_precompute_hash(req)
+            # The core reads the prompt and settings off the record itself.
+            self.core.add_wire_request(
+                req,
+                mrope_delta=int(getattr(req, "mrope_delta", 0) or 0),
+                media=self._media_items(req),
+                **self._media_layout(req),
             )
 
     @staticmethod

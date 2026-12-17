@@ -54,6 +54,46 @@ def test_greedy_requests_still_normalize_top_k():
     assert _roundtrip_input(IPCPackage([seq])).schedule_lists[0].top_k == 1
 
 
+def test_no_top_k_limit_is_minus_one():
+    seq = GenerationSequence(1, [1], [2], 4, temperature=0.7, top_k=-1)
+    raw = msgspec.msgpack.decode(wire.encode_input(IPCPackage([seq])))
+    raw[0][0][9] = 0  # a front end may send 0 for "no limit"
+    assert wire.decode_input(msgspec.msgpack.encode(raw)).schedule_lists[0].top_k == -1
+
+
+def test_older_senders_omit_trailing_fields():
+    raw = msgspec.msgpack.decode(wire.encode_input(IPCPackage([_seq()])))
+    raw[0][0] = raw[0][0][:11]
+    out = wire.decode_input(msgspec.msgpack.encode([raw[0]])).schedule_lists[0]
+    assert (out.logprobs_enabled, out.prompt_logprobs_enabled, out.structured_output) == (False, False, None)
+    assert out.hash_token_ids is None and not out.has_media
+
+
+def test_malformed_messages_raise():
+    data = wire.encode_input(IPCPackage([_seq()]))
+    with pytest.raises(ValueError, match="malformed input message"):
+        wire.decode_input(data[:-3])
+
+
+def test_records_survive_pickling():
+    # The driver pickles media requests (and disaggregation events) to its
+    # TP peers, after preparing them.
+    import pickle
+
+    spec = StructuredOutput('{"type": "object"}', prefix_tail=(3,))
+    seq = _seq(structured_output=spec, mm_items=[("image", "a.png")])
+    out = _roundtrip_input(IPCPackage([seq])).schedule_lists[0]
+    out.token_ids = [5, 6, 7, 8]
+    out.prompt_len = out.raw_prompt_len = 4
+    out.output_len = 9
+    out.hash_token_ids = [5, -1, -1, 8]
+    out.mm_contents = {"image": ["a.png"], "video": []}
+    out._media = ("layout", 1)
+    back = pickle.loads(pickle.dumps(out, protocol=pickle.HIGHEST_PROTOCOL))
+    for name in _FIELDS + ("hash_token_ids", "_media"):
+        assert getattr(back, name) == getattr(out, name), name
+
+
 @pytest.mark.parametrize("cmd", [None, "start_profile", "stop_profile",
                                  ("sleep", ("weights", "kv_cache")), ("wake_up", ())])
 def test_aborts_and_control_commands(cmd):

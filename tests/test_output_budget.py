@@ -6,6 +6,8 @@ import numpy as np
 import pytest
 import torch
 
+from gllm.distributed.comm import IPCPackage
+from gllm.distributed.wire import decode_input, encode_input
 from gllm.layers import sampler as sampler_module
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sequence import GenerationSequence, resolve_output_len
@@ -15,11 +17,15 @@ pytestmark = pytest.mark.core
 
 
 def make_seq(tokens, requested=None, context=262144):
-    """A request as the worker receives it from the front end."""
     seq = GenerationSequence(1, list(tokens), [99], resolve_output_len(len(tokens), requested, context))
     seq.requested_output_len = requested
     seq.model_max_length = context
     return seq
+
+
+def received(tokens, requested=None, context=262144):
+    """A request as the worker receives it from the front end."""
+    return decode_input(encode_input(IPCPackage([make_seq(tokens, requested, context)]))).schedule_lists[0]
 
 
 @pytest.mark.parametrize("prompt_len,requested,expected", [
@@ -77,7 +83,7 @@ def _disagg_admit(seq, image_tokens):
 def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expected):
     from gllm.runtime.model_runner import ModelRunner
 
-    seq = make_seq([1, 126, 2], requested, context=8)
+    seq = received([1, 126, 2], requested, context=8)
     monkeypatch.setattr(ModelRunner, "_splice_mm_pad_ids", lambda *args: args[0])
     admitted, state = _disagg_admit(seq, 4)
     assert admitted is seq
@@ -91,7 +97,7 @@ def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expect
 
 @pytest.mark.parametrize("requested,image_tokens", [(None, 6), (None, 7), (3, 4)])
 def test_disagg_rejects_budget_that_no_longer_fits(requested, image_tokens):
-    seq = make_seq([1, 126, 2], requested, context=8)
+    seq = received([1, 126, 2], requested, context=8)
     with pytest.raises(ValueError):
         _disagg_admit(seq, image_tokens)
     assert seq.token_ids == [1, 126, 2]
