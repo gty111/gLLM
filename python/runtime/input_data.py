@@ -6,38 +6,18 @@ import numpy as np
 import torch
 
 from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
-from gllm.runtime.input_kernels import ROW_W, RowField, derive_token_metadata
-from gllm.runtime.core_plan import DeviceStep, encode_rows, shared_host_plan_staging
+from gllm.runtime.input_kernels import RowField, derive_token_metadata
+from gllm._engine_core import encode_host_rows
+from gllm.runtime.core_plan import DeviceStep, shared_host_plan_staging
 from gllm.runtime.device_page_table import shared_device_page_tables
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.sequence import GenerationSequence
 from gllm.utils import cdiv, round_down
 
 
-def sampling_params(seq, vocab_size: int):
-    """``(temperature, top_p, top_k)`` of ``seq`` as ordinary sampling reads
-    them: temperature 1 when at most 1e-5, top-k 1 for temperature 0 and
-    the vocabulary size for -1."""
-    temperature = seq.temperature
-    return (
-        float(temperature) if temperature > 1e-5 else 1.0,
-        float(seq.top_p),
-        1 if temperature == 0 else (seq.top_k if seq.top_k != -1 else vocab_size),
-    )
-
-
-def pack_sampling(seqs, vocab_size: int) -> np.ndarray:
-    """``int32 [5, n]`` as a staged step packs it: temperature and top-p
-    (``f32`` bits), top-k, the repetition penalty (``f32`` bits) and its
-    penalty-pool row (0: rows built on the host hold none)."""
-    n = len(seqs)
-    sampling = np.zeros((5, n), dtype=np.int32)
-    values = [sampling_params(seq, vocab_size) for seq in seqs]
-    sampling[0].view(np.float32)[:] = [v[0] for v in values]
-    sampling[1].view(np.float32)[:] = [v[1] for v in values]
-    sampling[2] = [v[2] for v in values]
-    sampling[3].view(np.float32)[:] = [getattr(seq, "repetition_penalty", 1.0) for seq in seqs]
-    return sampling
+def _words(x) -> bytes:
+    """``x`` as int64 bytes."""
+    return np.ascontiguousarray(x, dtype=np.int64).tobytes()
 
 
 class SampleFlags(NamedTuple):
@@ -50,7 +30,7 @@ class SampleFlags(NamedTuple):
 
 def sample_flags(sampling: np.ndarray, lo: int, hi: int) -> SampleFlags:
     """The flags of rows ``lo..hi`` of a packed ``int32 [5 * rows]``
-    sampling section (see :func:`pack_sampling`): a row is greedy when its
+    sampling section (as the engine core packs it): a row is greedy when its
     resolved top-k is 1 (temperature 0 resolves to it), and scales its
     logits when its resolved temperature is not 1."""
     rows = sampling.shape[0] // 5
@@ -338,43 +318,30 @@ class InputData:
         if len(row_ctx) != n or len(row_ids) != n:
             raise ValueError(f"{len(row_ctx)} staged rows for a batch of {n}")
         mm = self.memory_manager
-        meta = np.zeros((n, ROW_W), dtype=np.int64)
-        meta[:, RowField.CTX] = row_ctx
-        meta[:, RowField.QLEN] = [len(row) for row in row_ids]
-        ids = [token for row in row_ids for token in row]
         stream = torch.cuda.current_stream() if stream is None else stream
         tables = mm._device_page_tables
         if layout is None:
-            layout = self._dummy_layout(meta)
-        if len(layout.table) != n:
-            raise ValueError(f"row layout of {len(layout.table)} rows, batch of {n}")
-        meta[:, RowField.TABLE] = layout.table
-        meta[:, RowField.PAGES] = layout.pages
+            # Every row on the page table's dummy row, which maps the
+            # reserved dummy page, and its state on the padding block 0.
+            if mm.dummy_page is not None:
+                tables.set_dummy_page(mm.dummy_page)
+            host = dict(dummy_row=tables.dummy_row, page_size=mm.page_size,
+                        max_pages=tables.table.shape[1], state_width=self.state_width())
+        else:
+            if len(layout.table) != n:
+                raise ValueError(f"row layout of {len(layout.table)} rows, batch of {n}")
+            state = np.zeros((n, 0)) if layout.state is None else np.asarray(layout.state)
+            host = dict(layout=(_words(layout.table), _words(layout.pages), _words(state)),
+                        state_width=state.shape[1])
         staging = shared_host_plan_staging(mm, tables.table.device)
-        plan = staging.load(encode_rows(
-            meta, np.asarray(ids, dtype=np.int64), pack_sampling(seqs, mm.vocab_size),
-            state=layout.state))
+        plan = staging.load(encode_host_rows(
+            seqs, list(row_ctx), [list(row) for row in row_ids],
+            vocab_size=mm.vocab_size, **host))
         step = staging.upload(plan, stream)
         self.cal_input_staged(
             seqs, plan, step, num_decodes=num_decodes,
             num_mtp_verify_rows=num_mtp_verify_rows,
         )
-
-    def _dummy_layout(self, meta) -> RowLayout:
-        """Rows of a step no request owns (warmup, graph capture, padding):
-        every row reads and writes KV through the page table's dummy row,
-        which maps the reserved dummy page, and keeps its state on the
-        padding block 0."""
-        tables = self.memory_manager._device_page_tables
-        dummy_page = self.memory_manager.dummy_page
-        if dummy_page is not None:
-            tables.set_dummy_page(dummy_page)
-        n = meta.shape[0]
-        end = meta[:, RowField.CTX] + meta[:, RowField.QLEN]
-        page_size = self.memory_manager.page_size
-        pages = np.minimum(np.maximum(-(-end // page_size), 1), tables.table.shape[1])
-        return RowLayout(np.full(n, tables.dummy_row, dtype=np.int64), pages,
-                         self._host_state(n))
 
     def state_width(self) -> int:
         """Recurrent-state blocks per row: the committed block, plus one per
@@ -382,13 +349,6 @@ class InputData:
         if self.use_ssm_cache:
             return 1 + (getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
         return 1 if self.use_recurrent_state else 0
-
-    def _host_state(self, n: int) -> Optional[np.ndarray]:
-        """State blocks of a step built on the host (warmup, graph capture,
-        padding): every row on the padding block 0, which no request owns.
-        ``None`` without recurrent state."""
-        width = self.state_width()
-        return np.zeros((n, width), dtype=np.int64) if width else None
 
     def cal_input_staged(
         self, seqs: List[GenerationSequence], step, device, *, num_decodes: int,
@@ -464,7 +424,7 @@ class InputData:
         # Rows whose request's prompt shows media, decode rows included.
         self.media_rows = step.media_rows
         self.row_mm = step.mm_rows(device if isinstance(device, DeviceStep) else None)
-        # Each row's packed sampling settings (see ``pack_sampling``).
+        # Each row's packed sampling settings (see ``sample_flags``).
         self.row_sampling_cpu = step.sampling
         # Each row's repetition penalty and penalty-pool row.
         self.row_penalty_cpu = step.penalty

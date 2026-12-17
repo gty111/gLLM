@@ -400,3 +400,91 @@ impl BatchPlan {
         out
     }
 }
+
+/// Rows of a step built on the host, for forwards the core does not plan
+/// (warmup and graph capture, eager speculative forwards, DP fillers).
+#[derive(Debug, Clone, Default)]
+pub struct HostRows {
+    /// Per row: cached context, then its input ids.
+    pub ctx: Vec<i64>,
+    pub ids: Vec<Vec<i64>>,
+    /// Per row: device page-table row and the pages it holds.
+    pub table: Vec<i64>,
+    pub pages: Vec<i64>,
+    /// `state_width` recurrent-state blocks per row, packed by row.
+    pub state_width: usize,
+    pub state: Vec<i64>,
+    /// `int32 [5, n]` (see [`crate::sampling::pack`]).
+    pub sampling: Vec<i32>,
+    /// The leading `num_decode` rows verify, `decode_width` ids each.
+    pub num_decode: usize,
+    pub decode_width: usize,
+}
+
+impl HostRows {
+    /// The rows as a staged plan (the layout of [`BatchPlan::encode`]):
+    /// the row meta `ctx, qlen, start, table row, pages` (the speculative
+    /// columns 0), every row's ids, the query starts, the sampling runs,
+    /// the state blocks and, with state, whether each row starts from
+    /// cached context and no snapshots. No row names a request: the
+    /// `last_token` slots and the host section's request fields are 0,
+    /// `next`, logprobs, prompt logprobs and predecessor rows -1.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let n = self.ctx.len();
+        if self.ids.len() != n || self.table.len() != n || self.pages.len() != n {
+            return Err(format!(
+                "host rows: {n} contexts, {} id rows, {} table rows, {} page counts",
+                self.ids.len(), self.table.len(), self.pages.len()));
+        }
+        if self.state.len() != n * self.state_width {
+            return Err(format!("host rows: {} state blocks for {n} rows of {}",
+                               self.state.len(), self.state_width));
+        }
+        if self.sampling.len() != 5 * n {
+            return Err(format!("host rows: {} sampling words for {n} rows", self.sampling.len()));
+        }
+        let num_ids: usize = self.ids.iter().map(Vec::len).sum();
+        let mut header = [0i64; PLAN_HEADER];
+        header[0] = PLAN_VERSION;
+        header[2] = self.num_decode as i64;
+        header[3] = self.decode_width as i64;
+        header[5] = n as i64;
+        header[7] = 1;
+        header[8] = num_ids as i64;
+        header[15] = self.state_width as i64;
+        let mut w: Vec<i64> = Vec::with_capacity(PLAN_HEADER + 22 * n + num_ids + self.state.len());
+        w.extend_from_slice(&header);
+        w.extend(std::iter::repeat_n(0, n));
+        let mut start = 0i64;
+        for i in 0..n {
+            let qlen = self.ids[i].len() as i64;
+            w.extend_from_slice(&[self.ctx[i], qlen, start, self.table[i], self.pages[i], 0, 0, 0]);
+            start += qlen;
+        }
+        for row in &self.ids {
+            w.extend_from_slice(row);
+        }
+        let mut start = 0i64;
+        w.push(0);
+        for row in &self.ids {
+            start += row.len() as i64;
+            w.push(start);
+        }
+        let mut halves: Vec<u32> = self.sampling.iter().map(|&x| x as u32).collect();
+        if halves.len() % 2 == 1 {
+            halves.push(0);
+        }
+        w.extend(halves.as_chunks::<2>().0.iter().map(|p| ((p[1] as u64) << 32 | p[0] as u64) as i64));
+        w.extend_from_slice(&self.state);
+        if self.state_width > 0 {
+            w.extend(self.ctx.iter().map(|&c| (c > 0) as i64));
+            w.extend(std::iter::repeat_n(-1, n));
+        }
+        // Host section: req, ctx, qlen, device_input, samples, then next,
+        // logprobs, prompt logprobs, prev row, then seq.
+        w.extend(std::iter::repeat_n(0, 5 * n));
+        w.extend(std::iter::repeat_n(-1, 4 * n));
+        w.extend(std::iter::repeat_n(0, n));
+        Ok(w.iter().flat_map(|x| x.to_le_bytes()).collect())
+    }
+}

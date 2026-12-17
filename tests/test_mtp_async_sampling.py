@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from gllm.layers.sampler import Sampler
-from gllm.runtime.input_data import sampling_params
+from gllm._engine_core import sampling_params
 from gllm.speculative import mtp as mtp_module
 from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter
@@ -22,7 +22,8 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is require
 def _staged_sample_input(seqs, memory_manager):
     """An input whose sampling rows ``seqs`` give, as ordinary sampling
     reads them from a staged step."""
-    from gllm.runtime.input_data import InputData, pack_sampling
+    from gllm.runtime.input_data import InputData
+    from staged_steps import pack_sampling
 
     data = InputData.__new__(InputData)
     data.seqs, data.memory_manager = seqs, memory_manager

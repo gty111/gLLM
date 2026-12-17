@@ -2,9 +2,15 @@
 import numpy as np
 import torch
 
-from gllm.runtime.core_plan import DeviceStep, Plan, encode_rows
-from gllm.runtime.input_data import InputData, RowLayout, pack_sampling, sample_flags
-from gllm.runtime.input_kernels import ROW_W, RowField
+from gllm.runtime.core_plan import DeviceStep, Plan
+from gllm._engine_core import encode_host_rows, pack_sampling as _pack
+from gllm.runtime.input_data import InputData, RowLayout, sample_flags
+
+
+def pack_sampling(seqs, vocab_size):
+    """``int32 [5, n]``: the rows' settings as the engine core packs a
+    host-built step's."""
+    return np.frombuffer(_pack(seqs, vocab_size), dtype=np.int32).reshape(5, len(seqs))
 
 
 def sample_rows(seqs, vocab_size=1 << 16, reqs=None):
@@ -90,16 +96,15 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
     blocks when they hold any; the host section names the records' ids and
     request slots. Page-table rows are 0."""
     n = len(seqs)
-    meta = np.zeros((n, ROW_W), dtype=np.int64)
-    meta[:, RowField.CTX] = [len(s.token_ids) - 1 for s in seqs] if ctx is None else ctx
-    meta[:, RowField.QLEN] = width
-    meta[:, RowField.PAGES] = 1
+    ctx = [len(s.token_ids) - 1 for s in seqs] if ctx is None else list(ctx)
     blocks = [getattr(s, "state_blocks", None) for s in seqs]
     state = (np.asarray(blocks, dtype=np.int64)
-             if blocks and all(b is not None for b in blocks) else None)
-    words = np.frombuffer(encode_rows(
-        meta, np.zeros(n * width, dtype=np.int64), pack_sampling(seqs, vocab_size),
-        num_decode=n, decode_width=width, state=state,
+             if blocks and all(b is not None for b in blocks) else np.zeros((n, 0), dtype=np.int64))
+    words = np.frombuffer(encode_host_rows(
+        seqs, ctx, [[0] * width] * n, vocab_size=vocab_size,
+        layout=(np.zeros(n, dtype=np.int64).tobytes(), np.ones(n, dtype=np.int64).tobytes(),
+                state.tobytes()),
+        state_width=state.shape[1], num_decode=n, decode_width=width,
     ), dtype=np.int64).copy()
     plan = Plan(None, words)
     # The rows' requests, as the engine core names them.

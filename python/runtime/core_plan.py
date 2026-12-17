@@ -340,57 +340,9 @@ class PlanStaging:
         return DeviceStep(plan, dev)
 
 
-def encode_rows(meta: np.ndarray, ids: np.ndarray, sampling: np.ndarray, *,
-                num_decode: int = 0, decode_width: int = 1,
-                state: Optional[np.ndarray] = None) -> bytes:
-    """A staged plan of rows built on the host, for forwards the engine
-    core does not plan (warmup and graph capture, eager speculative
-    forwards, DP fillers).
-
-    ``meta`` is ``[n, ROW_W]`` (``ctx, qlen, table row, pages`` filled; the
-    query starts are derived here), ``ids`` every row's input ids in row
-    order and ``sampling`` ``int32 [5, n]``: temperature and top-p as
-    ``f32`` bits, top-k, the repetition penalty as ``f32`` bits and its
-    penalty-pool row; ``state``, when the model keeps recurrent
-    state, each row's ``[n, width]`` state blocks. The host section names
-    no requests. A verify step's ``num_decode`` leading rows are
-    ``decode_width`` wide."""
-    n = meta.shape[0]
-    header = np.zeros(HEADER, dtype=np.int64)
-    header[_VERSION] = VERSION
-    header[_ROWS] = n
-    header[_NUM_DECODE] = num_decode
-    header[_WIDTH] = decode_width
-    header[_STAGED] = 1
-    header[_IDS] = ids.shape[0]
-    state = np.zeros((n, 0), dtype=np.int64) if state is None else np.asarray(state, dtype=np.int64)
-    header[_STATE_WIDTH] = state.shape[1]
-    # No snapshots: whether each row starts from cached context, then -1s.
-    ssm = (np.concatenate(((np.asarray(meta)[:, 0] > 0).astype(np.int64), np.full(n, -1, dtype=np.int64)))
-           if state.shape[1] else np.zeros(0, dtype=np.int64))
-    rows = np.array(meta, dtype=np.int64)
-    query_start = np.zeros(n + 1, dtype=np.int64)
-    np.cumsum(rows[:, 1], out=query_start[1:])
-    rows[:, 2] = query_start[:-1]
-    halves = np.zeros(2 * ((5 * n + 1) // 2), dtype=np.int32)
-    halves[:5 * n] = np.asarray(sampling, dtype=np.int32).reshape(-1)
-    return np.concatenate((
-        header, np.zeros(n, dtype=np.int64), rows.reshape(-1),
-        np.asarray(ids, dtype=np.int64), query_start, halves.view(np.int64),
-        state.reshape(-1), ssm,
-        # req, ctx, qlen, device_input, samples (the row list is empty),
-        # next (-1: no row runs short of a prompt end), then no logprobs,
-        # no prompt logprobs, no rows of a predecessor's device state and
-        # no request ids.
-        np.zeros(5 * n, dtype=np.int64), np.full(4 * n, -1, dtype=np.int64),
-        np.zeros(n, dtype=np.int64),
-    )).tobytes()
-
-
-
 def shared_host_plan_staging(memory_manager, device) -> PlanStaging:
-    """One :class:`PlanStaging` per memory manager for :func:`encode_rows`
-    steps, apart from the engine core's ring."""
+    """One :class:`PlanStaging` per memory manager for steps built on the
+    host (the engine core's ``encode_host_rows``), apart from the engine core's ring."""
     staging = getattr(memory_manager, "_host_plan_staging", None)
     if staging is None:
         staging = PlanStaging(device)

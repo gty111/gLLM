@@ -119,6 +119,8 @@ fn err(e: EngineError) -> PyErr {
 #[pyclass(module = "gllm._engine_core", unsendable)]
 pub struct EngineCore {
     core: Core,
+    /// Top-k of a request that bounds none.
+    vocab_size: i32,
 }
 
 /// A `Runner` backed by a Python object with `launch(plan)` (the plan's
@@ -205,7 +207,8 @@ impl EngineCore {
         max_num_batched_tokens, minp, iterp, init_new_token_ratio,
         min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
         spec_max_batch=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1,
-        state_kind="ssm", reserved_pages=Vec::new(), table_rows=0, snapshot_alignment=0))]
+        state_kind="ssm", reserved_pages=Vec::new(), table_rows=0, snapshot_alignment=0,
+        vocab_size=0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         page_size: usize,
@@ -231,6 +234,7 @@ impl EngineCore {
         reserved_pages: Vec<u32>,
         table_rows: usize,
         snapshot_alignment: usize,
+        vocab_size: i32,
     ) -> PyResult<Self> {
         let kind = match state_kind {
             "ssm" => StateKind::Ssm,
@@ -264,11 +268,11 @@ impl EngineCore {
             collect_lag,
             table_rows,
         };
-        Ok(Self { core: Core::new(cfg).map_err(err)? })
+        Ok(Self { core: Core::new(cfg).map_err(err)?, vocab_size })
     }
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, sampling=(1.0, 1.0, 1), repetition_penalty=1.0, mrope_delta=0, media=Vec::new(),
+        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, temperature=0.0, top_p=1.0, top_k=-1, repetition_penalty=1.0, mrope_delta=0, media=Vec::new(),
         placeholders=None, segments=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
@@ -281,13 +285,20 @@ impl EngineCore {
         hash_prompt: Option<Vec<i64>>,
         logprobs: i32,
         prompt_logprobs: i32,
-        sampling: (f32, f32, i32),
+        temperature: f64,
+        top_p: f64,
+        top_k: i64,
         repetition_penalty: f32,
         mrope_delta: i64,
         media: Vec<(u64, usize, usize, usize)>,
         placeholders: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
         segments: Vec<i64>,
     ) -> PyResult<()> {
+        let sampling = crate::sampling::resolve(temperature, top_p, top_k, self.vocab_size);
+        if sampling.2 < 1 {
+            return Err(PyValueError::new_err(format!(
+                "request {seq_id}: top-k {top_k} with a vocabulary of {}", self.vocab_size)));
+        }
         let (pos, item, row) = placeholders.unwrap_or_default();
         let layout = MediaLayout { pos, item, row, segments };
         let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, media, layout };
@@ -470,6 +481,9 @@ fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::python_arena::ArenaCore>()?;
     m.add_class::<crate::python_follower::Followers>()?;
     m.add_class::<crate::python_follower::FollowerSeq>()?;
+    m.add_function(wrap_pyfunction!(crate::python_staging::encode_host_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_staging::pack_sampling, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_staging::sampling_params, m)?)?;
     m.add_function(wrap_pyfunction!(encode_output, m)?)?;
     Ok(())
 }

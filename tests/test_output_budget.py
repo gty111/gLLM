@@ -146,7 +146,7 @@ def test_mixed_batch_keeps_zero_temperature_rows_greedy(monkeypatch, device):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
-    from gllm.runtime.input_data import pack_sampling
+    from staged_steps import pack_sampling
 
     data = InputData.__new__(InputData)
     data.seqs = [

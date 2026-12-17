@@ -11,6 +11,7 @@ pub mod kv;
 pub mod mm_rows;
 pub mod plan;
 pub mod request;
+pub mod sampling;
 pub mod sched;
 pub mod wire;
 
@@ -20,6 +21,8 @@ mod python;
 mod python_arena;
 #[cfg(feature = "python")]
 mod python_follower;
+#[cfg(feature = "python")]
+mod python_staging;
 
 /// A broken invariant or an impossible request; never a normal outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]

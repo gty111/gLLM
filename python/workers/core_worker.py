@@ -57,7 +57,7 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
-from gllm.runtime.input_data import InputData, sampling_params
+from gllm.runtime.input_data import InputData
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.runtime.sequence import GenerationSequence
 from gllm.scheduling.distributed import (
@@ -202,6 +202,7 @@ class CoreWorker(Worker):
         spec_k = (mr.speculative_num_draft_tokens
                   if mr.mtp_enabled and pp == 1 and not self._dp else 0)
         self.core = EngineCore(
+            vocab_size=mm.vocab_size,
             page_size=mm.page_size,
             num_pages=arena.allocator.num_physical_pages,
             kv_span=kv_span,
@@ -295,7 +296,6 @@ class CoreWorker(Worker):
             # only in their images never share pages.
             mr._mm_precompute_hash(seq)
             hash_prompt = getattr(seq, "hash_token_ids", None)
-            sampling = sampling_params(seq, mr.memory_manager.vocab_size)
             # The core converts the id sequences itself (any integer type);
             # a Python-level copy here cost ~40 us per 1k prompt tokens.
             self.core.add_request(
@@ -308,7 +308,9 @@ class CoreWorker(Worker):
                 logprobs=int(seq.num_top_logprobs) if seq.logprobs_enabled else -1,
                 prompt_logprobs=(
                     int(seq.num_prompt_logprobs) if seq.prompt_logprobs_enabled else -1),
-                sampling=sampling,
+                temperature=float(seq.temperature),
+                top_p=float(seq.top_p),
+                top_k=int(seq.top_k),
                 repetition_penalty=float(getattr(seq, "repetition_penalty", 1.0)),
                 mrope_delta=int(getattr(seq, "mrope_delta", 0) or 0),
                 media=self._media_items(seq),
