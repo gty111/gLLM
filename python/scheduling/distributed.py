@@ -6,7 +6,8 @@ every later stage. A plan already carries everything a step changes about
 the requests in it: admissions and releases of request slots, page-table
 growth and resets, recurrent-state blocks and commands, each row's context,
 query length and input tokens, and the step's packed device input. A later
-stage applies those deltas to its own :class:`FollowerSeq` records exactly as
+stage applies those deltas to its own records (the engine core's
+``Followers`` table of ``FollowerSeq``) exactly as
 the first stage applies them to its ``GenerationSequence`` records.
 
 What a plan does not carry rides along in a :class:`SchedulePayload`:
@@ -19,7 +20,7 @@ What a plan does not carry rides along in a :class:`SchedulePayload`:
 * m-rope positions, which only the first stage computes, and the DP
   coordination of idle replicas.
 
-A :class:`FollowerSeq` duck-types ``GenerationSequence`` for every attribute
+A ``FollowerSeq`` duck-types ``GenerationSequence`` for every attribute
 the sampler and prompt logprobs read on a later stage. It keeps the prompt
 ``token_ids`` only for the repetition penalty, which seeds its mask from
 them; the plans move nothing on it.
@@ -137,55 +138,8 @@ def build_register(seq: GenerationSequence, use_mm: bool = False) -> SeqRegister
     })
 
 
-class FollowerSeq:
-    """A later stage's record of one admitted request (see the module
-    docstring). ``token_ids`` is ``None`` unless the stage reads the
-    history."""
-
-    __slots__ = (
-        "__weakref__", *(n for n in _REGISTER_FIELDS
-                         if n not in ("prompt_token_ids", "needs_token_id_accumulation")),
-        "_req",
-        # Stage-local.
-        "token_ids",
-    )
-
-    def __init__(self, reg: SeqRegister):
-        for name in self.__slots__:
-            if name in _REGISTER_FIELDS:
-                setattr(self, name, getattr(reg, name))
-        self._req = None
-        # The repetition-penalty mask seeds from the prompt; the outputs
-        # reach it on the device.
-        self.token_ids: Optional[List[int]] = (
-            list(reg.prompt_token_ids) if reg.needs_token_id_accumulation else None
-        )
-
-
-class FollowerSeqStore:
-    """A later stage's records, by ``seq_id``."""
-
-    def __init__(self):
-        self._table: Dict[int, FollowerSeq] = {}
-
-    def register(self, reg: SeqRegister) -> FollowerSeq:
-        seq = self._table[reg.seq_id] = FollowerSeq(reg)
-        return seq
-
-    def get(self, seq_id: int) -> Optional[FollowerSeq]:
-        return self._table.get(seq_id)
-
-    def evict(self, seq_id: int) -> Optional[FollowerSeq]:
-        return self._table.pop(seq_id, None)
-
-    def active_count(self) -> int:
-        return len(self._table)
-
-
 __all__ = [
     "SeqRegister",
     "SchedulePayload",
     "build_register",
-    "FollowerSeq",
-    "FollowerSeqStore",
 ]

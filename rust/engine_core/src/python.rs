@@ -468,6 +468,8 @@ fn encode_output<'py>(
 fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EngineCore>()?;
     m.add_class::<crate::python_arena::ArenaCore>()?;
+    m.add_class::<crate::python_follower::Followers>()?;
+    m.add_class::<crate::python_follower::FollowerSeq>()?;
     m.add_function(wrap_pyfunction!(encode_output, m)?)?;
     Ok(())
 }

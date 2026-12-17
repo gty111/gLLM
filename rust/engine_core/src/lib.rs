@@ -18,6 +18,8 @@ pub mod wire;
 mod python;
 #[cfg(feature = "python")]
 mod python_arena;
+#[cfg(feature = "python")]
+mod python_follower;
 
 /// A broken invariant or an impossible request; never a normal outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]

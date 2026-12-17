@@ -207,7 +207,8 @@ def test_reasoning_cannot_finish_before_answer(backend):
 
 
 def test_follower_spec_roundtrip():
-    from gllm.scheduling.distributed import FollowerSeq, build_register
+    from gllm._engine_core import FollowerSeq
+    from gllm.scheduling.distributed import build_register
 
     a = seq()
     reg = build_register(a)
@@ -415,13 +416,14 @@ def test_reprefill_keeps_grammar_on_the_same_record(backend, follower, chunk_end
     """A preemption keeps the request's slot, so the record (a later
     stage's included) and its grammar outlive it: the re-prefill's spans
     alone bring the grammar back to the committed outputs."""
-    from gllm.scheduling.distributed import FollowerSeqStore, build_register
+    from gllm._engine_core import Followers
+    from gllm.scheduling.distributed import build_register
 
     spec = so.StructuredOutput(so.normalize_format(fmt()), 129, 130, thinking)
     s = seq(spec)
     current = s
     if follower:
-        current = FollowerSeqStore().register(pickle.loads(pickle.dumps(build_register(s))))
+        current = Followers().register(pickle.loads(pickle.dumps(build_register(s))))
         assert current.token_ids is None
     # The plan's rows; a later stage's record carries no progress.
     span = SimpleNamespace(computed_token_num=0, to_compute_token_num=1,

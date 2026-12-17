@@ -692,7 +692,7 @@ def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
     follower = pipe.follower
     assert follower.model_runner.steps > 0 and not pipe.payloads
     # Every release reached the later stage.
-    assert follower.follower_store.active_count() == 0
+    assert follower.followers.active_count() == 0
     if hybrid and seed < 0:
         assert follower.model_runner.ssm.restores > 0
 

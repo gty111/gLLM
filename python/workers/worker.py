@@ -39,7 +39,6 @@ from gllm.runtime.input_data import InputData
 from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
-from gllm.scheduling.distributed import FollowerSeqStore
 
 
 # Sleep mode, requested by the front end.
@@ -430,11 +429,13 @@ class Worker(TorchProfilerMixin):
         self._disagg_unpin(events.unpins)
 
     def _init_role_state(self):
-        """A later pipeline stage keeps one :class:`FollowerSeqStore` record
-        per request the first stage admitted."""
+        """A later pipeline stage keeps one record per request the first
+        stage admitted, in the engine core's ``Followers`` table."""
         if is_first_pp_rank():
             return
-        self.follower_store = FollowerSeqStore()
+        from gllm._engine_core import Followers
+
+        self.followers = Followers()
 
     def _build_dummy_input(self, size: int = 1) -> InputData:
         """Build a throwaway ``size``-token decode batch for an idle DP group.

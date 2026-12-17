@@ -770,7 +770,6 @@ class CoreWorker(Worker):
         )
         # Rows of the device page table are the first stage's core's.
         self._page_tables = mr.input_data.page_tables
-        self._by_req: Dict[int, object] = {}
         self._staging = PlanStaging(mr.forward_stream.device)
         # Launched steps, kept until the sampled tokens are copied out.
         self._in_flight: deque = deque()
@@ -797,28 +796,24 @@ class CoreWorker(Worker):
         return self._follow(plan, payload), plan, payload
 
     def _drop(self, seq_id: int) -> None:
-        mr = self.model_runner
-        seq = self.follower_store.evict(seq_id)
-        req = None
-        if seq is not None and self._by_req.get(seq._req) is seq:
-            req = seq._req
-            del self._by_req[req]
-        mr.free_follower_state(seq_id, req)
+        _, req = self.followers.evict(seq_id)
+        self.model_runner.free_follower_state(seq_id, req)
 
     def _follow(self, plan, payload) -> list:
         """The plan's deltas, applied to this stage's records as ``_apply``
         and ``launch`` apply them on the first stage."""
-        by_req = self._by_req
-        for req in plan.view("released").tolist():
-            self._drop(by_req[req].seq_id)
-        for reg in payload.registers:
-            self.follower_store.register(reg)
-        for req, seq_id in plan["admitted"]:
-            seq = self.follower_store.get(seq_id)
-            seq._req = req
-            by_req[req] = seq
-            self.model_runner.sampler.bind(req, seq)
-        return [by_req[req] for req in plan.view("req").tolist()]
+        mr = self.model_runner
+        released, admitted, seqs = self.followers.follow(
+            plan.view("released").tobytes(),
+            payload.registers,
+            plan.view("admitted").tobytes(),
+            plan.view("req").tobytes(),
+        )
+        for seq_id, req in released:
+            mr.free_follower_state(seq_id, req)
+        for req, seq in admitted:
+            mr.sampler.bind(req, seq)
+        return seqs
 
     def _stage_follower(self, seqs, plan, payload) -> InputData:
         mr = self.model_runner
