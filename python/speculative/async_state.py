@@ -120,6 +120,21 @@ class MtpAsyncCompletion:
         self.owner._release(self.slot)
         return result
 
+    def collect_host(self) -> Tuple[List[int], Tuple[bytes, int, bytes]]:
+        """Each row's emitted count, and the emitted tokens as the engine
+        core reads them: ``(grid, width, extra)``, the int64 bytes of the
+        rows ``[count, consumed input, tokens...]`` and of the one-token
+        extra rows. Then release the slot."""
+        self.event.synchronize()
+        host = self.owner._host[self.slot][: self.batch_size]
+        valid = host[:, 0].tolist()
+        extra = b""
+        if self.extra_batch_size:
+            extra = self.owner._extra_host[self.slot][: self.extra_batch_size].numpy().tobytes()
+        tokens = (host.numpy().tobytes(), host.shape[1], extra)
+        self.owner._release(self.slot)
+        return valid, tokens
+
 
 class MtpAsyncBatchState:
     """Double-buffered GPU state for an overlapped MTP request cohort.

@@ -431,3 +431,24 @@ def test_sleep_drops_cached_media():
         assert not hit
         core.unpin(10, 0, False)
         core.check()
+
+
+@pytest.mark.parametrize("spec_k", [0, 3])
+def test_host_buffers_collect_like_lists(spec_k):
+    """A runner may hand the core its host buffers' bytes (sampled tokens,
+    a speculative step's token grid, sampled-token logprobs) instead of
+    lists: the front end receives the same packages either way."""
+    specs = mm_workload(91)
+    with_logprobs = {s.seq_id for s in specs if s.seq_id % 5 == 0}
+    traces = []
+    for host in (False, True):
+        driver = RustDriver(pages=400, prefix=True, method="chunked_prefill", spec_k=spec_k,
+                            logprobs=with_logprobs, host_buffers=host)
+        traces.append(run(driver, specs))
+    _check_oracle(traces[1], specs)
+    assert traces[0].events == traces[1].events
+    assert traces[0].packages == traces[1].packages
+    from gllm.distributed.wire import decode_output
+
+    sent = [lp for data in traces[1].packages for lp in (decode_output(data).logprobs or []) if lp]
+    assert sent, "no sampled-token logprobs reached the front end"

@@ -1829,7 +1829,7 @@ class MtpMixin:
         """
         if self.sampler._structured is not None:
             self.sampler._structured.finish_speculative(seqs, completion)
-        valid, committed = completion.collect()
+        valid, committed = completion.collect_host()
         if tuple(seq_ids) != completion.seq_ids:
             raise RuntimeError("MTP async completion no longer matches its cohort")
         state = completion.owner

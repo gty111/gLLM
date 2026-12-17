@@ -11,7 +11,106 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
 /// A runner's `collect` result: token rows, per-row logprobs, prompt logprobs by row.
-type CollectParts<'py> = (Bound<'py, PyAny>, Vec<Option<LogprobRow>>, Vec<(usize, Vec<PromptLogprob>)>);
+type CollectParts<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>, Vec<(usize, Vec<PromptLogprob>)>);
+
+/// A step's logprob host buffers: sampled, top ids, top logprobs, `k`, and
+/// per row whether it sampled and how many top entries it asked for.
+type LogprobBuffers<'py> =
+    (Bound<'py, PyBytes>, Bound<'py, PyBytes>, Bound<'py, PyBytes>, usize, Vec<i64>, Vec<i64>);
+
+/// Little-endian scalars of a host buffer's bytes.
+fn le_i64(b: &[u8]) -> impl Iterator<Item = i64> + '_ {
+    b.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c))
+}
+
+fn le_f32(b: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c))
+}
+
+fn check_len(b: &[u8], unit: usize, what: &str) -> PyResult<()> {
+    if !b.len().is_multiple_of(unit) {
+        return Err(PyValueError::new_err(format!("{what}: {} bytes is not a multiple of {unit}", b.len())));
+    }
+    Ok(())
+}
+
+/// `(grid, width, extra)` (see [`token_rows`]), told apart from the
+/// `(rows, logprobs, prompt)` triple by its integer width.
+fn is_grid(t: &Bound<'_, PyTuple>) -> bool {
+    t.len() == 3
+        && t.get_item(0).is_ok_and(|x| x.is_instance_of::<PyBytes>())
+        && t.get_item(1).is_ok_and(|x| x.is_instance_of::<pyo3::types::PyInt>())
+}
+
+/// A collected step's token rows, as the runner hands them over:
+/// * the host buffer of the sampled tokens, int64 bytes, one token per row;
+/// * `(grid, width, extra)` for a speculative step: `grid` holds int64 rows
+///   of `width` columns, `[committed count, consumed input, tokens...]`,
+///   and `extra` int64 one-token rows that follow them;
+/// * a list of rows, or a flat list with one token per row.
+fn token_rows(v: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<i32>>> {
+    if let Ok(b) = v.cast::<PyBytes>() {
+        let b = b.as_bytes();
+        check_len(b, 8, "token buffer")?;
+        return Ok(le_i64(b).map(|t| vec![t as i32]).collect());
+    }
+    if let Ok(t) = v.cast::<PyTuple>()
+        && is_grid(t)
+    {
+        let (grid, width, extra): (Bound<'_, PyBytes>, usize, Bound<'_, PyBytes>) = t.extract()?;
+        let (grid, extra) = (grid.as_bytes(), extra.as_bytes());
+        if width < 2 || !grid.len().is_multiple_of(8 * width) {
+            return Err(PyValueError::new_err(format!("token grid of {} bytes, width {width}", grid.len())));
+        }
+        check_len(extra, 8, "extra token rows")?;
+        let mut rows = Vec::with_capacity(grid.len() / (8 * width) + extra.len() / 8);
+        for row in grid.chunks_exact(8 * width) {
+            let vals: Vec<i64> = le_i64(row).collect();
+            let n = usize::try_from(vals[0]).ok().filter(|&n| n <= width - 2).ok_or_else(|| {
+                PyValueError::new_err(format!("token grid row commits {} of {} tokens", vals[0], width - 2))
+            })?;
+            rows.push(vals[2..2 + n].iter().map(|&t| t as i32).collect());
+        }
+        rows.extend(le_i64(extra).map(|t| vec![t as i32]));
+        return Ok(rows);
+    }
+    match v.extract::<Vec<i32>>() {
+        Ok(flat) => Ok(flat.into_iter().map(|t| vec![t]).collect()),
+        Err(_) => v.extract(),
+    }
+}
+
+/// Per-row logprobs: a list of `None` or `(logprob, top ids, top logprobs)`,
+/// or the step's host buffers `(sampled, ids, vals, k, samples, counts)`:
+/// f32 bytes of each row's logprob, int64 and f32 bytes of `k` top ids and
+/// logprobs per row, and per row whether it sampled and how many top
+/// entries it asked for (negative: none). A row that did not sample, or
+/// asked for none, has `None`.
+fn logprob_rows(v: &Bound<'_, PyAny>) -> PyResult<Vec<Option<LogprobRow>>> {
+    let Ok(t) = v.cast::<PyTuple>() else {
+        return v.extract();
+    };
+    let (sampled, ids, vals, k, samples, counts): LogprobBuffers<'_> = t.extract()?;
+    let (sampled, ids, vals) = (sampled.as_bytes(), ids.as_bytes(), vals.as_bytes());
+    check_len(sampled, 4, "sampled logprobs")?;
+    let n = sampled.len() / 4;
+    if ids.len() != 8 * k * n || vals.len() != 4 * k * n || samples.len() > n || counts.len() != samples.len() {
+        return Err(PyValueError::new_err(format!(
+            "logprob buffers for {n} rows of {k}: {} id and {} value bytes, {} rows of flags",
+            ids.len(), vals.len(), samples.len()
+        )));
+    }
+    let sampled: Vec<f32> = le_f32(sampled).collect();
+    Ok((0..samples.len())
+        .map(|i| {
+            let want = usize::try_from(counts[i]).ok().filter(|_| samples[i] != 0)?;
+            let take = want.min(k);
+            let top_ids = le_i64(&ids[8 * k * i..8 * (k * i + take)]).map(|x| x as u32).collect();
+            let top_vals = le_f32(&vals[4 * k * i..4 * (k * i + take)]).map(f64::from).collect();
+            Some((f64::from(sampled[i]), top_ids, top_vals))
+        })
+        .collect())
+}
 
 fn err(e: EngineError) -> PyErr {
     PyRuntimeError::new_err(e.0)
@@ -47,23 +146,18 @@ impl Runner for PyRunner<'_, '_> {
         self.call(r, "launch").map(|_| ())
     }
 
-    /// The runner returns its rows: a list of rows, or for a one-token step
-    /// a flat list with one token per row. With logprobs it returns
-    /// `(rows, logprobs, prompt)`: per row `None` or `(logprob, top ids, top
-    /// logprobs)`, and `[(row, prompt logprobs), ...]`.
+    /// The runner returns its rows (see [`token_rows`]). With logprobs it
+    /// returns `(rows, logprobs, prompt)`: logprobs as [`logprob_rows`]
+    /// reads them, and `[(row, prompt logprobs), ...]`.
     fn collect(&mut self, step: u64) -> crate::Result<Collected> {
-        fn rows(v: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<i32>>> {
-            match v.extract::<Vec<i32>>() {
-                Ok(flat) => Ok(flat.into_iter().map(|t| vec![t]).collect()),
-                Err(_) => v.extract(),
-            }
-        }
         let r = self.obj.call_method1("collect", (step,)).and_then(|v| {
-            let Ok(parts) = v.cast::<PyTuple>() else {
-                return Ok(Collected::tokens(rows(&v)?));
+            let parts = match v.cast::<PyTuple>() {
+                Ok(t) if !is_grid(t) => t,
+                _ => return Ok(Collected::tokens(token_rows(&v)?)),
             };
             let (r, logprobs, prompt): CollectParts<'_> = parts.extract()?;
-            let rows = rows(&r)?;
+            let rows = token_rows(&r)?;
+            let logprobs = logprob_rows(&logprobs)?;
             let mut by_row = vec![None; if prompt.is_empty() { 0 } else { rows.len() }];
             for (i, p) in prompt {
                 if i >= by_row.len() {

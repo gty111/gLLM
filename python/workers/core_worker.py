@@ -664,16 +664,14 @@ class CoreWorker(Worker):
             return self._collect_plain(entry)
         rows = self._collect_speculative(entry)
         prompt = self._prompt_logprobs(entry)
-        for seq_id, row, samples in zip(entry.seq_ids, rows, entry.samples):
-            if samples and not row:
-                raise RuntimeError(f"step {step} committed nothing for request {seq_id}")
         # Speculative rows carry no generation logprobs.
         return (rows, [], prompt) if prompt else rows
 
     def _collect_plain(self, entry: _Launched):
         entry.copy_done.synchronize()
         mr = self.model_runner
-        tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].tolist()
+        # The core reads the host buffer's int64 bytes itself.
+        tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].numpy().tobytes()
         if not self._polls_frontend():
             return tokens
         shipped = None
@@ -692,21 +690,18 @@ class CoreWorker(Worker):
                 plan.view("prompt_logprobs").tolist())
 
     def _logprob_rows(self, entry: _Launched):
-        """Per row, the sampled token's logprobs for a request that asked."""
+        """The step's logprob host buffers, which the core slices per row:
+        ``(sampled, top ids, top logprobs, k, samples, counts)``."""
         if entry.lp_k is None:
             return None
         mr = self.model_runner
-        sampled = mr.lp_sampled_bufs[entry.buf_idx][: entry.batch_size].tolist()
-        k = entry.lp_k
-        if k > 0:
-            ids = mr.lp_topid_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
-            vals = mr.lp_topval_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
-        rows = [None] * len(entry.seqs)
-        for i, n in enumerate(entry.logprobs):
-            if not (entry.samples[i] and n >= 0):
-                continue
-            rows[i] = (sampled[i], ids[i][:n], vals[i][:n]) if k > 0 else (sampled[i], [], [])
-        return rows
+        n, k = entry.batch_size, entry.lp_k
+        return (
+            mr.lp_sampled_bufs[entry.buf_idx][:n].numpy().tobytes(),
+            mr.lp_topid_bufs[entry.buf_idx][:n, :k].numpy().tobytes() if k else b"",
+            mr.lp_topval_bufs[entry.buf_idx][:n, :k].numpy().tobytes() if k else b"",
+            k, entry.samples, entry.logprobs,
+        )
 
     def _prompt_logprobs(self, entry: _Launched, shipped=None) -> list:
         """``(row, logprobs)`` of each prompt the step completed, once per
@@ -754,7 +749,8 @@ class CoreWorker(Worker):
         output_ids = getattr(entry.completion, "output_seq_ids", ())
         if output_ids and entry.seq_ids != tuple(output_ids):
             raise RuntimeError(f"speculative step {entry.step} completed other requests")
-        return [[int(t) for t in committed[i]] if s else [] for i, s in enumerate(entry.samples)]
+        # ``(grid, width, extra)`` host bytes; the core reads the rows that sample.
+        return committed
 
     def speculate(self, seq_ids, reqs, ctx) -> bool:
         return bool(self.model_runner.mtp_begin_iter(

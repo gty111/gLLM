@@ -420,6 +420,8 @@ class Trace:
     outputs: Dict[int, List[int]] = field(default_factory=dict)
     finished: set = field(default_factory=set)
     errors: set = field(default_factory=set)
+    # The front end's encoded packages, when the driver reads them.
+    packages: List[bytes] = field(default_factory=list)
 
     def record(self, seq_ids, tokens, free_ids, errors):
         tokens = [tuple(t) if isinstance(t, list) else (t,) for t in tokens]
@@ -476,6 +478,45 @@ def save_reference() -> int:
     with gzip.GzipFile(GOLDEN, "wb", compresslevel=9, mtime=0) as f:
         f.write(json.dumps(_golden, sort_keys=True, separators=(",", ":")).encode())
     return len(_golden)
+
+
+def _one_token(rows):
+    """A one-token step's tokens, one per row (0 for a row that samples
+    nothing), or ``None`` for a step that commits several."""
+    if any(not isinstance(r, int) and len(r) > 1 for r in rows):
+        return None
+    return [r if isinstance(r, int) else (r[0] if r else 0) for r in rows]
+
+
+def _host_rows(rows):
+    """A step's token rows as the runner's host buffers: int64 bytes, one
+    token per row, or a speculative step's ``(grid, width, extra)``."""
+    flat = _one_token(rows)
+    if flat is not None:
+        return np.asarray(flat, dtype=np.int64).tobytes()
+    width = 2 + max((len(r) for r in rows), default=1)
+    grid = np.zeros((len(rows), width), dtype=np.int64)
+    for i, r in enumerate(rows):
+        grid[i, 0] = len(r)
+        grid[i, 2:2 + len(r)] = r
+    return grid.tobytes(), width, b""
+
+
+def _logprobs_of(rows, samples, tops, host):
+    """Made-up sampled-token logprobs of a one-token step, for the rows that
+    asked: as lists, or as the runner's host buffers (exact in float32)."""
+    flat = _one_token(rows)
+    if flat is None or not any(n >= 0 and s for n, s in zip(tops, samples)):
+        return []
+    rows = flat
+    k = max(tops)
+    sampled = np.asarray([-(t % 7) / 8 for t in rows], dtype=np.float32)
+    ids = np.asarray([[t + j for j in range(k)] for t in rows], dtype=np.int64).reshape(len(rows), k)
+    vals = np.asarray([[-(t % 5) / 4 - j for j in range(k)] for t in rows], dtype=np.float32).reshape(len(rows), k)
+    if host:
+        return (sampled.tobytes(), ids.tobytes(), vals.tobytes(), k, list(samples), list(tops))
+    return [(float(sampled[i]), ids[i, :n].tolist(), vals[i, :n].tolist()) if n >= 0 and s else None
+            for i, (s, n) in enumerate(zip(samples, tops))]
 
 
 def run(driver, specs, max_ticks=5000) -> Trace:
@@ -540,7 +581,7 @@ class RustDriver:
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
                  state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8,
-                 logprobs=(), mm_rows_per_slot=None, remote_media=False):
+                 logprobs=(), mm_rows_per_slot=None, remote_media=False, host_buffers=None):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
@@ -605,6 +646,12 @@ class RustDriver:
         self.prompt_sent: set = set()
         # Per launched step, the rows that return their prompt's logprobs.
         self.prompt_rows: Dict[int, list] = {}
+        # ``None``: collect returns lists and the outputs are read as tuples.
+        # Else collect also returns sampled-token logprobs, as lists (False)
+        # or as the runner's host buffers (True), and the outputs are read as
+        # the front end's encoded packages (``trace.packages``).
+        self.host_buffers = host_buffers
+        self.row_flags: Dict[int, tuple] = {}
         # The runner's device page table, written only by the plans' writes.
         self.device_table: Dict[int, Dict[int, int]] = {}
 
@@ -744,6 +791,7 @@ class RustDriver:
         self.prompt_rows[plan["step"]] = [
             (i, self.seq_of[r]) for i, r in enumerate(plan["req"])
             if plan["prompt_logprobs"][i] >= 0 and plan["samples"][i]]
+        self.row_flags[plan["step"]] = (list(plan["samples"]), list(plan["logprobs"]))
 
     def _media(self, plan):
         """Encode the items the plan names into their slots, and note what
@@ -799,12 +847,18 @@ class RustDriver:
         assert step == min(self.results), "collected out of order"
         rows = self.results.pop(step)
         prompt = self.prompt_rows.pop(step)
-        if not prompt:
+        samples, tops = self.row_flags.pop(step)
+        logprobs = []
+        if self.host_buffers is not None:
+            logprobs = _logprobs_of(rows, samples, tops, self.host_buffers)
+            if self.host_buffers:
+                rows = _host_rows(rows)
+        if not prompt and not logprobs:
             return rows
         # A row that finished its prompt returns the prompt's logprobs.
         for _, sid in prompt:
             self.prompt_sent.add(sid)
-        return rows, [], [(i, [None]) for i, _ in prompt]
+        return rows, logprobs, [(i, [None]) for i, _ in prompt]
 
     def _media_of(self, s):
         """The core's view of the prompt's media, when it keeps them in
@@ -940,7 +994,18 @@ class RustDriver:
         if self.remote:
             self._refetch()
         self.core.check()
-        for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
+        if self.host_buffers is None:
+            outputs = self.core.take_outputs()
+        else:
+            from gllm.distributed.wire import decode_output
+
+            outputs = []
+            for data, _ in self.core.take_output_packages():
+                self.trace.packages.append(bytes(data))
+                pkg = decode_output(data)
+                outputs.append((pkg.act_schedule_ids, pkg.next_tokens, pkg.free_ids,
+                                list((pkg.request_errors or {}).items())))
+        for seq_ids, tokens, free_ids, errors in outputs:
             self.trace.record(seq_ids, tokens, free_ids, dict(errors))
         # A request is dropped once, and only if no plan ever admitted it.
         for sid in self.core.take_dropped():
