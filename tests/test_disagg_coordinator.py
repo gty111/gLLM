@@ -1,6 +1,7 @@
 """The LM's disagg coordinator end to end on CPU: the Rust control plane
-(``DisaggControl``) behind the Python shell, over real sockets -- a registry,
-an encoder that is a pair of pyzmq sockets, and a fake NIXL endpoint.
+(``DisaggControl``) behind the Python shell, over real sockets -- a stand-in
+registry, an encoder that is a pair of pyzmq sockets, and a fake NIXL
+endpoint.
 
 The state machine itself is unit-tested in
 rust/frontend/src/encoder/coordinator.rs."""
@@ -18,7 +19,6 @@ import torch
 import zmq
 
 from gllm.disagg import protocol
-from gllm.disagg.discovery import DiscoveryServer
 from gllm.disagg.lm_manager import DisaggCoordinator
 from gllm.runtime.sequence import GenerationSequence, resolve_output_len
 from gllm.transfer.nixl_transfer import RemoteRegion
@@ -56,13 +56,47 @@ class _Event:
         return True
 
 
+class _Registry:
+    """A stand-in for ``gllm-discovery`` (tested in rust/frontend/src/encoder/
+    registry.rs): members never expire."""
+
+    def __init__(self, ctx, endpoint):
+        self.sock = ctx.socket(zmq.ROUTER)
+        self.sock.bind(f"tcp://{endpoint}")
+        self.members, self.stop = {}, False
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self.stop:
+            if not self.sock.poll(20):
+                continue
+            sender, raw = self.sock.recv_multipart()
+            msg = json.loads(raw)
+            op, reply = msg["op"], {"ok": True}
+            if op == "register":
+                self.members[msg["identity"]] = (msg["role"], msg["payload"])
+            elif op == "renew":
+                reply["known"] = msg["identity"] in self.members
+            elif op == "revoke":
+                self.members.pop(msg["identity"], None)
+            elif op == "list":
+                reply["members"] = [{"identity": i, "payload": p}
+                                    for i, (r, p) in self.members.items() if r == msg.get("role")]
+            self.sock.send_multipart([sender, json.dumps(reply).encode()])
+
+    def close(self):
+        self.stop = True
+        self.thread.join()
+        self.sock.close()
+
+
 @pytest.fixture
 def lm(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Event", _Event)
     ctx = zmq.Context()
     registry = f"127.0.0.1:{_port()}"
-    server = DiscoveryServer(registry, ctx=ctx)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    server = _Registry(ctx, registry)
     # The encoder: its job intake, and a socket to the LM's meta intake.
     jobs = ctx.socket(zmq.PULL)
     job_port = jobs.bind_to_random_port("tcp://127.0.0.1")
@@ -119,7 +153,7 @@ def lm(monkeypatch):
 
     yield SimpleNamespace(coord=coord, nixl=nixl, meta=meta, publish_encoder=publish_encoder,
                           lm_members=lm_members, poll_until=poll_until, job_msgs=job_msgs)
-    server.stop()
+    server.close()
 
 
 def _seq(seq_id, tokens, items):

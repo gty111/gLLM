@@ -37,7 +37,7 @@ struct Args {
     /// Job channel `host:port` (port 0: ephemeral); pin a port for a firewall rule.
     #[arg(long, default_value = "0.0.0.0:0")]
     zmq_listen: String,
-    /// Discovery registry `HOST:PORT` (run `gllm.entrypoints.discovery_server` there).
+    /// Discovery registry `HOST:PORT` (run `gllm-discovery` there).
     #[arg(long)]
     discovery_endpoint: String,
     #[arg(long)]

@@ -1,4 +1,4 @@
-//! Client of the discovery registry (`gllm.entrypoints.discovery_server`):
+//! Client of the discovery registry (`registry`, served by `gllm-discovery`):
 //! JSON requests over a DEALER socket, one reply each. Publishes a member
 //! (an encoder, or an LM) under a renewed lease and watches the peer role.
 

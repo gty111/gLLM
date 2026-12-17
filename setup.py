@@ -121,6 +121,12 @@ setup(
             path="rust/frontend/Cargo.toml",
             debug=False,
         ),
+        # The discovery registry of encoder disaggregation (rust/frontend).
+        RustBin(
+            "gllm-discovery",
+            path="rust/frontend/Cargo.toml",
+            debug=False,
+        ),
     ],
     zip_safe=False,
     options={"bdist_wheel": {"py_limited_api": "cp39"}},

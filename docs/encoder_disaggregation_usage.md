@@ -45,7 +45,7 @@ vision-light workloads.
 
 | Component | Entry point | Role |
 |-----------|-------------|------|
-| **Discovery registry** | `gllm.entrypoints.discovery_server` | A tiny ZMQ rendezvous service. The LM and encoders register with it and discover each other (TTL leases, heartbeats, ADD/REMOVE events). |
+| **Discovery registry** | `gllm-discovery` (Rust) | A tiny ZMQ rendezvous service, a Rust executable installed with gLLM. The LM and encoders register with it and discover each other (TTL leases, heartbeats, ADD/REMOVE events). |
 | **LM node** | `gllm-frontend ... -- --skip-visual` | Front end + scheduler + PP0 worker + KV/SSM cache, **without the vision tower**. Serves the OpenAI-compatible API. Its encoder control plane (discovery, job dispatch, metadata intake, page claims, re-dispatch watchdog) runs in Rust inside the TP0 worker; the worker keeps the NIXL endpoint. |
 | **Encoder node** | `gllm-encoder` | **Vision tower only**. A Rust control-plane process (discovery, job intake, image decoding and preprocessing, per-item metadata) driving one Python GPU worker (`gllm.entrypoints.encoder_worker`, started by it) that runs the ViT and writes embeddings back to the LM over NIXL. One encoder per GPU; run several replicas. |
 
@@ -122,7 +122,7 @@ MODEL=/path/to/Qwen2.5-VL-3B-Instruct
 DISC=127.0.0.1:9500   # registry address; reused for bind and connect
 
 # 1) Discovery registry
-python -m gllm.entrypoints.discovery_server --listen $DISC &
+gllm-discovery --listen $DISC &
 
 # 2) LM node (port 8100) on GPU 2, without the vision tower.
 CUDA_VISIBLE_DEVICES=2 gllm-frontend --model-path $MODEL --port 8100 -- \
@@ -296,7 +296,7 @@ data-plane endpoint); the ZMQ job intake defaults to an ephemeral port too.
 MODEL=/path/to/Qwen3.5-35B-A3B-FP8
 DISC=127.0.0.1:9500   # registry address; reused for bind and connect
 
-python -m gllm.entrypoints.discovery_server --listen $DISC &
+gllm-discovery --listen $DISC &
 
 CUDA_VISIBLE_DEVICES=4 gllm-frontend --model-path $MODEL --port 8100 -- \
     --skip-visual --discovery-endpoint $DISC --encoder-dp 3 --maxd 64 &
@@ -439,7 +439,7 @@ not byte-identical (different decoder, see section 6.1).
 
 ```bash
 # Kill the stack (LM / encoder / discovery / monolith) and clean up stray workers
-ps -eo pid,cmd | grep -E "gllm-frontend|gllm.entrypoints.worker|gllm-encoder|encoder_worker|discovery_server" \
+ps -eo pid,cmd | grep -E "gllm-frontend|gllm.entrypoints.worker|gllm-encoder|encoder_worker|gllm-discovery" \
   | grep -v grep | awk '{print $1}' | xargs -r kill -9
 for w in $(ps -eo pid,ppid,cmd | grep multiprocessing | grep -v grep | awk '$2==1{print $1}'); do
   kill -9 $w

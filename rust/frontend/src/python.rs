@@ -220,6 +220,14 @@ fn mrope_segments(
     Ok((m.table, m.delta))
 }
 
+/// The address peers connect back to: `advertise` unless empty or `auto`,
+/// else the local egress IP toward `reference`'s host.
+#[pyfunction]
+#[pyo3(signature = (advertise, reference = ""))]
+fn resolve_advertise_host(advertise: Option<&str>, reference: &str) -> String {
+    crate::encoder::discovery::resolve_advertise_host(advertise.unwrap_or(""), reference)
+}
+
 #[pymodule]
 fn _offline_tokenizer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OfflineTokenizer>()?;
@@ -227,6 +235,7 @@ fn _offline_tokenizer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ReasoningGuard>()?;
     module.add_class::<crate::image_prep::ImagePreprocessor>()?;
     module.add_class::<crate::encoder::coordinator::python::DisaggControl>()?;
+    module.add_function(wrap_pyfunction!(resolve_advertise_host, module)?)?;
     module.add_function(wrap_pyfunction!(render_deepseek, module)?)?;
     module.add_function(wrap_pyfunction!(mrope_segments, module)?)?;
     Ok(())

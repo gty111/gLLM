@@ -1,7 +1,9 @@
 //! Encoder disaggregation control planes: the encoder service (a process
-//! driving one Python GPU worker) and the LM side's coordinator.
+//! driving one Python GPU worker), the LM side's coordinator, and the
+//! discovery registry both find each other through.
 
 pub mod coordinator;
 pub mod discovery;
+pub mod registry;
 pub mod service;
 pub mod wire;
