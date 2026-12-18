@@ -264,6 +264,7 @@ class Qwen3_VisionTransformer(nn.Module):
                     act_fn=self.act_fn,
                     norm_layer=norm_layer,
                     quant_config=quant_config,
+                    attention_backend=attention_backend,
                 )
                 for layer_idx in range(vision_config.depth)
             ]
@@ -528,7 +529,7 @@ class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=quant_config,
                 attention_backend=getattr(
-                    config, "attention_backend", "flashinfer"
+                    config, "vision_attention_backend", "flashinfer"
                 ),
             )
 

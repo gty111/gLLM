@@ -44,12 +44,6 @@ from gllm.disagg.runner_mixin import DisaggMixin
 from gllm.layers.fused_allreduce_norm import prepare_fused_allreduce_norm
 from gllm.layers.sampler import Sampler
 from gllm.multimodal.mixin import MmMixin
-# Re-exported for ``gllm.runtime.vision_encoder_runner`` and tests that import
-# these helpers from their historical ``gllm.runtime.model_runner`` location.
-from gllm.multimodal.mixin import (  # noqa: F401
-    _build_item_content_hash as _build_item_content_hash,
-    _concat_mrope_positions_pinned as _concat_mrope_positions_pinned,
-)
 # Re-exported from its historical location for callers and tests.
 from gllm.disagg.runner_mixin import DisaggSeqState as DisaggSeqState  # noqa: F401
 from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
@@ -62,7 +56,8 @@ from gllm.runtime.flashinfer_autotune import flashinfer_autotune
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
-    ModelLoader, load_dspark_draft, propagate_serving_config,
+    ModelLoader, check_vision_attention_backend, load_dspark_draft,
+    propagate_serving_config, resolve_vision_attention_backend,
 )
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.runtime.sequence import GenerationSequence
@@ -90,11 +85,8 @@ def apply_mm_processor_pixels(
 ) -> None:
     """Apply mm processor min/max pixel bounds to the image/video processors.
 
-    Shared by :class:`ModelRunner` and
-    :class:`gllm.runtime.vision_encoder_runner.VisionEncoderRunner` so the
-    monolith and the encoder-disaggregation paths resize identically. Sets
-    both the ``*_pixels`` attributes and the ``size`` edge entries the HF
-    processors actually consult.
+    Sets both the ``*_pixels`` attributes and the ``size`` edge entries the
+    HF processors actually consult.
     """
     if min_pixels is not None:
         image_processor.min_pixels = min_pixels
@@ -196,6 +188,7 @@ class ModelRunner(
         self.use_mm = self.model_loader.use_mm
         self.use_mla = self.model_loader.use_mla
         self.attention_backend = (config.attention_backend or "flashinfer").lower()
+        self.vision_attention_backend = (config.vision_attention_backend or "auto").lower()
         if self.attention_backend not in ("auto",) + QKV_ATTENTION_BACKENDS:
             raise ValueError(
                 "attention_backend must be 'auto', 'fa4', 'flashinfer', or 'fa3', "
@@ -497,6 +490,11 @@ class ModelRunner(
 
         self.attention_backend = resolved
         self.model_loader.config.attention_backend = resolved
+        if self.use_mm and not self.model_loader.skip_visual:
+            self.vision_attention_backend = resolve_vision_attention_backend(
+                self.model_loader.config, self.vision_attention_backend,
+                self.model_loader.dtype,
+            )
 
         if self.use_mla:
             requested_mla = self.mla_decode_backend
@@ -600,6 +598,7 @@ class ModelRunner(
         # mode is on; a no-op context otherwise.
         with sleep_memory_pool(WEIGHTS_TAG):
             self.model = self.model_loader.load_model(mp_load_progress)
+            check_vision_attention_backend(self.model, self.vision_attention_backend)
             if self.dspark_enabled:
                 self.dspark = load_dspark_draft(
                     self.config.dspark_model_path, self.model, self.model_max_length,
@@ -926,12 +925,6 @@ class ModelRunner(
         # draft / verify input arrays with persistent pinned staging + a few
         # vectorized CUDA ops writing straight into the static graph buffers.
         self._mtp_gpu_prep = None
-        # Persistent pinned/device staging for the per-seq sampling params (see
-        # ``_mtp_sample_params``); lazily allocated on first use.
-        self._sp_host_f = None
-        self._sp_host_k = None
-        self._sp_dev_f = None
-        self._sp_dev_k = None
         if self.mtp_enabled:
             self._mtp_gpu_prep = MtpGpuPrep(
                 max_bs=max(self.max_running_seqs, 1),
@@ -1457,6 +1450,7 @@ class ModelRunner(
             # and travels with ``next_tokens`` -- including back to rank 0 over
             # the token socket under PP>1, where the sampling rank is a follower.
             seqs = self.input_data.seqs
+            structured = self.sampler.structured_step(self.input_data)
             self._last_logprobs = None
             tops = self.input_data.row_logprobs_cpu
             if is_output_rank() and (tops >= 0).any():
@@ -1465,18 +1459,18 @@ class ModelRunner(
                 )
                 self._last_logprobs = self._build_logprob_rows(tops.tolist(), logprobs)
                 next_tokens = next_tokens_gpu.cpu().tolist()
-            elif any(getattr(s, "structured_output", None) is not None for s in seqs):
+            elif structured:
                 next_tokens_gpu = self.sampler.forward_gpu(logits, self.input_data)
                 next_tokens = None
             else:
                 next_tokens = self.sampler.forward(logits, self.input_data)
-            if any(getattr(s, "structured_output", None) is not None for s in seqs):
+            if structured:
                 # Matchers on all sampling ranks must consume the same token.
                 # Preserve the tensor identity retained by StructuredSampler.
                 if get_tp_size() > 1:
                     src = get_rank() - get_tp_rank() if is_dp_attn() else get_output_rank()
                     dist.broadcast(next_tokens_gpu, src=src, group=get_tp_group())
-                self.sampler.stage_structured_feedback(next_tokens_gpu, seqs)
+                self.sampler.stage_structured_feedback(next_tokens_gpu)
                 next_tokens = next_tokens_gpu.cpu().tolist()
             # Prompt logprobs re-enter the LM head (a TP all-gather), so this
             # runs on ALL last-PP TP ranks (not just the output rank) to keep
@@ -1510,6 +1504,7 @@ class ModelRunner(
         encoder-disaggregation state.
         """
         if req is not None:
+            self.sampler.release(req)
             self._prompt_logprobs.pop(req, None)
             self._prompt_logprobs_ready.pop(req, None)
             if self.mtp_enabled:
@@ -1572,11 +1567,6 @@ class OverlapModelRunner(ModelRunner):
     @property
     def lp_topid_bufs(self):
         return self._lp_topid_bufs
-
-    @property
-    def pending_mm_ctx(self):
-        """mm prep context carried between the CPU and GPU input-prep phases."""
-        return self._pending_mm_ctx
 
     def _init_overlap_buffers(self, num_prefill_chunks: int = 256) -> None:
         device = self.forward_stream.device
@@ -1859,15 +1849,12 @@ class OverlapModelRunner(ModelRunner):
             # All ranks therefore run the sampler for timing symmetry; the
             # broadcast below keeps the output rank's draw authoritative for
             # correctness (sampling amplifies fp all-reduce epsilon).
-            _all_greedy = all(s.top_k == 1 for s in self.input_data.seqs)
             # MTP verifies on every TP rank, including greedy batches. Keep
             # grammar histories alive on all ranks already during prefill and
             # ordinary decode, so entering MTP never starts a fresh matcher
             # after tokens have been emitted on the output rank.
-            _sample_here = (is_output_rank() or not _all_greedy or any(
-                getattr(s, "structured_output", None) is not None
-                for s in self.input_data.seqs
-            ))
+            _sample_here = (is_output_rank() or not self.input_data.sample_flags.all_greedy
+                            or self.sampler.structured_step(self.input_data))
             if _sample_here:
                 # The current forward is already enqueued. Advance grammar
                 # from the previous authoritative D2H result while it runs;
@@ -1922,9 +1909,7 @@ class OverlapModelRunner(ModelRunner):
                     group=get_tp_group(),
                 )
             if next_tokens_gpu is not None:
-                self.sampler.stage_structured_feedback(
-                    next_tokens_gpu, self.input_data.seqs, stream=self.copy_stream
-                )
+                self.sampler.stage_structured_feedback(next_tokens_gpu, stream=self.copy_stream)
             # Same MTP head KV maintenance as the synchronous ``step_once``:
             # this is the non-speculative overlap step (pure prefill, an MTP
             # batch-size crossover, ...), and without it those tokens leave a

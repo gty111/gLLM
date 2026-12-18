@@ -177,7 +177,7 @@ def test_publish_matches_reference(greedy, k):
     gen = torch.Generator(device=dev).manual_seed(k)
     state = MtpAsyncBatchState(max_batch_size=64, k=k, hidden_size=hidden_size,
                                hidden_dtype=torch.bfloat16, device=dev)
-    state.install(tuple(range(n)), torch.arange(n, device=dev) + 100,
+    state.install(tuple(range(n)), tuple(range(n)), torch.arange(n, device=dev) + 100,
                   torch.zeros(n, dtype=torch.int64, device=dev),
                   torch.zeros((n, hidden_size), dtype=torch.bfloat16, device=dev))
     x1 = torch.randint(0, 50, (n,), device=dev, generator=gen)
@@ -220,7 +220,7 @@ def test_remap_takes_the_rows_the_core_names():
     state = MtpAsyncBatchState(max_batch_size=8, k=2, hidden_size=4,
                                hidden_dtype=torch.float32, device=dev)
     hidden = torch.arange(12, dtype=torch.float32, device=dev).view(3, 4)
-    state.install((7, 8, 9), torch.tensor([10, 11, 12], device=dev),
+    state.install((7, 8, 9), (0, 1, 2), torch.tensor([10, 11, 12], device=dev),
                   torch.tensor([70, 80, 90], device=dev), hidden)
     assert state.remap([0, 1, 2]) is False
     assert state.remap([2, 0]) is True

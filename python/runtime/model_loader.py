@@ -459,6 +459,45 @@ SERVING_CONFIG_FIELDS: Tuple[str, ...] = (
 )
 
 
+def resolve_vision_attention_backend(config, requested: str, dtype) -> str:
+    """The vision tower's attention kernel for ``requested``, validated on the
+    current GPU for the tower's head shape, stamped on ``config`` as
+    ``vision_attention_backend``. Vision attention has no KV cache, so the
+    choice is independent of the language model's ``attention_backend``."""
+    from gllm.layers.ops.flash_attn_compat import resolve_varlen_backend
+
+    vc = config.vision_config
+    hidden = getattr(vc, "hidden_size", None) or getattr(vc, "vt_hidden_size")
+    heads = getattr(vc, "num_heads", None) or getattr(vc, "vt_num_attention_heads")
+    resolved, skipped = resolve_varlen_backend(
+        requested, heads, hidden // heads, dtype,
+        torch.device("cuda", torch.cuda.current_device()),
+    )
+    for name, why in skipped.items():
+        logger.warning(f"Vision attention backend {name} skipped: {why}")
+    logger.info(f"Vision attention backend: {resolved} (requested {requested})")
+    config.vision_attention_backend = resolved
+    return resolved
+
+
+def check_vision_attention_backend(model, backend: str) -> None:
+    """Fail when a vision tower's attention layers were not built with the
+    resolved ``backend`` (a constructor that drops the argument silently
+    falls back to its default kernel)."""
+    visual = getattr(model, "visual", None)
+    if visual is None:
+        return
+    built = {
+        m.attention_backend for m in visual.modules()
+        if isinstance(getattr(m, "attention_backend", None), str)
+    }
+    if built and built != {backend}:
+        raise RuntimeError(
+            f"vision tower built with attention backends {sorted(built)}, "
+            f"resolved {backend!r}"
+        )
+
+
 def propagate_serving_config(
     config,
     propagate_to: Tuple[str, ...] = ("text_config",),

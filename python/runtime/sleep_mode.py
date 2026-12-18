@@ -78,12 +78,8 @@ class _Allocation:
     # pool is closed, so it is never mapped again.
     trimmed: bool = False
     reserved_size: int = 0
-    tail_size: int = 0
-    tail_handle: Optional[object] = None
-
-    @property
-    def physical_size(self) -> int:
-        return self.size + self.tail_size
+    # The cache arena's final commit (``extend_cache``) has happened.
+    extended: bool = False
 
 
 _ALLOC_FN = ctypes.CFUNCTYPE(
@@ -174,10 +170,6 @@ class SleepAllocator:
 
     def _unmap(self, ptr: int, alloc: _Allocation) -> None:
         driver = self._driver
-        if alloc.tail_handle is not None:
-            _check(driver.cuMemUnmap(ptr + alloc.size, alloc.tail_size))
-            _check(driver.cuMemRelease(alloc.tail_handle))
-            alloc.tail_handle = None
         _check(driver.cuMemUnmap(ptr, alloc.size))
         _check(driver.cuMemRelease(alloc.handle))
         alloc.handle = None
@@ -247,15 +239,39 @@ class SleepAllocator:
                 self._initial_cache_bytes = None
 
     def extend_cache(self, backing: torch.Tensor, size: int) -> None:
+        """Commit the arena's final ``size`` bytes as ONE physical allocation.
+
+        The warmup prefix is staged through host memory, its handle released,
+        and a single handle covering the whole commit mapped at the same
+        address, so tensors and captured graphs stay valid and peak device
+        memory never exceeds ``size``. One handle matters: an RDMA NIC cannot
+        register (``ibv_reg_dmabuf_mr`` fails with EINVAL) a range that spans
+        several VMM handles, and the transfer engine registers the arena as one
+        region.
+        """
         ptr = backing.data_ptr()
         alloc = self._allocations[ptr]
-        if not 0 < size <= backing.numel() or alloc.tail_size:
+        if not 0 < size <= backing.numel() or alloc.extended:
             raise ValueError("Expected one final cache commit within its reservation")
+        alloc.extended = True
         g = self._granularity
-        tail = (size + g - 1) // g * g - alloc.size
-        if tail > 0:
-            alloc.tail_handle = self._map(ptr + alloc.size, tail)
-            alloc.tail_size = tail
+        final = (size + g - 1) // g * g
+        if final <= alloc.size:
+            return
+        driver = self._driver
+        t0 = time.perf_counter()
+        torch.cuda.synchronize()
+        staged = torch.empty(alloc.size, dtype=torch.uint8, pin_memory=True)
+        _check(driver.cuMemcpyDtoH(staged.data_ptr(), ptr, alloc.size))
+        self._unmap(ptr, alloc)
+        alloc.handle = self._map(ptr, final)
+        _check(driver.cuMemcpyHtoD(ptr, staged.data_ptr(), alloc.size))
+        logger.info(
+            "Cache arena committed as one %.2f GiB allocation "
+            "(%.2f GiB warmup prefix restaged in %.3fs)",
+            final / (1 << 30), alloc.size / (1 << 30), time.perf_counter() - t0,
+        )
+        alloc.size = final
 
     @contextlib.contextmanager
     def use_pool(self, tag: str):
@@ -285,7 +301,7 @@ class SleepAllocator:
     def tag_bytes(self, tag: str) -> int:
         """Physical bytes ``tag`` holds while awake."""
         return sum(
-            a.physical_size for a in self._allocations.values()
+            a.size for a in self._allocations.values()
             if a.tag == tag and not a.trimmed
         )
 
@@ -373,7 +389,7 @@ class SleepAllocator:
                     offset += alloc.size
             for ptr, alloc in items:
                 self._unmap(ptr, alloc)
-            freed[tag] = sum(a.physical_size for _, a in items)
+            freed[tag] = sum(a.size for _, a in items)
             self._sleeping.add(tag)
         return freed
 
@@ -389,8 +405,6 @@ class SleepAllocator:
                 for ptr, alloc in items:
                     alloc.handle = self._map(ptr, alloc.size)
                     mapped.append((ptr, alloc))
-                    if alloc.tail_size:
-                        alloc.tail_handle = self._map(ptr + alloc.size, alloc.tail_size)
             except Exception:
                 # Roll back so the tag is consistently asleep and can be retried.
                 for ptr, alloc in mapped:
@@ -406,9 +420,7 @@ class SleepAllocator:
                 else:
                     # Discarded contents: start from a deterministic state.
                     _check(driver.cuMemsetD8(ptr, 0, alloc.size))
-                    if alloc.tail_size:
-                        _check(driver.cuMemsetD8(ptr + alloc.size, 0, alloc.tail_size))
-            restored[tag] = sum(a.physical_size for _, a in items)
+            restored[tag] = sum(a.size for _, a in items)
             self._sleeping.discard(tag)
         torch.cuda.synchronize()
         return restored

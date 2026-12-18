@@ -1,27 +1,6 @@
 import torch
 
 
-def test_decode_positions_add_each_rows_delta():
-    from types import SimpleNamespace
-
-    from gllm.layers.rotary_embedding import MRotaryEmbedding
-    from gllm.multimodal.mixin import MmMixin
-
-    ctx, qlen, delta = [5, 17, 0, 9], [1, 4, 2, 4], [-3, 0, 0, 40]
-    owner = SimpleNamespace(uses_mrope=True)
-    got, n = MmMixin._mm_decode_positions(owner, ctx, qlen, delta)
-    want = torch.cat([
-        torch.tensor(MRotaryEmbedding.get_next_input_positions(d, c, c + q))
-        for c, q, d in zip(ctx, qlen, delta)
-    ], dim=1)
-    assert n == 11
-    assert got.dtype == torch.int64 and torch.equal(got, want)
-
-    owner.uses_mrope = False
-    got, _ = MmMixin._mm_decode_positions(owner, ctx, qlen, delta)
-    assert torch.equal(got, torch.cat([torch.arange(c, c + q) for c, q in zip(ctx, qlen)]))
-
-
 def test_staged_partition_ignores_records_and_counts_verify_rows():
     """A staged step's leading decode rows come from the plan, verify rows
     included; the records may still say the prompt is uncomputed."""
@@ -48,18 +27,19 @@ def test_prefill_positions_continue_past_the_prompt_grid():
     import numpy as np
 
     from gllm.multimodal import mrope
+    from mm_reference import span_positions
 
     # text(0) | image 2x2 at [1, 5) | text(5)
     tokens = [1, 9, 9, 9, 9, 2]
     table, delta = mrope.segments(tokens, [[1, 4, 4]], [], image_token_id=9,
                                   video_token_id=8, spatial_merge_size=2)
     assert delta == -2
-    full = mrope.span_positions(table, 0, 9)
+    full = span_positions(table, 0, 9)
     assert full.tolist() == [[0, 1, 1, 1, 1, 3, 4, 5, 6],
                              [0, 1, 1, 2, 2, 3, 4, 5, 6],
                              [0, 1, 2, 1, 2, 3, 4, 5, 6]]
     assert np.array_equal(full[:, 6:], np.arange(6, 9) + delta + np.zeros((3, 1), dtype=np.int64))
-    assert np.array_equal(mrope.span_positions(table, 2, 7), full[:, 2:7])
+    assert np.array_equal(span_positions(table, 2, 7), full[:, 2:7])
 
 
 def test_prebuilt_input_embeds_verify_rows_as_decode_rows(monkeypatch):
@@ -97,23 +77,25 @@ def _text_owner(**kw):
 
 
 def test_steps_without_media_skip_the_host_pass():
-    """A step whose prefill rows carry no media embeds and positions every
-    token on the device; one media row keeps the multimodal pass."""
+    """A step the core describes no media rows for embeds and positions
+    every token on the device; a media row without them is an error."""
     from types import SimpleNamespace
+
+    import pytest
 
     from gllm.multimodal.mixin import MmMixin
 
     owner = _text_owner()
-    owner._mm_text_only = lambda seqs, nd: MmMixin._mm_text_only(owner, seqs, nd)
     media = SimpleNamespace(seq_id=1, _media=object())
     text = SimpleNamespace(seq_id=2, _media=None)
-    rows = SimpleNamespace(qsl=torch.tensor([0, 2, 9, 14]))
+    rows = SimpleNamespace(qsl=torch.tensor([0, 2, 9, 14]), mm=None,
+                           ids=torch.zeros(14, dtype=torch.long), dev_ids=None)
     # A media request's decode row does not count.
     ctx = MmMixin._mm_prepare_cpu(owner, [media, text, text], num_decodes=1, rows=rows)
     assert ctx["num_text_tokens"] == 14 and ctx["num_decode_tokens"] == 2
-    assert ctx["mrope_positions"] is None and ctx["prefill_works"] == []
-    assert not MmMixin._mm_text_only(owner, [text, media], 1)
-    assert not MmMixin._mm_text_only(_text_owner(uses_mrope=False), [text], 0)
+    assert ctx["mrope_positions"] is None and ctx["encodes"] == []
+    with pytest.raises(RuntimeError, match="without the plan's media rows"):
+        MmMixin._mm_prepare_cpu(owner, [text, media], num_decodes=1, rows=rows)
 
 
 def test_text_mrope_positions_add_each_rows_delta():

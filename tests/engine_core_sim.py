@@ -42,6 +42,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import numpy as np
+
 EOS = 2
 # Image placeholder token and the embedding a row reads before it arrived.
 PAD = 1
@@ -418,6 +420,8 @@ class Trace:
     outputs: Dict[int, List[int]] = field(default_factory=dict)
     finished: set = field(default_factory=set)
     errors: set = field(default_factory=set)
+    # The front end's encoded packages, when the driver reads them.
+    packages: List[bytes] = field(default_factory=list)
 
     def record(self, seq_ids, tokens, free_ids, errors):
         tokens = [tuple(t) if isinstance(t, list) else (t,) for t in tokens]
@@ -474,6 +478,45 @@ def save_reference() -> int:
     with gzip.GzipFile(GOLDEN, "wb", compresslevel=9, mtime=0) as f:
         f.write(json.dumps(_golden, sort_keys=True, separators=(",", ":")).encode())
     return len(_golden)
+
+
+def _one_token(rows):
+    """A one-token step's tokens, one per row (0 for a row that samples
+    nothing), or ``None`` for a step that commits several."""
+    if any(not isinstance(r, int) and len(r) > 1 for r in rows):
+        return None
+    return [r if isinstance(r, int) else (r[0] if r else 0) for r in rows]
+
+
+def _host_rows(rows):
+    """A step's token rows as the runner's host buffers: int64 bytes, one
+    token per row, or a speculative step's ``(grid, width, extra)``."""
+    flat = _one_token(rows)
+    if flat is not None:
+        return np.asarray(flat, dtype=np.int64).tobytes()
+    width = 2 + max((len(r) for r in rows), default=1)
+    grid = np.zeros((len(rows), width), dtype=np.int64)
+    for i, r in enumerate(rows):
+        grid[i, 0] = len(r)
+        grid[i, 2:2 + len(r)] = r
+    return grid.tobytes(), width, b""
+
+
+def _logprobs_of(rows, samples, tops, host):
+    """Made-up sampled-token logprobs of a one-token step, for the rows that
+    asked: as lists, or as the runner's host buffers (exact in float32)."""
+    flat = _one_token(rows)
+    if flat is None or not any(n >= 0 and s for n, s in zip(tops, samples)):
+        return []
+    rows = flat
+    k = max(tops)
+    sampled = np.asarray([-(t % 7) / 8 for t in rows], dtype=np.float32)
+    ids = np.asarray([[t + j for j in range(k)] for t in rows], dtype=np.int64).reshape(len(rows), k)
+    vals = np.asarray([[-(t % 5) / 4 - j for j in range(k)] for t in rows], dtype=np.float32).reshape(len(rows), k)
+    if host:
+        return (sampled.tobytes(), ids.tobytes(), vals.tobytes(), k, list(samples), list(tops))
+    return [(float(sampled[i]), ids[i, :n].tolist(), vals[i, :n].tolist()) if n >= 0 and s else None
+            for i, (s, n) in enumerate(zip(samples, tops))]
 
 
 def run(driver, specs, max_ticks=5000) -> Trace:
@@ -538,7 +581,7 @@ class RustDriver:
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
                  state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8,
-                 logprobs=(), mm_rows_per_slot=None, remote_media=False):
+                 logprobs=(), mm_rows_per_slot=None, remote_media=False, host_buffers=None):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
@@ -561,8 +604,9 @@ class RustDriver:
         self.remote = bool(mm_rows_per_slot and remote_media)
         if mm_rows_per_slot:
             self.core.register_mm(MM_SPAN, mm_rows_per_slot, remote=self.remote)
-        # The slots each prefill row reads in the current step, per item.
-        self.mm_reads: Dict[int, List[List[int]]] = {}
+            self.core.set_mm_rows([PAD], False)
+        # What each prefill row of the current step embeds.
+        self.mm_rows = None
         self.mm_claims = 0
         self.mm_hits = 0
         # Requests waiting for their claims, the item indices claimed so far,
@@ -598,10 +642,18 @@ class RustDriver:
         # Requests that report sampled-token logprobs; requests that want
         # prompt logprobs, and those whose prompt logprobs the core received.
         self.logprobs = set(logprobs)
+        # Requests whose prompt the core sends back with the first token.
+        self.report_prompts = set()
         self.wants_prompt: set = set()
         self.prompt_sent: set = set()
         # Per launched step, the rows that return their prompt's logprobs.
         self.prompt_rows: Dict[int, list] = {}
+        # ``None``: collect returns lists and the outputs are read as tuples.
+        # Else collect also returns sampled-token logprobs, as lists (False)
+        # or as the runner's host buffers (True), and the outputs are read as
+        # the front end's encoded packages (``trace.packages``).
+        self.host_buffers = host_buffers
+        self.row_flags: Dict[int, tuple] = {}
         # The runner's device page table, written only by the plans' writes.
         self.device_table: Dict[int, Dict[int, int]] = {}
 
@@ -619,7 +671,6 @@ class RustDriver:
     def _check_staging(self, plan):
         """Each row's device page-table row holds every page the row names,
         and the packed step input agrees with the plan."""
-        import numpy as np
 
         writes = plan.get("table_writes")
         if writes is not None:
@@ -729,7 +780,7 @@ class RustDriver:
                 inputs = None
             else:
                 inputs = self.embed(self.seq_of[r], ctx, plan["tokens"][at:at + qlen],
-                                    self._media_reader(r))
+                                    self._media_reader(plan, i, r, ctx, qlen))
                 at += qlen
             snapshot = plan["snapshot"][i] if plan["snapshot"] else -1
             snapshot_end = plan["snapshot_end"][i] if plan["snapshot"] else 0
@@ -742,47 +793,74 @@ class RustDriver:
         self.prompt_rows[plan["step"]] = [
             (i, self.seq_of[r]) for i, r in enumerate(plan["req"])
             if plan["prompt_logprobs"][i] >= 0 and plan["samples"][i]]
+        self.row_flags[plan["step"]] = (list(plan["samples"]), list(plan["logprobs"]))
 
     def _media(self, plan):
-        """Encode the items the plan names into their slots, and note the
-        slots each prefill row reads."""
+        """Encode the items the plan names into their slots, and note what
+        each prefill row reads."""
         for r, idx, slots in plan.mm_alloc():
             assert self.mm_per_slot and not self.remote, "local encode without local media"
             _, rows, _, _ = media_items(self.embed.specs[self.seq_of[r]])[idx]
             assert len(slots) == -(-len(rows) // self.mm_per_slot), "media slot count"
             self.gpu.write_mm(slots, rows, self.mm_per_slot)
             self.mm_claims += 1
-        self.mm_reads = plan.mm_read()
+        self.mm_rows = mm = plan.mm_rows()
+        n = plan.num_rows - plan.num_decode
+        if not self.mm_per_slot:
+            assert mm is None, "media rows without media slots"
+            return
+        assert (mm is None) == (n == 0), "media rows of every step with prefill rows"
+        if mm is not None:
+            self.mm_at = np.concatenate(([0], np.cumsum(mm.visual)))
+            self.mm_tok = np.concatenate(([0], np.cumsum(plan.view("qlen")[plan.num_decode:])))
 
-    def _media_reader(self, r):
-        """How row ``r`` reads image row ``j``: from the slots of the item
-        holding it, as the plan names them."""
-        sid = self.seq_of[r]
-        if sid not in self.on_slots:
+    def _media_reader(self, plan, i, r, ctx, qlen):
+        """How prefill row ``i`` (of request ``r``) reads image row ``j``:
+        from the slot the plan names for each of its placeholders."""
+        mm = self.mm_rows
+        if mm is None:
             return None
-        reads = self.mm_reads.get(r)
-        if reads is None:
-            return lambda j: MISSING
-        where = []
-        for idx, (_, rows, _, _) in enumerate(media_items(self.embed.specs[sid])):
-            where += [(idx, k) for k in range(len(rows))]
+        sid = self.seq_of[r]
+        prompt = self.embed.specs[sid].prompt
+        j = i - plan.num_decode
+        mask = mm.mask[self.mm_tok[j]:self.mm_tok[j + 1]].tolist()
+        if sid not in self.on_slots:
+            # Without a layout, a placeholder is any placeholder id.
+            tokens = plan.view("tokens")[self.mm_tok[j]:self.mm_tok[j + 1]].tolist()
+            assert mask == [2 * (t == PAD) for t in tokens], "placeholder mask"
+            assert mm.visual[j] == 0, "media rows of a prompt without media slots"
+            return None
+        want = [int(p < len(prompt) and prompt[p] == PAD) for p in range(ctx, ctx + qlen)]
+        assert mask == want, "placeholder mask"
+        a, count = int(self.mm_at[j]), int(mm.visual[j])
+        assert count == sum(want), "a row's media rows"
+        first = prompt[:ctx].count(PAD)
 
-        def read(j):
-            idx, k = where[j]
-            slots = reads[idx]
-            return self.gpu.read_mm(slots, k, self.mm_per_slot)[0] if slots else MISSING
+        def read(k):
+            q = k - first
+            assert 0 <= q < count, "media row outside the row"
+            slot = int(mm.slot[a + q])
+            if slot < 0:
+                return MISSING
+            return self.gpu.read_mm([slot], int(mm.off[a + q]), self.mm_per_slot)[0]
         return read
 
     def collect(self, step):
         assert step == min(self.results), "collected out of order"
         rows = self.results.pop(step)
         prompt = self.prompt_rows.pop(step)
-        if not prompt:
+        samples, tops = self.row_flags.pop(step)
+        logprobs = []
+        if self.host_buffers is not None:
+            logprobs = _logprobs_of(rows, samples, tops, self.host_buffers)
+            if self.host_buffers:
+                rows = _host_rows(rows)
+        if not prompt and not logprobs:
             return rows
         # A row that finished its prompt returns the prompt's logprobs.
         for _, sid in prompt:
             self.prompt_sent.add(sid)
-        return rows, [], [(i, [None]) for i, _ in prompt]
+        return rows, logprobs, [(i, [None]) for i, _ in prompt]
 
     def _media_of(self, s):
         """The core's view of the prompt's media, when it keeps them in
@@ -794,12 +872,18 @@ class RustDriver:
         if not items or need > self.mm_capacity:
             return {}
         self.on_slots.add(s.seq_id)
-        return dict(media=[(key, len(rows), start, end) for key, rows, start, end in items])
+        pos, item, row = [], [], []
+        for idx, (_, rows, start, end) in enumerate(items):
+            pos += range(start, end)
+            item += [idx] * len(rows)
+            row += range(len(rows))
+        return dict(media=[(key, len(rows), start, end) for key, rows, start, end in items],
+                    placeholders=(pos, item, row))
 
-    def speculate(self, seq_ids, ctx):
+    def speculate(self, seq_ids, reqs, ctx):
         return self.policy.speculate(seq_ids)
 
-    def can_chain(self, seq_ids):
+    def can_chain(self, seq_ids, top_ks):
         return self.policy.can_chain(seq_ids, self.gpu.cohort)
 
     # ---- driver ----
@@ -899,6 +983,7 @@ class RustDriver:
                                   logprobs=2 if s.seq_id in self.logprobs else -1,
                                   prompt_logprobs=0 if s.prompt_logprobs else -1,
                                   repetition_penalty=penalty_of(s.seq_id),
+                                  report_prompt=s.seq_id in self.report_prompts,
                                   **self._media_of(s))
             if s.prompt_logprobs:
                 self.wants_prompt.add(s.seq_id)
@@ -912,7 +997,18 @@ class RustDriver:
         if self.remote:
             self._refetch()
         self.core.check()
-        for seq_ids, tokens, free_ids, errors in self.core.take_outputs():
+        if self.host_buffers is None:
+            outputs = self.core.take_outputs()
+        else:
+            from gllm.distributed.wire import decode_output
+
+            outputs = []
+            for data, _ in self.core.take_output_packages():
+                self.trace.packages.append(bytes(data))
+                pkg = decode_output(data)
+                outputs.append((pkg.act_schedule_ids, pkg.next_tokens, pkg.free_ids,
+                                list((pkg.request_errors or {}).items())))
+        for seq_ids, tokens, free_ids, errors in outputs:
             self.trace.record(seq_ids, tokens, free_ids, dict(errors))
         # A request is dropped once, and only if no plan ever admitted it.
         for sid in self.core.take_dropped():

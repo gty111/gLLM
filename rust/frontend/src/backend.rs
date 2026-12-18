@@ -772,7 +772,8 @@ impl Actor {
             }
         }
         let Output {
-            seq_ids, tokens, logprobs, mut prompt_logprobs, finished, mut errors, mut error_codes, mut prompt_cache, ..
+            seq_ids, tokens, logprobs, mut prompt_logprobs, finished, mut errors, mut error_codes, mut prompt_cache,
+            mut prompts, ..
         } = output;
         let mut error = |seq_id: u32| errors.remove(&seq_id).map(|m| (error_codes.remove(&seq_id), m));
         let mut finished_set: std::collections::HashSet<u32> = finished.iter().copied().collect();
@@ -786,6 +787,13 @@ impl Actor {
             if let Some((cached, created)) = prompt_cache.remove(&seq_id) {
                 out.prompt_cache_usage =
                     PromptCacheUsage { cached_token_count: cached, cache_creation_token_count: created };
+            }
+            if let Some(expanded) = prompts.remove(&seq_id)
+                && req.prompt.is_some()
+            {
+                // The engine expanded the prompt's media placeholders; usage
+                // and prompt logprobs count the prompt it ran.
+                req.prompt = Some(expanded.into());
             }
             if let Some(prompt) = req.prompt.take() {
                 let prompt_lp = prompt_logprobs.remove(&seq_id).map(prompt_logprobs_for_response);
@@ -900,7 +908,7 @@ fn disagg_items(extra: Option<&HashMap<String, serde_json::Value>>) -> vllm_llm:
 /// Media items in prompt order, and their tensors merged per name: batched
 /// fields stack one row per item, flat fields concatenate along dim 0.
 /// A merged tensor (without data yet) and its per-item byte chunks.
-type MergedTensor = (wire::Tensor, Vec<bytes::Bytes>);
+pub(crate) type MergedTensor = (wire::Tensor, Vec<bytes::Bytes>);
 
 /// Digest of one media item's processor outputs: every tensor's name, dtype,
 /// shape and bytes, in name order. Two prompts share prefix-cache pages and
@@ -966,7 +974,7 @@ fn splice_media_id(out: &mut [u32], offset: usize, length: usize, mask: Option<&
 }
 
 /// The `[t, h, w]` rows of a merged grid tensor (none when absent).
-fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result<Vec<[i64; 3]>> {
+pub(crate) fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result<Vec<[i64; 3]>> {
     let Some((tensor, chunks)) = merged.iter().find(|(t, _)| t.name == name) else { return Ok(Vec::new()) };
     let invalid = || vllm_llm::Error::InvalidMultimodalInput { message: format!("media field `{name}` is not an int64 [n, 3] tensor") };
     if tensor.dtype != "int64" || tensor.shape.len() != 2 || tensor.shape[1] != 3 {
@@ -982,7 +990,7 @@ fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result<Vec<[i64; 
     Ok(values.as_chunks::<3>().0.to_vec())
 }
 
-fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::MediaItem>, Vec<MergedTensor>)> {
+pub(crate) fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::MediaItem>, Vec<MergedTensor>)> {
     let invalid = |message: String| vllm_llm::Error::InvalidMultimodalInput { message };
     let mut items = Vec::with_capacity(features.len());
     let mut merged: Vec<MergedTensor> = Vec::new();

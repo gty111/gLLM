@@ -8,6 +8,7 @@ from gllm.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from gllm.multimodal.batching import MediaField, MediaLayout
 from gllm.multimodal.media import media_key
 from gllm.multimodal.mixin import MmMixin
+from mm_reference import paged
 
 IMAGE, VIDEO = 126, 127
 
@@ -126,7 +127,7 @@ def test_items_follow_the_prompt_across_modalities():
     instance._mm_run_encodes(encodes)
     assert sorted(calls) == [(False, [2]), (True, [3])]
     reads = [slots for _, _, slots in encodes]
-    page, off = media.paged(reads, 0, 5, 2)
+    page, off = paged(media, reads, 0, 5, 2)
     assert instance._mm_pool[page, off, 0].tolist() == [9, 9, 9, 0, 1]
 
 

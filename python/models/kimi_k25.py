@@ -189,7 +189,7 @@ class KimiK25ForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
             self.vision_tower = KimiVisionTower(
                 self.vision_config,
                 attention_backend=getattr(
-                    config, "attention_backend", "flashinfer"
+                    config, "vision_attention_backend", "flashinfer"
                 ),
             )
             self.mm_projector = KimiPatchMerger(self.vision_config)

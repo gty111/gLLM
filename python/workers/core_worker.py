@@ -19,8 +19,8 @@ the step's ``req`` column. A speculative step keeps its acceptance on the
 device for its successor, and scatters each row's last committed token into
 ``LastTokens`` on the device for a plain step that may follow.
 
-Runner records are the frontend's ``GenerationSequence`` objects, left as
-admitted: they hold what the model needs per request (prompt, sampling
+Runner records are the decoded front-end requests
+(``gllm._engine_core.WireRequest``), left as admitted: they hold what the model needs per request (prompt, sampling
 parameters, structured-output and logprob settings). Everything that
 changes per step (staged input, prompt logprobs targets, where a grammar
 or the repetition penalty stands) follows the plan or the device.
@@ -45,7 +45,7 @@ import numpy as np
 import torch
 from logger import logger
 
-from gllm._engine_core import EngineCore
+from gllm._engine_core import EngineCore, WireRequest
 from gllm.distributed.parallel_state import (
     get_pp_size,
     get_world_size,
@@ -57,9 +57,8 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
-from gllm.runtime.input_data import InputData, sampling_params
+from gllm.runtime.input_data import InputData
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
-from gllm.runtime.sequence import GenerationSequence
 from gllm.scheduling.distributed import (
     SchedulePayload,
     build_register,
@@ -91,6 +90,8 @@ class _Launched:
     # A speculative step: its device completion and decode rows.
     completion: object = None
     decode: list = field(default_factory=list)
+    # A speculative step's request ids, per row, from the plan.
+    seq_ids: tuple = ()
 
 
 class _Frontdoor:
@@ -140,6 +141,7 @@ class CoreWorker(Worker):
         cache = mr.mm_attach_arena()
         self.core.register_mm(cache.slot_bytes // arena.physical_page_bytes,
                               mr._mm_rows_per_slot, self._disagg_recv is not None)
+        self.core.set_mm_rows(*mr.mm_rows_config())
         if self._disagg_coord is not None:
             self._disagg_coord.media_slots = self.core.media_slots
 
@@ -199,6 +201,7 @@ class CoreWorker(Worker):
         spec_k = (mr.speculative_num_draft_tokens
                   if mr.mtp_enabled and pp == 1 and not self._dp else 0)
         self.core = EngineCore(
+            vocab_size=mm.vocab_size,
             page_size=mm.page_size,
             num_pages=arena.allocator.num_physical_pages,
             kv_span=kv_span,
@@ -232,8 +235,8 @@ class CoreWorker(Worker):
         mr.future_map = LastTokens(
             mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
         )
-        self._waiting: Dict[int, GenerationSequence] = {}
-        self._by_req: Dict[int, GenerationSequence] = {}
+        self._waiting: Dict[int, WireRequest] = {}
+        self._by_req: Dict[int, WireRequest] = {}
         # Released since the last publish.
         self._released: List[int] = []
         self._launched: deque = deque()
@@ -284,31 +287,20 @@ class CoreWorker(Worker):
 
     # ---- frontend -------------------------------------------------------
 
-    def admit(self, seqs) -> None:
+    def admit(self, reqs) -> None:
+        """Admit decoded front-end requests (``WireRequest`` records)."""
         mr = self.model_runner
-        for seq in seqs:
-            self._waiting[seq.seq_id] = seq
+        for req in reqs:
+            self._waiting[req.seq_id] = req
             # Content-derived ids for the prefix cache, so prompts that differ
             # only in their images never share pages.
-            mr._mm_precompute_hash(seq)
-            hash_prompt = getattr(seq, "hash_token_ids", None)
-            sampling = sampling_params(seq, mr.memory_manager.vocab_size)
-            # The core converts the id sequences itself (any integer type);
-            # a Python-level copy here cost ~40 us per 1k prompt tokens.
-            self.core.add_request(
-                seq.seq_id,
-                seq.token_ids,
-                seq.finish_tokens,
-                int(seq.output_len),
-                bool(seq.ignore_eos),
-                hash_prompt=hash_prompt,
-                logprobs=int(seq.num_top_logprobs) if seq.logprobs_enabled else -1,
-                prompt_logprobs=(
-                    int(seq.num_prompt_logprobs) if seq.prompt_logprobs_enabled else -1),
-                sampling=sampling,
-                repetition_penalty=float(getattr(seq, "repetition_penalty", 1.0)),
-                mrope_delta=int(getattr(seq, "mrope_delta", 0) or 0),
-                media=self._media_items(seq),
+            mr._mm_precompute_hash(req)
+            # The core reads the prompt and settings off the record itself.
+            self.core.add_wire_request(
+                req,
+                mrope_delta=int(getattr(req, "mrope_delta", 0) or 0),
+                media=self._media_items(req),
+                **self._media_layout(req),
             )
 
     @staticmethod
@@ -316,6 +308,19 @@ class CoreWorker(Worker):
         """The prompt's media items, for the core to cache by content."""
         media = getattr(seq, "_media", None)
         return media.core_items() if media is not None else []
+
+    @staticmethod
+    def _media_layout(seq) -> dict:
+        """Where the prompt's placeholders read their media rows, and its
+        rotary segment table, for the core to describe each prefill row."""
+        media = getattr(seq, "_media", None)
+        if media is None:
+            return {}
+        table = getattr(seq, "mrope_table", None)
+        return {
+            "placeholders": media.core_placeholders(),
+            "segments": [] if table is None else np.asarray(table, dtype=np.int64).ravel().tolist(),
+        }
 
     def _ready_for_memory_cmd(self) -> bool:
         ready = (
@@ -329,10 +334,10 @@ class CoreWorker(Worker):
         # The first stage's core owns the prefix index for every stage.
         if (is_first_pp_rank() and KV_CACHE_TAG in tags
                 and not allocator.is_sleeping(KV_CACHE_TAG)):
-            # The arena contents are discarded: no prefix may hit them.
+            # The arena contents are discarded: no prefix or media may hit them.
             dropped = self.core.drop_cached_contents()
             if dropped:
-                logger.info("Sleep mode: dropped %d cached prefix pages", dropped)
+                logger.info("Sleep mode: dropped %d cached prefix/media slots", dropped)
         return Worker._sleep_memory(self, allocator, tags)
 
     def check_abort_seqs(self):
@@ -500,6 +505,7 @@ class CoreWorker(Worker):
             seq = self._waiting[seq_id]
             seq._core_req = req
             self._by_req[req] = seq
+            mr.sampler.bind(req, seq)
             if mr.mtp_enabled:
                 mr._mtp_seeds.admit(req)
         # In order before the forward: zero released media slots, apply the
@@ -510,7 +516,6 @@ class CoreWorker(Worker):
         if plan.view("mm_alloc").shape[0]:
             by_req = self._by_req
             mr._mm_encodes = [(by_req[req], idx, slots) for req, idx, slots in plan.mm_alloc()]
-        mr._mm_reads = plan.mm_read() if plan.view("mm_read").shape[0] else {}
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 
@@ -605,10 +610,6 @@ class CoreWorker(Worker):
             dp_counts=dp_counts,
             dp_padded_size=dp_padded_size,
         )
-        # Later stages do not run the multimodal CPU prep.
-        ctx = mr.pending_mm_ctx
-        if ctx is not None and mr.uses_mrope:
-            payload.mrope_positions = ctx["mrope_positions"]
         self.comm.send_schedule_payload(payload)
 
     def _send_frees(self) -> None:
@@ -628,18 +629,19 @@ class CoreWorker(Worker):
             forward_stream.wait_stream(default_stream)
             mr._mtp_staged_step = (plan, self._upload(plan))
             if plan["chain"]:
-                mr.mtp_async_remap(decode)
+                mr.mtp_async_remap(num_decode)
             if prefill:
                 completion = mr.step_once_mtp_mixed(decode, prefill, async_publish=True)
             else:
                 mr.prepare_input_mtp(decode)
                 completion = mr.step_once_mtp_async()
             # A plain step that follows reads each row's last committed token.
-            mr.mtp_publish_last_tokens({s.seq_id: s._core_req for s in seqs})
+            mr.mtp_publish_last_tokens()
             mr._mtp_staged_step = None
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
             *self._row_logprobs(plan), completion=completion, decode=decode,
+            seq_ids=tuple(plan.view("seq").tolist()),
         )
 
     def collect(self, step: int):
@@ -650,16 +652,14 @@ class CoreWorker(Worker):
             return self._collect_plain(entry)
         rows = self._collect_speculative(entry)
         prompt = self._prompt_logprobs(entry)
-        for seq, row, samples in zip(entry.seqs, rows, entry.samples):
-            if samples and not row:
-                raise RuntimeError(f"step {step} committed nothing for request {seq.seq_id}")
         # Speculative rows carry no generation logprobs.
         return (rows, [], prompt) if prompt else rows
 
     def _collect_plain(self, entry: _Launched):
         entry.copy_done.synchronize()
         mr = self.model_runner
-        tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].tolist()
+        # The core reads the host buffer's int64 bytes itself.
+        tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].numpy().tobytes()
         if not self._polls_frontend():
             return tokens
         shipped = None
@@ -678,21 +678,18 @@ class CoreWorker(Worker):
                 plan.view("prompt_logprobs").tolist())
 
     def _logprob_rows(self, entry: _Launched):
-        """Per row, the sampled token's logprobs for a request that asked."""
+        """The step's logprob host buffers, which the core slices per row:
+        ``(sampled, top ids, top logprobs, k, samples, counts)``."""
         if entry.lp_k is None:
             return None
         mr = self.model_runner
-        sampled = mr.lp_sampled_bufs[entry.buf_idx][: entry.batch_size].tolist()
-        k = entry.lp_k
-        if k > 0:
-            ids = mr.lp_topid_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
-            vals = mr.lp_topval_bufs[entry.buf_idx][: entry.batch_size, :k].tolist()
-        rows = [None] * len(entry.seqs)
-        for i, n in enumerate(entry.logprobs):
-            if not (entry.samples[i] and n >= 0):
-                continue
-            rows[i] = (sampled[i], ids[i][:n], vals[i][:n]) if k > 0 else (sampled[i], [], [])
-        return rows
+        n, k = entry.batch_size, entry.lp_k
+        return (
+            mr.lp_sampled_bufs[entry.buf_idx][:n].numpy().tobytes(),
+            mr.lp_topid_bufs[entry.buf_idx][:n, :k].numpy().tobytes() if k else b"",
+            mr.lp_topval_bufs[entry.buf_idx][:n, :k].numpy().tobytes() if k else b"",
+            k, entry.samples, entry.logprobs,
+        )
 
     def _prompt_logprobs(self, entry: _Launched, shipped=None) -> list:
         """``(row, logprobs)`` of each prompt the step completed, once per
@@ -732,23 +729,23 @@ class CoreWorker(Worker):
         mr = self.model_runner
         # A step collected while its successor runs no longer describes the
         # device state of the successor's requests.
-        newer = {s.seq_id for e in self._launched if e.completion is not None for s in e.seqs}
+        newer = any(e.completion is not None for e in self._launched)
         committed = mr.finalize_mtp_async(
-            entry.completion, entry.decode,
+            entry.completion, entry.decode, entry.seq_ids[:len(entry.decode)],
             materialize_state=not newer, materialize_seqs=entry.seqs,
         )
         output_ids = getattr(entry.completion, "output_seq_ids", ())
-        if output_ids and tuple(s.seq_id for s in entry.seqs) != tuple(output_ids):
+        if output_ids and entry.seq_ids != tuple(output_ids):
             raise RuntimeError(f"speculative step {entry.step} completed other requests")
-        return [[int(t) for t in committed[i]] if s else [] for i, s in enumerate(entry.samples)]
+        # ``(grid, width, extra)`` host bytes; the core reads the rows that sample.
+        return committed
 
-    def speculate(self, seq_ids, ctx) -> bool:
-        mr = self.model_runner
-        seqs = [self._waiting[i] for i in seq_ids]
-        return bool(mr.mtp_begin_iter(len(seqs), seqs=seqs, ctx=ctx))
+    def speculate(self, seq_ids, reqs, ctx) -> bool:
+        return bool(self.model_runner.mtp_begin_iter(
+            len(seq_ids), seq_ids=seq_ids, reqs=reqs, ctx=ctx))
 
-    def can_chain(self, seq_ids) -> bool:
-        return bool(self.model_runner.mtp_async_can_chain([self._waiting[i] for i in seq_ids]))
+    def can_chain(self, seq_ids, top_ks) -> bool:
+        return bool(self.model_runner.mtp_async_can_chain(top_ks))
 
     # ---- later pipeline stages ------------------------------------------
 
@@ -761,7 +758,6 @@ class CoreWorker(Worker):
         )
         # Rows of the device page table are the first stage's core's.
         self._page_tables = mr.input_data.page_tables
-        self._by_req: Dict[int, object] = {}
         self._staging = PlanStaging(mr.forward_stream.device)
         # Launched steps, kept until the sampled tokens are copied out.
         self._in_flight: deque = deque()
@@ -788,27 +784,24 @@ class CoreWorker(Worker):
         return self._follow(plan, payload), plan, payload
 
     def _drop(self, seq_id: int) -> None:
-        mr = self.model_runner
-        seq = self.follower_store.evict(seq_id)
-        req = None
-        if seq is not None and self._by_req.get(seq._req) is seq:
-            req = seq._req
-            del self._by_req[req]
-        mr.free_follower_state(seq_id, req)
+        _, req = self.followers.evict(seq_id)
+        self.model_runner.free_follower_state(seq_id, req)
 
     def _follow(self, plan, payload) -> list:
         """The plan's deltas, applied to this stage's records as ``_apply``
         and ``launch`` apply them on the first stage."""
-        by_req = self._by_req
-        for req in plan.view("released").tolist():
-            self._drop(by_req[req].seq_id)
-        for reg in payload.registers:
-            self.follower_store.register(reg)
-        for req, seq_id in plan["admitted"]:
-            seq = self.follower_store.get(seq_id)
-            seq._req = req
-            by_req[req] = seq
-        return [by_req[req] for req in plan.view("req").tolist()]
+        mr = self.model_runner
+        released, admitted, seqs = self.followers.follow(
+            plan.view("released").tobytes(),
+            payload.registers,
+            plan.view("admitted").tobytes(),
+            plan.view("req").tobytes(),
+        )
+        for seq_id, req in released:
+            mr.free_follower_state(seq_id, req)
+        for req, seq in admitted:
+            mr.sampler.bind(req, seq)
+        return seqs
 
     def _stage_follower(self, seqs, plan, payload) -> InputData:
         mr = self.model_runner
@@ -823,8 +816,10 @@ class CoreWorker(Worker):
         step = self._upload(plan)
         input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
         mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
-        if payload.mrope_positions is not None:
-            input_data.set_mrope_position(payload.mrope_positions)
+        # A step with media rows carries its rotary positions; a later
+        # stage does not run the multimodal prep.
+        if step.mrope is not None:
+            input_data.set_mrope_position(step.mrope)
         return input_data
 
     def run_other(self):

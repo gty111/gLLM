@@ -1,6 +1,7 @@
 //! What the core hands the runner each step, and what it reports to clients.
 
 pub use crate::kv::StateOp;
+use crate::mm_rows::MmRows;
 
 /// One step of work. Rows are the decode prefix followed by the prefill
 /// suffix. Columns are per row.
@@ -17,6 +18,8 @@ pub struct BatchPlan {
     pub chain: bool,
     /// Request slot of each row.
     pub req: Vec<u32>,
+    /// Request id of each row.
+    pub seq: Vec<u64>,
     /// Device page-table row of each row and the pages it holds (empty
     /// when the runner owns rows).
     pub row: Vec<u32>,
@@ -85,9 +88,13 @@ pub struct BatchPlan {
     /// the request's prompt, its row `j` at row `j % rows_per_slot` of slot
     /// `slots[j / rows_per_slot]`. The runner writes them before the forward.
     pub mm_alloc: Vec<(u32, u32, Vec<u32>)>,
-    /// For each prefill row with media: `(req, slots per item)`, empty for
-    /// an item the row's prefill no longer reads.
-    pub mm_read: Vec<(u32, Vec<Vec<u32>>)>,
+    /// For a multimodal model's step with prefill rows: the rotary
+    /// positions, placeholder masks and media slots its rows read. `None`
+    /// when the runner embeds every token from its id (see
+    /// [`crate::mm_rows::build`]).
+    pub mm: Option<MmRows>,
+    /// Rows whose request's prompt shows media, decode rows included.
+    pub media_rows: usize,
     /// Media slots to zero, released after earlier steps read them. Before
     /// the forward the runner zeroes them, then applies `state_ops` (a
     /// restore may land on their pages), then encodes `mm_alloc` (a reset
@@ -151,6 +158,9 @@ pub struct Output {
     /// Per request, prompt tokens read from and newly written to the prefix
     /// cache, each sent with the request's first token.
     pub prompt_cache: Vec<(u64, u32, u32)>,
+    /// Prompts the front end does not know (expanded after it submitted
+    /// them), each sent with the request's first token.
+    pub prompts: Vec<(u64, Vec<i32>)>,
 }
 
 impl Output {
@@ -178,15 +188,110 @@ impl Output {
         }
     }
 
+    pub fn push_prompt(&mut self, seq_id: u64, prompt: Option<Vec<i32>>) {
+        if let Some(prompt) = prompt {
+            self.prompts.push((seq_id, prompt));
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.seq_ids.is_empty() && self.free_ids.is_empty() && self.errors.is_empty()
     }
 }
 
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
-pub const PLAN_HEADER: usize = 19;
+pub const PLAN_HEADER: usize = 22;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 12;
+pub const PLAN_VERSION: i64 = 18;
+
+/// A staged step's lengths as the runner's host reads them (`i32`, two to
+/// a word, the last word padded): each row's ctx, qlen, pages and sequence
+/// length (`ctx + qlen`), the query starts (`rows + 1`), then the longest
+/// sequence, the longest query and the page-table width (the most pages of
+/// a row, at least 1).
+fn lens_words(ctx: &[i64], qlen: &[i64], pages: &[i64]) -> Vec<i64> {
+    let n = ctx.len();
+    let mut halves: Vec<i32> = Vec::with_capacity(5 * n + 5);
+    halves.extend(ctx.iter().map(|&x| x as i32));
+    halves.extend(qlen.iter().map(|&x| x as i32));
+    halves.extend(pages.iter().map(|&x| x as i32));
+    halves.extend((0..n).map(|i| (ctx[i] + qlen[i]) as i32));
+    let mut start = 0i64;
+    halves.push(0);
+    for &q in qlen {
+        start += q;
+        halves.push(start as i32);
+    }
+    let max_seq = (0..n).map(|i| ctx[i] + qlen[i]).max().unwrap_or(0);
+    let max_query = qlen.iter().copied().max().unwrap_or(0);
+    let cols = pages.iter().copied().max().unwrap_or(0).max(1);
+    halves.extend_from_slice(&[max_seq as i32, max_query as i32, cols as i32]);
+    if halves.len() % 2 == 1 {
+        halves.push(0);
+    }
+    halves.as_chunks::<2>().0.iter()
+        .map(|p| ((p[1] as u32 as u64) << 32 | p[0] as u32 as u64) as i64)
+        .collect()
+}
+
+/// Two `i32` in a word, `lo` first.
+fn pair(lo: i64, hi: i64) -> i64 {
+    ((hi as i32 as u32 as u64) << 32 | lo as i32 as u32 as u64) as i64
+}
+
+/// A staged step's recurrent-state rows, given each row's committed block
+/// and its snapshot (`snapshot` empty or one block per row, -1 for none,
+/// taken at `snapshot_end`).
+///
+/// On the device, two runs of rows: whether the row starts from cached
+/// context, and the snapshot block that receives its state at the row end
+/// (-1 for none, or for a snapshot inside the row). On the runner's host:
+/// the numbers of checkpoints and of row-end copies; each row's checkpoint
+/// inside the row (its offset in the row and its block, two `i32` in a
+/// word, both -1 for none); then the rows with a row-end snapshot, their
+/// committed blocks and their snapshot blocks (each a run of `rows` words,
+/// the first `copies` used, the rest 0).
+fn ssm_words(
+    ctx: &[i64],
+    qlen: &[i64],
+    committed: &[i64],
+    snapshot: &[i64],
+    snapshot_end: &[i64],
+) -> (Vec<i64>, Vec<i64>) {
+    let n = ctx.len();
+    let mut dev: Vec<i64> = ctx.iter().map(|&c| (c > 0) as i64).collect();
+    let mut checkpoints = vec![pair(-1, -1); n];
+    let mut num_checkpoints = 0;
+    let (mut rows, mut src, mut dst) = (vec![0; n], vec![0; n], vec![0; n]);
+    let mut copies = 0;
+    for i in 0..n {
+        let end = ctx[i] + qlen[i];
+        let mut target = -1;
+        if let Some(&block) = snapshot.get(i)
+            && block >= 0
+        {
+            let point = snapshot_end[i];
+            assert!(ctx[i] < point && point <= end,
+                    "row {i} snapshots at {point}, outside ({}, {end}]", ctx[i]);
+            if point == end {
+                target = block;
+                (rows[copies], src[copies], dst[copies]) = (i as i64, committed[i], block);
+                copies += 1;
+            } else {
+                checkpoints[i] = pair(point - ctx[i], block);
+                num_checkpoints += 1;
+            }
+        }
+        dev.push(target);
+    }
+    let mut host = Vec::with_capacity(2 + 4 * n);
+    host.extend_from_slice(&[num_checkpoints, copies as i64]);
+    host.extend(checkpoints);
+    host.extend(rows);
+    host.extend(src);
+    host.extend(dst);
+    (dev, host)
+}
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -195,7 +300,8 @@ impl BatchPlan {
     /// decode_width, chain, rows, host tokens, staged (0/1), staged ids,
     /// table writes, admitted, state ops,
     /// snapshots, released, table rows, state width, media-encode words,
-    /// media-read words, media zeroes.
+    /// media-row words, media zeroes, rotary-position words, media-input
+    /// words, rows of requests with media.
     ///
     /// Then the device section, one contiguous run the runner uploads as
     /// is: the table writes (`rows, cols, pages`), each row's
@@ -208,9 +314,12 @@ impl BatchPlan {
     /// top-k as `i32`, the repetition penalty as `f32` and its penalty-pool
     /// row, each a run of rows, packed two to a word), then
     /// each row's `state width` recurrent-state blocks and, with recurrent
-    /// state, two runs of rows: whether the row starts from cached context,
-    /// and the snapshot block that receives its state at the row end (-1
-    /// for none, or for a snapshot inside the row).
+    /// state, the device runs of [`ssm_words`]. Last, with media rows
+    /// (see [`MmRows`]): with mrope, the `[3, tokens]` rotary positions of
+    /// every row; then the placeholder mask of the prefill tokens, a byte
+    /// per token (`MEDIA`, `STRAY` or 0), eight to a word; each placeholder's media slot, then its
+    /// row in the slot; each MTP placeholder's batch position, slot and row
+    /// in the slot, each a run.
     ///
     /// A step is staged when the core names device page-table rows.
     /// A verify row's ids are `-(req + 1)` and `width - 1` zeros: the
@@ -218,10 +327,18 @@ impl BatchPlan {
     /// `ctx` with the accepted length, on the device.
     ///
     /// Then the host section: req, row, ctx, qlen, device_input, samples, next,
-    /// logprobs, prompt logprobs, prev row, tokens, admitted `(req, seq_id)` pairs, state ops
+    /// logprobs, prompt logprobs, prev row, seq, tokens, admitted `(req, seq_id)` pairs, state ops
     /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released,
-    /// media encodes (`req, item, n, n slots` each), media reads (`req,
-    /// items`, then `n, n slots` per item), media zeroes.
+    /// media encodes (`req, item, n, n slots` each), media rows, media
+    /// zeroes, and for a staged step the lengths (see [`lens_words`]) and,
+    /// with recurrent state, the snapshot rows (see [`ssm_words`]).
+    /// Media rows, present with prefill rows to embed: the
+    /// placeholders and MTP placeholders of the step, flags (1: an MTP
+    /// input waits for an encoder, 2: a placeholder's item holds no slots,
+    /// 4: a prompt without media shows a placeholder id, 8: the MTP head
+    /// reads media rows),
+    /// then per prefill row its placeholders, then its MTP input's (-1:
+    /// none, -2: waiting).
     pub fn encode(&self) -> Vec<u8> {
         let n = self.req.len();
         let verify = if self.decode_width > 1 { self.num_decode } else { 0 };
@@ -255,13 +372,20 @@ impl BatchPlan {
             self.row.len() as i64,
             if staged { self.state_width as i64 } else { 0 },
             self.mm_alloc.iter().map(|(_, _, s)| 3 + s.len()).sum::<usize>() as i64,
-            self.mm_read
-                .iter()
-                .map(|(_, items)| 2 + items.iter().map(|s| 1 + s.len()).sum::<usize>())
-                .sum::<usize>() as i64,
+            self.mm.as_ref().map_or(0, |m| 3 + 2 * m.visual.len()) as i64,
             self.mm_zero.len() as i64,
+            self.mm.as_ref().map_or(0, |m| m.positions.len()) as i64,
+            self.mm.as_ref().map_or(0, |m| {
+                m.mask.len().div_ceil(8) + 2 * m.slot.len() + 3 * m.mtp_idx.len()
+            }) as i64,
+            self.media_rows as i64,
         ]);
         debug_assert_eq!(w.len(), PLAN_HEADER);
+        let lens: (Vec<i64>, Vec<i64>) = (
+            self.ctx.iter().map(|&x| x as i64).collect(),
+            self.qlen.iter().map(|&x| x as i64).collect(),
+        );
+        let mut ssm_host = Vec::new();
         // Device section.
         w.extend(self.table_row.iter().map(|&x| x as i64));
         w.extend(self.table_col.iter().map(|&x| x as i64));
@@ -312,12 +436,24 @@ impl BatchPlan {
             debug_assert_eq!(self.row_state.len(), n * self.state_width);
             w.extend(self.row_state.iter().map(|&b| b as i64));
             if self.state_width > 0 {
-                w.extend(self.ctx.iter().map(|&c| (c > 0) as i64));
-                w.extend((0..n).map(|i| match self.snapshot.get(i) {
-                    Some(&block) if block >= 0
-                        && self.snapshot_end[i] == self.ctx[i] + self.qlen[i] => block as i64,
-                    _ => -1,
-                }));
+                let committed: Vec<i64> = self.row_state.iter().step_by(self.state_width)
+                    .map(|&b| b as i64).collect();
+                let snapshot: Vec<i64> = self.snapshot.iter().map(|&x| x as i64).collect();
+                let snapshot_end: Vec<i64> = self.snapshot_end.iter().map(|&x| x as i64).collect();
+                let (dev, host) = ssm_words(&lens.0, &lens.1, &committed, &snapshot, &snapshot_end);
+                w.extend(dev);
+                ssm_host = host;
+            }
+        }
+        if let Some(mm) = &self.mm {
+            w.extend_from_slice(&mm.positions);
+            w.extend(mm.mask.chunks(8).map(|c| {
+                let mut b = [0u8; 8];
+                b[..c.len()].copy_from_slice(c);
+                i64::from_le_bytes(b)
+            }));
+            for run in [&mm.slot, &mm.off, &mm.mtp_idx, &mm.mtp_slot, &mm.mtp_off] {
+                w.extend_from_slice(run);
             }
         }
         // Host section.
@@ -331,6 +467,7 @@ impl BatchPlan {
         w.extend(self.logprobs.iter().map(|&x| x as i64));
         w.extend(self.prompt_logprobs.iter().map(|&x| x as i64));
         w.extend(self.prev_row.iter().map(|&x| x as i64));
+        w.extend(self.seq.iter().map(|&x| x as i64));
         w.extend(self.tokens.iter().map(|&x| x as i64));
         for &(req, seq_id) in &self.admitted {
             w.extend_from_slice(&[req as i64, seq_id as i64]);
@@ -349,18 +486,187 @@ impl BatchPlan {
             w.extend_from_slice(&[*req as i64, *item as i64, slots.len() as i64]);
             w.extend(slots.iter().map(|&x| x as i64));
         }
-        for (req, items) in &self.mm_read {
-            w.extend_from_slice(&[*req as i64, items.len() as i64]);
-            for slots in items {
-                w.push(slots.len() as i64);
-                w.extend(slots.iter().map(|&x| x as i64));
-            }
+        if let Some(mm) = &self.mm {
+            let waiting = mm.mtp.contains(&-2) as i64;
+            let missing = (mm.slot.contains(&-1) || mm.mtp_slot.contains(&-1)) as i64;
+            let stray = mm.mask.contains(&crate::mm_rows::STRAY) as i64;
+            let mtp = mm.mtp.iter().any(|&c| c != -1) as i64;
+            w.extend_from_slice(&[mm.slot.len() as i64, mm.mtp_idx.len() as i64,
+                                  waiting | missing << 1 | stray << 2 | mtp << 3]);
+            w.extend_from_slice(&mm.visual);
+            w.extend_from_slice(&mm.mtp);
         }
         w.extend(self.mm_zero.iter().map(|&x| x as i64));
+        if staged {
+            let pages: Vec<i64> = self.row_pages.iter().map(|&x| x as i64).collect();
+            w.extend(lens_words(&lens.0, &lens.1, &pages));
+            w.extend(ssm_host);
+        }
         let mut out = Vec::with_capacity(8 * w.len());
         for x in w {
             out.extend_from_slice(&x.to_le_bytes());
         }
         out
+    }
+}
+
+/// Rows of a step built on the host, for forwards the core does not plan
+/// (warmup and graph capture, eager speculative forwards, DP fillers).
+#[derive(Debug, Clone, Default)]
+pub struct HostRows {
+    /// Per row: cached context, then its input ids.
+    pub ctx: Vec<i64>,
+    pub ids: Vec<Vec<i64>>,
+    /// Per row: device page-table row and the pages it holds.
+    pub table: Vec<i64>,
+    pub pages: Vec<i64>,
+    /// `state_width` recurrent-state blocks per row, packed by row.
+    pub state_width: usize,
+    pub state: Vec<i64>,
+    /// `int32 [5, n]` (see [`crate::sampling::pack`]).
+    pub sampling: Vec<i32>,
+    /// The leading `num_decode` rows verify, `decode_width` ids each.
+    pub num_decode: usize,
+    pub decode_width: usize,
+    /// Empty, or per row the recurrent-state snapshot block (-1 for none)
+    /// and the position it is taken at.
+    pub snapshot: Vec<i64>,
+    pub snapshot_end: Vec<i64>,
+}
+
+impl HostRows {
+    /// The rows as a staged plan (the layout of [`BatchPlan::encode`]):
+    /// the row meta `ctx, qlen, start, table row, pages` (the speculative
+    /// columns 0), every row's ids, the query starts, the sampling runs,
+    /// the state blocks and, with state, whether each row starts from
+    /// cached context and its snapshot. No row names a request: the
+    /// `last_token` slots and the host section's request fields are 0,
+    /// `next`, logprobs, prompt logprobs and predecessor rows -1; then the
+    /// snapshots, the lengths and the snapshot rows.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let n = self.ctx.len();
+        if self.ids.len() != n || self.table.len() != n || self.pages.len() != n {
+            return Err(format!(
+                "host rows: {n} contexts, {} id rows, {} table rows, {} page counts",
+                self.ids.len(), self.table.len(), self.pages.len()));
+        }
+        if self.state.len() != n * self.state_width {
+            return Err(format!("host rows: {} state blocks for {n} rows of {}",
+                               self.state.len(), self.state_width));
+        }
+        if !self.snapshot.is_empty() && (self.snapshot.len() != n || self.snapshot_end.len() != n) {
+            return Err(format!("host rows: {} snapshots, {} ends for {n} rows",
+                               self.snapshot.len(), self.snapshot_end.len()));
+        }
+        if self.sampling.len() != 5 * n {
+            return Err(format!("host rows: {} sampling words for {n} rows", self.sampling.len()));
+        }
+        let num_ids: usize = self.ids.iter().map(Vec::len).sum();
+        let mut header = [0i64; PLAN_HEADER];
+        header[0] = PLAN_VERSION;
+        header[2] = self.num_decode as i64;
+        header[3] = self.decode_width as i64;
+        header[5] = n as i64;
+        header[7] = 1;
+        header[8] = num_ids as i64;
+        header[12] = self.snapshot.len() as i64;
+        header[15] = self.state_width as i64;
+        let mut w: Vec<i64> = Vec::with_capacity(PLAN_HEADER + 22 * n + num_ids + self.state.len());
+        w.extend_from_slice(&header);
+        w.extend(std::iter::repeat_n(0, n));
+        let mut start = 0i64;
+        for i in 0..n {
+            let qlen = self.ids[i].len() as i64;
+            w.extend_from_slice(&[self.ctx[i], qlen, start, self.table[i], self.pages[i], 0, 0, 0]);
+            start += qlen;
+        }
+        for row in &self.ids {
+            w.extend_from_slice(row);
+        }
+        let mut start = 0i64;
+        w.push(0);
+        for row in &self.ids {
+            start += row.len() as i64;
+            w.push(start);
+        }
+        let mut halves: Vec<u32> = self.sampling.iter().map(|&x| x as u32).collect();
+        if halves.len() % 2 == 1 {
+            halves.push(0);
+        }
+        w.extend(halves.as_chunks::<2>().0.iter().map(|p| ((p[1] as u64) << 32 | p[0] as u64) as i64));
+        w.extend_from_slice(&self.state);
+        let qlen: Vec<i64> = self.ids.iter().map(|r| r.len() as i64).collect();
+        let mut ssm_host = Vec::new();
+        if self.state_width > 0 {
+            let committed: Vec<i64> = self.state.iter().step_by(self.state_width).copied().collect();
+            let (dev, host) = ssm_words(&self.ctx, &qlen, &committed, &self.snapshot, &self.snapshot_end);
+            w.extend(dev);
+            ssm_host = host;
+        }
+        // Host section: req, ctx, qlen, device_input, samples, then next,
+        // logprobs, prompt logprobs, prev row, seq, the snapshots, the
+        // lengths and the snapshot rows.
+        w.extend(std::iter::repeat_n(0, 5 * n));
+        w.extend(std::iter::repeat_n(-1, 4 * n));
+        w.extend(std::iter::repeat_n(0, n));
+        w.extend_from_slice(&self.snapshot);
+        w.extend_from_slice(&self.snapshot_end);
+        w.extend(lens_words(&self.ctx, &qlen, &self.pages));
+        w.extend(ssm_host);
+        Ok(w.iter().flat_map(|x| x.to_le_bytes()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn halves(words: &[i64]) -> Vec<i32> {
+        words.iter().flat_map(|&w| [w as i32, (w >> 32) as i32]).collect()
+    }
+
+    #[test]
+    fn lens_carry_rows_starts_and_maxima() {
+        let h = halves(&lens_words(&[3, 0], &[1, 5], &[1, 2]));
+        assert_eq!(h, [3, 0, 1, 5, 1, 2, 4, 5, 0, 1, 6, 5, 5, 2]);
+        // An odd count pads the last word; no pages still means one column.
+        let h = halves(&lens_words(&[7], &[2], &[0]));
+        assert_eq!(h, [7, 2, 0, 9, 0, 2, 9, 2, 1, 0]);
+    }
+
+    #[test]
+    fn ssm_rows_split_row_end_copies_from_checkpoints() {
+        // Row 0 snapshots at its end, row 1 inside, row 2 not at all.
+        let (dev, host) = ssm_words(&[0, 16, 4], &[32, 40, 1], &[7, 8, 9], &[3, 5, -1], &[32, 48, 0]);
+        assert_eq!(dev, [0, 1, 1, 3, -1, -1]);
+        assert_eq!(host[..2], [1, 1]);
+        assert_eq!(halves(&host[2..5]), [-1, -1, 32, 5, -1, -1]);
+        assert_eq!(host[5..], [0, 0, 0, 7, 0, 0, 3, 0, 0]);
+        // Without snapshots: no work, every row's target -1.
+        let (dev, host) = ssm_words(&[0, 2], &[1, 1], &[1, 2], &[], &[]);
+        assert_eq!(dev, [0, 1, -1, -1]);
+        assert_eq!(host[..2], [0, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside")]
+    fn ssm_snapshot_outside_its_row_is_a_bug() {
+        ssm_words(&[8], &[4], &[1], &[2], &[8]);
+    }
+
+    #[test]
+    fn host_rows_end_with_their_lens() {
+        let rows = HostRows {
+            ctx: vec![4, 0],
+            ids: vec![vec![1], vec![2, 3, 4]],
+            table: vec![0, 1],
+            pages: vec![1, 1],
+            sampling: vec![0; 10],
+            ..Default::default()
+        };
+        let bytes = rows.encode().unwrap();
+        let words: Vec<i64> = bytes.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b)).collect();
+        let tail = halves(&words[words.len() - 7..]);
+        assert_eq!(tail, [4, 0, 1, 3, 1, 1, 5, 3, 0, 1, 4, 5, 3, 1]);
     }
 }

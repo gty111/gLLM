@@ -3,11 +3,13 @@ pub mod backend;
 pub mod http;
 pub mod launcher;
 pub mod mrope;
+pub mod offline;
 pub mod render;
 pub mod server;
 pub mod sleep;
 pub mod wire;
 pub mod chat_input;
+pub mod encoder;
 
 #[cfg(feature = "python")]
 mod literals;

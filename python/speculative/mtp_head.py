@@ -24,12 +24,6 @@ from gllm.speculative.repetition_penalty import apply_speculative_penalties
 
 
 
-def _has_media(seq) -> bool:
-    """Whether a request's prompt carries media (on a later pipeline stage
-    only its media inputs are known)."""
-    return (getattr(seq, "_media", None) is not None
-            or getattr(seq, "mm_contents", None) is not None)
-
 class MtpHeadDrafter(Drafter):
     def __init__(self, runner):
         self.attach(runner)
@@ -101,15 +95,11 @@ class MtpHeadDrafter(Drafter):
         r = self.runner
         if getattr(r.model, "mtp", None) is None:
             return False
-        mm_seqs = [s for s in input_data.seqs if _has_media(s)]
-        first = input_data.num_decode_rows()
-        mm_prefills = [first + i for i, s in enumerate(input_data.seqs[first:])
-                       if _has_media(s)]
-        visual_chunks = getattr(r, "_mtp_prefill_visual", {})
-        if mm_seqs and (
+        visual = getattr(r, "_mtp_prefill_visual", None)
+        if input_data.media_rows and (
             not is_first_pp_rank()
             or not getattr(r.model.mtp, "supports_visual_inputs", False)
-            or any(visual_chunks.get(row) is None for row in mm_prefills)
+            or (visual is not None and not visual.ready)
         ):
             # The last PP rank must own the shifted visual rows. Partial
             # encoder delivery may also lack the next chunk's first row.
@@ -191,7 +181,7 @@ class MtpHeadDrafter(Drafter):
         head = r.model.mtp
         write_kv = getattr(head, "write_kv", None)
         visual_inputs = r._mtp_shifted_visual_inputs(input_data)
-        r._mtp_prefill_visual = {}
+        r._mtp_prefill_visual = None
         if visual_inputs is None and self._replay_kv(input_data, target_hidden[:ntok]):
             return
         if write_kv is None:
@@ -307,8 +297,8 @@ class MtpHeadDrafter(Drafter):
             def sample_step(logits):
                 return logits.argmax(dim=-1).to(torch.int64)
         elif sparse:
-            temps, top_ks, top_ps = r._mtp_sample_params(decode_seqs, dev)
-            k_pad = r._mtp_kpad(decode_seqs)
+            temps, top_ks, top_ps = r._mtp_sample_params(nd)
+            k_pad = r._mtp_kpad(nd)
 
             def sample_step(logits):
                 qv, qi = r._mtp_sparse_probs(logits, temps, top_ks, top_ps, k_pad)
@@ -324,7 +314,7 @@ class MtpHeadDrafter(Drafter):
                 return tok
         else:
             def sample_step(logits):
-                q = r._mtp_probs_from_logits(logits, decode_seqs)  # [nd, vocab]
+                q = r._mtp_probs_from_logits(logits, nd)  # [nd, vocab]
                 tok = (
                     torch.multinomial(q, num_samples=1, generator=gen)
                     .squeeze(1)
@@ -463,11 +453,9 @@ class MtpHeadDrafter(Drafter):
         if bucket > nd:
             self._d_hidden[nd:bucket].zero_()
         if sampled:
-            # Fill per-seq sampling params into the static buffers the graph
-            # reads. Via the pinned staging (D2D copies here) -- the previous
-            # ``torch.tensor(list, device=cuda)`` form was three pageable H2Ds,
-            # i.e. three implicit stream syncs per draft chain.
-            _temps, _top_ks, _top_ps = r._mtp_sample_params(decode_seqs, dev)
+            # Copy the plan's sampling inputs, already on the device, into the
+            # static buffers the graph reads.
+            _temps, _top_ks, _top_ps = r._mtp_sample_params(nd)
             self._d_temp[:nd, 0].copy_(_temps.squeeze(1))
             self._d_topk[:nd].copy_(_top_ks)
             self._d_topp[:nd].copy_(_top_ps)

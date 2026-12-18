@@ -5,13 +5,15 @@ import numpy as np
 import pytest
 import torch
 
+from gllm.layers.sampler import Sampler
+from gllm._engine_core import sampling_params
 from gllm.speculative import mtp as mtp_module
 from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.relay import DraftSeeds
-from staged_steps import staged_verify_step
+from staged_steps import sample_rows, staged_verify_step
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
@@ -20,12 +22,15 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is require
 def _staged_sample_input(seqs, memory_manager):
     """An input whose sampling rows ``seqs`` give, as ordinary sampling
     reads them from a staged step."""
-    from gllm.runtime.input_data import InputData, pack_sampling
+    from gllm.runtime.input_data import InputData
+    from staged_steps import pack_sampling
 
     data = InputData.__new__(InputData)
     data.seqs, data.memory_manager = seqs, memory_manager
     sampling = pack_sampling(seqs, memory_manager.vocab_size)
     data.row_penalty_cpu, data.row_penalty_row_cpu = sampling[3].view(np.float32), sampling[4]
+    data.row_sampling_cpu = sampling.reshape(-1)
+    data.row_seq_cpu = np.array([getattr(s, "seq_id", 0) for s in seqs], dtype=np.int64)
     data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling.reshape(-1)).cuda())
     data.prepare_sample()
     return data
@@ -86,7 +91,7 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
     runner._mtp_step = 0
     runner._mtp_draft_graph = True
     runner._record_mtp_metrics = lambda *args: None
-    runner.sampler = SimpleNamespace(_structured=None)
+    runner.sampler = Sampler()
     drafts = torch.ones(n, k, device="cuda", dtype=torch.int64)
     q = torch.zeros(n, k, vocab, device="cuda")
     q[:, :, 1] = 1
@@ -140,12 +145,10 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
 def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     dspark, sampled_peer, temperature, top_k,
 ):
-    from gllm.layers.sampler import Sampler
-
     runner = MtpMixin()
-    seqs = [SimpleNamespace(seq_id=1, temperature=temperature, top_k=top_k)]
+    seqs = [SimpleNamespace(seq_id=1, temperature=temperature, top_k=top_k, top_p=1.0)]
     if sampled_peer:
-        seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2))
+        seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2, top_p=1.0))
     runner._mtp_can_sample = True
     runner._mtp_async_state = SimpleNamespace(batch_size=len(seqs))
     runner._mtp_draft_graph = runner._mtp_verify_graph = True
@@ -154,8 +157,10 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
                        else MtpHeadDrafter(runner))
     runner._drafter.greedy_graphs = {4: object()}
     runner._verify_size_to_graph = {4: object()}
-    flags = Sampler._get_sampling_flags(SimpleNamespace(seqs=seqs))
-    assert runner.mtp_async_can_chain(seqs) == flags["is_all_greedy"]
+    flags = sample_rows(seqs)["sample_flags"]
+    # The engine core passes each row's top-k as the plan stages it.
+    top_ks = [sampling_params(seq, 1024)[2] for seq in seqs]
+    assert runner.mtp_async_can_chain(top_ks) == flags.all_greedy
 
 
 @cuda
@@ -165,12 +170,11 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
 def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     monkeypatch, backend, asynchronous, temperature, top_k,
 ):
-    from gllm.layers.sampler import Sampler
     from gllm.runtime.input_data import InputData
 
     runner, seqs, hidden = _runner(monkeypatch, asynchronous=asynchronous, sparse=False)
     runner.memory_manager.dtype = torch.bfloat16
-    runner.memory_manager.build_repetition_penalty_mask = lambda seqs, rows, penalties: None
+    runner.memory_manager.build_repetition_penalty_mask = lambda seqs, ids, rows, penalties: None
     runner.capture_sizes = [3]
     runner._mtp_draft_graph = backend != "mtp_eager"
     for seq in seqs:
@@ -219,7 +223,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     vocab = 129  # Larger than the erroneous 65-slot route.
     runner.memory_manager.vocab_size = vocab
     runner.memory_manager.dtype = torch.bfloat16
-    runner.memory_manager.build_repetition_penalty_mask = lambda seqs, rows, penalties: None
+    runner.memory_manager.build_repetition_penalty_mask = lambda seqs, ids, rows, penalties: None
     for seq in seqs:
         seq.temperature, seq.top_k, seq.top_p = temperature, top_k, 1.
         seq.repetition_penalty = 1.
@@ -397,10 +401,10 @@ def test_target_temperature_gate_matches_real_ordinary_entry(
 ):
     from gllm.layers import sampler as sampler_module
 
-    seqs = [SimpleNamespace(temperature=temperature, top_k=4)]
+    seqs = [SimpleNamespace(temperature=temperature, top_k=4, top_p=1.)]
     rows = [[0., -1., -2., -3.]]
     if context != "solo":
-        seqs.append(SimpleNamespace(temperature=.6,
+        seqs.append(SimpleNamespace(temperature=.6, top_p=1.,
                                    top_k=1 if context == "greedy_peer" else 4))
         rows.append([-.5, .2, 1., -1.])
     logits = torch.tensor(rows, dtype=dtype, device="cuda")
@@ -409,7 +413,7 @@ def test_target_temperature_gate_matches_real_ordinary_entry(
     ps = torch.ones(len(seqs), device="cuda")
     ps[0] = logits[0].softmax(-1)[0].float()
     data = SimpleNamespace(seqs=seqs, temperature=temps, top_k=ks, top_p=ps,
-                           needs_repetition_penalty=False)
+                           **sample_rows(seqs))
     captured = []
     def sample(weights, count):
         assert count == 1
@@ -423,7 +427,7 @@ def test_target_temperature_gate_matches_real_ordinary_entry(
     greedy = ks == 1
     expected[greedy] = 0
     expected[greedy, tokens[greedy]] = 1
-    need_temperature = ordinary._get_sampling_flags(data)["need_temperature"]
+    need_temperature = data.sample_flags.temperature
     original = logits.clone()
     actual = MtpMixin._mtp_target_probs_static(
         logits, temps[:, None], ks, ps, need_temperature=need_temperature)

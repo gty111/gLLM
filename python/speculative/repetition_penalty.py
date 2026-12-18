@@ -83,14 +83,15 @@ class SpeculativeRepetitionPenalty:
     values: torch.Tensor
 
     @classmethod
-    def prepare(cls, manager, seqs, rows, penalties):
-        """``rows`` and ``penalties`` hold each seq's penalty-pool row and
-        repetition penalty, as the engine core packed them (host arrays)."""
+    def prepare(cls, manager, seqs, seq_ids, rows, penalties):
+        """``seq_ids``, ``rows`` and ``penalties`` hold each row's request,
+        penalty-pool row and repetition penalty, as the engine core packed
+        them (host arrays)."""
         if not np.asarray(rows).any():
             return None
         # The pool seeds each request's prompt once; the commit below adds
         # the accepted tokens on the device.
-        history = manager.build_repetition_penalty_mask(seqs, rows, penalties)
+        history = manager.build_repetition_penalty_mask(seqs, seq_ids, rows, penalties)
         if history is None:
             return None
         slots = async_tensor_h2d(

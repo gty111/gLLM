@@ -46,25 +46,6 @@ def row_index(pages: Sequence[int], rows: int, per_page: int) -> Tuple[List[int]
     return page, off
 
 
-def copy_runs(
-    src_pages: Sequence[int], src_per_page: int, src_lo: int,
-    dst_pages: Sequence[int], dst_per_page: int, dst_lo: int,
-    rows: int,
-) -> List[Tuple[int, int, int, int, int]]:
-    """Split a copy of ``rows`` rows between two paged layouts into runs that
-    are contiguous on both sides: ``(src_page, src_row, dst_page, dst_row, n)``."""
-    runs = []
-    i = 0
-    while i < rows:
-        s, d = src_lo + i, dst_lo + i
-        sp, so = divmod(s, src_per_page)
-        dp, do = divmod(d, dst_per_page)
-        n = min(src_per_page - so, dst_per_page - do, rows - i)
-        runs.append((src_pages[sp], so, dst_pages[dp], do, n))
-        i += n
-    return runs
-
-
 class PagedRows:
     """A seq's visual rows read in place from arena pages.
 

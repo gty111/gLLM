@@ -32,6 +32,9 @@ pub struct AppState {
     pub max_model_len: u32,
     /// LM node of encoder disaggregation (see `backend::DISAGG_ITEMS_KEY`).
     pub disagg_lm: bool,
+    /// On an LM node: each modality's placeholder text in the chat template
+    /// (`chat::media_placeholders`).
+    pub media_placeholders: std::collections::HashMap<String, String>,
     /// DeepSeek V4 checkpoint whose own encoder predates the 0731 effort
     /// prompts (see `chat::legacy_v4_effort`).
     pub legacy_v4_effort: bool,

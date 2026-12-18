@@ -140,6 +140,7 @@ def _backend_validation_runner(requested):
     runner.max_running_seqs = 8
     runner.page_size = 16
     runner.use_mla = False
+    runner.use_mm = False
     runner.model_loader = SimpleNamespace(config=SimpleNamespace())
     return runner
 

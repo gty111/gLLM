@@ -31,7 +31,8 @@ def test_resolved_tokens_update_pool_and_mask_without_host_sync():
     # Pool rows as the engine core hands them out: none without a penalty.
     rows = np.array([1, 0, 2])
     penalties = np.float32([1.05, 1.0, 0.8])
-    mask = manager.build_repetition_penalty_mask(seqs, rows, penalties)
+    mask = manager.build_repetition_penalty_mask(
+        seqs, [s.seq_id for s in seqs], rows, penalties)
     # The CPU view holds FutureMap placeholders; the real tokens live on GPU.
     input_data = SimpleNamespace(
         repetition_penalty=mask,

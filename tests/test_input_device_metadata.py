@@ -12,13 +12,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 PAGE = 16
 
 
-def _input_data(max_rows=8, max_len=4096):
+def _input_data(max_rows=8, max_len=4096, use_mla=False):
     from gllm.runtime.input_data import InputData
 
     mm = SimpleNamespace(
-        page_size=PAGE, use_mla=False, use_recurrent_state=False, use_ssm_cache=False,
+        page_size=PAGE, use_mla=use_mla, kv_head_dim=576, use_recurrent_state=False,
+        use_ssm_cache=False,
         dtype=torch.bfloat16, vocab_size=1000, requires_mrope_buffer=True,
-        build_repetition_penalty_mask=lambda seqs, rows, penalties: None,
+        build_repetition_penalty_mask=lambda seqs, ids, rows, penalties: None,
     )
     return InputData(True, mm, max_len, max_running_seqs=max_rows)
 
@@ -118,6 +119,60 @@ def test_random_batches_over_many_steps():
             seq.to_compute_token_num = 0
 
 
+def _mla_reference(ctx, qlen, nd, workspace):
+    """MLA's decode/prefill views and context chunks of a staged step, as
+    the runner once computed them on the host."""
+    ctx, qlen = torch.tensor(ctx, dtype=torch.int32), torch.tensor(qlen, dtype=torch.int32)
+    seq_lens = ctx + qlen
+    qsl = torch.zeros(len(ctx) + 1, dtype=torch.int32)
+    qsl[1:] = torch.cumsum(qlen, 0)
+    context = ctx[nd:]
+    k = int((context > 0).sum())
+    size = (workspace // k) // PAGE * PAGE
+    num_chunks = -(-int(context.max()) // size)
+    starts = torch.arange(num_chunks, dtype=torch.int32).unsqueeze(1).expand(-1, len(context)) * size
+    lens = (torch.min(context.unsqueeze(0), starts + size) - starts).clamp(min=0)
+    cu = torch.zeros(num_chunks, len(context) + 1, dtype=torch.int32)
+    torch.cumsum(lens, dim=1, out=cu[:, 1:], dtype=torch.int32)
+    return dict(
+        decode_seq_lens=seq_lens[:nd].tolist(), decode_max_query_len=int(qlen[:nd].max()),
+        prefill_qsl=(qsl[nd:] - qsl[nd]).tolist(), prefill_max_query_len=int(qlen[nd:].max()),
+        max_context_len=int(context.max()), starts=starts.tolist(), cu=cu.tolist(),
+        seq_tot=lens.sum(dim=1).tolist(), max_seq_lens=lens.max(dim=1).values.tolist())
+
+
+def test_mla_metadata_of_a_mixed_step():
+    """Decode rows and prefill rows with long cached contexts: MLA's views of
+    the step and the chunks its prefill rows read the context back in."""
+    idata = _input_data(max_rows=8, max_len=1 << 18, use_mla=True)
+    pool = list(range(1, 20_000))
+    ctx, qlen, nd = [300, 7, 0, 40_000, 150_000, 33], [1, 1, 50, 200, 17, 64], 2
+    seqs = []
+    for i, (c, q) in enumerate(zip(ctx, qlen)):
+        seq = _Seq(i, [1] * (c + q))
+        seq.computed_token_num, seq.to_compute_token_num = c, q
+        seq.grow_pages(pool)
+        seqs.append(seq)
+    idata.stage_sequences(seqs, recorded_rows(seqs), layout=recorded_layout(idata, seqs),
+                          num_decodes=nd)
+    idata.copy_to_input_buffer()
+    torch.cuda.synchronize()
+    ref = _mla_reference(ctx, qlen, nd, idata.chunked_prefill_workspace_size)
+    meta = idata.metadata
+    assert (meta.num_decodes, meta.num_prefills) == (nd, len(ctx) - nd)
+    assert meta.decode.seq_lens.tolist() == ref["decode_seq_lens"]
+    assert meta.decode.max_query_len == ref["decode_max_query_len"]
+    prefill = meta.prefill
+    assert prefill.query_start_loc.tolist() == ref["prefill_qsl"]
+    assert prefill.max_query_len == ref["prefill_max_query_len"]
+    assert prefill.context_lens.tolist() == ctx[nd:]
+    assert idata.max_context_len == ref["max_context_len"]
+    chunks = prefill.chunked_context
+    assert chunks.starts.tolist() == ref["starts"]
+    assert chunks.cu_seq_lens.tolist() == ref["cu"]
+    assert (chunks.seq_tot, chunks.max_seq_lens) == (ref["seq_tot"], ref["max_seq_lens"])
+
+
 class _CoreRunner:
     """Runs the engine core's plans through the staged input path and checks
     the derived device metadata against the pages each row's device
@@ -177,10 +232,10 @@ class _CoreRunner:
     def collect(self, step):
         return self.pending.pop(step)
 
-    def speculate(self, seq_ids, ctx):
+    def speculate(self, seq_ids, reqs, ctx):
         return False
 
-    def can_chain(self, seq_ids):
+    def can_chain(self, seq_ids, top_ks):
         return False
 
 

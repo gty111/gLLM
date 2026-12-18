@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from gllm.layers import sampler
+from staged_steps import sample_rows
 
 # The sampling semantics checks run on the host; the FlashInfer threshold
 # kernel test is the only CUDA one.
@@ -179,10 +180,10 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
     from types import SimpleNamespace
     from gllm.speculative.mtp import MtpMixin
 
-    seqs = [SimpleNamespace(temperature=1.+5e-6, top_k=4)]
+    seqs = [SimpleNamespace(temperature=1.+5e-6, top_k=4, top_p=1.)]
     values = [[0., -1., -2., -3.]]
     if context != "solo":
-        seqs.append(SimpleNamespace(temperature=.6,
+        seqs.append(SimpleNamespace(temperature=.6, top_p=1.,
                                    top_k=1 if context == "greedy_peer" else 4))
         values.append([-.5, .2, 1., -1.])
     logits = torch.tensor(values)
@@ -191,7 +192,7 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
     ps = torch.ones(len(seqs))
     ps[0] = logits[0].softmax(-1)[0]
     data = SimpleNamespace(seqs=seqs, temperature=temps, top_k=ks, top_p=ps,
-                           needs_repetition_penalty=False)
+                           **sample_rows(seqs))
     captured = []
     def sample(weights, count):
         assert count == 1
@@ -208,7 +209,7 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
             expected[i, tokens[i]] = 1.
     actual = MtpMixin._mtp_target_probs_static(
         logits, temps[:, None], ks, ps,
-        need_temperature=ordinary._get_sampling_flags(data)["need_temperature"],
+        need_temperature=data.sample_flags.temperature,
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -245,21 +246,21 @@ def test_target_bf16_mixed_greedy_scaling_tie_matches_ordinary(monkeypatch, samp
     from types import SimpleNamespace
     from gllm.speculative.mtp import MtpMixin
 
-    seqs = [SimpleNamespace(temperature=.6, top_k=1),
-            SimpleNamespace(temperature=1., top_k=2 if sampled_peer else 1)]
+    seqs = [SimpleNamespace(temperature=.6, top_k=1, top_p=1.),
+            SimpleNamespace(temperature=1., top_k=2 if sampled_peer else 1, top_p=1.)]
     logits = torch.tensor([[1.21875, 1.2265625], [0., -1.]], dtype=torch.bfloat16)
-    data = SimpleNamespace(seqs=seqs, needs_repetition_penalty=False,
+    data = SimpleNamespace(seqs=seqs, **sample_rows(seqs),
                            temperature=torch.tensor([.6, 1.], dtype=torch.bfloat16),
                            top_k=torch.tensor([s.top_k for s in seqs]),
                            top_p=torch.ones(2, dtype=torch.bfloat16))
     monkeypatch.setattr(sampler, "top_k_top_p_sampling_from_probs", None)
     ordinary = sampler.Sampler()
     tokens = ordinary.forward_gpu(logits.clone(), data)
-    flags = ordinary._get_sampling_flags(data)
+    flags = data.sample_flags
     # Entirely greedy batches bypass temperature scaling in both paths.
     actual = MtpMixin._mtp_target_probs_static(
         logits, data.temperature[:, None], data.top_k, data.top_p,
-        need_temperature=flags["need_temperature"] and not flags["is_all_greedy"])
+        need_temperature=flags.temperature and not flags.all_greedy)
     assert tokens[0].item() == (0 if sampled_peer else 1)
     assert actual[0].tolist() == ([1., 0.] if sampled_peer else [0., 1.])
     if not sampled_peer:

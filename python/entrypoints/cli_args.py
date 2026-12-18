@@ -117,6 +117,18 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
         ),
     )
     p.add_argument(
+        "--vision-attention-backend",
+        type=str,
+        choices=["auto", "fa4", "flashinfer", "fa3"],
+        default="auto",
+        help=(
+            "Attention kernel of the vision tower, independent of "
+            "--attention-backend. 'auto' takes the first of fa4, flashinfer, "
+            "fa3 (fa3 first on SM8x) that runs on the GPU for the tower's "
+            "head shape. Give the encoder service the same value."
+        ),
+    )
+    p.add_argument(
         "--mla-decode-backend",
         type=str,
         choices=["fa4", "flashmla", "triton"],

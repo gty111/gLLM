@@ -25,7 +25,7 @@ def node_addr(config, override=None) -> str:
     """The address other nodes reach this node's sockets at."""
     if override or config.nnodes == 1:
         return override
-    from gllm.disagg.discovery import resolve_advertise_host
+    from gllm._offline_tokenizer import resolve_advertise_host
 
     return resolve_advertise_host(None, f"{config.master_addr}:{config.master_port}")
 
@@ -102,7 +102,7 @@ def add_disagg_lm_args(p: argparse.ArgumentParser) -> None:
         "--discovery-endpoint",
         type=str,
         default=None,
-        help="discovery registry HOST:PORT (run discovery_server there)",
+        help="discovery registry HOST:PORT (run gllm-discovery there)",
     )
 
 
@@ -117,7 +117,7 @@ def disagg_config_from_args(args):
 
     config = DisaggConfig(skip_visual=bool(args.skip_visual))
     if args.skip_visual and args.discovery_endpoint:
-        from gllm.disagg.discovery import resolve_advertise_host
+        from gllm._offline_tokenizer import resolve_advertise_host
         from gllm.multimodal.common import processor_config_hash
 
         config.is_lm = True

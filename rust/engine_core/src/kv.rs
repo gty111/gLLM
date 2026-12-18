@@ -218,6 +218,11 @@ impl KvCache {
         Ok(())
     }
 
+    /// Encoded media rows a slot holds (1 without media slots).
+    pub fn mm_rows_per_slot(&self) -> usize {
+        self.mm.as_ref().map_or(1, |m| m.rows_per_slot)
+    }
+
     /// Media slots in use: held by an item some request holds (or an
     /// encoder writes). Cached items no request holds are reclaimable and
     /// not counted.
@@ -588,19 +593,22 @@ impl KvCache {
         Ok(())
     }
 
-    /// Forget every cached prefix page and its snapshot, before the arena's
-    /// memory is discarded (sleep mode). Requires that no request holds a
-    /// page. Returns the number of pages dropped.
+    /// Forget every cached prefix page and its snapshot, and every cached
+    /// media item, before the arena's memory is discarded (sleep mode): a
+    /// later hit would read zeroes. Requires that no request holds a page.
+    /// Returns the number of slots dropped (prefix pages plus media slots).
     pub fn drop_cached_contents(&mut self) -> Result<usize> {
+        let media = self.mm.as_ref().map_or(0, |m| m.idle_slots);
+        while self.reclaim_media()? {}
         if self.prefix.is_none() {
-            return Ok(0);
+            return Ok(media);
         }
         let retained = self.arena.slots(self.group, "retained")?;
         for &page in &retained {
             self.evict_page(page)?;
         }
         self.arena.discard_cached(self.group, retained.clone())?;
-        Ok(retained.len())
+        Ok(media + retained.len())
     }
 
     /// Free the least recently used unpinned snapshot.

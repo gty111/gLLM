@@ -45,15 +45,21 @@ vision-light workloads.
 
 | Component | Entry point | Role |
 |-----------|-------------|------|
-| **Discovery registry** | `gllm.entrypoints.discovery_server` | A tiny ZMQ rendezvous service. The LM and encoders register with it and discover each other (TTL leases, heartbeats, ADD/REMOVE events). |
-| **LM node** | `gllm-frontend ... -- --skip-visual` | Front end + scheduler + PP0 worker + KV/SSM cache, **without the vision tower**. Serves the OpenAI-compatible API. |
-| **Encoder node** | `gllm.entrypoints.encoder_server` | **Vision tower only**. Runs the ViT per item and writes embeddings back to the LM over NIXL. One process per GPU; run several replicas. |
+| **Discovery registry** | `gllm-discovery` (Rust) | A tiny ZMQ rendezvous service, a Rust executable installed with gLLM. The LM and encoders register with it and discover each other (TTL leases, heartbeats, ADD/REMOVE events). |
+| **LM node** | `gllm-frontend ... -- --skip-visual` | Front end + scheduler + PP0 worker + KV/SSM cache, **without the vision tower**. Serves the OpenAI-compatible API. Its encoder control plane (discovery, job dispatch, metadata intake, page claims, re-dispatch watchdog) runs in Rust inside the TP0 worker; the worker keeps the NIXL endpoint. |
+| **Encoder node** | `gllm-encoder` | **Vision tower only**. A Rust control-plane process (discovery, job intake, media decoding and preprocessing, per-item metadata) driving one Python GPU worker (`gllm.entrypoints.encoder_worker`, started by it) that runs the ViT and writes embeddings back to the LM over NIXL. One encoder per GPU; run several replicas. |
 
 Two planes:
 
-- **Control plane (ZMQ):** the LM pushes `EncoderJob`s to encoders; encoders
-  push `MmItemMeta` (per-item metadata) back to the LM, which replies with the
-  cache-arena pages for the item's rows (`EmbTarget`).
+- **Control plane (ZMQ, msgpack):** the LM pushes `EncoderJob`s to encoders;
+  encoders push `MmItemMeta` (per-item metadata) back to the LM, which replies
+  with the cache-arena pages for the item's rows (a `target` message). Images
+  and videos are decoded and preprocessed in the encoder's Rust process by the
+  same code as a `gllm-frontend` that encodes them itself, and handed to its
+  GPU worker through shared memory. The meta carries what the item's
+  placeholder expands to in the prompt (for video, a timestamp and
+  vision start/end tokens around each temporal group), so the LM's prompt is
+  the monolith's.
 - **Data plane (NIXL/UCX):** visual embedding rows go GPU→GPU directly, from
   the encoder's paged send buffer into those pages of the LM's cache arena
   (on every LM TP rank). Prefill reads them in place.
@@ -69,9 +75,8 @@ cases (sections 7 and 9).
 ## 3. Supported models
 
 Encoder disaggregation is wired for the Qwen-VL families (LM side skips the
-vision tower, encoder side skips the language model, and image output stays
-byte-identical to the monolith; video is decoded differently on the encoder —
-see section 6.1). Verified:
+vision tower, encoder side skips the language model, and the prompt and the
+vision tower's inputs are byte-identical to the monolith's). Verified:
 
 | Model | Architecture | Notes |
 |-------|--------------|-------|
@@ -91,20 +96,13 @@ see section 6.1). Verified:
 
 - NIXL (UCX backend) available for GPU→GPU transfer.
 - **One GPU per process:** each encoder/LM binds a single card via
-  `--encoder-gpu` on the encoder (it sets `CUDA_VISIBLE_DEVICES` internally);
+  `--encoder-gpu` on the encoder (its GPU worker selects that device);
   pin the LM node with `CUDA_VISIBLE_DEVICES` (one ordinal per TP rank).
   Make sure the target card is free.
 - Keep the LM↔encoder NIXL traffic within the same NUMA domain (cross-NUMA UCX
   wireup can fail — see section 9).
-- Video inputs on the encoder use **torchcodec**, which needs the FFmpeg shared
-  libraries (`libavcodec`, `libavformat`, ...) on the library path. Without
-  them the encoder logs a warning and falls back to whole-video PyAV decoding
-  (no NVDEC, no segmenting/streaming).
-- **NVDEC** (GPU video decoding, the default) additionally needs the driver's
-  `libnvcuvid.so`, shipped in the `libnvidia-decode-<driver>` package and only
-  present in containers started with the `video` driver capability
-  (`NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`). If it is missing the
-  encoder logs `NVDEC unavailable ...` and decodes on the CPU instead.
+- Videos are decoded with the `ffmpeg` executable on `PATH`, as on
+  `gllm-frontend`.
 - `python` below refers to the gLLM environment's interpreter; `$MODEL` is the
   path to a supported model directory.
 
@@ -120,15 +118,14 @@ MODEL=/path/to/Qwen2.5-VL-3B-Instruct
 DISC=127.0.0.1:9500   # registry address; reused for bind and connect
 
 # 1) Discovery registry
-python -m gllm.entrypoints.discovery_server --listen $DISC &
+gllm-discovery --listen $DISC &
 
 # 2) LM node (port 8100) on GPU 2, without the vision tower.
 CUDA_VISIBLE_DEVICES=2 gllm-frontend --model-path $MODEL --port 8100 -- \
     --skip-visual --discovery-endpoint $DISC &
 
 # 3) Encoder node (vision only)
-python -m gllm.entrypoints.encoder_server \
-    --model-path $MODEL --encoder-gpu 3 \
+gllm-encoder --model-path $MODEL --encoder-gpu 3 \
     --discovery-endpoint $DISC &
 ```
 
@@ -140,7 +137,7 @@ Readiness:
 
 - LM log shows `serving on http://0.0.0.0:8100` and
   `encoder ... connected; live encoders=N`.
-- Encoder log shows `READY; entering job loop` / `serving jobs`.
+- Encoder log shows `job intake at ...` / `serving jobs`.
 
 Send a request (OpenAI-compatible, against the LM port):
 
@@ -199,15 +196,18 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 | `--zmq-listen` (encoder) | `0.0.0.0:0` | Job control-plane port (ephemeral by default). |
 | `--max-vis-tokens` (encoder) | `16384` | Rows of the paged send buffer; one image or video segment must fit. |
 | `--mm-embed-cache-size` (encoder) | `256` (MB) | Per-replica content_hash→embedding dedup cache. |
+| `--python` (encoder) | `python` next to `gllm-encoder`, else on `PATH` | Interpreter that runs the GPU worker. |
+| `--media-arena-gb` (encoder) | `2` | Shared memory for preprocessed tensors on their way to the GPU worker; an item larger than this is refused. |
+| `--prep-threads` (encoder) | `8` | Media items decoded and preprocessed at once. |
+| `--video-segments` (encoder) | `1` | A video is encoded and sent in up to this many runs of whole temporal groups (`1` = whole video, as the monolith encodes it). |
+| `--vision-attention-backend` (encoder, server) | `auto` | Vision attention kernel, chosen apart from the language model's `--attention-backend`: `auto` takes the first of fa4, flashinfer, fa3 (fa3 first on SM8x) that runs on the GPU for the tower's head shape. The same value on the encoder and on a server that encodes its own media gives byte-identical embeddings. |
 
-### Video decoding (encoder)
-
-| Flag | Default | Purpose |
-|------|---------|---------|
-| `--video-decode-device` | `auto` | `auto` = NVDEC when torchcodec + `libnvcuvid` are usable, else multi-threaded CPU; `cuda` / `cpu` to force. |
-| `--video-decode-segments` | `16` | Time segments per video; each is decoded, preprocessed, encoded and sent on its own (`1` = whole video). |
-| `--video-decode-workers` | `8` | Concurrent segment decoders (NVDEC sessions or CPU decoders), shared by all requests. |
-| `--video-decode-threads` | `0` | FFmpeg threads per CPU decoder (`0` = auto). |
+JPEGs decode exactly as Pillow does when `libturbojpeg.so.0` can be loaded;
+otherwise the encoder logs a warning and uses another decoder whose pixels
+differ slightly. The library is looked up in the `lib/` directory of the
+`--python` interpreter's environment (e.g. libjpeg-turbo installed in that
+conda environment), then in the system paths, as a server that preprocesses
+its own media looks it up.
 
 ### Environment variables
 
@@ -241,37 +241,30 @@ the two-plane design and is not gated by `GLLM_DISAGG_OVERLAP`.
 
 ### 6.1 Encoder pipeline and segment-streamed video
 
-The encoder serves items through a cross-request pipeline
-(`python/engine/encoder_pipeline.py`): a planning pool computes each item's grid,
-token count and hash; decode workers decode and preprocess *segments* (a whole
-image, or one time slice of a video) from a shared priority queue (FCFS by
-arrival, then segment order); a GPU thread runs the ViT; the main thread posts
-the NIXL writes asynchronously and notifies the LM. Planning, decoding, ViT and
+The encoder's Rust process fetches, decodes and preprocesses each item, sends
+its meta (gate A), and hands the vision tower's inputs to the GPU worker. The
+worker serves items through a cross-request pipeline
+(`python/engine/encoder_pipeline.py`): a GPU thread runs the ViT one *segment*
+at a time (a whole image, or a run of a video's temporal groups) from a
+priority queue (FCFS by arrival, then segment order); the main thread posts
+the NIXL writes asynchronously and notifies the LM. Preprocessing, ViT and
 transfer of different requests overlap.
 
-Videos are split into `--video-decode-segments` time segments:
+With `--video-segments N` (N > 1), or when one video's rows exceed
+`--max-vis-tokens`, a video is split into runs of whole temporal groups:
 
-- The token count is derived from the container metadata and the processor's
-  sampling/resize rule, so `MmItemMeta` (gate A) is sent **before decoding**.
-- Segments are decoded concurrently; each segment is preprocessed with the
-  whole-video resize target and encoded on its own. Qwen-VL vision towers
-  attend within a temporal patch group, so the concatenated segment embeddings
-  are bit-identical to encoding the whole video at once.
+- Qwen-VL vision towers attend within a temporal group, so the concatenated
+  segment embeddings equal encoding the whole video at once up to rounding.
+  With fa4, Qwen3-VL / Qwen3.5 segments are byte-identical to the whole
+  video. FlashInfer's ragged attention rounds differently with the number
+  of groups for some frame sizes, and Qwen2.5-VL segments differ with either
+  kernel; greedy answers can then change. The default (`1`) encodes the
+  whole video.
 - Each segment is written to its rows' LM pages and announced with a
   partial notification (`embp:seq:item:rows`); the last one sends the regular
   `emb:seq:item`. With `GLLM_DISAGG_OVERLAP=1` the LM prefills the landed rows
-  while later segments are still being decoded/encoded; with `0` it still
-  waits for the whole item.
-
-Differences from the monolith for video:
-
-- Frames are decoded with torchcodec (NVDEC or FFmpeg) instead of PyAV;
-  YUV→RGB rounding differs by up to a few levels per channel, so video
-  embeddings are not byte-identical to the monolith (images are unaffected).
-- A streamed video's content hash (prefix-cache / embed-cache key) is derived
-  from the source (bytes, or path + size + mtime + head/tail bytes) and the
-  sampling plan, not from pixel values, so it differs from the monolith's hash.
-- Only the sampled frames are decoded (the monolith decodes every frame).
+  while later segments are still being encoded; with `0` it still waits for
+  the whole item.
 
 ---
 
@@ -285,14 +278,13 @@ data-plane endpoint); the ZMQ job intake defaults to an ephemeral port too.
 MODEL=/path/to/Qwen3.5-35B-A3B-FP8
 DISC=127.0.0.1:9500   # registry address; reused for bind and connect
 
-python -m gllm.entrypoints.discovery_server --listen $DISC &
+gllm-discovery --listen $DISC &
 
 CUDA_VISIBLE_DEVICES=4 gllm-frontend --model-path $MODEL --port 8100 -- \
     --skip-visual --discovery-endpoint $DISC --encoder-dp 3 --maxd 64 &
 
 for g in 5 6 7; do
-  python -m gllm.entrypoints.encoder_server \
-      --model-path $MODEL --encoder-gpu $g \
+  gllm-encoder --model-path $MODEL --encoder-gpu $g \
       --discovery-endpoint $DISC &
 done
 ```
@@ -341,6 +333,11 @@ so requests waiting on encoders cannot starve running requests' KV cache.
   export UCX_TLS=rc,cuda_copy,cuda_ipc   # RDMA (rc) across hosts; cuda_ipc same host
   export UCX_NET_DEVICES=mlx5_0:1        # pick the RDMA NIC
   ```
+  Keep `rc` in `UCX_TLS` on a single host too: the LM's arena is VMM memory
+  that `cuda_ipc` does not take, so without `rc` UCX emulates the write over
+  `tcp`, copying the rows itself (about 0.5 s per 150 MB, which can be most of
+  a request's latency). The encoder worker warns once when posting a write
+  takes longer than 50 ms.
 - On a single host, keep the LM and encoders on GPUs in the **same NUMA domain**,
   otherwise UCX may report `NIXL_ERR_REMOTE_DISCONNECT`.
 
@@ -402,8 +399,7 @@ gllm-frontend --model-path $MODEL --port 8200 -- \
 # examples/mm_chat.py or curl) and diff the responses byte-for-byte.
 ```
 
-Expect identical outputs (`disagg == monolith`) for images. Video requests are
-not byte-identical (different decoder, see section 6.1).
+Expect identical outputs (`disagg == monolith`) for images and videos.
 
 > Note: with chunked prefill, bf16 rounding at chunk boundaries causes *expected*
 > tiny numerical differences (independent of disaggregation); under greedy
@@ -429,7 +425,7 @@ not byte-identical (different decoder, see section 6.1).
 
 ```bash
 # Kill the stack (LM / encoder / discovery / monolith) and clean up stray workers
-ps -eo pid,cmd | grep -E "gllm-frontend|gllm.entrypoints.worker|encoder_server|discovery_server" \
+ps -eo pid,cmd | grep -E "gllm-frontend|gllm.entrypoints.worker|gllm-encoder|encoder_worker|gllm-discovery" \
   | grep -v grep | awk '{print $1}' | xargs -r kill -9
 for w in $(ps -eo pid,ppid,cmd | grep multiprocessing | grep -v grep | awk '$2==1{print $1}'); do
   kill -9 $w

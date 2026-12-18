@@ -39,7 +39,6 @@ from gllm.runtime.input_data import InputData
 from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
-from gllm.scheduling.distributed import FollowerSeqStore
 
 
 # Sleep mode, requested by the front end.
@@ -430,11 +429,13 @@ class Worker(TorchProfilerMixin):
         self._disagg_unpin(events.unpins)
 
     def _init_role_state(self):
-        """A later pipeline stage keeps one :class:`FollowerSeqStore` record
-        per request the first stage admitted."""
+        """A later pipeline stage keeps one record per request the first
+        stage admitted, in the engine core's ``Followers`` table."""
         if is_first_pp_rank():
             return
-        self.follower_store = FollowerSeqStore()
+        from gllm._engine_core import Followers
+
+        self.followers = Followers()
 
     def _build_dummy_input(self, size: int = 1) -> InputData:
         """Build a throwaway ``size``-token decode batch for an idle DP group.
@@ -508,6 +509,9 @@ class Worker(TorchProfilerMixin):
         # before the broadcast so peers receive them.
         if self.rank == 0 and self._disagg_coord is not None:
             events = self._disagg_coord.poll()
+            errors = self._disagg_coord.take_errors()
+            if errors:
+                self._send_request_errors(errors)
             if events:
                 if cum is None:
                     cum = IPCPackage([])
@@ -581,12 +585,17 @@ class Worker(TorchProfilerMixin):
                     continue
             admitted.append(seq)
         if errors:
-            pkg = IPCPackage([])
-            pkg.free_ids = list(errors)
-            pkg.request_errors = errors
-            pkg.request_error_codes = {seq_id: "invalid_request" for seq_id in errors}
-            self.comm.send_output(pkg)
+            self._send_request_errors(
+                {seq_id: ("invalid_request", msg) for seq_id, msg in errors.items()})
         return admitted
+
+    def _send_request_errors(self, errors) -> None:
+        """Answer requests no scheduler will see: ``seq_id -> (code, message)``."""
+        pkg = IPCPackage([])
+        pkg.free_ids = list(errors)
+        pkg.request_errors = {seq_id: msg for seq_id, (_, msg) in errors.items()}
+        pkg.request_error_codes = {seq_id: code for seq_id, (code, _) in errors.items()}
+        self.comm.send_output(pkg)
 
     def _translate_control_cmd(self, control_cmd):
         """rank-0-only string -> (code, data) translation for broadcast."""

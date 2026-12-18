@@ -6,8 +6,10 @@ every later stage. A plan already carries everything a step changes about
 the requests in it: admissions and releases of request slots, page-table
 growth and resets, recurrent-state blocks and commands, each row's context,
 query length and input tokens, and the step's packed device input. A later
-stage applies those deltas to its own :class:`FollowerSeq` records exactly as
-the first stage applies them to its ``GenerationSequence`` records.
+stage applies those deltas to its own records (the engine core's
+``Followers`` table of ``FollowerSeq``) exactly as
+the first stage applies them to its records (the decoded front-end requests,
+``WireRequest``).
 
 What a plan does not carry rides along in a :class:`SchedulePayload`:
 
@@ -19,7 +21,7 @@ What a plan does not carry rides along in a :class:`SchedulePayload`:
 * m-rope positions, which only the first stage computes, and the DP
   coordination of idle replicas.
 
-A :class:`FollowerSeq` duck-types ``GenerationSequence`` for every attribute
+A ``FollowerSeq`` duck-types the first stage's record for every attribute
 the sampler and prompt logprobs read on a later stage. It keeps the prompt
 ``token_ids`` only for the repetition penalty, which seeds its mask from
 them; the plans move nothing on it.
@@ -30,16 +32,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-import torch
-
-from gllm.runtime.sequence import GenerationSequence
-
 
 @dataclass(slots=True)
 class SeqRegister:
     """One-time per-seq registration sent to a follower group.
 
-    Carries every field of ``GenerationSequence`` that the follower will need
+    Carries every field of the request record that the follower will need
     across the seq's lifetime *and* that is either fully immutable or
     bootstrap-only (the prompt token_ids are mutated only by the
     follower itself if it has to accumulate decode tokens for
@@ -83,8 +81,6 @@ class SchedulePayload:
     registers: List[SeqRegister] = field(default_factory=list)
     # Requests released since the last plan.
     frees: List[int] = field(default_factory=list)
-    # The step's m-rope positions, which only the first stage computes.
-    mrope_positions: Optional[torch.Tensor] = None
     control_cmd: int = 0
     control_data: Any = None
     # DP+PP coordination (``pp_size > 1`` and ``dp_size > 1`` only). The stage-0
@@ -104,7 +100,6 @@ class SchedulePayload:
             self.plan is None
             and not self.registers
             and not self.frees
-            and self.mrope_positions is None
             and self.control_cmd == 0
             and self.dp_counts is None
             and self.dp_dummy_size == 0
@@ -112,7 +107,7 @@ class SchedulePayload:
 
 
 # Each ``SeqRegister`` field, in declaration order: how the first stage reads
-# it off a ``GenerationSequence``. ``None`` copies the attribute of that name.
+# it off its record. ``None`` copies the attribute of that name.
 _REGISTER_FIELDS = {
     "seq_id": None,
     # ``list(...)``: detached from the record, which keeps changing.
@@ -134,62 +129,15 @@ _REGISTER_FIELDS = {
 assert list(_REGISTER_FIELDS) == list(SeqRegister.__dataclass_fields__), "SeqRegister drift"
 
 
-def build_register(seq: GenerationSequence, use_mm: bool = False) -> SeqRegister:
+def build_register(seq, use_mm: bool = False) -> SeqRegister:
     return SeqRegister(**{
         name: getattr(seq, name) if get is None else get(seq, use_mm)
         for name, get in _REGISTER_FIELDS.items()
     })
 
 
-class FollowerSeq:
-    """A later stage's record of one admitted request (see the module
-    docstring). ``token_ids`` is ``None`` unless the stage reads the
-    history."""
-
-    __slots__ = (
-        "__weakref__", *(n for n in _REGISTER_FIELDS
-                         if n not in ("prompt_token_ids", "needs_token_id_accumulation")),
-        "_req",
-        # Stage-local.
-        "token_ids",
-    )
-
-    def __init__(self, reg: SeqRegister):
-        for name in self.__slots__:
-            if name in _REGISTER_FIELDS:
-                setattr(self, name, getattr(reg, name))
-        self._req = None
-        # The repetition-penalty mask seeds from the prompt; the outputs
-        # reach it on the device.
-        self.token_ids: Optional[List[int]] = (
-            list(reg.prompt_token_ids) if reg.needs_token_id_accumulation else None
-        )
-
-
-class FollowerSeqStore:
-    """A later stage's records, by ``seq_id``."""
-
-    def __init__(self):
-        self._table: Dict[int, FollowerSeq] = {}
-
-    def register(self, reg: SeqRegister) -> FollowerSeq:
-        seq = self._table[reg.seq_id] = FollowerSeq(reg)
-        return seq
-
-    def get(self, seq_id: int) -> Optional[FollowerSeq]:
-        return self._table.get(seq_id)
-
-    def evict(self, seq_id: int) -> Optional[FollowerSeq]:
-        return self._table.pop(seq_id, None)
-
-    def active_count(self) -> int:
-        return len(self._table)
-
-
 __all__ = [
     "SeqRegister",
     "SchedulePayload",
     "build_register",
-    "FollowerSeq",
-    "FollowerSeqStore",
 ]

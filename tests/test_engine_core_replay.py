@@ -405,3 +405,50 @@ def test_media_items_are_shared_and_pinned():
     core.unpin(10, 0, True)
     assert core.media_slots() == 0
     core.check()
+
+
+def test_sleep_drops_cached_media():
+    """Sleep mode discards the arena: a cached media item must not be hit
+    after ``drop_cached_contents`` (it would read zeroed rows), with or
+    without a prefix cache."""
+    from engine_core_sim import PAD, VOCAB, media_items
+
+    for prefix in (False, True):
+        driver = RustDriver(pages=40, prefix=prefix, method="chunked_prefill",
+                            mm_rows_per_slot=4, remote_media=True)
+        core = driver.core
+        image = [VOCAB + 100 + j for j in range(10)]
+        head, tail = list(range(3, 15)), list(range(3, 9))
+        spec = Spec(9, head + [PAD] * 10 + tail, 3, 0, hash_prompt=head + image + tail)
+        (key, rows, _, _), = media_items(spec)
+        _, slots, _, _ = core.claim_media(7, 0, key, 3)
+        driver.gpu.write_mm(slots, rows, 4)
+        core.unpin(7, 0, True)
+        assert core.media_slots() == 0  # cached, held by nobody
+        assert core.drop_cached_contents() >= 3
+        core.check()
+        hit, _, _, _ = core.claim_media(10, 0, key, 3)
+        assert not hit
+        core.unpin(10, 0, False)
+        core.check()
+
+
+@pytest.mark.parametrize("spec_k", [0, 3])
+def test_host_buffers_collect_like_lists(spec_k):
+    """A runner may hand the core its host buffers' bytes (sampled tokens,
+    a speculative step's token grid, sampled-token logprobs) instead of
+    lists: the front end receives the same packages either way."""
+    specs = mm_workload(91)
+    with_logprobs = {s.seq_id for s in specs if s.seq_id % 5 == 0}
+    traces = []
+    for host in (False, True):
+        driver = RustDriver(pages=400, prefix=True, method="chunked_prefill", spec_k=spec_k,
+                            logprobs=with_logprobs, host_buffers=host)
+        traces.append(run(driver, specs))
+    _check_oracle(traces[1], specs)
+    assert traces[0].events == traces[1].events
+    assert traces[0].packages == traces[1].packages
+    from gllm.distributed.wire import decode_output
+
+    sent = [lp for data in traces[1].packages for lp in (decode_output(data).logprobs or []) if lp]
+    assert sent, "no sampled-token logprobs reached the front end"

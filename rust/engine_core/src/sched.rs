@@ -6,6 +6,7 @@
 
 use crate::config::{Config, ScheduleMethod};
 use crate::kv::{KvCache, MediaClaim};
+use crate::mm_rows::{self, MmRowsConfig, RowRef};
 use crate::plan::{BatchPlan, Collected, LogprobRow, Output, PromptLogprob};
 use crate::request::{Extras, Request};
 use crate::{bail, Result};
@@ -77,13 +78,14 @@ pub trait Runner {
     /// row the committed tokens (empty for a row that samples nothing) and
     /// any logprobs the row's request asked for.
     fn collect(&mut self, step: u64) -> Result<Collected>;
-    /// Whether the decode rows `seq_ids`, with `ctx` cached tokens each,
-    /// speculate this step. Asked only when the core reserved the verify
-    /// window for them.
-    fn speculate(&mut self, seq_ids: &[u64], ctx: &[usize]) -> Result<bool>;
-    /// Whether the speculative step for `seq_ids` can continue the one in
-    /// flight on the device; otherwise the core collects it first.
-    fn can_chain(&mut self, seq_ids: &[u64]) -> Result<bool>;
+    /// Whether the decode rows `seq_ids`, in request slots `reqs` with
+    /// `ctx` cached tokens each, speculate this step. Asked only when the
+    /// core reserved the verify window for them.
+    fn speculate(&mut self, seq_ids: &[u64], reqs: &[u32], ctx: &[usize]) -> Result<bool>;
+    /// Whether the speculative step for decode rows `seq_ids`, of resolved
+    /// top-k `top_ks` (1 for greedy rows), can continue the one in flight
+    /// on the device; otherwise the core collects it first.
+    fn can_chain(&mut self, seq_ids: &[u64], top_ks: &[i32]) -> Result<bool>;
 }
 
 /// Where a retired request's pages go.
@@ -146,6 +148,9 @@ pub struct Core {
     /// Snapshots written by the step being launched: `(page, block)`.
     captures: Vec<(u32, u32)>,
     outbox: Vec<Output>,
+    /// Set for a multimodal model: plans then carry what each prefill row
+    /// embeds (see [`BatchPlan::mm`]).
+    mm_rows: Option<MmRowsConfig>,
 }
 
 const NEW_TOKEN_RATIO_STEP: f64 = 0.05;
@@ -225,6 +230,7 @@ impl Core {
             dropped: Vec::new(),
             captures: Vec::new(),
             outbox: Vec::new(),
+            mm_rows: None,
         })
     }
 
@@ -268,6 +274,17 @@ impl Core {
         if extras.media.iter().any(|&(_, rows, start, end)| rows == 0 || start >= end || end > tokens.len()) {
             bail!("request {seq_id}: a media item is empty or outside the prompt");
         }
+        let layout = &extras.layout;
+        if layout.item.len() != layout.pos.len() || layout.row.len() != layout.pos.len()
+            || !layout.pos.windows(2).all(|w| w[0] < w[1])
+            || layout.pos.last().is_some_and(|&p| p as usize >= tokens.len())
+            || layout.item.iter().zip(&layout.row).any(|(&i, &row)| {
+                extras.media.get(i as usize).is_none_or(|m| row as usize >= m.1)
+            })
+            || !layout.segments.len().is_multiple_of(mm_rows::SEGMENT_W)
+        {
+            bail!("request {seq_id}: media layout does not match its items");
+        }
         let mut req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
         self.kv.attach_media(&mut req)?;
         let r = match self.free_slots.pop() {
@@ -283,6 +300,11 @@ impl Core {
         self.by_seq.insert(seq_id, r);
         self.prefill.push_back(r);
         Ok(())
+    }
+
+    /// Describe each step's multimodal prefill rows in its plan.
+    pub fn set_mm_rows(&mut self, cfg: MmRowsConfig) {
+        self.mm_rows = Some(cfg);
     }
 
     /// Bound how far a request's prefill may advance, or lift the bound.
@@ -301,8 +323,8 @@ impl Core {
         std::mem::take(&mut self.outbox)
     }
 
-    /// Drop the prefix cache before the arena's memory is discarded. Only
-    /// when no request is live.
+    /// Drop the prefix cache and cached media before the arena's memory is
+    /// discarded. Only when no request is live.
     pub fn drop_cached_contents(&mut self) -> Result<usize> {
         if self.num_live_requests() != 0 || self.num_launched() != 0 {
             bail!("cannot drop cached pages while requests are live");
@@ -549,11 +571,13 @@ impl Core {
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
             let extras = Self::take_extras(&mut req, &mut got, d.idx);
             let cache = if computed_prompt { req.take_prompt_cache() } else { None };
+            let prompt = if computed_prompt { req.take_prompt() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
                 out.push_row(d.seq_id, vec![tok], extras);
                 out.push_prompt_cache(d.seq_id, cache);
+                out.push_prompt(d.seq_id, prompt);
                 if eos || at_max {
                     self.retire(d.req, &mut out, Release::NextLaunch)?;
                 }
@@ -626,11 +650,13 @@ impl Core {
                     || req.generated() >= req.output_len);
             let extras = Self::take_extras(&mut req, &mut got, d.idx);
             let cache = if computed_prompt { req.take_prompt_cache() } else { None };
+            let prompt = if computed_prompt { req.take_prompt() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
                 out.push_row(d.seq_id, row[..kept].to_vec(), extras);
                 out.push_prompt_cache(d.seq_id, cache);
+                out.push_prompt(d.seq_id, prompt);
             }
             if finished {
                 let release = match defer.as_deref_mut() {
@@ -1349,6 +1375,8 @@ impl Core {
         };
         let mut capture = Vec::new();
         let mut read_mm = Vec::new();
+        // Per prefill row with media held: the slots of each item.
+        let mut reads: Vec<(usize, Vec<Vec<u32>>)> = Vec::new();
         let checkpoint_grid = self.kv.snapshot_stride().filter(|&stride| {
             self.can_export_in_chunk_snapshot(0, stride)
         });
@@ -1435,14 +1463,16 @@ impl Core {
                 let finishes = ctx + qlen >= req.prompt_len;
                 self.reqs[r as usize] = Some(req);
                 plan.mm_alloc.extend(encode.into_iter().map(|(i, slots)| (r, i, slots)));
-                plan.mm_read.push((r, read));
+                reads.push((i, read));
                 if finishes {
                     // The prompt is computed by this step, the last to read them.
                     read_mm.push(r);
                 }
             }
             let req = self.reqs[r as usize].as_mut().unwrap();
+            plan.media_rows += !req.extras.media.is_empty() as usize;
             plan.req.push(r);
+            plan.seq.push(req.seq_id);
             plan.ctx.push(ctx as u32);
             plan.qlen.push(qlen as u32);
             plan.device_input.push(device);
@@ -1463,6 +1493,27 @@ impl Core {
                     self.captures.push((page, block));
                 }
             }
+        }
+        // Only prefill rows embed anything but their ids.
+        if let Some(cfg) = self.mm_rows.as_ref().filter(|_| plan.num_decode < rows.len()) {
+            let mut at = 0;
+            let views: Vec<RowRef<'_>> = rows.iter().enumerate().map(|(i, row)| {
+                let reads = match reads.get(at) {
+                    Some((j, read)) if *j == i => {
+                        at += 1;
+                        Some(read.as_slice())
+                    }
+                    _ => None,
+                };
+                RowRef {
+                    req: self.reqs[row.req as usize].as_ref().unwrap(),
+                    ctx: plan.ctx[i] as usize,
+                    qlen: plan.qlen[i] as usize,
+                    reads,
+                }
+            }).collect();
+            plan.mm = mm_rows::build(cfg, &views, plan.num_decode, &plan.tokens,
+                                     !plan.mm_alloc.is_empty(), self.kv.mm_rows_per_slot());
         }
         // Last: reserving a snapshot may reclaim one, whose reset belongs to
         // this step.
@@ -1624,10 +1675,27 @@ impl Core {
                 self.reqs[r.req as usize].as_ref().filter(|q| q.seq_id == r.seq_id)
                     .is_none_or(|q| q.extras.logprobs < 0 && (i < n || !q.owes_prompt_logprobs()))
             });
-        Ok((fits && rn.speculate(&ids, &ctx)?).then_some(ids))
+        let reqs: Vec<u32> = batch.rows[..n].iter().map(|r| r.req).collect();
+        Ok((fits && rn.speculate(&ids, &reqs, &ctx)?).then_some(ids))
     }
 
     /// Leading rows of the prefetched step that belong to `ids`.
+    /// Resolved top-k of the prefetched step's first `n` rows, as the plan
+    /// stages them.
+    fn top_ks(&self, n: usize) -> Vec<i32> {
+        self.running.front().map_or_else(Vec::new, |b| {
+            b.rows[..n]
+                .iter()
+                .map(|r| {
+                    self.reqs[r.req as usize]
+                        .as_ref()
+                        .filter(|q| q.seq_id == r.seq_id)
+                        .map_or(1, |q| q.extras.sampling.2)
+                })
+                .collect()
+        })
+    }
+
     fn verify_rows(&self, ids: &[u64]) -> usize {
         self.running
             .front()
@@ -1665,7 +1733,7 @@ impl Core {
             self.running.front().unwrap().rows[..verify].iter().all(|r| prev.cohort.contains(&r.req))
         });
         let has_prev = !self.spec_flight.is_empty();
-        let chain = has_prev && rn.can_chain(&decode_ids)? && members;
+        let chain = has_prev && rn.can_chain(&decode_ids, &self.top_ks(verify))? && members;
         if has_prev && !chain {
             self.drain_spec(rn)?;
             self.refresh_prefetched();

@@ -3,11 +3,10 @@
 import json
 from copy import deepcopy
 
-import numpy as np
 import pytest
 import torch
 from qwen4_exp_checkpoint_utils import text_tensor_shapes
-from staged_steps import RecordedInputData, recorded_state
+from staged_steps import RecordedInputData, recorded_rows
 from safetensors.torch import save_file
 from transformers import AutoConfig
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
@@ -31,17 +30,11 @@ def stage(data, seqs, *, num_mtp_verify_rows=0, snapshots=None, snapshot_ends=No
     the given snapshot blocks per row (capturing ``snapshot_ends``, by
     default each row's end), and verify rows resuming from the given columns
     (a chained step's device state)."""
-    data.stage_sequences(seqs, num_mtp_verify_rows=num_mtp_verify_rows)
     if snapshots is not None:
-        ends = (data.row_ctx_cpu + data.row_qlen_cpu if snapshot_ends is None
-                else np.asarray(snapshot_ends))
-        snaps, ctx, qlen = np.asarray(snapshots), data.row_ctx_cpu, data.row_qlen_cpu
-        # The SSM rows the core packs: cached context, row-end snapshots.
-        ssm = np.stack([(ctx > 0).astype(np.int64),
-                        np.where((snaps >= 0) & (ends == ctx + qlen), snaps, -1)])
-        data.staged_dev.ssm.copy_(torch.from_numpy(ssm))
-        data._cal_ssm_metadata(ctx, qlen, ssm, recorded_state(seqs, data.state_width()),
-                               snaps, ends)
+        ends = ([c + len(ids) for c, ids in zip(*recorded_rows(seqs))]
+                if snapshot_ends is None else list(snapshot_ends))
+        snapshots = (list(snapshots), ends)
+    data.stage_sequences(seqs, num_mtp_verify_rows=num_mtp_verify_rows, snapshots=snapshots)
     data.copy_to_input_buffer()
     if num_accepted is not None:
         data.ssm_num_accepted[:len(num_accepted)].copy_(
