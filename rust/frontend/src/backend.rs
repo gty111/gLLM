@@ -886,7 +886,7 @@ fn disagg_items(extra: Option<&HashMap<String, serde_json::Value>>) -> vllm_llm:
 /// Media items in prompt order, and their tensors merged per name: batched
 /// fields stack one row per item, flat fields concatenate along dim 0.
 /// A merged tensor (without data yet) and its per-item byte chunks.
-type MergedTensor = (wire::Tensor, Vec<bytes::Bytes>);
+pub(crate) type MergedTensor = (wire::Tensor, Vec<bytes::Bytes>);
 
 /// Digest of one media item's processor outputs: every tensor's name, dtype,
 /// shape and bytes, in name order. Two prompts share prefix-cache pages and
@@ -952,7 +952,7 @@ fn splice_media_id(out: &mut [u32], offset: usize, length: usize, mask: Option<&
 }
 
 /// The `[t, h, w]` rows of a merged grid tensor (none when absent).
-fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result<Vec<[i64; 3]>> {
+pub(crate) fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result<Vec<[i64; 3]>> {
     let Some((tensor, chunks)) = merged.iter().find(|(t, _)| t.name == name) else { return Ok(Vec::new()) };
     let invalid = || vllm_llm::Error::InvalidMultimodalInput { message: format!("media field `{name}` is not an int64 [n, 3] tensor") };
     if tensor.dtype != "int64" || tensor.shape.len() != 2 || tensor.shape[1] != 3 {
@@ -968,7 +968,7 @@ fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result<Vec<[i64; 
     Ok(values.as_chunks::<3>().0.to_vec())
 }
 
-fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::MediaItem>, Vec<MergedTensor>)> {
+pub(crate) fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::MediaItem>, Vec<MergedTensor>)> {
     let invalid = |message: String| vllm_llm::Error::InvalidMultimodalInput { message };
     let mut items = Vec::with_capacity(features.len());
     let mut merged: Vec<MergedTensor> = Vec::new();

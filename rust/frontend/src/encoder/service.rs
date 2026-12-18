@@ -1,11 +1,15 @@
-//! The encoder's control plane: discovery, the LM job channel, image
+//! The encoder's control plane: discovery, the LM job channel, media
 //! preprocessing, and the item bookkeeping. The GPU worker it drives
 //! (`gllm.entrypoints.encoder_worker`) runs the vision tower and writes the
 //! embeddings into the LM's pages over NIXL.
 //!
-//!   LM --job/target/cancel--> here --image(pixels in shm)/plan/target/cancel--> worker
-//!   LM <--------MmItemMeta--- here <--planned/consumed/done/failed----------- worker
-//!   LM <------------------- NIXL writes + notifications ---------------------- worker
+//! Media are preprocessed by the server's own chat stack (see [`super::prep`]),
+//! so the vision tower's inputs and the item's prompt expansion are those of
+//! a server that encodes the item itself.
+//!
+//!   LM --job/target/cancel--> here --encode(tensors in shm)/target/cancel--> worker
+//!   LM <--------MmItemMeta--- here <------consumed/done/failed-------------- worker
+//!   LM <------------------- NIXL writes + notifications --------------------- worker
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,9 +25,9 @@ use tracing::{error, info, warn};
 use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 
 use super::discovery::{self, Change};
+use super::prep::{MediaPrep, Prepared};
 use super::wire::{Command, Event, Job, JobMessage, Key, MmItemMeta};
 use crate::arena::{MediaArena, Range};
-use crate::image_prep::{ImagePreprocessor, Preprocessed, content_hash, exact_decode};
 
 /// Jobs that arrive before the LM is known wait this long for it.
 const LM_WAIT: Duration = Duration::from_secs(5);
@@ -31,6 +35,9 @@ const LM_WAIT: Duration = Duration::from_secs(5);
 const SEND_WAIT: Duration = Duration::from_secs(5);
 /// Finished items remembered to drop duplicate jobs.
 const FINISHED_CAP: usize = 4096;
+/// Tensors this large go to the worker through the media arena; smaller
+/// ones (grids) ride in the command.
+const INLINE_MAX: usize = 64 << 10;
 
 pub struct Config {
     pub model_path: PathBuf,
@@ -39,9 +46,7 @@ pub struct Config {
     /// `host:port` the job channel binds (port 0: ephemeral).
     pub job_listen: String,
     pub advertise_host: String,
-    pub min_pixels: Option<usize>,
-    pub max_pixels: Option<usize>,
-    /// Images preprocessed at once.
+    /// Items preprocessed at once.
     pub prep_threads: usize,
     /// Test only: drop the first N jobs, as an encoder that took them and hung.
     pub fail_first_n: usize,
@@ -59,21 +64,18 @@ struct Lm {
     meta: zeromq::PushSocket,
 }
 
-/// The preprocessed image, or `None` to let the worker preprocess it.
-type Prepared = Option<(Preprocessed<Vec<u8>>, Vec<u8>)>;
-
 struct PrepDone {
     key: Key,
     generation: u64,
+    modality: String,
     job: Vec<u8>,
     result: Result<Prepared, String>,
 }
 
 struct Service {
     cfg: Config,
-    prep: Arc<ImagePreprocessor>,
+    prep: Arc<MediaPrep>,
     merge: i64,
-    http: reqwest::Client,
     slots: Arc<Semaphore>,
     arena: Arc<MediaArena>,
     worker: Worker,
@@ -86,12 +88,12 @@ struct Service {
     finished: HashSet<Key>,
     finished_order: VecDeque<Key>,
     /// Arena ranges the worker still reads, by token.
-    ranges: HashMap<u64, Range>,
+    ranges: HashMap<u64, Vec<Range>>,
     token: u64,
     /// Jobs waiting for an LM connection.
     early: Vec<(Instant, Job, Vec<u8>)>,
-    /// Preprocessed images waiting for room in the arena, which the worker
-    /// frees as it reads pixels.
+    /// Preprocessed items waiting for room in the arena, which the worker
+    /// frees as it reads their tensors.
     parked: VecDeque<PrepDone>,
     jobs_seen: usize,
     prep_tx: mpsc::UnboundedSender<PrepDone>,
@@ -101,26 +103,6 @@ struct Service {
 fn spatial_merge(model_path: &Path) -> Result<i64> {
     let config: Value = serde_json::from_slice(&std::fs::read(model_path.join("config.json"))?)?;
     Ok(config["vision_config"]["spatial_merge_size"].as_i64().unwrap_or(2))
-}
-
-/// The bytes an image reference names, read as the Python loader reads it:
-/// an http(s) URL, a file path, or (data-URL wrapped) base64.
-async fn reference_bytes(http: &reqwest::Client, reference: &str) -> Result<Vec<u8>> {
-    if reference.starts_with("http://") || reference.starts_with("https://") {
-        let resp = http.get(reference).send().await?.error_for_status()?;
-        return Ok(resp.bytes().await?.to_vec());
-    }
-    if Path::new(reference).is_file() {
-        return Ok(tokio::fs::read(reference).await?);
-    }
-    let payload = match reference.strip_prefix("data:image/") {
-        Some(rest) => rest.split_once(',').map_or("", |(_, b64)| b64),
-        None => reference,
-    };
-    let clean: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(clean)
-        .with_context(|| format!("incorrect image source {:?}", &reference[..reference.len().min(64)]))
 }
 
 impl Service {
@@ -185,28 +167,15 @@ impl Service {
         let key = job.key();
         self.generation += 1;
         self.active.insert(key, self.generation);
-        if job.modality != "image" {
-            return self.command(Command::Plan { job: ByteBuf::from(raw) }).await;
-        }
-        let (http, prep, slots, done) = (self.http.clone(), self.prep.clone(), self.slots.clone(), self.prep_tx.clone());
+        let (prep, slots, done) = (self.prep.clone(), self.slots.clone(), self.prep_tx.clone());
         let generation = self.generation;
         tokio::spawn(async move {
             let result = async {
-                let data = reference_bytes(&http, &job.content).await.map_err(|e| format!("{e:#}"))?;
-                if !exact_decode(&data) {
-                    return Ok(None);
-                }
                 let _slot = slots.acquire_owned().await.map_err(|e| e.to_string())?;
-                tokio::task::spawn_blocking(move || {
-                    let out = prep.run(&data)?;
-                    let hash = content_hash(&out.0, &out.1, &out.2);
-                    Ok(Some((out, hash)))
-                })
-                .await
-                .map_err(|e| e.to_string())?
+                prep.run(&job.modality, &job.content).await.map_err(|e| format!("{e:#}"))
             }
             .await;
-            let _ = done.send(PrepDone { key, generation, job: raw, result });
+            let _ = done.send(PrepDone { key, generation, modality: job.modality, job: raw, result });
         });
         Ok(())
     }
@@ -217,78 +186,94 @@ impl Service {
             return Ok(()); // cancelled meanwhile
         }
         let prepared = match &done.result {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => return self.command(Command::Plan { job: ByteBuf::from(done.job) }).await,
+            Ok(prepared) => prepared,
             Err(e) => {
                 error!("[encoder {}] job seq={} item={} preprocess failed: {e}", self.cfg.encoder_id, key.0, key.1);
                 return self.fail(key, done.job).await;
             }
         };
-        let ((pixels, _, grid), _) = prepared;
-        let num_tokens = (grid.iter().product::<i64>() / (self.merge * self.merge)) as u64;
-        if num_tokens > self.staging_rows {
+        // The worker stages a video one or more temporal groups at a time.
+        let group_rows = match prepared.grid[..] {
+            [_, h, w] => (h * w / (self.merge * self.merge)) as u64,
+            _ => u64::MAX,
+        };
+        if group_rows > self.staging_rows {
             error!(
-                "[encoder {}] job seq={} item={} stages {num_tokens} rows at once > staging capacity {}; dropped",
+                "[encoder {}] job seq={} item={} stages {group_rows} rows at once > staging capacity {}; dropped",
                 self.cfg.encoder_id, key.0, key.1, self.staging_rows
             );
             return self.fail(key, done.job).await;
         }
-        if pixels.len() > self.arena.size() {
-            warn!(
-                "[encoder {}] job seq={} item={}: {} pixel bytes exceed the media arena ({} bytes, \
-                 --media-arena-gb); preprocessing it in the worker",
-                self.cfg.encoder_id, key.0, key.1, pixels.len(), self.arena.size()
+        let shared: usize = prepared.tensors.iter().map(|(_, b)| b.len()).filter(|&n| n >= INLINE_MAX).sum();
+        if shared > self.arena.size() {
+            error!(
+                "[encoder {}] job seq={} item={}: {shared} tensor bytes exceed the media arena ({} bytes, \
+                 --media-arena-gb); dropped",
+                self.cfg.encoder_id, key.0, key.1, self.arena.size()
             );
-            return self.command(Command::Plan { job: ByteBuf::from(done.job) }).await;
+            return self.fail(key, done.job).await;
         }
         if !self.parked.is_empty() {
             self.parked.push_back(done); // keep arrival order
             return Ok(());
         }
-        self.dispatch(done, num_tokens).await
+        self.dispatch(done).await
     }
 
-    /// Hand a preprocessed image to the worker, or park it until the arena
+    /// Hand a preprocessed item to the worker, or park it until the arena
     /// has room.
-    async fn dispatch(&mut self, done: PrepDone, num_tokens: u64) -> Result<()> {
-        let Ok(Some(((pixels, _, _), _))) = &done.result else { unreachable!("dispatch takes a prepared image") };
-        let Some(range) = self.arena.write(pixels, Duration::ZERO).await else {
-            if self.parked.is_empty() {
-                info!("[encoder {}] media arena full; images wait for the worker to read pixels", self.cfg.encoder_id);
+    async fn dispatch(&mut self, done: PrepDone) -> Result<()> {
+        let Ok(prepared) = &done.result else { unreachable!("dispatch takes a prepared item") };
+        let mut ranges = Vec::new();
+        let mut tensors = Vec::with_capacity(prepared.tensors.len());
+        for (tensor, bytes) in &prepared.tensors {
+            let mut tensor = tensor.clone();
+            if bytes.len() < INLINE_MAX {
+                tensor.data = bytes.to_vec();
+            } else if let Some(range) = self.arena.write(bytes, Duration::ZERO).await {
+                tensor.offset = Some(range.offset);
+                ranges.push(range);
+            } else {
+                for range in ranges {
+                    self.arena.release(range);
+                }
+                if self.parked.is_empty() {
+                    info!("[encoder {}] media arena full; items wait for the worker to read tensors", self.cfg.encoder_id);
+                }
+                self.parked.push_front(done);
+                return Ok(());
             }
-            self.parked.push_front(done);
-            return Ok(());
-        };
-        let PrepDone { key, job, result, .. } = done;
-        let Ok(Some(((_, shape, grid), hash))) = result else { unreachable!() };
-        if !self.send_meta(key, "image", num_tokens, grid.clone(), hash.clone()).await {
-            self.arena.release(range);
+            tensors.push(tensor);
+        }
+        let PrepDone { key, modality, job, result, .. } = done;
+        let Ok(Prepared { token_ids, num_tokens, grid, hash, .. }) = result else { unreachable!() };
+        if !self.send_meta(key, &modality, num_tokens, grid.clone(), hash.clone(), token_ids).await {
+            for range in ranges {
+                self.arena.release(range);
+            }
             return self.fail(key, job).await;
         }
         self.token += 1;
-        self.ranges.insert(self.token, range);
-        self.command(Command::Image {
+        self.ranges.insert(self.token, ranges);
+        self.command(Command::Encode {
             job: ByteBuf::from(job),
             num_tokens,
             grid,
             content_hash: ByteBuf::from(hash),
-            offset: range.offset as u64,
-            shape: shape.into_iter().map(|d| d as u64).collect(),
+            tensors,
             token: self.token,
         })
         .await
     }
 
-    /// Retry parked images in order, after the worker freed arena space.
+    /// Retry parked items in order, after the worker freed arena space.
     async fn unpark(&mut self) -> Result<()> {
         while let Some(done) = self.parked.pop_front() {
             if self.active.get(&done.key) != Some(&done.generation) {
                 continue; // cancelled while parked
             }
-            let Ok(Some(((_, _, grid), _))) = &done.result else { unreachable!("only prepared images park") };
-            let num_tokens = (grid.iter().product::<i64>() / (self.merge * self.merge)) as u64;
             let before = self.parked.len();
-            self.dispatch(done, num_tokens).await?;
+            self.dispatch(done).await?;
             if self.parked.len() > before {
                 return Ok(()); // still no room
             }
@@ -301,8 +286,16 @@ impl Service {
         self.command(Command::Fail { job: ByteBuf::from(job) }).await
     }
 
-    /// Gate A: the item's token count, grid and hash to the LM.
-    async fn send_meta(&mut self, key: Key, modality: &str, num_tokens: u64, grid: Vec<i64>, hash: Vec<u8>) -> bool {
+    /// Gate A: the item's prompt expansion, grid and hash to the LM.
+    async fn send_meta(
+        &mut self,
+        key: Key,
+        modality: &str,
+        num_tokens: u64,
+        grid: Vec<i64>,
+        hash: Vec<u8>,
+        token_ids: Vec<u32>,
+    ) -> bool {
         let Some(lm) = self.lm.as_mut() else {
             error!("[encoder {}] job seq={} item={}: no LM connected", self.cfg.encoder_id, key.0, key.1);
             return false;
@@ -316,6 +309,7 @@ impl Service {
             grid_thw: grid,
             content_hash: ByteBuf::from(hash),
             second_per_grid_ts: None,
+            token_ids,
         };
         match tokio::time::timeout(SEND_WAIT, lm.meta.send(meta.encode().into())).await {
             Ok(Ok(())) => true,
@@ -332,17 +326,8 @@ impl Service {
 
     async fn on_event(&mut self, event: Event) -> Result<()> {
         match event {
-            Event::Planned { key, modality, num_tokens, grid, content_hash } => {
-                if !self.active.contains_key(&key) {
-                    return Ok(()); // cancelled meanwhile; the worker drops it
-                }
-                if !self.send_meta(key, &modality, num_tokens, grid, content_hash.into_vec()).await {
-                    self.active.remove(&key);
-                    self.command(Command::Cancel(key)).await?;
-                }
-            }
             Event::Consumed(token) => {
-                if let Some(range) = self.ranges.remove(&token) {
+                for range in self.ranges.remove(&token).into_iter().flatten() {
                     self.arena.release(range);
                 }
                 self.unpark().await?;
@@ -419,24 +404,18 @@ fn lm_metas(payload: &Value) -> Result<Vec<ByteBuf>> {
 /// Run the control plane until the worker exits (an error) or the process
 /// is stopped.
 pub async fn serve(cfg: Config, mut worker: Worker, arena: Arc<MediaArena>) -> Result<()> {
-    let prep = {
-        let (path, min, max) = (cfg.model_path.clone(), cfg.min_pixels, cfg.max_pixels);
-        tokio::task::spawn_blocking(move || ImagePreprocessor::load(&path, min, max))
-            .await?
-            .map_err(anyhow::Error::msg)?
-    };
-    if !llm_multimodal::jpeg_turbo::turbojpeg_available() {
-        warn!("libturbojpeg not found: JPEGs are preprocessed by the worker, other images here");
-    }
     let merge = spatial_merge(&cfg.model_path)?;
-
     let ready = tokio::select! {
         msg = worker.events.recv() => rmp_serde::from_slice::<Event>(&msg?.into_vec().concat())?,
         why = &mut worker.exited => bail!("encoder worker exited before it was ready: {}", why.unwrap_or_default()),
     };
-    let Event::Ready { agent_name, nixl_meta, feat_dim, processor_config_hash, staging_rows } = ready else {
+    let Event::Ready { agent_name, nixl_meta, feat_dim, processor_config_hash, staging_rows, dtype } = ready else {
         bail!("encoder worker sent {ready:?} before ready");
     };
+    let prep = MediaPrep::load(&cfg.model_path, &dtype).await?;
+    if !llm_multimodal::jpeg_turbo::turbojpeg_available() {
+        warn!("libturbojpeg not found: JPEGs decode with another decoder, whose pixels differ slightly from PIL's");
+    }
 
     let mut jobs = zeromq::PullSocket::new();
     let bound = jobs.bind(&discovery::tcp_url(&cfg.job_listen)).await?;
@@ -469,7 +448,6 @@ pub async fn serve(cfg: Config, mut worker: Worker, arena: Arc<MediaArena>) -> R
     let mut svc = Service {
         prep: Arc::new(prep),
         merge,
-        http: reqwest::Client::new(),
         slots,
         arena,
         worker,

@@ -1,6 +1,6 @@
 //! gLLM's encoder service for encoder disaggregation.
 //!
-//! The control plane runs here (discovery, the LM job channel, image
+//! The control plane runs here (discovery, the LM job channel, media
 //! preprocessing, item bookkeeping); it starts one Python GPU worker
 //! (`gllm.entrypoints.encoder_worker`) for the vision tower and the NIXL
 //! writes into the LM's pages.
@@ -48,27 +48,21 @@ struct Args {
     /// Per-replica content-hash -> embedding cache of the worker, in MB.
     #[arg(long, default_value_t = 256.0)]
     mm_embed_cache_size: f64,
-    #[arg(long)]
-    mm_processor_min_pixels: Option<usize>,
-    #[arg(long)]
-    mm_processor_max_pixels: Option<usize>,
-    #[arg(long, default_value = "auto", value_parser = ["auto", "cuda", "cpu"])]
-    video_decode_device: String,
-    #[arg(long, default_value_t = 0)]
-    video_decode_threads: u32,
-    #[arg(long, default_value_t = 16)]
-    video_decode_segments: u32,
-    #[arg(long, default_value_t = 8)]
-    video_decode_workers: u32,
+    /// Encode (and stream to the LM) a video in up to this many runs of
+    /// temporal groups. Above 1 the embedding is not byte-identical to a
+    /// server encoding the whole video: the vision attention kernel's
+    /// rounding depends on how many frames it sees at once.
+    #[arg(long, default_value_t = 1)]
+    video_segments: u32,
     #[arg(long, default_value = "UCX", value_parser = ["UCX"])]
     nixl_backend: String,
     /// Rows of the worker's registered send buffer; one image or video segment must fit.
     #[arg(long, default_value_t = 16384)]
     max_vis_tokens: u32,
-    /// Shared-memory arena for preprocessed pixels handed to the worker, in GiB.
+    /// Shared-memory arena for preprocessed tensors handed to the worker, in GiB.
     #[arg(long, default_value_t = 2.0)]
     media_arena_gb: f64,
-    /// Images preprocessed at once.
+    /// Media items preprocessed at once.
     #[arg(long, default_value_t = 8)]
     prep_threads: usize,
     /// Log filter, e.g. `info`.
@@ -118,20 +112,9 @@ async fn main() -> Result<()> {
         .args(["--encoder-id", &encoder_id, "--load-format", &args.load_format])
         .args(["--encoder-gpu", &args.encoder_gpu.to_string()])
         .args(["--mm-embed-cache-size", &args.mm_embed_cache_size.to_string()])
-        .args(["--video-decode-device", &args.video_decode_device])
-        .args(["--video-decode-threads", &args.video_decode_threads.to_string()])
-        .args(["--video-decode-segments", &args.video_decode_segments.to_string()])
-        .args(["--video-decode-workers", &args.video_decode_workers.to_string()])
+        .args(["--video-segments", &args.video_segments.to_string()])
         .args(["--nixl-backend", &args.nixl_backend])
         .args(["--max-vis-tokens", &args.max_vis_tokens.to_string()]);
-    for (flag, value) in [
-        ("--mm-processor-min-pixels", args.mm_processor_min_pixels),
-        ("--mm-processor-max-pixels", args.mm_processor_max_pixels),
-    ] {
-        if let Some(v) = value {
-            command.args([flag, &v.to_string()]);
-        }
-    }
     let mut child = command
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -152,8 +135,6 @@ async fn main() -> Result<()> {
         discovery: args.discovery_endpoint.clone(),
         job_listen: args.zmq_listen.clone(),
         advertise_host,
-        min_pixels: args.mm_processor_min_pixels,
-        max_pixels: args.mm_processor_max_pixels,
         prep_threads: args.prep_threads,
         fail_first_n: std::env::var("GLLM_ENC_FAIL_FIRST_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
     };

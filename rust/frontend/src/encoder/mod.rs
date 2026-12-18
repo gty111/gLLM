@@ -4,6 +4,7 @@
 
 pub mod coordinator;
 pub mod discovery;
+pub mod prep;
 pub mod registry;
 pub mod service;
 pub mod wire;

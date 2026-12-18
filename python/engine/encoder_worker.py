@@ -1,25 +1,22 @@
 """GPU worker of the encoder service: vision tower -> NIXL writes.
 
-The control plane (discovery, the LM job channel, image preprocessing,
+The control plane (discovery, the LM job channel, media preprocessing,
 duplicate jobs) runs in the Rust ``gllm-encoder`` process, which starts this
 worker and drives it over two local ZMQ sockets (msgpack arrays, tag first;
 mirrored in ``rust/frontend/src/encoder/wire.rs``):
 
     commands  connect(identity, metas) | disconnect(identity)
-              image(job, num_tokens, grid, hash, offset, shape, token)
-              plan(job) | fail(job) | target(seq, item, pages) | cancel(seq, item)
-    events    ready(agent, nixl_meta, feat_dim, processor_hash, staging_rows)
-              planned(seq, item, modality, num_tokens, grid, hash)
+              encode(job, num_tokens, grid, hash, tensors, token)
+              fail(job) | target(seq, item, pages) | cancel(seq, item)
+    events    ready(agent, nixl_meta, feat_dim, processor_hash, staging_rows, dtype)
               consumed(token) | done(seq, item) | failed(seq, item)
 
-An ``image`` command's float32 pixels sit in the encoder's shared-memory
-arena at ``offset``; ``consumed`` hands that range back. ``plan`` covers
-video and the images the encoder leaves to this process: the worker plans
-them (grid, hash) and reports ``planned`` so the encoder can send the meta.
-Items then flow through :class:`gllm.engine.encoder_pipeline.EncoderPipeline`
-one segment (a video time slice, or a whole image) at a time:
+An ``encode`` command carries the vision tower's inputs as the front end
+hands them to a model worker (``gllm.distributed.wire`` tensors); large ones
+sit in the encoder's shared-memory arena, and ``consumed`` hands their range
+back. Items then flow through :class:`gllm.engine.encoder_pipeline.EncoderPipeline`
+one segment (a run of a video's temporal groups, or a whole image) at a time:
 
-    decode:  segment frames -> preprocess            (NVDEC / CPU workers)
     encode:  ViT(segment) -> staging pages of send_buf (GPU thread)
     send:    nixl.write(staging pages -> LM pages) for every LM TP rank,
              then nixl.notify(TP0, "embp:seq:item:rows" ... "emb:seq:item")
@@ -42,7 +39,13 @@ from logger import logger
 from gllm.disagg import protocol
 from gllm.disagg.paging import copy_runs, num_pages, rows_per_page
 from gllm.disagg.protocol import emb_fail_notif, emb_notif, emb_partial_notif
-from gllm.engine.encoder_pipeline import EncoderPipeline, PagedStaging, WorkItem
+from gllm.distributed.wire import MODEL_INPUTS, decode_tensor
+from gllm.engine.encoder_pipeline import (
+    EncoderPipeline,
+    PagedStaging,
+    WorkItem,
+    split_segments,
+)
 from gllm.runtime.vision_encoder_runner import VisionEncoderRunner
 from gllm.transfer.nixl_transfer import NixlEndpoint
 
@@ -60,6 +63,7 @@ class EncoderWorker:
         media_arena,
         processor_config_hash: str = "",
         max_vis_tokens: int = 16384,
+        video_segments: int = 1,
         nixl_backend: str = "UCX",
     ):
         self.runner = runner
@@ -69,6 +73,7 @@ class EncoderWorker:
         self.media_arena = media_arena
         self.processor_config_hash = processor_config_hash
         self.max_vis_tokens = max_vis_tokens
+        self.video_segments = video_segments
         self.nixl_backend = nixl_backend
 
         vc = runner.model_loader.config.vision_config
@@ -83,7 +88,7 @@ class EncoderWorker:
         self.send_reg = None
         # LM arena pages per (seq_id, item_idx), from target commands.
         self._targets: "OrderedDict[Tuple[int, int], List[int]]" = OrderedDict()
-        # Items in progress (``None`` while planning).
+        # Items in progress.
         self._active: Dict[Tuple[int, int], object] = {}
         # Arena tokens whose pixels the GPU thread has read.
         self._consumed: "queue.Queue[int]" = queue.Queue()
@@ -122,6 +127,7 @@ class EncoderWorker:
         self._event(
             "ready", self.nixl.name, self.nixl.local_meta(), self.feat_dim,
             self.processor_config_hash, self.staging.capacity,
+            str(dtype).removeprefix("torch."),
         )
 
     def _event(self, *fields) -> None:
@@ -163,26 +169,31 @@ class EncoderWorker:
         self._connect_lm(ident, metas)
 
     # ------------------------------------------------------------------
-    def _image_item(self, pipe: EncoderPipeline, cmd: list) -> Optional[WorkItem]:
-        """A work item for an image the encoder preprocessed into the arena."""
-        _, raw, num_tokens, grid, chash, offset, shape, token = cmd
+    def _encode_item(self, cmd: list) -> WorkItem:
+        """A work item for an item the encoder preprocessed."""
+        _, raw, num_tokens, _grid, chash, tensors, token = cmd
         job = protocol.decode_job(raw)
-        count = 1
-        for d in shape:
-            count *= d
-        pixels = torch.frombuffer(
-            self.media_arena, dtype=torch.float32, count=count, offset=offset
-        ).view(shape)
-        grid_thw = torch.tensor([grid], dtype=torch.int64)
-        w = WorkItem(
-            order=pipe.next_order(), job=job, num_tokens=num_tokens, chash=chash,
-            grid_thw=grid_thw,
-            mm_input={"pixel_values": pixels, "image_grid_thw": grid_thw},
-            t_arrive=time.monotonic(),
-        )
-        w.seg_rows = [(0, num_tokens)]
-        w.seg_done = [False]
-        w.on_consumed = lambda: self._consumed.put(token)
+        w = WorkItem(order=0, job=job, num_tokens=num_tokens, chash=chash,
+                     t_arrive=time.monotonic())
+        cached = self.runner.mm_embed_cache.get(chash)
+        if cached is not None:
+            w.cached = cached[0]
+            w.seg_rows = [(0, num_tokens)]
+            self._consumed.put(token)
+        else:
+            w.on_consumed = lambda: self._consumed.put(token)
+            mm_input = {
+                t[0]: decode_tensor(t, self.media_arena)
+                for t in tensors if t[0] in MODEL_INPUTS
+            }
+            w.segments, w.seg_rows = split_segments(
+                mm_input, self.runner.spatial_merge_size,
+                self.video_segments if job.modality == "video" else 1,
+                self.staging.capacity,
+            )
+            if w.seg_rows[-1][1] != num_tokens:
+                raise ValueError(f"{w.seg_rows[-1][1]} rows for {num_tokens} tokens")
+        w.seg_done = [False] * w.num_segments
         return w
 
     def _recv_commands(self, pipe: EncoderPipeline) -> None:
@@ -207,14 +218,21 @@ class EncoderWorker:
                 w = self._active.pop(key, None)
                 if w is not None:
                     w.failed = True  # drops its staged / queued segments
-            elif kind == "image":
-                w = self._image_item(pipe, cmd)
+            elif kind == "encode":
+                try:
+                    w = self._encode_item(cmd)
+                except Exception as e:
+                    job = protocol.decode_job(cmd[1])
+                    logger.error(
+                        f"[encoder {self.encoder_id}] job seq={job.seq_id} "
+                        f"item={job.item_idx} dropped: {type(e).__name__}: {e}"
+                    )
+                    self._consumed.put(cmd[6])
+                    self._report_failure(job)
+                    continue
+                w.order = pipe.next_order()
                 self._active[(w.job.seq_id, w.job.item_idx)] = w
                 pipe.start(w)
-            elif kind == "plan":
-                job = protocol.decode_job(cmd[1])
-                self._active[(job.seq_id, job.item_idx)] = None
-                pipe.submit(job)
             elif kind == "fail":
                 self._report_failure(protocol.decode_job(cmd[1]), tell_encoder=False)
             elif kind == "connect":
@@ -226,13 +244,9 @@ class EncoderWorker:
 
     def serve_forever(self) -> None:
         """Main loop of the pipelined worker: commands, events and every NIXL
-        operation stay on this thread; planning, decoding and the ViT run on
-        :class:`EncoderPipeline` threads, overlapped across requests."""
-        pipe = EncoderPipeline(
-            self.runner,
-            self.staging,
-            decode_workers=self.runner.video_loader.num_workers,
-        )
+        operation stay on this thread; the ViT runs on the
+        :class:`EncoderPipeline` thread, overlapped with the transfers."""
+        pipe = EncoderPipeline(self.runner, self.staging)
         poller = zmq.Poller()
         poller.register(self.cmd_sock, zmq.POLLIN)
         waiting: List[dict] = []  # staged, LM pages not known yet
@@ -246,37 +260,11 @@ class EncoderWorker:
             while not self._consumed.empty():
                 self._event("consumed", self._consumed.get_nowait())
 
-            planned = pipe.poll_planned()
-            for job in pipe.dropped:
-                self._active.pop((job.seq_id, job.item_idx), None)
-                self._report_failure(job)
-            pipe.dropped.clear()
             while not pipe.failed.empty():
                 w = pipe.failed.get_nowait()
                 if self._active.get((w.job.seq_id, w.job.item_idx)) is w:
                     self._forget(w)
                     self._report_failure(w.job)
-            for w in planned:
-                job = w.job
-                key = (job.seq_id, job.item_idx)
-                if key not in self._active:
-                    continue  # cancelled while planning
-                self._active[key] = w
-                unit = max(hi - lo for lo, hi in w.seg_rows)
-                if unit > self.staging.capacity:
-                    logger.error(
-                        f"[encoder {self.encoder_id}] job seq={job.seq_id} "
-                        f"item={job.item_idx} stages {unit} rows at once > "
-                        f"staging capacity {self.staging.capacity}; dropped"
-                    )
-                    self._forget(w)
-                    self._report_failure(job)
-                    continue
-                self._event(
-                    "planned", job.seq_id, job.item_idx, job.modality, w.num_tokens,
-                    [int(x) for x in w.grid_thw.flatten().tolist()], w.chash,
-                )
-                pipe.start(w)
 
             for w, seg, pages, rows in pipe.poll_staged():
                 waiting.append({"w": w, "seg": seg, "pages": pages, "rows": rows,

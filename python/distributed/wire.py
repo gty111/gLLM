@@ -199,8 +199,9 @@ def media_arena():
     return _arena
 
 
-def _tensor(t):
-    """A decoded tensor ``(name, dtype, shape, batched, data, offset)``."""
+def decode_tensor(t, arena=None):
+    """A decoded tensor ``(name, dtype, shape, batched, data, offset)``; an
+    offset is into ``arena`` (default: the front end's media arena)."""
     import math
 
     import torch
@@ -214,8 +215,8 @@ def _tensor(t):
         count = math.prod(shape)
         if count == 0:
             return torch.empty(shape, dtype=dtype)
-        # A view of shared memory; the front end keeps it until the request ends.
-        return torch.frombuffer(media_arena(), dtype=dtype, count=count, offset=offset).reshape(shape)
+        # A view of shared memory; its owner keeps it until the reader is done.
+        return torch.frombuffer(arena if arena is not None else media_arena(), dtype=dtype, count=count, offset=offset).reshape(shape)
     if not data:
         return torch.empty(shape, dtype=dtype)
     # A writable copy: the decoded bytes are immutable.
@@ -224,7 +225,7 @@ def _tensor(t):
 
 # Processor outputs the vision towers consume; others (front-end bookkeeping
 # such as per-item patch counts) are dropped.
-_MODEL_INPUTS = frozenset({
+MODEL_INPUTS = frozenset({
     "pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw",
     "second_per_grid_ts",
 })
@@ -240,9 +241,9 @@ def _preprocessed(items) -> Dict[str, Any]:
         if not tensors:
             raise ValueError("a request cannot mix preprocessed and raw media")
         for t in tensors:
-            if t[0] not in _MODEL_INPUTS:
+            if t[0] not in MODEL_INPUTS:
                 continue
-            parts.setdefault(t[0], []).append(_tensor(t))
+            parts.setdefault(t[0], []).append(decode_tensor(t))
             batched[t[0]] = t[3]
     return {
         name: torch.stack(ts) if batched[name] else torch.cat(ts, dim=0)
@@ -276,7 +277,7 @@ def _prepare(req) -> None:
         tensors = req.media_tensors
         if tensors:
             mm_contents["preprocessed"] = {
-                t[0]: _tensor(t) for t in tensors if t[0] in _MODEL_INPUTS
+                t[0]: decode_tensor(t) for t in tensors if t[0] in MODEL_INPUTS
             }
         elif any(item[2] for item in media):
             mm_contents["preprocessed"] = _preprocessed(media)

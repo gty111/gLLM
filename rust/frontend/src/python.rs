@@ -233,7 +233,6 @@ fn _offline_tokenizer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OfflineTokenizer>()?;
     module.add_class::<crate::python_engine::Engine>()?;
     module.add_class::<ReasoningGuard>()?;
-    module.add_class::<crate::image_prep::ImagePreprocessor>()?;
     module.add_class::<crate::encoder::coordinator::python::DisaggControl>()?;
     module.add_function(wrap_pyfunction!(resolve_advertise_host, module)?)?;
     module.add_function(wrap_pyfunction!(render_deepseek, module)?)?;

@@ -89,6 +89,8 @@ struct Meta {
     num_tokens: u64,
     grid: Vec<i64>,
     hash: Vec<u8>,
+    /// What the item's placeholder expands to.
+    token_ids: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -266,7 +268,8 @@ pub struct Coordinator {
     done: IndexMap<u64, Handle>,
     refetched: Vec<Key>,
     orphans: VecDeque<MmItemMeta>,
-    too_large: Vec<Handle>,
+    /// Requests an item's meta rules out (too large, or malformed).
+    rejected: Vec<Handle>,
     pub outbox: Outbox,
 }
 
@@ -288,7 +291,7 @@ impl Coordinator {
             done: IndexMap::new(),
             refetched: Vec::new(),
             orphans: VecDeque::new(),
-            too_large: Vec::new(),
+            rejected: Vec::new(),
             outbox: Vec::new(),
         }
     }
@@ -553,10 +556,12 @@ impl Coordinator {
             );
             return;
         };
+        let sentinel = if it.modality == "video" { self.cfg.video_token_id } else { self.cfg.image_token_id };
+        let token_ids: Vec<i64> = meta.token_ids.iter().map(|&t| i64::from(t)).collect();
         if let Some(have) = &it.meta {
             // A re-dispatched (or duplicated) job sends its meta again;
             // replicas with one processor config agree on it.
-            if have.hash != meta.content_hash.as_ref() || have.num_tokens != meta.num_tokens {
+            if have.hash != meta.content_hash.as_ref() || have.num_tokens != meta.num_tokens || have.token_ids != token_ids {
                 error!(
                     "[lm-disagg {lm}] FATAL inconsistent duplicate meta seq={} item={}: hash or num_tokens {} != {} \
                      (processor config mismatch across encoder replicas)",
@@ -565,14 +570,24 @@ impl Coordinator {
             }
             return;
         }
-        it.meta = Some(Meta { num_tokens: meta.num_tokens, grid: meta.grid_thw, hash: meta.content_hash.into_vec() });
+        let rows = token_ids.iter().filter(|&&t| t == sentinel).count() as u64;
+        let malformed = rows != meta.num_tokens;
+        it.meta = Some(Meta { num_tokens: meta.num_tokens, grid: meta.grid_thw, hash: meta.content_hash.into_vec(), token_ids });
+        if malformed {
+            error!(
+                "[lm-disagg {lm}] seq={} item={} expands to {rows} placeholders for {} embedding rows; aborting seq",
+                meta.seq_id, meta.item_idx, meta.num_tokens
+            );
+            self.rejected.push(h);
+            return;
+        }
         let n = num_pages(meta.num_tokens, rows_per_page);
         if n > max_pages {
             error!(
                 "[lm-disagg {lm}] seq={} item={} needs {n} embedding pages > limit {max_pages}; aborting seq",
                 meta.seq_id, meta.item_idx
             );
-            self.too_large.push(h);
+            self.rejected.push(h);
             return;
         }
         self.page_q.push((h, meta.item_idx));
@@ -964,7 +979,7 @@ impl Coordinator {
         }
         self.check_watchdog(&mut events);
         let mut seen = Vec::new();
-        for h in std::mem::take(&mut self.too_large) {
+        for h in std::mem::take(&mut self.rejected) {
             if !seen.contains(&h) {
                 seen.push(h);
                 self.abort_pending(h, Some(&mut events));
@@ -1011,15 +1026,16 @@ impl Coordinator {
     }
 }
 
-/// Expand each placeholder of the skeleton to its item's rows.
+/// Expand each placeholder of the skeleton as its encoder did; an item's
+/// span covers its expansion, whose placeholders are its rows in order.
 fn expand(s: &Seq, image: i64, video: i64) -> Admit {
     let mut token_ids = Vec::with_capacity(s.skeleton.len());
     let mut spans = Vec::with_capacity(s.items.len());
     for &t in &s.skeleton {
         if t == image || t == video {
-            let n = s.items[spans.len()].meta.as_ref().expect("meta complete").num_tokens as usize;
-            spans.push((token_ids.len(), token_ids.len() + n));
-            token_ids.resize(token_ids.len() + n, t);
+            let expansion = &s.items[spans.len()].meta.as_ref().expect("meta complete").token_ids;
+            spans.push((token_ids.len(), token_ids.len() + expansion.len()));
+            token_ids.extend_from_slice(expansion);
         } else {
             token_ids.push(t);
         }
@@ -1294,6 +1310,7 @@ mod tests {
             grid_thw: vec![1, 2, 2],
             content_hash: ByteBuf::from(vec![item_idx as u8 + 1; 32]),
             second_per_grid_ts: None,
+            token_ids: vec![IMG as u32; num_tokens as usize],
         }
     }
 
@@ -1522,6 +1539,43 @@ mod tests {
         c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
         poll(&mut c, vec![], &[], &[]);
         let ev = poll(&mut c, vec![meta(1, 0, 33)], &[], &[]);
+        assert_eq!(ev.dropped, vec![1]);
+        assert!(ev.allocs.is_empty() && c.seqs.is_empty());
+    }
+
+    #[test]
+    fn video_expands_as_its_encoder_did() {
+        // Two temporal groups, each behind a timestamp (7, 8) and inside its
+        // own vision start/end (5, 6); the skeleton keeps the outer pair.
+        const VID: i64 = 10;
+        let mut c = coord(false, Duration::from_secs(20));
+        c.submit(1, vec![1, 5, VID, 6, 2], vec![("video".into(), "v".into())]);
+        poll(&mut c, vec![], &[], &[]);
+        sent(&mut c);
+        let v = VID as u32;
+        let mut m = meta(1, 0, 4);
+        m.modality = "video".into();
+        m.grid_thw = vec![2, 2, 4];
+        m.token_ids = vec![7, 5, v, v, 6, 8, 5, v, v];
+        let ev = poll(&mut c, vec![m], &[], &[]);
+        assert_eq!(ev.allocs.len(), 1);
+        let gate = c.on_pages(&ev.allocs, vec![Some((false, vec![0]))])[0];
+        poll(&mut c, vec![], &[], &[gate]);
+        let ev = poll(&mut c, vec![], &["emb:1:0"], &[]);
+        let [admit] = &ev.admits[..] else { panic!("one admission: {ev:?}") };
+        assert_eq!(admit.token_ids, vec![1, 5, 7, 5, VID, VID, 6, 8, 5, VID, VID, 6, 2]);
+        assert_eq!(admit.spans, vec![(2, 11)]);
+        assert_eq!(admit.grids, vec![vec![2, 2, 4]]);
+    }
+
+    #[test]
+    fn expansion_must_hold_one_placeholder_per_row() {
+        let mut c = coord(false, Duration::from_secs(20));
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
+        poll(&mut c, vec![], &[], &[]);
+        let mut m = meta(1, 0, 4);
+        m.token_ids.pop();
+        let ev = poll(&mut c, vec![m], &[], &[]);
         assert_eq!(ev.dropped, vec![1]);
         assert!(ev.allocs.is_empty() && c.seqs.is_empty());
     }

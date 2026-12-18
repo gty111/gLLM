@@ -10,7 +10,7 @@ the front end, and always after moving the vLLM crates to a new `rev` in
 | `render_parity.py <model> [dsv4\|dsv32]` | CPU | prompt tokens: offline Python encode path vs `--render-request` |
 | `encoder_parity.py <model>` | CPU | prompt tokens vs a DeepSeek V4 / V4.1 checkpoint's own encoder |
 | `compare_servers.py <ref> <new>` | 2 servers | chat, completions, logprobs, structured output, tools, media, streaming, abort, profile, sleep/wake, Responses |
-| `compare_disagg.py <ref> <new>` | 2 LM nodes + encoders | encoder disaggregation answers (text, PNG, JPEG, two images) |
+| `compare_disagg.py <ref> <new>` | 2 LM nodes + encoders | encoder disaggregation answers (text, PNG, JPEG, two images, video) |
 | `dp_check.py <base>` | 1 server, `--dp 2` | concurrency, abort, profile, sleep/wake across replicas |
 | `sleep_check.py <base> [--idle]` | 1 server | sleep levels 1 and 2: same answers after each cycle, GPU memory released, auto wake, abort; `--idle` for a server started with `--sleep-idle-level 2` |
 | `bench.py <base> <conc> <n> <max_tokens>` | 1 server | throughput and TTFT |

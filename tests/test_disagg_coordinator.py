@@ -190,7 +190,7 @@ def test_image_request_from_job_to_admission(lm):
 
     # Its meta: 6 rows -> 2 pages.
     digest = bytes(range(1, 33))
-    lm.meta.send(msgspec.msgpack.encode([5, 0, "image", 6, 8, [1, 2, 3], digest, None]))
+    lm.meta.send(msgspec.msgpack.encode([5, 0, "image", 6, 8, [1, 2, 3], digest, None, [IMAGE] * 6]))
     events = lm.poll_until(lambda e: e.allocs)
     [(seq_id, idx, key, pages)] = events.allocs
     assert (seq_id, idx, pages) == (5, 0, 2)

@@ -22,37 +22,20 @@ FEAT = 4
 
 
 class _Runner:
-    """Images: one row per pixel row, valued by the row's first pixel.
-    Videos: two segments of two rows each."""
+    """One embedding row per pixel row, valued by the row's first pixel."""
 
     def __init__(self):
-        self.mm_embed_cache = SimpleNamespace(get=lambda k: None, put=lambda k, v: None)
-        self.video_processor = SimpleNamespace(temporal_patch_size=2)
-        self.video_loader = SimpleNamespace(num_workers=2)
+        self.cache = {}
+        self.mm_embed_cache = SimpleNamespace(get=self.cache.get, put=self.cache.__setitem__)
         self.spatial_merge_size = 1
         self.model_loader = SimpleNamespace(
             config=SimpleNamespace(vision_config=SimpleNamespace(out_hidden_size=FEAT))
         )
         self.dtype = torch.float32
 
-    def encode(self, mm, chash):
-        px = mm["pixel_values"]
-        return px[:, :1].expand(-1, FEAT).clone()
-
-    def open_video_stream(self, content):
-        return {"grid_thw": torch.tensor([[2, 1, 2]]), "content_hash": b"v:" + content.encode()}
-
-    def num_vis_tokens(self, grid):
-        return int(grid.prod())
-
-    def video_segment_bounds(self, plan):
-        return [(0, 2), (2, 4)]
-
-    def prepare_video_segment(self, plan, lo, hi):
-        return {"pixel_values_videos": torch.full((2, FEAT), 10.0 + lo)}
-
     def encode_segment(self, mm):
-        return mm["pixel_values_videos"].clone()
+        px = mm.get("pixel_values", mm.get("pixel_values_videos"))
+        return px[:, :1].expand(-1, FEAT).clone()
 
 
 class _Nixl:
@@ -97,7 +80,8 @@ def worker():
     evt.bind(evt_addr)
     arena = mmap.mmap(-1, 1 << 16)
     lm_pool = bytearray(1 << 12)
-    w = EncoderWorker(_Runner(), "t", command_addr=cmd_addr, event_addr=evt_addr, media_arena=arena)
+    w = EncoderWorker(_Runner(), "t", command_addr=cmd_addr, event_addr=evt_addr, media_arena=arena,
+                      video_segments=2)
     w.cmd_sock = ctx.socket(zmq.PULL)
     w.cmd_sock.connect(cmd_addr)
     w.evt_sock = ctx.socket(zmq.PUSH)
@@ -135,33 +119,63 @@ def _lm_rows(lm, page, rows):
     return torch.frombuffer(bytes(lm[page * 32:page * 32 + rows * 16]), dtype=torch.float32).view(rows, FEAT)
 
 
+def _tensor(name, t, offset=None):
+    """A front-end wire tensor; at ``offset`` of the arena, else inline."""
+    data = b"" if offset is not None else t.numpy().tobytes()
+    return [name, str(t.dtype).removeprefix("torch."), list(t.shape), False, data, offset]
+
+
 def test_image_from_the_arena_lands_in_the_target_pages(worker):
     worker.send("connect", "lm", [b"lm-0"])
     pixels = torch.arange(3, dtype=torch.float32).repeat_interleave(6).view(3, 6) + 1
     worker.arena[256:256 + pixels.numel() * 4] = pixels.numpy().tobytes()
-    worker.send("image", _job(7, 0, "image"), 3, [1, 1, 3], b"h", 256, [3, 6], 41)
+    tensors = [_tensor("pixel_values", pixels, 256),
+               _tensor("image_grid_thw", torch.tensor([[1, 1, 3]])),
+               _tensor("image_sizes", torch.tensor([[1, 3]]))]
+    worker.send("encode", _job(7, 0, "image"), 3, [1, 1, 3], b"h", tensors, 41)
     assert worker.events(1) == [["consumed", 41]]
     worker.send("target", 7, 0, [5, 2])
     assert worker.events(1) == [["done", 7, 0]]
     assert worker.w.nixl.notifs == [("lm-0", emb_notif(7, 0))]
     assert torch.equal(_lm_rows(worker.lm, 5, 2)[:, 0], torch.tensor([1.0, 2.0]))
     assert torch.equal(_lm_rows(worker.lm, 2, 1)[:, 0], torch.tensor([3.0]))
+    # The same content again comes from the embedding cache.
+    worker.send("encode", _job(8, 0, "image"), 3, [1, 1, 3], b"h", tensors, 42)
+    assert worker.events(1) == [["consumed", 42]]
 
 
-def test_worker_plans_video_and_reports_it(worker):
+def test_video_streams_in_segments_of_whole_groups(worker):
     worker.send("connect", "lm", [b"lm-0"])
-    worker.send("plan", _job(8, 1, "video", "clip"))
-    assert worker.events(1) == [["planned", 8, 1, "video", 4, [2, 1, 2], b"v:clip"]]
-    worker.send("target", 8, 1, [3, 4])
+    pixels = torch.tensor([10.0, 10.0, 11.0, 11.0, 12.0, 12.0]).view(6, 1).expand(6, 4).contiguous()
+    tensors = [_tensor("pixel_values_videos", pixels, 0),
+               _tensor("video_grid_thw", torch.tensor([[3, 1, 2]]))]
+    worker.arena[0:pixels.numel() * 4] = pixels.numpy().tobytes()
+    worker.send("encode", _job(8, 1, "video"), 6, [3, 1, 2], b"v", tensors, 5)
+    assert worker.events(1) == [["consumed", 5]]
+    worker.send("target", 8, 1, [3, 4, 6])
     assert worker.events(1) == [["done", 8, 1]]
     assert _lm_rows(worker.lm, 3, 2)[:, 0].tolist() == [10.0, 10.0]
-    assert _lm_rows(worker.lm, 4, 2)[:, 0].tolist() == [12.0, 12.0]
+    assert _lm_rows(worker.lm, 4, 2)[:, 0].tolist() == [11.0, 11.0]
+    assert _lm_rows(worker.lm, 6, 2)[:, 0].tolist() == [12.0, 12.0]
+    notifs = [m for _, m in worker.w.nixl.notifs]
+    assert notifs[-1] == emb_notif(8, 1) and len(notifs) >= 2
+
+
+def test_bad_inputs_fail_the_item_and_free_the_tensors(worker):
+    worker.send("connect", "lm", [b"lm-0"])
+    tensors = [_tensor("pixel_values", torch.zeros(4, 4)),
+               _tensor("image_grid_thw", torch.tensor([[1, 2, 2]]))]
+    worker.send("encode", _job(9, 0, "image"), 3, [1, 2, 2], b"x", tensors, 7)
+    assert sorted(worker.events(2)) == [["consumed", 7], ["failed", 9, 0]]
+    assert worker.w.nixl.notifs == [("lm-0", emb_fail_notif(9, 0))]
 
 
 def test_cancel_drops_the_item_and_fail_only_tells_the_lm(worker):
     worker.send("connect", "lm", [b"lm-0"])
-    worker.send("plan", _job(9, 0, "video"))
-    assert worker.events(1)[0][0] == "planned"
+    tensors = [_tensor("pixel_values", torch.zeros(4, 4)),
+               _tensor("image_grid_thw", torch.tensor([[1, 2, 2]]))]
+    worker.send("encode", _job(9, 0, "image"), 4, [1, 2, 2], b"c", tensors, 3)
+    assert worker.events(1) == [["consumed", 3]]
     worker.send("cancel", 9, 0)
     worker.send("target", 9, 0, [1, 2])
     worker.send("fail", _job(10, 0, "image"))

@@ -19,12 +19,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--event-addr", type=str, required=True)
     p.add_argument("--media-arena", type=str, required=True)
     p.add_argument("--mm-embed-cache-size", type=float, default=256.0)
-    p.add_argument("--mm-processor-min-pixels", type=int, default=None)
-    p.add_argument("--mm-processor-max-pixels", type=int, default=None)
-    p.add_argument("--video-decode-device", choices=["auto", "cuda", "cpu"], default="auto")
-    p.add_argument("--video-decode-threads", type=int, default=0)
-    p.add_argument("--video-decode-segments", type=int, default=16)
-    p.add_argument("--video-decode-workers", type=int, default=8)
+    p.add_argument("--video-segments", type=int, default=1)
     p.add_argument("--nixl-backend", choices=["UCX"], default="UCX")
     p.add_argument("--max-vis-tokens", type=int, default=16384)
     return p
@@ -56,13 +51,7 @@ def main():
     runner = VisionEncoderRunner(
         model_path=args.model_path,
         load_format=args.load_format,
-        mm_processor_min_pixels=args.mm_processor_min_pixels,
-        mm_processor_max_pixels=args.mm_processor_max_pixels,
         mm_embed_cache_mb=args.mm_embed_cache_size,
-        video_decode_device=args.video_decode_device,
-        video_decode_threads=args.video_decode_threads,
-        video_decode_segments=args.video_decode_segments,
-        video_decode_workers=args.video_decode_workers,
     )
     runner.init()
 
@@ -79,6 +68,7 @@ def main():
         media_arena=arena,
         processor_config_hash=processor_config_hash(args.model_path),
         max_vis_tokens=args.max_vis_tokens,
+        video_segments=args.video_segments,
         nixl_backend=args.nixl_backend,
     )
     worker.setup()

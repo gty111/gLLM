@@ -1,26 +1,20 @@
-"""Cross-request pipelined encoder: plan -> decode -> ViT -> NIXL, overlapped.
+"""Cross-request pipelined encoder: ViT -> staging -> NIXL, overlapped.
 
-Serving one item at a time (decode, preprocess, ViT, NIXL write, wait) makes
-the decoders, the GPU and the transport take turns under concurrency (measured:
-~25-30% lower throughput at 4-16 concurrent videos). This module runs those
-stages concurrently across
-requests, at the granularity of *segments* (a time slice of a video, or a
-whole image):
+The encoder service preprocesses every item (the server's own media
+processing) and hands this worker the vision tower's inputs. Items run at the
+granularity of *segments* -- a run of whole temporal groups of a video, or a
+whole image -- so a long video streams its rows to the LM while later
+segments are still encoding:
 
-    main thread    ZMQ job intake, MmItemMeta out, LM page targets in, every
-                   NIXL call (posting writes, polling completions, in-order
-                   notifications)
-    plan pool      open the video container / run the image processor; yields
-                   the grid (token count) and content hash -- no decoding
-    decode workers pop the highest-priority pending segment of *any* request,
-                   decode + preprocess it (NVDEC/CPU), hand it to the GPU stage
-    GPU thread     pops the highest-priority decoded segment, runs the ViT and
-                   stages the rows in pages of a registered send buffer
+    main thread    commands in, every NIXL call (posting writes, polling
+                   completions, in-order notifications)
+    GPU thread     pops the highest-priority segment of *any* item, runs the
+                   ViT and stages the rows in pages of a registered send buffer
 
-Segments of one item may finish out of order; the LM is notified of each
-item's landed rows strictly as a growing prefix (``embp`` partial notifs, then
-the final ``emb`` notif), which is what its in-order prefill gate needs.
-Scheduling is FCFS by item arrival, then segment order.
+Segments of one item are encoded in order; the LM is notified of each item's
+landed rows as a growing prefix (``embp`` partial notifs, then the final
+``emb`` notif), which is what its in-order prefill gate needs. Scheduling is
+FCFS by item arrival, then segment order.
 """
 
 from __future__ import annotations
@@ -29,8 +23,6 @@ import heapq
 import itertools
 import queue
 import threading
-import time
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -130,18 +122,16 @@ class WorkItem:
     job: object  # EncoderJob
     num_tokens: int
     chash: bytes
-    grid_thw: Optional[torch.Tensor] = None
-    plan: Optional[dict] = None  # segment-streamed video plan
-    mm_input: Optional[dict] = None  # whole-item ViT input (image / fallback)
+    # The ViT inputs of each segment (views of shared memory until encoded).
+    segments: List[Optional[dict]] = field(default_factory=list)
     cached: Optional[torch.Tensor] = None  # embed-cache hit
-    seg_bounds: List[Tuple[int, int]] = field(default_factory=list)  # frame ranges
     seg_rows: List[Tuple[int, int]] = field(default_factory=list)  # embedding rows
     seg_done: List[bool] = field(default_factory=list)
     seg_embeds: Dict[int, torch.Tensor] = field(default_factory=dict)
     notified_rows: int = 0
     failed: bool = False
     t_arrive: float = 0.0
-    # Called once the GPU stage no longer reads ``mm_input`` (shared memory).
+    # Called once the GPU stage no longer reads ``segments`` (shared memory).
     on_consumed: Optional[Callable[[], None]] = None
 
     @property
@@ -161,110 +151,74 @@ class WorkItem:
         return rows
 
 
-def video_segment_rows(plan: dict, bounds, runner) -> List[Tuple[int, int]]:
-    """Embedding-row range of each frame segment of a streamed video."""
-    vp = runner.video_processor
-    tps = vp.temporal_patch_size
-    _, gh, gw = (int(x) for x in plan["grid_thw"][0])
-    rows_per_t = gh * gw // (runner.spatial_merge_size**2)
-    out, off = [], 0
-    for lo, hi in bounds:
-        n = -(-(hi - lo) // tps) * rows_per_t
-        out.append((off, off + n))
-        off += n
-    return out
+_GRIDS = {"pixel_values": "image_grid_thw", "pixel_values_videos": "video_grid_thw"}
+
+
+def split_segments(mm_input: dict, merge: int, max_segments: int,
+                   max_rows: int) -> Tuple[List[dict], List[Tuple[int, int]]]:
+    """Split one item's ViT inputs into runs of whole temporal groups: at
+    most ``max_segments`` of them, each at most ``max_rows`` embedding rows.
+    Qwen-VL vision towers attend within a temporal group, so the segments'
+    embeddings, concatenated, are the item's up to rounding: the vision
+    attention kernel's rounding depends on how many groups it sees at once."""
+    pixels_key = next(k for k in _GRIDS if k in mm_input)
+    grid_key = _GRIDS[pixels_key]
+    (t, h, w), = mm_input[grid_key].tolist()
+    group_rows = h * w // (merge * merge)
+    if group_rows > max_rows:
+        raise ValueError(f"a temporal group of {group_rows} rows exceeds {max_rows}")
+    per_seg = min(-(-t // max(1, max_segments)), max_rows // group_rows)
+    pixels = mm_input[pixels_key]
+    segments, rows = [], []
+    for lo in range(0, t, per_seg):
+        hi = min(t, lo + per_seg)
+        seg = dict(mm_input)
+        seg[pixels_key] = pixels[lo * h * w:hi * h * w]
+        seg[grid_key] = torch.tensor([[hi - lo, h, w]], dtype=mm_input[grid_key].dtype)
+        segments.append(seg)
+        rows.append((lo * group_rows, hi * group_rows))
+    return segments, rows
 
 
 def _consumed(w: WorkItem) -> None:
     """Hand ``w``'s input memory back, once."""
+    w.segments = []
     if w.on_consumed is not None:
         done, w.on_consumed = w.on_consumed, None
         done()
 
 
 class EncoderPipeline:
-    """Runs the plan / decode / GPU stages for :class:`gllm.engine.encoder.Encoder`.
+    """Runs the GPU stage for :class:`gllm.engine.encoder_worker.EncoderWorker`,
+    which keeps the main loop (ZMQ, NIXL) and calls :meth:`start` and
+    :meth:`poll_staged` from it."""
 
-    The owning encoder keeps the main loop (ZMQ, discovery, NIXL) and calls
-    :meth:`submit`, :meth:`poll_planned` and :meth:`poll_staged` from it.
-    """
-
-    def __init__(
-        self,
-        runner,
-        staging: PagedStaging,
-        *,
-        decode_workers: int = 8,
-        plan_workers: int = 4,
-        max_ready_segments: Optional[int] = None,
-    ):
+    def __init__(self, runner, staging: PagedStaging):
         self.runner = runner
         self.staging = staging
         self.device = staging.rows.device
         self._order = itertools.count()
-        self._plan_pool = ThreadPoolExecutor(plan_workers, thread_name_prefix="enc-plan")
-        self._planned: List[Tuple[object, Future]] = []
-        self.dropped: List[object] = []  # jobs whose plan failed
-        self.failed: "queue.Queue[WorkItem]" = queue.Queue()  # failed in decode / ViT
-        self._decode_q = _PriorityQueue()
+        self.failed: "queue.Queue[WorkItem]" = queue.Queue()  # failed in the ViT
         self._ready_q = _PriorityQueue()
         self._staged: "queue.Queue[tuple]" = queue.Queue()
         self._lock = threading.Lock()
         self._outstanding = 0  # segments started but not yet staged/dropped
-        # Decoded-but-not-encoded segments hold frames / pixel values (on the
-        # GPU with NVDEC); bound them so a burst cannot exhaust device memory.
-        self._ready_budget = threading.BoundedSemaphore(
-            max_ready_segments or 2 * decode_workers
-        )
-        self._threads = [
-            threading.Thread(target=self._decode_worker, name=f"enc-decode-{i}", daemon=True)
-            for i in range(decode_workers)
-        ]
-        self._threads.append(
-            threading.Thread(target=self._gpu_worker, name="enc-gpu", daemon=True)
-        )
-        for t in self._threads:
-            t.start()
+        self._thread = threading.Thread(target=self._gpu_worker, name="enc-gpu", daemon=True)
+        self._thread.start()
 
     # ------------------------------------------------------------------
     # main thread API
     # ------------------------------------------------------------------
     def next_order(self) -> int:
-        """Arrival order (FCFS priority) of an item started without a plan."""
+        """Arrival order (FCFS priority) of a new item."""
         return next(self._order)
 
-    def submit(self, job) -> None:
-        """Start planning a job (container open / image processor)."""
-        self._planned.append((job, self._plan_pool.submit(self._plan, job)))
-
-    def poll_planned(self) -> List[WorkItem]:
-        """Planned items, in submission order; the caller sends their meta and
-        then calls :meth:`start`. Failed plans are logged and their jobs
-        appended to :attr:`dropped`."""
-        out = []
-        while self._planned and self._planned[0][1].done():
-            job, fut = self._planned.pop(0)
-            try:
-                out.append(fut.result())
-            except Exception as e:
-                self.dropped.append(job)
-                logger.error(
-                    f"[encoder] job seq={job.seq_id} item={job.item_idx} dropped "
-                    f"in plan: {type(e).__name__}: {e}"
-                )
-        return out
-
     def start(self, w: WorkItem) -> None:
-        """Queue the item's segments for decoding (or straight for the GPU)."""
+        """Queue the item's segments for the GPU."""
         with self._lock:
             self._outstanding += w.num_segments
-        if w.plan is not None and w.cached is None:
-            for seg in range(w.num_segments):
-                self._decode_q.put(w.priority(seg), (w, seg))
-        else:
-            # Already-prepared input: no frames to hold, so it bypasses the
-            # ready budget (the main thread must never block on it).
-            self._ready_q.put(w.priority(0), (w, 0, None, None, False))
+        for seg in range(w.num_segments):
+            self._ready_q.put(w.priority(seg), (w, seg))
 
     def poll_staged(self) -> List[tuple]:
         """``(work, seg, staging_pages, rows)`` whose embedding rows are in
@@ -283,120 +237,51 @@ class EncoderPipeline:
 
     @property
     def busy(self) -> bool:
-        """Anything planned, decoding, encoding or staged."""
-        return bool(self._planned) or self._outstanding > 0 or not self._staged.empty()
-
-    def _segment_left_pipeline(self) -> None:
-        with self._lock:
-            self._outstanding -= 1
+        """Anything encoding or staged."""
+        return self._outstanding > 0 or not self._staged.empty()
 
     def close(self) -> None:
-        self._decode_q.close()
         self._ready_q.close()
-        self._plan_pool.shutdown(wait=False, cancel_futures=True)
-
-    def _bind_device(self) -> None:
-        # The CUDA current device is per thread; pool threads start on GPU 0.
-        if self.device.type == "cuda":
-            torch.cuda.set_device(self.device)
-
-    # ------------------------------------------------------------------
-    # plan pool
-    # ------------------------------------------------------------------
-    def _plan(self, job) -> WorkItem:
-        self._bind_device()
-        with torch.inference_mode():
-            r = self.runner
-            plan = r.open_video_stream(job.content) if job.modality == "video" else None
-            if plan is not None:
-                w = WorkItem(
-                    order=next(self._order), job=job, plan=plan,
-                    grid_thw=plan["grid_thw"],
-                    num_tokens=r.num_vis_tokens(plan["grid_thw"]),
-                    chash=plan["content_hash"], t_arrive=time.monotonic(),
-                )
-                cached = r.mm_embed_cache.get(w.chash)
-                if cached is not None:
-                    w.cached = cached[0]
-                    w.seg_rows = [(0, w.num_tokens)]
-                else:
-                    w.seg_bounds = r.video_segment_bounds(plan)
-                    w.seg_rows = video_segment_rows(plan, w.seg_bounds, r)
-            else:
-                mm_input, grid_thw = r.run_processor(job.content, job.modality)
-                w = WorkItem(
-                    order=next(self._order), job=job, mm_input=mm_input,
-                    grid_thw=grid_thw,
-                    num_tokens=r.num_vis_tokens(grid_thw),
-                    chash=r.content_hash(mm_input, grid_thw), t_arrive=time.monotonic(),
-                )
-                w.seg_rows = [(0, w.num_tokens)]
-            w.seg_done = [False] * w.num_segments
-            return w
-
-    # ------------------------------------------------------------------
-    # decode workers
-    # ------------------------------------------------------------------
-    def _decode_worker(self) -> None:
-        self._bind_device()
-        with torch.inference_mode():
-            while True:
-                task = self._decode_q.get()
-                if task is None:
-                    return
-                w, seg = task
-                if w.failed:
-                    self._segment_left_pipeline()
-                    continue
-                self._ready_budget.acquire()
-                try:
-                    lo, hi = w.seg_bounds[seg]
-                    mm = self.runner.prepare_video_segment(w.plan, lo, hi)
-                    event = None
-                    if mm["pixel_values_videos"].is_cuda:
-                        event = torch.cuda.Event()
-                        event.record()
-                    self._ready_q.put(w.priority(seg), (w, seg, mm, event, True))
-                except Exception as e:
-                    self._ready_budget.release()
-                    self._segment_left_pipeline()
-                    self._fail(w, f"decode segment {seg}", e)
 
     # ------------------------------------------------------------------
     # GPU thread
     # ------------------------------------------------------------------
+    def _encode(self, w: WorkItem, seg: int) -> torch.Tensor:
+        if w.cached is not None:
+            return w.cached
+        vis = self.runner.encode_segment(w.segments[seg])
+        w.segments[seg] = None
+        if w.num_segments == 1:
+            self.runner.mm_embed_cache.put(w.chash, (vis,))
+        else:
+            w.seg_embeds[seg] = vis
+            if len(w.seg_embeds) == w.num_segments:
+                full = torch.cat([w.seg_embeds[i] for i in range(w.num_segments)])
+                self.runner.mm_embed_cache.put(w.chash, (full,))
+                w.seg_embeds = {}
+        return vis
+
     def _gpu_worker(self) -> None:
-        self._bind_device()
+        # The CUDA current device is per thread; new threads start on GPU 0.
+        if self.device.type == "cuda":
+            torch.cuda.set_device(self.device)
         with torch.inference_mode():
             while True:
                 task = self._ready_q.get()
                 if task is None:
                     return
-                w, seg, mm, event, budgeted = task
+                w, seg = task
                 try:
                     if w.failed:
                         continue
-                    if event is not None:
-                        event.wait()
-                    if w.cached is not None:
-                        vis = w.cached
-                    elif w.plan is not None:
-                        vis = self.runner.encode_segment(mm)
-                    else:
-                        vis = self.runner.encode(w.mm_input, w.chash)
-                        w.mm_input = None
+                    vis = self._encode(w, seg)
+                    if seg == w.num_segments - 1:
                         _consumed(w)
                     lo, hi = w.seg_rows[seg]
                     if vis.shape[0] != hi - lo:
                         raise RuntimeError(
                             f"segment {seg} produced {vis.shape[0]} rows, planned {hi - lo}"
                         )
-                    if w.plan is not None and w.cached is None:
-                        w.seg_embeds[seg] = vis
-                        if len(w.seg_embeds) == w.num_segments:
-                            full = torch.cat([w.seg_embeds[i] for i in range(w.num_segments)])
-                            self.runner.mm_embed_cache.put(w.chash, (full,))
-                            w.seg_embeds = {}
                     rows = hi - lo
                     pages = self.staging.alloc(rows)
                     st = self.staging
@@ -411,10 +296,10 @@ class EncoderPipeline:
                 except Exception as e:
                     self._fail(w, f"encode segment {seg}", e)
                 finally:
-                    _consumed(w)
-                    if budgeted:
-                        self._ready_budget.release()
-                    self._segment_left_pipeline()
+                    if w.failed:
+                        _consumed(w)
+                    with self._lock:
+                        self._outstanding -= 1
 
     def _fail(self, w: WorkItem, what: str, e: Exception) -> None:
         if not w.failed:

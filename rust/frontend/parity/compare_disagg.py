@@ -1,4 +1,4 @@
-"""Encoder disaggregation: two LM front ends, same answers.
+"""Encoder disaggregation: two LM front ends (or a monolith and an LM), same answers.
 usage: compare_disagg.py <reference lm base> <candidate lm base>"""
 import base64, json, sys, urllib.request, urllib.error
 from pathlib import Path
@@ -22,6 +22,8 @@ cases = {
     "image": [("image_url", du("shapes.png", "image/png"))],
     "jpeg": [("image_url", du("shapes.jpg", "image/jpeg"))],
     "two images": [("image_url", du("shapes.png", "image/png")), ("image_url", du("tri.png", "image/png"))],
+    "video": [("video_url", du("clip.mp4", "video/mp4"))],
+    "video and image": [("video_url", du("clip.mp4", "video/mp4")), ("image_url", du("tri.png", "image/png"))],
 }
 for name, parts in cases.items():
     content = [{"type": k, k: {"url": u}} for k, u in parts] + [{"type": "text", "text": "Describe what you see in one sentence."}]

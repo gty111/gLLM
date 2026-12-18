@@ -44,11 +44,6 @@ from gllm.disagg.runner_mixin import DisaggMixin
 from gllm.layers.fused_allreduce_norm import prepare_fused_allreduce_norm
 from gllm.layers.sampler import Sampler
 from gllm.multimodal.mixin import MmMixin
-# Re-exported for ``gllm.runtime.vision_encoder_runner`` and tests that import
-# these helpers from their historical ``gllm.runtime.model_runner`` location.
-from gllm.multimodal.mixin import (  # noqa: F401
-    _build_item_content_hash as _build_item_content_hash,
-)
 # Re-exported from its historical location for callers and tests.
 from gllm.disagg.runner_mixin import DisaggSeqState as DisaggSeqState  # noqa: F401
 from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
@@ -89,11 +84,8 @@ def apply_mm_processor_pixels(
 ) -> None:
     """Apply mm processor min/max pixel bounds to the image/video processors.
 
-    Shared by :class:`ModelRunner` and
-    :class:`gllm.runtime.vision_encoder_runner.VisionEncoderRunner` so the
-    monolith and the encoder-disaggregation paths resize identically. Sets
-    both the ``*_pixels`` attributes and the ``size`` edge entries the HF
-    processors actually consult.
+    Sets both the ``*_pixels`` attributes and the ``size`` edge entries the
+    HF processors actually consult.
     """
     if min_pixels is not None:
         image_processor.min_pixels = min_pixels

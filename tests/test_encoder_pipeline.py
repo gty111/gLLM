@@ -11,7 +11,7 @@ from gllm.engine.encoder_pipeline import (
     PagedStaging,
     WorkItem,
     _PriorityQueue,
-    video_segment_rows,
+    split_segments,
 )
 
 pytestmark = pytest.mark.core
@@ -69,103 +69,95 @@ def test_done_prefix_rows_requires_leading_run():
     assert w.done_prefix_rows() == 9
 
 
-def test_video_segment_rows_follow_temporal_patches():
-    runner = SimpleNamespace(
-        video_processor=SimpleNamespace(temporal_patch_size=2), spatial_merge_size=2
-    )
-    plan = {"grid_thw": torch.tensor([[5, 4, 6]])}  # 9 frames -> t=5
-    rows = video_segment_rows(plan, [(0, 4), (4, 8), (8, 9)], runner)
-    assert rows == [(0, 12), (12, 24), (24, 30)]  # 6 rows per temporal patch
+def test_video_splits_into_runs_of_whole_temporal_groups():
+    # 5 temporal groups of 4x6 patches (6 rows each after a 2x2 merge).
+    pixels = torch.arange(5 * 24, dtype=torch.float32).view(-1, 1)
+    mm = {"pixel_values_videos": pixels, "video_grid_thw": torch.tensor([[5, 4, 6]]),
+          "second_per_grid_ts": torch.tensor([1.0])}
+    segs, rows = split_segments(mm, 2, 3, 100)
+    assert rows == [(0, 12), (12, 24), (24, 30)]
+    assert [s["video_grid_thw"].tolist() for s in segs] == [[[2, 4, 6]], [[2, 4, 6]], [[1, 4, 6]]]
+    assert torch.equal(torch.cat([s["pixel_values_videos"] for s in segs]), pixels)
+    assert all(s["second_per_grid_ts"] is mm["second_per_grid_ts"] for s in segs)
+    # Staging room caps a segment: 13 rows hold two groups at most.
+    _, rows = split_segments(mm, 2, 1, 13)
+    assert rows == [(0, 12), (12, 24), (24, 30)]
+    with pytest.raises(ValueError):
+        split_segments(mm, 2, 1, 5)
+    image = {"pixel_values": torch.zeros(16, 3), "image_grid_thw": torch.tensor([[1, 4, 4]])}
+    segs, rows = split_segments(image, 2, 1, 100)
+    assert rows == [(0, 4)] and segs[0]["pixel_values"] is not image["pixel_values"]
 
 
 class _FakeRunner:
-    """Video items of ``n_seg`` segments x 2 rows; row value = seg index."""
+    """Each temporal group's rows are valued by its first pixel."""
 
     feat = 4
 
-    def __init__(self, n_seg=4, delay=None):
-        self.n_seg = n_seg
-        self.delay = delay or (lambda job, seg: 0.0)
-        self.mm_embed_cache = SimpleNamespace(get=lambda k: None, put=lambda k, v: None)
-        self.video_processor = SimpleNamespace(temporal_patch_size=2)
-        self.spatial_merge_size = 1
-
-    def open_video_stream(self, content):
-        return {"grid_thw": torch.tensor([[self.n_seg, 1, 2]]), "content_hash": content.encode()}
-
-    def num_vis_tokens(self, grid):
-        return int(grid.prod())
-
-    def video_segment_bounds(self, plan):
-        return [(2 * i, 2 * i + 2) for i in range(self.n_seg)]
-
-    def prepare_video_segment(self, plan, lo, hi):
-        job_id = plan["content_hash"].decode()
-        time.sleep(self.delay(job_id, lo // 2))
-        return {"pixel_values_videos": torch.full((2, self.feat), float(lo // 2))}
+    def __init__(self):
+        self.cache = {}
+        self.mm_embed_cache = SimpleNamespace(get=self.cache.get, put=self.cache.__setitem__)
 
     def encode_segment(self, mm):
-        return mm["pixel_values_videos"].clone()
+        px = mm["pixel_values_videos"]
+        if px[0, 0] < 0:
+            raise RuntimeError("corrupt segment")
+        t, h, w = mm["video_grid_thw"][0].tolist()
+        return px[:: h * w, :1].repeat_interleave(h * w, 0).expand(-1, self.feat).clone()
 
 
-def _run(pipe, jobs, timeout=10):
-    for j in jobs:
-        pipe.submit(j)
-    started, staged, deadline = 0, [], time.monotonic() + timeout
+def _item(order, chash, groups, value=0.0, merge=1, max_segments=4):
+    t = groups
+    px = torch.arange(t, dtype=torch.float32).repeat_interleave(2).view(-1, 1) + value
+    mm = {"pixel_values_videos": px, "video_grid_thw": torch.tensor([[t, 1, 2]])}
+    segs, rows = split_segments(mm, merge, max_segments, 100)
+    consumed = []
+    w = WorkItem(order=order, job=SimpleNamespace(seq_id=order, item_idx=0), num_tokens=2 * t,
+                 chash=chash, segments=segs, seg_rows=rows, seg_done=[False] * len(rows),
+                 on_consumed=lambda: consumed.append(chash))
+    return w, consumed
+
+
+def _run(pipe, items, timeout=10):
+    for w in items:
+        pipe.start(w)
+    staged, deadline = [], time.monotonic() + timeout
     while time.monotonic() < deadline:
-        for w in pipe.poll_planned():
-            pipe.start(w)
-            started += 1
         for w, seg, pages, rows in pipe.poll_staged():
             st = pipe.staging
             staged.append((w, seg, st.rows[st.row_index(pages, rows)].clone()))
             pipe.segment_written(w, seg, pages)
-        if started == len(jobs) and not pipe.busy:
+        if not pipe.busy:
             break
         time.sleep(0.001)
     return staged
 
 
 def test_pipeline_streams_all_segments_with_correct_rows():
-    runner = _FakeRunner(n_seg=4)
-    pipe = EncoderPipeline(runner, _staging(8), decode_workers=3, max_ready_segments=2)
-    jobs = [SimpleNamespace(seq_id=i, item_idx=0, modality="video", content=f"v{i}") for i in range(3)]
-    staged = _run(pipe, jobs)
+    runner = _FakeRunner()
+    pipe = EncoderPipeline(runner, _staging(8))
+    items = [_item(i, f"v{i}".encode(), 4) for i in range(3)]
+    staged = _run(pipe, [w for w, _ in items])
     pipe.close()
     assert len(staged) == 12
     for w, seg, rows in staged:
         assert torch.equal(rows, torch.full((2, 4), float(seg)))
         assert w.seg_rows[seg] == (2 * seg, 2 * seg + 2)
-    for w in {id(w): w for w, *_ in staged}.values():
+    for w, consumed in items:
         assert all(w.seg_done) and w.done_prefix_rows() == w.num_tokens == 8
-
-
-def test_pipeline_overlaps_requests():
-    # Each segment takes 50 ms to decode; 2 videos x 4 segments on 8 workers
-    # finish together instead of back to back.
-    runner = _FakeRunner(n_seg=4, delay=lambda job, seg: 0.05)
-    pipe = EncoderPipeline(runner, _staging(16), decode_workers=8)
-    jobs = [SimpleNamespace(seq_id=i, item_idx=0, modality="video", content=f"v{i}") for i in range(2)]
-    t0 = time.monotonic()
-    staged = _run(pipe, jobs)
-    pipe.close()
-    assert len(staged) == 8
-    assert time.monotonic() - t0 < 0.3  # serial would be >= 0.4 s
+        assert consumed == [w.chash] and w.segments == []
+        # The whole item's rows are cached for a later job.
+        assert runner.cache[w.chash][0][:, 0].tolist() == [0, 0, 1, 1, 2, 2, 3, 3]
 
 
 def test_pipeline_drops_failed_item_but_serves_others():
-    class Failing(_FakeRunner):
-        def prepare_video_segment(self, plan, lo, hi):
-            if plan["content_hash"] == b"bad" and lo == 2:
-                raise RuntimeError("corrupt segment")
-            return super().prepare_video_segment(plan, lo, hi)
-
-    pipe = EncoderPipeline(Failing(n_seg=3), _staging(8), decode_workers=2)
-    jobs = [SimpleNamespace(seq_id=i, item_idx=0, modality="video", content=c)
-            for i, c in enumerate(["bad", "good"])]
-    staged = _run(pipe, jobs)
+    pipe = EncoderPipeline(_FakeRunner(), _staging(8))
+    bad, bad_consumed = _item(0, b"bad", 3)
+    bad.segments[1]["pixel_values_videos"] = -bad.segments[1]["pixel_values_videos"] - 1
+    good, _ = _item(1, b"good", 3)
+    staged = _run(pipe, [bad, good])
     pipe.close()
-    good = [s for s in staged if s[0].chash == b"good"]
-    assert len(good) == 3 and all(s[0].failed is False for s in good)
-    bad = {id(s[0]): s[0] for s in staged if s[0].chash == b"bad"}
-    assert all(w.failed for w in bad.values())
+    assert len([s for s in staged if s[0] is good]) == 3 and not good.failed
+    assert bad.failed and pipe.failed.get_nowait() is bad
+    assert bad_consumed == [b"bad"]
+    assert [s[1] for s in staged if s[0] is bad] == [0]

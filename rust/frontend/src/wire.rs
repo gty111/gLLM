@@ -19,7 +19,7 @@ pub struct Structured {
 }
 
 /// One processor output of one media item.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tensor {
     pub name: String,
     pub dtype: String,

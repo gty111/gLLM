@@ -102,6 +102,10 @@ pub struct MmItemMeta {
     pub grid_thw: Vec<i64>,
     pub content_hash: ByteBuf,
     pub second_per_grid_ts: Option<f64>,
+    /// What the item's placeholder token expands to in the prompt; its
+    /// placeholder tokens are the `num_tokens` embedding rows.
+    #[serde(default)]
+    pub token_ids: Vec<u32>,
 }
 
 impl MmItemMeta {
@@ -116,20 +120,16 @@ pub enum Command {
     /// NIXL-connect to the LM's per-rank agents (rank order).
     Connect { identity: String, metas: Vec<ByteBuf> },
     Disconnect { identity: String },
-    /// Encode a preprocessed image whose float32 pixels are at `offset` of
-    /// the media arena; report `Consumed(token)` once they are read.
-    Image {
+    /// Encode a preprocessed item; a tensor without inline data sits at its
+    /// offset of the media arena. Report `Consumed(token)` once they are read.
+    Encode {
         job: ByteBuf,
         num_tokens: u64,
         grid: Vec<i64>,
         content_hash: ByteBuf,
-        offset: u64,
-        shape: Vec<u64>,
+        tensors: Vec<crate::wire::Tensor>,
         token: u64,
     },
-    /// Plan (and encode) the job in the worker: video, or an image the
-    /// encoder does not preprocess. The worker reports `Planned`.
-    Plan { job: ByteBuf },
     /// Tell the LM the job failed (it re-dispatches).
     Fail { job: ByteBuf },
     Target { key: Key, pages: Vec<u64> },
@@ -141,10 +141,9 @@ impl Command {
         let out = match self {
             Self::Connect { identity, metas } => rmp_serde::to_vec(&("connect", identity, metas)),
             Self::Disconnect { identity } => rmp_serde::to_vec(&("disconnect", identity)),
-            Self::Image { job, num_tokens, grid, content_hash, offset, shape, token } => {
-                rmp_serde::to_vec(&("image", job, num_tokens, grid, content_hash, offset, shape, token))
+            Self::Encode { job, num_tokens, grid, content_hash, tensors, token } => {
+                rmp_serde::to_vec(&("encode", job, num_tokens, grid, content_hash, tensors, token))
             }
-            Self::Plan { job } => rmp_serde::to_vec(&("plan", job)),
             Self::Fail { job } => rmp_serde::to_vec(&("fail", job)),
             Self::Target { key, pages } => rmp_serde::to_vec(&("target", key.0, key.1, pages)),
             Self::Cancel(key) => rmp_serde::to_vec(&("cancel", key.0, key.1)),
@@ -163,8 +162,9 @@ pub enum Event {
         processor_config_hash: String,
         /// Embedding rows one item (or video segment) may stage at once.
         staging_rows: u64,
+        /// The model's dtype, which media are preprocessed in.
+        dtype: String,
     },
-    Planned { key: Key, modality: String, num_tokens: u64, grid: Vec<i64>, content_hash: ByteBuf },
     Consumed(u64),
     Done(Key),
     Failed(Key),
@@ -188,13 +188,7 @@ impl<'de> Deserialize<'de> for Event {
                         feat_dim: t.next()?,
                         processor_config_hash: t.next()?,
                         staging_rows: t.next()?,
-                    },
-                    "planned" => Event::Planned {
-                        key: (t.next()?, t.next()?),
-                        modality: t.next()?,
-                        num_tokens: t.next()?,
-                        grid: t.next()?,
-                        content_hash: t.next()?,
+                        dtype: t.next()?,
                     },
                     "consumed" => Event::Consumed(t.next()?),
                     "done" => Event::Done((t.next()?, t.next()?)),
@@ -202,7 +196,7 @@ impl<'de> Deserialize<'de> for Event {
                     other => {
                         return Err(de::Error::unknown_variant(
                             other,
-                            &["ready", "planned", "consumed", "done", "failed"],
+                            &["ready", "consumed", "done", "failed"],
                         ));
                     }
                 };
@@ -243,17 +237,25 @@ mod tests {
         let meta = MmItemMeta {
             seq_id: 3, item_idx: 1, modality: "image".into(), num_tokens: 4, feat_dim: 8,
             grid_thw: vec![1, 4, 4], content_hash: ByteBuf::from(vec![1, 2]), second_per_grid_ts: None,
+            token_ids: vec![9, 9, 9, 9],
         };
-        let expect = rmp_serde::to_vec(&(3, 1, "image", 4, 8, vec![1, 4, 4], ByteBuf::from(vec![1u8, 2]), None::<f64>)).unwrap();
+        let expect = rmp_serde::to_vec(&(
+            3, 1, "image", 4, 8, vec![1, 4, 4], ByteBuf::from(vec![1u8, 2]), None::<f64>, vec![9, 9, 9, 9],
+        ))
+        .unwrap();
         assert_eq!(meta.encode(), expect);
+        assert_eq!(rmp_serde::from_slice::<MmItemMeta>(&expect).unwrap(), meta);
     }
 
     #[test]
     fn events_decode() {
-        let ready = rmp_serde::to_vec(&("ready", "enc", ByteBuf::from(vec![7u8]), 2560, "h", 16384)).unwrap();
+        let ready = rmp_serde::to_vec(&("ready", "enc", ByteBuf::from(vec![7u8]), 2560, "h", 16384, "bfloat16")).unwrap();
         assert_eq!(
             rmp_serde::from_slice::<Event>(&ready).unwrap(),
-            Event::Ready { agent_name: "enc".into(), nixl_meta: ByteBuf::from(vec![7]), feat_dim: 2560, processor_config_hash: "h".into(), staging_rows: 16384 }
+            Event::Ready {
+                agent_name: "enc".into(), nixl_meta: ByteBuf::from(vec![7]), feat_dim: 2560,
+                processor_config_hash: "h".into(), staging_rows: 16384, dtype: "bfloat16".into(),
+            }
         );
         let done = rmp_serde::to_vec(&("done", 5, 0)).unwrap();
         assert_eq!(rmp_serde::from_slice::<Event>(&done).unwrap(), Event::Done((5, 0)));

@@ -62,29 +62,6 @@ def _hash_tensor_bytes(*tensors: torch.Tensor) -> bytes:
     return h.digest()
 
 
-def _build_item_content_hash(
-    pixel_values: torch.Tensor,
-    grid_thw: torch.Tensor,
-) -> bytes:
-    """Per-item content hash, byte-identical to the monolith's i-th item hash.
-
-    The monolith (:meth:`ModelRunner._build_mm_content_hashes`) computes each
-    item's digest as ``_hash_tensor_bytes(pixel_chunk_i, image_grid_thw[i])``
-    where ``pixel_chunk_i`` is this item's slice of the concatenated
-    ``pixel_values`` and ``image_grid_thw[i]`` is the 1-D ``[3]`` grid row.
-
-    The encoder runs the processor on a *single* image, so its ``pixel_values``
-    already equals ``pixel_chunk_i`` and its ``grid_thw`` is ``[1, 3]``; we take
-    row 0 to match the monolith's 1-D grid tensor exactly. This determinism is
-    what lets the LM's prefix-cache pad ids agree across the two paths.
-    """
-    if isinstance(grid_thw, torch.Tensor) and grid_thw.ndim == 2:
-        thw = grid_thw[0]
-    else:
-        thw = grid_thw
-    return _hash_tensor_bytes(pixel_values, thw)
-
-
 class MultiModalEmbeddingCache:
     """LRU cache over ``model.embed_multimodal(**mm_input)`` outputs.
 
