@@ -106,6 +106,10 @@ pub struct MmItemMeta {
     /// placeholder tokens are the `num_tokens` embedding rows.
     #[serde(default)]
     pub token_ids: Vec<u32>,
+    /// The encoder failed the item for good (e.g. it is larger than the
+    /// encoder can take): the LM refuses its request with this message.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 impl MmItemMeta {
@@ -237,14 +241,22 @@ mod tests {
         let meta = MmItemMeta {
             seq_id: 3, item_idx: 1, modality: "image".into(), num_tokens: 4, feat_dim: 8,
             grid_thw: vec![1, 4, 4], content_hash: ByteBuf::from(vec![1, 2]), second_per_grid_ts: None,
-            token_ids: vec![9, 9, 9, 9],
+            token_ids: vec![9, 9, 9, 9], error: None,
         };
         let expect = rmp_serde::to_vec(&(
             3, 1, "image", 4, 8, vec![1, 4, 4], ByteBuf::from(vec![1u8, 2]), None::<f64>, vec![9, 9, 9, 9],
+            None::<String>,
         ))
         .unwrap();
         assert_eq!(meta.encode(), expect);
         assert_eq!(rmp_serde::from_slice::<MmItemMeta>(&expect).unwrap(), meta);
+        // A meta without the trailing fields still decodes.
+        let short = rmp_serde::to_vec(&(
+            3, 1, "image", 4, 8, vec![1, 4, 4], ByteBuf::from(vec![1u8, 2]), None::<f64>,
+        ))
+        .unwrap();
+        let old = rmp_serde::from_slice::<MmItemMeta>(&short).unwrap();
+        assert!(old.token_ids.is_empty() && old.error.is_none());
     }
 
     #[test]

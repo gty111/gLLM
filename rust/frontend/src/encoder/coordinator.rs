@@ -185,6 +185,54 @@ struct Seq {
     admitted: bool,
     /// Aborted while pages are pinned or being claimed for it.
     aborted: bool,
+    budget: Budget,
+}
+
+/// The context window an expanded prompt must leave room in, as the
+/// worker's admission checks it: `requested` output tokens, else one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Budget {
+    pub max_len: u64,
+    pub requested: Option<u64>,
+}
+
+impl Budget {
+    pub const UNLIMITED: Budget = Budget { max_len: u64::MAX, requested: None };
+
+    /// Why a prompt of `len` tokens does not fit, worded as the worker words it.
+    fn overflow(&self, len: u64) -> Option<String> {
+        let remaining = self.max_len.saturating_sub(len);
+        match self.requested {
+            _ if remaining == 0 => Some(format!(
+                "Input length ({len}) leaves no output space in the model's context window ({}).",
+                self.max_len
+            )),
+            Some(out) if out > remaining => Some(format!(
+                "Requested {len} input + {out} output tokens exceeds the model's context window ({}).",
+                self.max_len
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Why a request was given up before admission: an error code for its
+/// client (`invalid_request` for a request the deployment cannot serve) and
+/// a message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Refusal {
+    fn invalid(message: String) -> Self {
+        Self { code: "invalid_request", message }
+    }
+
+    fn internal(message: String) -> Self {
+        Self { code: "internal_error", message }
+    }
 }
 
 impl Seq {
@@ -224,7 +272,7 @@ pub struct Events {
     /// Admitted requests whose encode failed for good.
     pub aborts: Vec<u64>,
     /// Requests given up before admission (never in a scheduler).
-    pub dropped: Vec<u64>,
+    pub dropped: Vec<(u64, Refusal)>,
 }
 
 /// An encoder the worker connected (NIXL) at runtime.
@@ -268,8 +316,9 @@ pub struct Coordinator {
     done: IndexMap<u64, Handle>,
     refetched: Vec<Key>,
     orphans: VecDeque<MmItemMeta>,
-    /// Requests an item's meta rules out (too large, or malformed).
-    rejected: Vec<Handle>,
+    /// Requests an item's meta rules out (too large, malformed, or failed
+    /// for good by its encoder).
+    rejected: Vec<(Handle, Refusal)>,
     pub outbox: Outbox,
 }
 
@@ -462,7 +511,7 @@ impl Coordinator {
 
     /// Queue a request whose prompt is `skeleton` (one placeholder per item)
     /// with its media `items` (`(modality, content)`, prompt order).
-    pub fn submit(&mut self, seq_id: u64, skeleton: Vec<i64>, items: Vec<(String, String)>) {
+    pub fn submit(&mut self, seq_id: u64, skeleton: Vec<i64>, items: Vec<(String, String)>, budget: Budget) {
         let n_sentinels =
             skeleton.iter().filter(|t| **t == self.cfg.image_token_id || **t == self.cfg.video_token_id).count();
         let items: Vec<Item> =
@@ -475,7 +524,7 @@ impl Coordinator {
         );
         let h = self.next_handle;
         self.next_handle += 1;
-        self.seqs.insert(h, Seq { id: seq_id, skeleton, items, n_sentinels, admitted: false, aborted: false });
+        self.seqs.insert(h, Seq { id: seq_id, skeleton, items, n_sentinels, admitted: false, aborted: false, budget });
         self.admission.push_back(h);
     }
 
@@ -556,6 +605,11 @@ impl Coordinator {
             );
             return;
         };
+        if let Some(why) = meta.error {
+            error!("[lm-disagg {lm}] seq={} item={} failed for good at its encoder: {why}", meta.seq_id, meta.item_idx);
+            self.rejected.push((h, Refusal::invalid(why)));
+            return;
+        }
         let sentinel = if it.modality == "video" { self.cfg.video_token_id } else { self.cfg.image_token_id };
         let token_ids: Vec<i64> = meta.token_ids.iter().map(|&t| i64::from(t)).collect();
         if let Some(have) = &it.meta {
@@ -574,21 +628,28 @@ impl Coordinator {
         let malformed = rows != meta.num_tokens;
         it.meta = Some(Meta { num_tokens: meta.num_tokens, grid: meta.grid_thw, hash: meta.content_hash.into_vec(), token_ids });
         if malformed {
-            error!(
-                "[lm-disagg {lm}] seq={} item={} expands to {rows} placeholders for {} embedding rows; aborting seq",
-                meta.seq_id, meta.item_idx, meta.num_tokens
-            );
-            self.rejected.push(h);
+            let why = format!("media item {} expands to {rows} placeholders for {} embedding rows", meta.item_idx, meta.num_tokens);
+            error!("[lm-disagg {lm}] seq={} {why}; aborting seq", meta.seq_id);
+            self.rejected.push((h, Refusal::internal(why)));
             return;
         }
         let n = num_pages(meta.num_tokens, rows_per_page);
         if n > max_pages {
-            error!(
-                "[lm-disagg {lm}] seq={} item={} needs {n} embedding pages > limit {max_pages}; aborting seq",
-                meta.seq_id, meta.item_idx
-            );
-            self.rejected.push(h);
+            let why = format!("media item {} needs {n} embedding pages > limit {max_pages}", meta.item_idx);
+            error!("[lm-disagg {lm}] seq={} {why}; aborting seq", meta.seq_id);
+            self.rejected.push((h, Refusal::invalid(why)));
             return;
+        }
+        if s.meta_complete() {
+            // Known before any item is encoded: refuse a prompt the context
+            // window cannot hold now, not after every embedding arrived.
+            let len = s.skeleton.len() - s.n_sentinels
+                + s.items.iter().map(|it| it.meta.as_ref().expect("meta complete").token_ids.len()).sum::<usize>();
+            if let Some(why) = s.budget.overflow(len as u64) {
+                warn!("[lm-disagg {lm}] seq={} refused: {why}", meta.seq_id);
+                self.rejected.push((h, Refusal::invalid(why)));
+                return;
+            }
         }
         self.page_q.push((h, meta.item_idx));
     }
@@ -810,7 +871,9 @@ impl Coordinator {
     /// Drop a dispatched request; its pinned pages are unpinned once no
     /// encoder writes them, and an admitted one is aborted in every
     /// scheduler (with `events`).
-    fn abort_pending(&mut self, h: Handle, events: Option<&mut Events>) {
+    /// `report`: the events to list the request in, and why it was given
+    /// up (for one never admitted); `None` when the worker or client asked.
+    fn abort_pending(&mut self, h: Handle, report: Option<(&mut Events, Refusal)>) {
         let s = self.seqs.get_mut(&h).expect("request");
         if self.pending.get(&s.id) != Some(&h) {
             return;
@@ -819,11 +882,20 @@ impl Coordinator {
         if s.items.iter().any(|it| it.pinned || it.page_requested) {
             s.aborted = true;
         }
-        if let Some(events) = events {
+        if let Some((events, why)) = report {
             if s.admitted {
                 events.aborts.push(s.id);
             } else {
-                events.dropped.push(s.id);
+                events.dropped.push((s.id, why));
+            }
+        }
+        // Encoders still working on its items stop.
+        let seq_id = s.id;
+        let unfinished: Vec<(String, u32)> =
+            s.items.iter().filter(|it| !it.ready).filter_map(|it| Some((it.encoder.clone()?, it.idx))).collect();
+        for (encoder, idx) in unfinished {
+            if self.encoders.contains_key(&encoder) {
+                self.send(&encoder, Self::cancel_bytes(seq_id, idx));
             }
         }
         self.release(h);
@@ -952,7 +1024,11 @@ impl Coordinator {
         for h in give_up {
             if !seen.contains(&h) {
                 seen.push(h);
-                self.abort_pending(h, Some(events));
+                let why = Refusal::internal(format!(
+                    "the request's media could not be encoded after {} attempts",
+                    self.cfg.max_attempts
+                ));
+                self.abort_pending(h, Some((&mut *events, why)));
             }
         }
     }
@@ -979,10 +1055,10 @@ impl Coordinator {
         }
         self.check_watchdog(&mut events);
         let mut seen = Vec::new();
-        for h in std::mem::take(&mut self.rejected) {
+        for (h, why) in std::mem::take(&mut self.rejected) {
             if !seen.contains(&h) {
                 seen.push(h);
-                self.abort_pending(h, Some(&mut events));
+                self.abort_pending(h, Some((&mut events, why)));
             }
         }
         self.unpin_settled(&mut events);
@@ -1311,6 +1387,7 @@ mod tests {
             content_hash: ByteBuf::from(vec![item_idx as u8 + 1; 32]),
             second_per_grid_ts: None,
             token_ids: vec![IMG as u32; num_tokens as usize],
+            error: None,
         }
     }
 
@@ -1330,7 +1407,7 @@ mod tests {
     /// Submit seq 1 (`[1, IMG, 2]`, one image) and bring it to a claimed,
     /// gated item; returns the gate.
     fn claimed(c: &mut Coordinator, num_tokens: u64) -> (u64, u32, u64) {
-        c.submit(1, vec![1, IMG, 2], vec![("image".into(), "data:x".into())]);
+        c.submit(1, vec![1, IMG, 2], vec![("image".into(), "data:x".into())], Budget::UNLIMITED);
         poll(c, vec![], &[], &[]);
         let jobs = sent(c);
         assert!(matches!(&jobs[..], [(e, JobMessage::Job(j))] if e == "enc0" && j.key() == (1, 0) && j.content == "data:x"));
@@ -1397,7 +1474,7 @@ mod tests {
     #[test]
     fn cached_item_needs_no_write() {
         let mut c = coord(false, Duration::from_secs(20));
-        c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         sent(&mut c);
         let ev = poll(&mut c, vec![meta(1, 0, 4)], &[], &[]);
@@ -1411,7 +1488,7 @@ mod tests {
     #[test]
     fn failed_claim_is_retried() {
         let mut c = coord(false, Duration::from_secs(20));
-        c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         let ev = poll(&mut c, vec![meta(1, 0, 4)], &[], &[]);
         assert!(c.on_pages(&ev.allocs, vec![None]).is_empty());
@@ -1442,7 +1519,7 @@ mod tests {
     #[test]
     fn unadmitted_request_keeps_its_claims() {
         let mut c = coord(false, Duration::from_secs(20));
-        c.submit(1, vec![IMG, IMG], vec![("image".into(), "a".into()), ("image".into(), "b".into())]);
+        c.submit(1, vec![IMG, IMG], vec![("image".into(), "a".into()), ("image".into(), "b".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         let ev = poll(&mut c, vec![meta(1, 0, 4)], &[], &[]);
         c.on_pages(&ev.allocs, vec![Some((true, vec![3]))]);
@@ -1477,7 +1554,7 @@ mod tests {
     fn watchdog_moves_items_and_gives_up() {
         let mut c = coord(false, Duration::from_secs(20));
         c.add_encoder("enc1".into(), "agent1".into());
-        c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         assert_eq!(sent(&mut c)[0].0, "enc0");
         // An encoder that gives up: the item moves to the other one.
@@ -1487,7 +1564,7 @@ mod tests {
         assert_eq!(msgs[1], ("enc0".into(), JobMessage::Cancel((1, 0))));
         // Out of attempts: dropped before admission.
         let ev = poll(&mut c, vec![], &["embf:1:0"], &[]);
-        assert_eq!(ev.dropped, vec![1]);
+        assert_eq!(ev.dropped.iter().map(|(id, why)| (*id, why.code)).collect::<Vec<_>>(), vec![(1, "internal_error")]);
         assert!(c.pending.is_empty() && c.seqs.is_empty());
     }
 
@@ -1495,7 +1572,7 @@ mod tests {
     fn departed_encoder_orphans_its_items() {
         let mut c = coord(false, Duration::from_secs(20));
         c.add_encoder("enc1".into(), "agent1".into());
-        c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         sent(&mut c);
         assert_eq!(c.remove_encoder("enc0", false).as_deref(), Some("agent0"));
@@ -1507,7 +1584,7 @@ mod tests {
     fn requests_wait_for_an_encoder_and_queue_room() {
         let mut c = coord(false, Duration::from_secs(20));
         c.remove_encoder("enc0", true);
-        c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         assert!(c.outbox.is_empty());
         // Aborted while queued: never dispatched.
@@ -1516,8 +1593,8 @@ mod tests {
         poll(&mut c, vec![], &[], &[]);
         assert!(c.outbox.is_empty() && c.seqs.is_empty());
         let many: Vec<(String, String)> = (0..MAX_INFLIGHT_ITEMS).map(|i| ("image".into(), i.to_string())).collect();
-        c.submit(2, vec![IMG; MAX_INFLIGHT_ITEMS], many);
-        c.submit(3, vec![IMG], vec![("image".into(), "a".into())]);
+        c.submit(2, vec![IMG; MAX_INFLIGHT_ITEMS], many, Budget::UNLIMITED);
+        c.submit(3, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         assert_eq!(sent(&mut c).len(), MAX_INFLIGHT_ITEMS);
         assert_eq!(c.admission.len(), 1);
@@ -1527,7 +1604,7 @@ mod tests {
     fn early_meta_waits_for_its_request() {
         let mut c = coord(false, Duration::from_secs(20));
         c.remove_encoder("enc0", true);
-        c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![meta(1, 0, 4)], &[], &[]);
         c.add_encoder("enc0".into(), "agent0".into());
         assert_eq!(poll(&mut c, vec![], &[], &[]).allocs.len(), 1);
@@ -1536,11 +1613,58 @@ mod tests {
     #[test]
     fn oversized_item_drops_its_request() {
         let mut c = coord(false, Duration::from_secs(20));
-        c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         let ev = poll(&mut c, vec![meta(1, 0, 33)], &[], &[]);
-        assert_eq!(ev.dropped, vec![1]);
+        assert_eq!(ev.dropped.iter().map(|(id, why)| (*id, why.code)).collect::<Vec<_>>(), vec![(1, "invalid_request")]);
         assert!(ev.allocs.is_empty() && c.seqs.is_empty());
+    }
+
+    #[test]
+    fn prompt_over_the_context_window_is_refused_before_encoding() {
+        let mut c = coord(false, Duration::from_secs(20));
+        let skeleton = vec![1, IMG, IMG, 2];
+        let items = vec![("image".into(), "a".into()), ("image".into(), "b".into())];
+        // Expanded: 2 text + 4 + 3 rows = 9 tokens; 9 + 2 output > 10.
+        c.submit(1, skeleton, items, Budget { max_len: 10, requested: Some(2) });
+        poll(&mut c, vec![], &[], &[]);
+        sent(&mut c);
+        // One meta in: the length is not known yet.
+        let ev = poll(&mut c, vec![meta(1, 0, 4)], &[], &[]);
+        assert!(ev.dropped.is_empty() && ev.allocs.len() == 1);
+        let ev = poll(&mut c, vec![meta(1, 1, 3)], &[], &[]);
+        let [(1, why)] = &ev.dropped[..] else { panic!("refused: {ev:?}") };
+        assert_eq!(why.code, "invalid_request");
+        assert_eq!(why.message, "Requested 9 input + 2 output tokens exceeds the model's context window (10).");
+        // The encoders working on it stop.
+        let msgs = sent(&mut c);
+        assert!(msgs.contains(&("enc0".into(), JobMessage::Cancel((1, 0)))), "{msgs:?}");
+        assert!(msgs.iter().any(|(_, m)| *m == JobMessage::Cancel((1, 1))), "{msgs:?}");
+    }
+
+    #[test]
+    fn budget_wording_matches_the_worker() {
+        let fits = Budget { max_len: 10, requested: None };
+        assert_eq!(fits.overflow(9), None);
+        assert_eq!(
+            fits.overflow(10).as_deref(),
+            Some("Input length (10) leaves no output space in the model's context window (10).")
+        );
+        assert_eq!(Budget { max_len: 10, requested: Some(1) }.overflow(9), None);
+        assert_eq!(Budget::UNLIMITED.overflow(1 << 40), None);
+    }
+
+    #[test]
+    fn item_its_encoder_cannot_take_refuses_the_request() {
+        let mut c = coord(false, Duration::from_secs(20));
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
+        poll(&mut c, vec![], &[], &[]);
+        let mut m = meta(1, 0, 0);
+        m.error = Some("too large".into());
+        let ev = poll(&mut c, vec![m], &[], &[]);
+        let [(1, why)] = &ev.dropped[..] else { panic!("refused: {ev:?}") };
+        assert_eq!((why.code, why.message.as_str()), ("invalid_request", "too large"));
+        assert!(c.seqs.is_empty());
     }
 
     #[test]
@@ -1549,7 +1673,7 @@ mod tests {
         // own vision start/end (5, 6); the skeleton keeps the outer pair.
         const VID: i64 = 10;
         let mut c = coord(false, Duration::from_secs(20));
-        c.submit(1, vec![1, 5, VID, 6, 2], vec![("video".into(), "v".into())]);
+        c.submit(1, vec![1, 5, VID, 6, 2], vec![("video".into(), "v".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         sent(&mut c);
         let v = VID as u32;
@@ -1571,19 +1695,19 @@ mod tests {
     #[test]
     fn expansion_must_hold_one_placeholder_per_row() {
         let mut c = coord(false, Duration::from_secs(20));
-        c.submit(1, vec![IMG], vec![("image".into(), "a".into())]);
+        c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         let mut m = meta(1, 0, 4);
         m.token_ids.pop();
         let ev = poll(&mut c, vec![m], &[], &[]);
-        assert_eq!(ev.dropped, vec![1]);
+        assert_eq!(ev.dropped.iter().map(|(id, why)| (*id, why.code)).collect::<Vec<_>>(), vec![(1, "internal_error")]);
         assert!(ev.allocs.is_empty() && c.seqs.is_empty());
     }
 
     #[test]
     fn skeleton_item_skew_is_never_admitted() {
         let mut c = coord(false, Duration::from_secs(20));
-        c.submit(1, vec![1, 2], vec![("image".into(), "a".into())]);
+        c.submit(1, vec![1, 2], vec![("image".into(), "a".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         let ev = poll(&mut c, vec![meta(1, 0, 4)], &[], &[]);
         let gate = c.on_pages(&ev.allocs, vec![Some((false, vec![0]))])[0];
@@ -1609,7 +1733,7 @@ mod tests {
         poll(&mut c, vec![], &[], &[gate]);
         c.abort(&[1]);
         // The id comes back for a new request while the old write is on.
-        c.submit(1, vec![IMG], vec![("image".into(), "b".into())]);
+        c.submit(1, vec![IMG], vec![("image".into(), "b".into())], Budget::UNLIMITED);
         poll(&mut c, vec![], &[], &[]);
         assert_eq!(c.seqs.len(), 2);
         let ev = poll(&mut c, vec![meta(1, 0, 4)], &[], &[]);
@@ -1689,7 +1813,7 @@ pub mod python {
         Vec<(u64, u32, u64, u64, bool)>,
         Vec<(u64, u32, bool)>,
         Vec<u64>,
-        Vec<u64>,
+        Vec<(u64, String, String)>,
     );
     type ChangeTuple = (&'static str, String, Option<Py<PyBytes>>, Option<String>, bool);
 
@@ -1837,8 +1961,18 @@ pub mod python {
             self.coord.remove_encoder(identity, quiet)
         }
 
-        fn submit(&mut self, seq_id: u64, token_ids: Vec<i64>, items: Vec<(String, String)>) {
-            self.coord.submit(seq_id, token_ids, items);
+        /// `max_len`: the context window the expanded prompt and
+        /// `requested_output` (else one) tokens must fit in.
+        #[pyo3(signature = (seq_id, token_ids, items, max_len, requested_output=None))]
+        fn submit(
+            &mut self,
+            seq_id: u64,
+            token_ids: Vec<i64>,
+            items: Vec<(String, String)>,
+            max_len: u64,
+            requested_output: Option<u64>,
+        ) {
+            self.coord.submit(seq_id, token_ids, items, Budget { max_len, requested: requested_output });
         }
 
         /// One control-plane step: `(admits, allocs, refetch, emb_ready,
@@ -1862,7 +1996,8 @@ pub mod python {
                     (a.seq_id, a.token_ids, a.spans, a.modalities, a.grids, hashes)
                 })
                 .collect();
-            (admits, ev.allocs, ev.refetch, ev.emb_ready, ev.unpins, ev.aborts, ev.dropped)
+            let dropped = ev.dropped.into_iter().map(|(id, why)| (id, why.code.to_owned(), why.message)).collect();
+            (admits, ev.allocs, ev.refetch, ev.emb_ready, ev.unpins, ev.aborts, dropped)
         }
 
         /// The cores claimed `requests` (`results`: `(cached, pages)` or

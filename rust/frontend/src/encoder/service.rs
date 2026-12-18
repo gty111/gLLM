@@ -197,21 +197,23 @@ impl Service {
             [_, h, w] => (h * w / (self.merge * self.merge)) as u64,
             _ => u64::MAX,
         };
+        // Too large for this encoder: no retry would fit it.
         if group_rows > self.staging_rows {
-            error!(
-                "[encoder {}] job seq={} item={} stages {group_rows} rows at once > staging capacity {}; dropped",
-                self.cfg.encoder_id, key.0, key.1, self.staging_rows
+            let why = format!(
+                "a frame of the media item has {group_rows} embedding rows, more than the encoder's \
+                 {} (--max-vis-tokens)",
+                self.staging_rows
             );
-            return self.fail(key, done.job).await;
+            return self.refuse(key, &done.modality, why).await;
         }
         let shared: usize = prepared.tensors.iter().map(|(_, b)| b.len()).filter(|&n| n >= INLINE_MAX).sum();
         if shared > self.arena.size() {
-            error!(
-                "[encoder {}] job seq={} item={}: {shared} tensor bytes exceed the media arena ({} bytes, \
-                 --media-arena-gb); dropped",
-                self.cfg.encoder_id, key.0, key.1, self.arena.size()
+            let why = format!(
+                "the media item's {shared} preprocessed bytes exceed the encoder's media arena of {} bytes \
+                 (--media-arena-gb)",
+                self.arena.size()
             );
-            return self.fail(key, done.job).await;
+            return self.refuse(key, &done.modality, why).await;
         }
         if !self.parked.is_empty() {
             self.parked.push_back(done); // keep arrival order
@@ -247,7 +249,14 @@ impl Service {
         }
         let PrepDone { key, modality, job, result, .. } = done;
         let Ok(Prepared { token_ids, num_tokens, grid, hash, .. }) = result else { unreachable!() };
-        if !self.send_meta(key, &modality, num_tokens, grid.clone(), hash.clone(), token_ids).await {
+        let meta = MmItemMeta {
+            num_tokens,
+            grid_thw: grid.clone(),
+            content_hash: ByteBuf::from(hash.clone()),
+            token_ids,
+            ..self.item_meta(key, &modality)
+        };
+        if !self.send_meta(meta).await {
             for range in ranges {
                 self.arena.release(range);
             }
@@ -281,35 +290,43 @@ impl Service {
         Ok(())
     }
 
+    /// Fail an item for good: the LM refuses its request with `why`.
+    async fn refuse(&mut self, key: Key, modality: &str, why: String) -> Result<()> {
+        error!("[encoder {}] job seq={} item={}: {why}; refused", self.cfg.encoder_id, key.0, key.1);
+        self.active.remove(&key);
+        let meta = MmItemMeta { error: Some(why), ..self.item_meta(key, modality) };
+        self.send_meta(meta).await;
+        Ok(())
+    }
+
     async fn fail(&mut self, key: Key, job: Vec<u8>) -> Result<()> {
         self.active.remove(&key);
         self.command(Command::Fail { job: ByteBuf::from(job) }).await
     }
 
-    /// Gate A: the item's prompt expansion, grid and hash to the LM.
-    async fn send_meta(
-        &mut self,
-        key: Key,
-        modality: &str,
-        num_tokens: u64,
-        grid: Vec<i64>,
-        hash: Vec<u8>,
-        token_ids: Vec<u32>,
-    ) -> bool {
-        let Some(lm) = self.lm.as_mut() else {
-            error!("[encoder {}] job seq={} item={}: no LM connected", self.cfg.encoder_id, key.0, key.1);
-            return false;
-        };
-        let meta = MmItemMeta {
+    /// An item's meta with nothing filled in.
+    fn item_meta(&self, key: Key, modality: &str) -> MmItemMeta {
+        MmItemMeta {
             seq_id: key.0,
             item_idx: key.1,
             modality: modality.to_owned(),
-            num_tokens,
+            num_tokens: 0,
             feat_dim: self.feat_dim,
-            grid_thw: grid,
-            content_hash: ByteBuf::from(hash),
+            grid_thw: Vec::new(),
+            content_hash: ByteBuf::new(),
             second_per_grid_ts: None,
-            token_ids,
+            token_ids: Vec::new(),
+            error: None,
+        }
+    }
+
+    /// Gate A: the item's prompt expansion, grid and hash (or why it failed)
+    /// to the LM.
+    async fn send_meta(&mut self, meta: MmItemMeta) -> bool {
+        let key = (meta.seq_id, meta.item_idx);
+        let Some(lm) = self.lm.as_mut() else {
+            error!("[encoder {}] job seq={} item={}: no LM connected", self.cfg.encoder_id, key.0, key.1);
+            return false;
         };
         match tokio::time::timeout(SEND_WAIT, lm.meta.send(meta.encode().into())).await {
             Ok(Ok(())) => true,

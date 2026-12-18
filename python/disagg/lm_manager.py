@@ -311,7 +311,13 @@ class DisaggCoordinator:
         The raw media references go to the control plane; the LM/KV path
         never holds them."""
         self._seqs[seq.seq_id] = seq
-        self.ctl.submit(seq.seq_id, list(seq.token_ids), [(m, c) for m, c in seq.mm_items])
+        # The control plane refuses a prompt the context window cannot hold
+        # as soon as its expansion is known, before any item is encoded.
+        requested = seq.requested_output_len
+        self.ctl.submit(
+            seq.seq_id, list(seq.token_ids), [(m, c) for m, c in seq.mm_items],
+            seq.model_max_length, requested if requested is not None and requested > 0 else None,
+        )
         seq.mm_items = None
         seq.mm_contents = None
 
@@ -389,10 +395,9 @@ class DisaggCoordinator:
                 self._admit_failed(seq_id, "internal_error", f"multimodal admission failed: {exc}")
                 failed.add(seq_id)
         events.emb_ready = [e for e in emb_ready if e[0] not in failed]
-        for seq_id in dropped:
+        for seq_id, code, message in dropped:
             if self._seqs.pop(seq_id, None) is not None:
-                self._errors[seq_id] = (
-                    "internal_error", "the request's media could not be encoded")
+                self._errors[seq_id] = (code, message)
         return events
 
     def _admit_failed(self, seq_id: int, code: str, message: str) -> None:

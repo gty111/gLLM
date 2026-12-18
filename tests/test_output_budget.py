@@ -188,7 +188,8 @@ def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
     coordinator.recv = SimpleNamespace(nixl=SimpleNamespace(poll_notifs=lambda: {}))
     coordinator.ctl = SimpleNamespace(
         # seq 3 was aborted by its client: it is no longer in ``_seqs``.
-        poll=lambda *args: ([(1, None), (4, None)], [], [], [], [], [], [2, 3]),
+        poll=lambda *args: ([(1, None), (4, None)], [], [], [], [], [],
+                            [(2, "invalid_request", "too large"), (3, "internal_error", "gone")]),
         admit_failed=failed.append,
     )
 
@@ -202,5 +203,5 @@ def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
     assert events.admits == [("ok", None)] and failed == [1]
     errors = coordinator.take_errors()
     assert errors[1] == ("invalid_request", "Input length (9) leaves no output space")
-    assert errors[2][0] == "internal_error" and set(errors) == {1, 2}
+    assert errors[2] == ("invalid_request", "too large") and set(errors) == {1, 2}
     assert coordinator.take_errors() == {}
