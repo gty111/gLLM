@@ -18,7 +18,7 @@ import torch
 from logger import logger
 
 from gllm.multimodal.mixin import MultiModalEmbeddingCache
-from gllm.runtime.model_loader import ModelLoader
+from gllm.runtime.model_loader import ModelLoader, check_vision_attention_backend
 
 
 class VisionEncoderRunner:
@@ -30,6 +30,7 @@ class VisionEncoderRunner:
         load_format: str = "auto",
         mm_embed_cache_mb: float = 256.0,
         max_num_batched_tokens: int = 8192,
+        attention_backend: str = "auto",
     ):
         self.model_path = model_path
         # Construct ONLY the vision tower: ``skip_language=True`` so the loader
@@ -52,18 +53,42 @@ class VisionEncoderRunner:
         )
         self.model: torch.nn.Module = None
         self.dtype = self.model_loader.dtype
+        self.attention_backend = attention_backend
         # Rows of embedding per temporal group = grid h * w / merge**2.
         self.spatial_merge_size = self.model_loader.config.vision_config.spatial_merge_size
 
     def init(self, mp_load_progress=None) -> None:
+        self.attention_backend = self._resolve_attention_backend()
+        self.model_loader.config.attention_backend = self.attention_backend
         self.model = self.model_loader.load_model(mp_load_progress)
         self.model.eval()
         assert getattr(self.model, "visual", None) is not None, (
             "encoder model has no vision tower"
         )
+        check_vision_attention_backend(self.model, self.attention_backend)
         logger.info(
             "VisionEncoderRunner ready: vision tower loaded, language model skipped"
         )
+
+    def _resolve_attention_backend(self) -> str:
+        """The vision tower's attention kernel, validated on this GPU for its
+        head shape. The vision attention has no KV cache, so the choice is
+        independent of the language model's."""
+        from gllm.layers.ops.flash_attn_compat import resolve_varlen_backend
+
+        vc = self.model_loader.config.vision_config
+        hidden = getattr(vc, "hidden_size", None) or getattr(vc, "vt_hidden_size")
+        heads = getattr(vc, "num_heads", None) or getattr(vc, "vt_num_attention_heads")
+        resolved, skipped = resolve_varlen_backend(
+            self.attention_backend, heads, hidden // heads, self.dtype,
+            torch.device("cuda", torch.cuda.current_device()),
+        )
+        for name, why in skipped.items():
+            logger.warning(f"Vision attention backend {name} skipped: {why}")
+        logger.info(
+            f"Vision attention backend: {resolved} (requested {self.attention_backend})"
+        )
+        return resolved
 
     @torch.inference_mode()
     def encode_segment(self, mm_input: Dict) -> torch.Tensor:

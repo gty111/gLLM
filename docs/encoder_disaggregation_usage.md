@@ -200,6 +200,7 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 | `--media-arena-gb` (encoder) | `2` | Shared memory for preprocessed tensors on their way to the GPU worker; an item larger than this is refused. |
 | `--prep-threads` (encoder) | `8` | Media items decoded and preprocessed at once. |
 | `--video-segments` (encoder) | `1` | A video is encoded and sent in up to this many runs of whole temporal groups (`1` = whole video, as the monolith encodes it). |
+| `--attention-backend` (encoder) | `auto` | Vision attention kernel: `auto` takes the first of fa4, flashinfer, fa3 (fa3 first on SM8x) that runs on the GPU for the tower's head shape. A server's vision tower uses the server's `--attention-backend` (default `flashinfer`); give both the same kernel for byte-identical embeddings. |
 
 JPEGs decode exactly as Pillow does when `libturbojpeg.so.0` can be loaded;
 otherwise the encoder logs a warning and uses another decoder whose pixels
@@ -252,11 +253,12 @@ With `--video-segments N` (N > 1), or when one video's rows exceed
 `--max-vis-tokens`, a video is split into runs of whole temporal groups:
 
 - Qwen-VL vision towers attend within a temporal group, so the concatenated
-  segment embeddings equal encoding the whole video at once up to rounding;
-  they are **not byte-identical** to the monolith, whose vision attention
-  kernel (FlashInfer) rounds differently when it sees all groups at once
-  (the difference is within bf16 noise, but greedy answers can change).
-  The default (`1`) encodes the whole video, byte-identical to the monolith.
+  segment embeddings equal encoding the whole video at once up to rounding.
+  With fa4, Qwen3-VL / Qwen3.5 segments are byte-identical to the whole
+  video. FlashInfer's ragged attention rounds differently with the number
+  of groups for some frame sizes, and Qwen2.5-VL segments differ with either
+  kernel; greedy answers can then change. The default (`1`) encodes the
+  whole video.
 - Each segment is written to its rows' LM pages and announced with a
   partial notification (`embp:seq:item:rows`); the last one sends the regular
   `emb:seq:item`. With `GLLM_DISAGG_OVERLAP=1` the LM prefills the landed rows

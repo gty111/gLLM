@@ -49,11 +49,15 @@ struct Args {
     #[arg(long, default_value_t = 256.0)]
     mm_embed_cache_size: f64,
     /// Encode (and stream to the LM) a video in up to this many runs of
-    /// temporal groups. Above 1 the embedding is not byte-identical to a
-    /// server encoding the whole video: the vision attention kernel's
-    /// rounding depends on how many frames it sees at once.
+    /// temporal groups. Above 1 the embedding is byte-identical to encoding
+    /// the whole video with fa4 on Qwen3-VL / Qwen3.5; FlashInfer (for some
+    /// frame sizes) and Qwen2.5-VL round differently per segment.
     #[arg(long, default_value_t = 1)]
     video_segments: u32,
+    /// Vision attention kernel. `auto` takes the first of fa4, flashinfer,
+    /// fa3 (fa3 first on SM8x) that runs on the GPU for the tower's heads.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "fa4", "flashinfer", "fa3"])]
+    attention_backend: String,
     #[arg(long, default_value = "UCX", value_parser = ["UCX"])]
     nixl_backend: String,
     /// Rows of the worker's registered send buffer; one image or video segment must fit.
@@ -113,6 +117,7 @@ async fn main() -> Result<()> {
         .args(["--encoder-gpu", &args.encoder_gpu.to_string()])
         .args(["--mm-embed-cache-size", &args.mm_embed_cache_size.to_string()])
         .args(["--video-segments", &args.video_segments.to_string()])
+        .args(["--attention-backend", &args.attention_backend])
         .args(["--nixl-backend", &args.nixl_backend])
         .args(["--max-vis-tokens", &args.max_vis_tokens.to_string()]);
     let mut child = command
