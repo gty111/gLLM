@@ -190,3 +190,18 @@ def test_disconnect_drops_the_lm_agents(worker):
     while worker.w.lm_identity is not None and time.monotonic() < deadline:
         time.sleep(0.01)
     assert worker.w.lm_identity is None and worker.w.nixl.connected == []
+
+
+def test_a_slow_write_post_warns_once_about_the_transport(monkeypatch):
+    import gllm.engine.encoder_worker as ew
+
+    warnings = []
+    monkeypatch.setattr(ew.logger, "warning", warnings.append)
+    monkeypatch.setenv("UCX_TLS", "cuda_ipc,cuda_copy,tcp,sm")
+    w = SimpleNamespace(encoder_id="t", slow_post_s=0.05, warned_slow_post=False)
+    EncoderWorker._check_post_time(w, 0.001, 1 << 20)
+    assert warnings == []
+    EncoderWorker._check_post_time(w, 0.5, 150 << 20)
+    EncoderWorker._check_post_time(w, 0.5, 150 << 20)
+    assert len(warnings) == 1
+    assert "150 MiB" in warnings[0] and "500 ms" in warnings[0] and "tcp" in warnings[0]

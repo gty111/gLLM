@@ -26,6 +26,7 @@ All ZMQ and NIXL calls stay on the main (serve) thread.
 
 from __future__ import annotations
 
+import os
 import queue
 import time
 from collections import OrderedDict
@@ -103,6 +104,11 @@ class EncoderWorker:
         self.write_max_attempts = 3
         # Staged rows wait this long for the LM's page target.
         self.target_timeout_s = 120.0
+        # Posting a write returns at once when the transport writes GPU memory
+        # directly; a slow post means UCX copies the rows itself (e.g. RMA
+        # emulated over tcp), which costs ~0.5 s per 150 MB.
+        self.slow_post_s = 0.05
+        self.warned_slow_post = False
 
     # ------------------------------------------------------------------
     def setup(self) -> None:
@@ -366,10 +372,12 @@ class EncoderWorker:
         while t["attempt"] < self.write_max_attempts:
             t["attempt"] += 1
             try:
+                start = time.monotonic()
                 t["handles"] = [
                     self.nixl.write_descs(local, pieces, agent)
                     for agent, pieces in remote.items()
                 ]
+                self._check_post_time(time.monotonic() - start, sum(p[1] for p in local))
                 return True
             except Exception as e:
                 logger.warning(
@@ -379,6 +387,17 @@ class EncoderWorker:
                 time.sleep(0.1 * t["attempt"])
                 self._reconnect_lm()
         return False
+
+    def _check_post_time(self, seconds: float, nbytes: int) -> None:
+        if seconds < self.slow_post_s or self.warned_slow_post:
+            return
+        self.warned_slow_post = True
+        logger.warning(
+            f"[encoder {self.encoder_id}] posting a {nbytes / 2**20:.0f} MiB NIXL "
+            f"write took {seconds * 1000:.0f} ms: UCX is copying the rows instead "
+            "of writing GPU memory directly. Include rc (or another GPU-direct "
+            f"transport) in UCX_TLS (now {os.environ.get('UCX_TLS', 'unset')!r})."
+        )
 
     def _release_handles(self, t: dict) -> None:
         for h in t.get("handles", []):

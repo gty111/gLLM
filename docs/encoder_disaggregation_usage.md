@@ -333,6 +333,11 @@ so requests waiting on encoders cannot starve running requests' KV cache.
   export UCX_TLS=rc,cuda_copy,cuda_ipc   # RDMA (rc) across hosts; cuda_ipc same host
   export UCX_NET_DEVICES=mlx5_0:1        # pick the RDMA NIC
   ```
+  Keep `rc` in `UCX_TLS` on a single host too: the LM's arena is VMM memory
+  that `cuda_ipc` does not take, so without `rc` UCX emulates the write over
+  `tcp`, copying the rows itself (about 0.5 s per 150 MB, which can be most of
+  a request's latency). The encoder worker warns once when posting a write
+  takes longer than 50 ms.
 - On a single host, keep the LM and encoders on GPUs in the **same NUMA domain**,
   otherwise UCX may report `NIXL_ERR_REMOTE_DISCONNECT`.
 
