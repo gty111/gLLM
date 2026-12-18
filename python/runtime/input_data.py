@@ -7,12 +7,11 @@ import torch
 
 from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
 from gllm.runtime.input_kernels import RowField, derive_token_metadata
-from gllm._engine_core import encode_host_rows
+from gllm._engine_core import encode_host_rows, mla_context_chunks
 from gllm.runtime.core_plan import DeviceStep, shared_host_plan_staging
 from gllm.runtime.device_page_table import shared_device_page_tables
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.sequence import GenerationSequence
-from gllm.utils import cdiv, round_down
 
 
 def _words(x) -> bytes:
@@ -775,6 +774,8 @@ class InputData:
         "chunk_starts_cpu",
         "chunk_seq_lens_cpu",
         "cu_seq_lens_cpu",
+        "chunk_seq_tot",
+        "chunk_max_seq_lens",
     )
 
     def set_input_from_prebuilt_cpu(self, input_data):
@@ -940,66 +941,31 @@ class InputData:
         return self.slot_mapping[: self.tokens_cpu.shape[0]]
 
     def _cal_mla_metadata(self):
+        """MLA's decode and prefill views of the step's lengths, and the
+        chunks in which its prefill rows read their cached context back
+        (see ``mla_context_chunks``)."""
         self.num_actual_tokens = self.tokens_cpu.shape[0]
-
-        query_seq_lens = self.query_start_loc_cpu[1:] - self.query_start_loc_cpu[:-1]
-        num_computed_tokens = self.seq_lens_cpu - query_seq_lens
-
-        if self.num_decodes > 0:
-            self.decode_seq_lens_cpu = self.seq_lens_cpu[: self.num_decodes].pin_memory()
-            decode_query_lens = (
-                self.query_start_loc_cpu[1 : self.num_decodes + 1]
-                - self.query_start_loc_cpu[: self.num_decodes]
-            )
-            self.decode_max_query_len = int(decode_query_lens.max().item())
-
+        nd = self.num_decodes
+        qlen = self.row_qlen_cpu
+        if nd > 0:
+            # A view of the pinned plan.
+            self.decode_seq_lens_cpu = self.seq_lens_cpu[:nd]
+            self.decode_max_query_len = int(qlen[:nd].max())
         if self.num_prefills > 0:
-            prefill_qsl = self.query_start_loc_cpu[self.num_decode_tokens :]
+            prefill_qsl = self.query_start_loc_cpu[nd:]
             self.prefill_query_start_loc_cpu = (prefill_qsl - prefill_qsl[0]).pin_memory()
-            self.prefill_max_query_len = int(
-                self.row_qlen_cpu[self.num_decode_tokens :].max()
-            )
-
-            context_lens = num_computed_tokens[self.num_decode_tokens :]
-            self.max_context_len = max(context_lens)
-            if self.max_context_len > 0:
-                num_prefills_with_context = (context_lens > 0).sum().item()
-
-                max_context_chunk = (
-                    self.chunked_prefill_workspace_size // num_prefills_with_context
-                )
-                max_context_chunk = round_down(max_context_chunk, self.page_size)
-
-                num_chunks = cdiv(self.max_context_len, max_context_chunk)
-
-                self.chunk_starts_cpu = (
-                    torch.arange(
-                        num_chunks, dtype=torch.int32, device="cpu", pin_memory=True
-                    )
-                    .unsqueeze(1)
-                    .expand(-1, self.num_prefills)
-                    * max_context_chunk
-                )
-                chunk_ends = torch.min(
-                    context_lens.unsqueeze(0), self.chunk_starts_cpu + max_context_chunk
-                )
-                self.chunk_seq_lens_cpu = (chunk_ends - self.chunk_starts_cpu).clamp(
-                    min=0
-                )
-
-                self.cu_seq_lens_cpu = torch.zeros(
-                    num_chunks,
-                    self.num_prefills + 1,
-                    dtype=torch.int32,
-                    device="cpu",
-                    pin_memory=True,
-                )
-                torch.cumsum(
-                    self.chunk_seq_lens_cpu,
-                    dim=1,
-                    out=self.cu_seq_lens_cpu[:, 1:],
-                    dtype=torch.int32,
-                )
+            self.prefill_max_query_len = int(qlen[nd:].max())
+            context = self.row_ctx_cpu[nd:]
+            self.max_context_len = int(context.max())
+            chunks = mla_context_chunks(
+                context.tolist(), self.chunked_prefill_workspace_size, self.page_size)
+            if chunks is not None:
+                c, tables, self.chunk_seq_tot, self.chunk_max_seq_lens = chunks
+                p = self.num_prefills
+                tables = torch.frombuffer(tables, dtype=torch.int32).pin_memory()
+                self.chunk_starts_cpu = tables[:c * p].view(c, p)
+                self.chunk_seq_lens_cpu = tables[c * p:2 * c * p].view(c, p)
+                self.cu_seq_lens_cpu = tables[2 * c * p:].view(c, p + 1)
 
     def pad_for_cuda_graph(self, padded_size: int):
         """Pad input buffers to padded_size using dummy values.
@@ -1096,8 +1062,8 @@ class InputData:
             MLACommonPrefillMetadata.ChunkedContextMetadata(
                 cu_seq_lens=self.cu_seq_lens_cpu.to("cuda", non_blocking=True),
                 starts=self.chunk_starts_cpu.to("cuda", non_blocking=True),
-                seq_tot=self.chunk_seq_lens_cpu.sum(dim=1).tolist(),
-                max_seq_lens=self.chunk_seq_lens_cpu.max(dim=1).values.tolist(),
+                seq_tot=self.chunk_seq_tot,
+                max_seq_lens=self.chunk_max_seq_lens,
                 workspace=self.workspace,
             )
             if self.num_prefills > 0 and self.max_context_len > 0

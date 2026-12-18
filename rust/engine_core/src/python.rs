@@ -524,6 +524,7 @@ fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::python_follower::Followers>()?;
     m.add_class::<crate::python_follower::FollowerSeq>()?;
     m.add_function(wrap_pyfunction!(crate::python_staging::encode_host_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_staging::mla_context_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(crate::python_staging::pack_sampling, m)?)?;
     m.add_function(wrap_pyfunction!(crate::python_staging::sampling_params, m)?)?;
     m.add_function(wrap_pyfunction!(encode_output, m)?)?;

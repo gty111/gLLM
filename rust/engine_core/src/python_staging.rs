@@ -1,11 +1,13 @@
 //! Steps the runner builds on the host, and the rows' sampling settings
 //! read off its records (`gllm._engine_core.encode_host_rows`,
-//! `pack_sampling` and `sampling_params`).
+//! `pack_sampling` and `sampling_params`); the context chunks of MLA
+//! prefill rows (`mla_context_chunks`).
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes};
 
+use crate::mla;
 use crate::plan::HostRows;
 use crate::sampling;
 
@@ -121,4 +123,24 @@ pub fn encode_host_rows<'py>(
     };
     let bytes = rows.encode().map_err(PyValueError::new_err)?;
     Ok(PyBytes::new(py, &bytes))
+}
+
+/// The chunks in which MLA prefill rows with cached context `ctx` read it
+/// back (see [`mla::context_chunks`]): `(chunks, tables, totals, maxima)`,
+/// `tables` the `int32` starts, lengths (each `[chunks, rows]`) and row
+/// offsets (`[chunks, rows + 1]`), or `None` when no row has context.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn mla_context_chunks<'py>(
+    py: Python<'py>,
+    ctx: Vec<i64>,
+    workspace: i64,
+    page_size: i64,
+) -> PyResult<Option<(usize, Bound<'py, PyByteArray>, Vec<i64>, Vec<i64>)>> {
+    let Some(c) = mla::context_chunks(&ctx, workspace, page_size).map_err(PyValueError::new_err)? else {
+        return Ok(None);
+    };
+    let bytes: Vec<u8> = c.starts.iter().chain(&c.lens).chain(&c.offsets)
+        .flat_map(|x| x.to_le_bytes()).collect();
+    Ok(Some((c.num_chunks, PyByteArray::new(py, &bytes), c.totals, c.maxima)))
 }

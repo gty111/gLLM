@@ -164,3 +164,36 @@ def test_host_rows_carry_their_snapshot_work():
     checkpoints, rows, src, dst = plan.ssm_rows()
     assert checkpoints is None and rows.size == src.size == dst.size == 0
 
+
+def test_mla_context_chunks_match_the_torch_reference():
+    import random
+
+    import numpy as np
+    import torch
+
+    from gllm._engine_core import mla_context_chunks
+
+    def reference(ctx, workspace, page_size):
+        ctx = torch.tensor(ctx, dtype=torch.int32)
+        size = (workspace // int((ctx > 0).sum())) // page_size * page_size
+        num_chunks = -(-int(ctx.max()) // size)
+        starts = torch.arange(num_chunks, dtype=torch.int32).unsqueeze(1).expand(-1, len(ctx)) * size
+        lens = (torch.min(ctx.unsqueeze(0), starts + size) - starts).clamp(min=0)
+        cu = torch.zeros(num_chunks, len(ctx) + 1, dtype=torch.int32)
+        torch.cumsum(lens, dim=1, out=cu[:, 1:], dtype=torch.int32)
+        return (num_chunks, starts.tolist(), lens.tolist(), cu.tolist(),
+                lens.sum(dim=1).tolist(), lens.max(dim=1).values.tolist())
+
+    rng = random.Random(0)
+    assert mla_context_chunks([0, 0], 1 << 17, 64) is None
+    for _ in range(200):
+        ctx = [rng.choice([0, rng.randrange(1, 300_000)]) for _ in range(rng.randrange(1, 9))]
+        if not any(ctx):
+            ctx[0] = 1
+        page = rng.choice([16, 64])
+        c, tables, totals, maxima = mla_context_chunks(ctx, 1 << 17, page)
+        p = len(ctx)
+        t = np.frombuffer(tables, dtype=np.int32)
+        got = (c, t[:c * p].reshape(c, p).tolist(), t[c * p:2 * c * p].reshape(c, p).tolist(),
+               t[2 * c * p:].reshape(c, p + 1).tolist(), totals, maxima)
+        assert got == reference(ctx, 1 << 17, page)
