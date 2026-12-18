@@ -420,8 +420,8 @@ class DisaggCoordinator:
             len(expanded), seq.requested_output_len, seq.model_max_length
         )
 
-        # Grids (CPU long tensors) for m-rope, and the content hashes, in
-        # image-then-video order (== embed_multimodal order).
+        # Grids (CPU long tensors) for m-rope, in image-then-video order
+        # (== embed_multimodal order).
         def _group(kind, values):
             return [v for v, m in zip(values, modalities) if m == kind]
 
@@ -434,9 +434,8 @@ class DisaggCoordinator:
         input_ids_cpu = torch.tensor(expanded, device="cpu")
         placeholder = torch.tensor(self.mr.model.get_mm_placeholder_token_ids(), device="cpu")
         is_multimodal_cpu = torch.isin(input_ids_cpu, placeholder)
-        seq.hash_token_ids = ModelRunner._splice_mm_pad_ids(
-            expanded, is_multimodal_cpu, _group("image", hashes) + _group("video", hashes)
-        )
+        seq.hash_token_ids = ModelRunner._splice_mm_item_ids(
+            expanded, is_multimodal_cpu, spans, hashes)
         seq.token_ids = expanded
         # VL placeholder expansion redefines the *original* prompt, so reset
         # both the raw length and the dynamic prefill boundary together.

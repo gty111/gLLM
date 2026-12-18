@@ -629,6 +629,27 @@ class MmMixin:
             i = j
         return out
 
+    @staticmethod
+    def _splice_mm_item_ids(
+        token_ids: List[int],
+        is_multimodal_cpu: torch.Tensor,
+        spans: List[Tuple[int, int]],
+        item_hashes: List[bytes],
+    ) -> List[int]:
+        """``token_ids`` with each item's placeholders, inside its prompt
+        span ``[start, end)``, rewritten to an id derived from its content
+        hash (prompt order), as the front end lays them out. An item may
+        hold several placeholder runs (a video's frame groups between their
+        timestamps)."""
+        mask = is_multimodal_cpu.tolist()
+        out = list(token_ids)
+        for (start, end), digest in zip(spans, item_hashes, strict=True):
+            pad_id = _mm_pad_id_from_hash(digest)
+            for k in range(start, end):
+                if mask[k]:
+                    out[k] = pad_id
+        return out
+
     def _mm_run_encodes(self, encodes) -> None:
         """Encode the media items the plan named into their slots, packing
         compatible items (across requests) into shared encoder calls."""

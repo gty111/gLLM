@@ -84,7 +84,7 @@ def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expect
     from gllm.runtime.model_runner import ModelRunner
 
     seq = received([1, 126, 2], requested, context=8)
-    monkeypatch.setattr(ModelRunner, "_splice_mm_pad_ids", lambda *args: args[0])
+    monkeypatch.setattr(ModelRunner, "_splice_mm_item_ids", lambda *args: args[0])
     admitted, state = _disagg_admit(seq, 4)
     assert admitted is seq
     assert seq.token_ids == [1, 126, 126, 126, 126, 2]
@@ -205,3 +205,29 @@ def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
     assert errors[1] == ("invalid_request", "Input length (9) leaves no output space")
     assert errors[2] == ("invalid_request", "too large") and set(errors) == {1, 2}
     assert coordinator.take_errors() == {}
+
+
+def test_disagg_cache_ids_follow_each_items_span():
+    """Placeholder ids for the prefix cache come from each item's own content
+    hash, in prompt order, over all of its placeholder runs: a video before
+    an image, and a video whose frame groups sit between timestamps."""
+    from gllm.disagg.lm_manager import DisaggCoordinator
+    from gllm.multimodal.mixin import _mm_pad_id_from_hash
+
+    IMG, VID, TS = 126, 127, 7
+    coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
+    coordinator.mr = SimpleNamespace(uses_mrope=False, model=SimpleNamespace(
+        get_mm_placeholder_token_ids=lambda: [IMG, VID]))
+
+    def cache_ids(video_hash):
+        expanded = [1, TS, VID, VID, TS, VID, VID, 2, IMG, IMG, 3]
+        seq = received([1, VID, 2, IMG, 3])
+        coordinator._admit(seq, expanded, [(1, 7), (8, 10)], ["video", "image"],
+                           [[2, 2, 2], [1, 2, 2]], [video_hash, b"image"])
+        return seq.hash_token_ids
+
+    v, i = _mm_pad_id_from_hash(b"A-video"), _mm_pad_id_from_hash(b"image")
+    assert cache_ids(b"A-video") == [1, TS, v, v, TS, v, v, 2, i, i, 3]
+    # Another video next to the same image shares no video page.
+    other = cache_ids(b"B-video")
+    assert other[2] != v and other[5] != v and other[8:10] == [i, i]
