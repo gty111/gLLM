@@ -170,3 +170,37 @@ def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
     data.prepare_sample()
     assert data.top_k.tolist() == [1, 20]
     assert data.temperature.tolist() == [1.0, 0.5]
+
+
+def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
+    """A request the coordinator refuses never reaches a scheduler, so its
+    client is answered with an error (an expanded prompt over the context
+    window is a bad request, as the server says up front)."""
+    from gllm.disagg.lm_manager import DisaggCoordinator
+
+    failed = []
+    coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
+    coordinator.lm_id, coordinator._polls, coordinator._errors = "lm", 0, {}
+    coordinator._seqs = {1: "long", 2: "dropped", 4: "ok"}
+    coordinator._sync_encoders = lambda: None
+    coordinator._open_gates = lambda: []
+    coordinator.media_slots = lambda: 0
+    coordinator.recv = SimpleNamespace(nixl=SimpleNamespace(poll_notifs=lambda: {}))
+    coordinator.ctl = SimpleNamespace(
+        # seq 3 was aborted by its client: it is no longer in ``_seqs``.
+        poll=lambda *args: ([(1, None), (4, None)], [], [], [], [], [], [2, 3]),
+        admit_failed=failed.append,
+    )
+
+    def admit(seq, _):
+        if seq == "long":
+            raise ValueError("Input length (9) leaves no output space")
+        return seq, None
+
+    monkeypatch.setattr(coordinator, "_admit", admit)
+    events = coordinator.poll()
+    assert events.admits == [("ok", None)] and failed == [1]
+    errors = coordinator.take_errors()
+    assert errors[1] == ("invalid_request", "Input length (9) leaves no output space")
+    assert errors[2][0] == "internal_error" and set(errors) == {1, 2}
+    assert coordinator.take_errors() == {}

@@ -244,6 +244,8 @@ class DisaggCoordinator:
         self._polls = 0
         # Submitted seqs until admitted (or dropped).
         self._seqs: Dict[int, object] = {}
+        # Requests dropped before admission, for their clients' error replies.
+        self._errors: Dict[int, Tuple[str, str]] = {}
         # (seq_id, item_idx) -> [claim, poll of the claim, CUDA event]: a
         # claim's pages may have been read by the step in flight, or zeroed by
         # an earlier plan. The event is recorded on the next poll, behind the
@@ -374,16 +376,34 @@ class DisaggCoordinator:
             seq = self._seqs.pop(seq_id)
             try:
                 events.admits.append(self._admit(seq, *admit))
-            except Exception:
+            except ValueError as exc:
+                # The expanded prompt is a bad request (e.g. longer than the
+                # context window), as the server would have said up front.
+                logger.warning(f"[lm-disagg {self.lm_id}] seq={seq_id} refused at admission: {exc}")
+                self._admit_failed(seq_id, "invalid_request", str(exc))
+                failed.add(seq_id)
+            except Exception as exc:
                 # One malformed seq must never take down the poll loop (and
-                # with it every other request): drop it; the client retries.
+                # with it every other request): drop it.
                 logger.exception(f"[lm-disagg {self.lm_id}] admit failed for seq={seq_id}; aborting seq")
-                self.ctl.admit_failed(seq_id)
+                self._admit_failed(seq_id, "internal_error", f"multimodal admission failed: {exc}")
                 failed.add(seq_id)
         events.emb_ready = [e for e in emb_ready if e[0] not in failed]
         for seq_id in dropped:
-            self._seqs.pop(seq_id, None)
+            if self._seqs.pop(seq_id, None) is not None:
+                self._errors[seq_id] = (
+                    "internal_error", "the request's media could not be encoded")
         return events
+
+    def _admit_failed(self, seq_id: int, code: str, message: str) -> None:
+        self.ctl.admit_failed(seq_id)
+        self._errors[seq_id] = (code, message)
+
+    def take_errors(self) -> Dict[int, Tuple[str, str]]:
+        """``seq_id -> (code, message)`` of requests dropped before reaching
+        a scheduler since the last call; the caller answers their clients."""
+        errors, self._errors = self._errors, {}
+        return errors
 
     @torch.inference_mode()
     def _admit(self, seq, expanded, spans, modalities, grids, hashes):
