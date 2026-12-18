@@ -134,3 +134,33 @@ def test_host_rows_default_to_the_dummy_row():
     # Pages the context and query span, at least 1 and at most the table's.
     assert plan.meta[:, 4].tolist() == [1, 1, 2]
     assert plan.state.tolist() == [[0, 0]] * 3
+
+
+def test_host_rows_carry_their_snapshot_work():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from gllm._engine_core import encode_host_rows
+    from gllm.runtime.core_plan import Plan
+
+    seqs = [SimpleNamespace(temperature=0.0, top_p=1.0, top_k=-1)] * 3
+    state = np.asarray([[7, 70], [8, 80], [9, 90]], dtype=np.int64)
+    words = lambda xs: np.asarray(xs, dtype=np.int64).tobytes()
+    # Row 0 snapshots at its end, row 1 inside the row, row 2 not at all.
+    plan = Plan(encode_host_rows(
+        seqs, [0, 16, 4], [[1] * 32, [1] * 40, [1]], vocab_size=8,
+        layout=(words([0, 1, 2]), words([2, 4, 1]), state.tobytes()), state_width=2,
+        snapshots=([3, 5, -1], [32, 48, 0])))
+    assert plan.ssm.tolist() == [[0, 1, 1], [3, -1, -1]]
+    checkpoints, rows, src, dst = plan.ssm_rows()
+    assert checkpoints.dtype == np.int32
+    assert checkpoints.tolist() == [[-1, -1], [32, 5], [-1, -1]]
+    assert (rows.tolist(), src.tolist(), dst.tolist()) == ([0], [7], [3])
+    # Without snapshots: no checkpoints and no copies.
+    plan = Plan(encode_host_rows(
+        seqs, [0, 16, 4], [[1] * 32, [1] * 40, [1]], vocab_size=8,
+        layout=(words([0, 1, 2]), words([2, 4, 1]), state.tobytes()), state_width=2))
+    checkpoints, rows, src, dst = plan.ssm_rows()
+    assert checkpoints is None and rows.size == src.size == dst.size == 0
+

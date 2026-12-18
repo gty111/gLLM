@@ -67,10 +67,12 @@ fn words(b: &[u8], what: &str) -> PyResult<Vec<i64>> {
 /// pages, state blocks)` as int64 bytes (state packed by row, `b""`
 /// without); `None` puts every row on the page table's `dummy_row`, with
 /// the pages its context and query span (at least 1, at most
-/// `max_pages`), and its state on block 0.
+/// `max_pages`), and its state on block 0. `snapshots` is `(blocks,
+/// ends)`: per row the recurrent-state snapshot block (-1 for none) and
+/// the position it is taken at.
 #[pyfunction]
 #[pyo3(signature = (seqs, ctx, ids, *, vocab_size, layout=None, dummy_row=0, page_size=1,
-    max_pages=1, state_width=0, num_decode=0, decode_width=1))]
+    max_pages=1, state_width=0, num_decode=0, decode_width=1, snapshots=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn encode_host_rows<'py>(
     py: Python<'py>,
@@ -85,6 +87,7 @@ pub fn encode_host_rows<'py>(
     state_width: usize,
     num_decode: usize,
     decode_width: usize,
+    snapshots: Option<(Vec<i64>, Vec<i64>)>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let n = ctx.len();
     let (table, pages, state) = match layout {
@@ -113,6 +116,8 @@ pub fn encode_host_rows<'py>(
         sampling: packed(seqs, vocab_size)?,
         num_decode,
         decode_width,
+        snapshot: snapshots.as_ref().map_or_else(Vec::new, |s| s.0.clone()),
+        snapshot_end: snapshots.map_or_else(Vec::new, |s| s.1),
     };
     let bytes = rows.encode().map_err(PyValueError::new_err)?;
     Ok(PyBytes::new(py, &bytes))

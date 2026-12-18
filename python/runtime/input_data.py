@@ -297,7 +297,7 @@ class InputData:
     def stage_sequences(
         self, seqs: List[GenerationSequence], rows, *, num_decodes: int = 0,
         num_mtp_verify_rows: int = 0, layout: Optional[RowLayout] = None,
-        stream: Optional[torch.cuda.Stream] = None,
+        stream: Optional[torch.cuda.Stream] = None, snapshots=None,
     ):
         """Materialize a staged step built on the host, for the forwards the
         engine core does not plan: warmup and graph capture, eager
@@ -308,7 +308,9 @@ class InputData:
         leading ``num_decodes`` rows are decode rows, or the leading
         ``num_mtp_verify_rows`` rows verify rows. The step's input and
         page-table growth are uploaded on ``stream`` (the current stream by
-        default), which must order them before the forward."""
+        default), which must order them before the forward. ``snapshots``
+        is ``(blocks, ends)``: per row the recurrent-state snapshot block (-1
+        for none) and the position it is taken at."""
         n = len(seqs)
         if num_mtp_verify_rows and (num_decodes or not 0 < num_mtp_verify_rows <= n):
             raise ValueError("verify rows lead a batch without decode rows")
@@ -336,7 +338,7 @@ class InputData:
         staging = shared_host_plan_staging(mm, tables.table.device)
         plan = staging.load(encode_host_rows(
             seqs, list(row_ctx), [list(row) for row in row_ids],
-            vocab_size=mm.vocab_size, **host))
+            vocab_size=mm.vocab_size, snapshots=snapshots, **host))
         step = staging.upload(plan, stream)
         self.cal_input_staged(
             seqs, plan, step, num_decodes=num_decodes,
@@ -442,16 +444,15 @@ class InputData:
             self.recurrent_state_slot_per_seq_cpu = torch.from_numpy(
                 state[:, 0].astype(np.int32))
         if self.use_ssm_cache:
-            self._cal_ssm_metadata(
-                ctx, qlen, step.ssm, state, step.view("snapshot"),
-                step.view("snapshot_end"))
+            self._cal_ssm_metadata(step, state)
         if self.use_mla:
             self._cal_mla_metadata()
 
-    def _cal_ssm_metadata(self, ctx, qlen, ssm, state=None, snapshots=None, snapshot_ends=None):
-        """The GDN-only rows of a staged step, which the engine core packs in
-        ``ssm`` (``[2, rows]``, also on the device), and with speculative
-        decoding the rows' ``state`` blocks as the verify block table.
+    def _cal_ssm_metadata(self, step, state=None):
+        """The GDN-only rows of a staged step, which the engine core packs:
+        ``step.ssm`` (``[2, rows]``, also on the device), its snapshot work
+        (``step.ssm_rows()``) and, with speculative decoding, the rows'
+        ``state`` blocks as the verify block table.
 
         * ``has_initial_state_per_seq[i]``: the row has cached context. This
           covers both chunked-prefill continuation and prefix-cache hits
@@ -459,35 +460,23 @@ class InputData:
           working slot.
         * ``ssm_snapshot_write_slot_per_seq[i]``: the snapshot block that
           receives the row's working state at the end of this forward, or
-          -1.
-        * A snapshot inside a row (a chunk checkpoint, from ``snapshots``
-          and ``snapshot_ends``) is staged separately.
+          -1; the copies' rows, source and destination blocks are shared
+          by every GDN layer.
+        * A snapshot inside a row (a chunk checkpoint) is staged separately.
         """
+        ssm = step.ssm
         if ssm is None:
             raise RuntimeError("a staged step of a recurrent model carries no SSM rows")
         has_init, snap_targets = ssm[0], ssm[1]
-        checkpoint_rows = []
+        checkpoints, rows, src, dst = step.ssm_rows()
         self.ssm_chunk_checkpoints = None
-        if snapshots is not None and len(snapshots):
-            for i in np.flatnonzero(np.asarray(snapshots) >= 0).tolist():
-                end = int(ctx[i] + qlen[i])
-                point = int(snapshot_ends[i])
-                if not ctx[i] < point <= end:
-                    raise RuntimeError(
-                        f"row {i} snapshots at {point}, outside ({ctx[i]}, {end}]")
-                if point < end:
-                    checkpoint_rows.append((i, point - int(ctx[i]), int(snapshots[i])))
-
         self.has_initial_state_per_seq_cpu = torch.from_numpy(has_init > 0)
         self.ssm_snapshot_write_slot_per_seq_cpu = torch.from_numpy(snap_targets.astype(np.int32))
-        self.ssm_snapshot_src_idx_cpu = torch.empty(
-            0, dtype=torch.long, device="cpu", pin_memory=True
-        )
-        self.ssm_snapshot_dst_idx_cpu = torch.empty(
-            0, dtype=torch.long, device="cpu", pin_memory=True
-        )
-        self._ssm_snapshot_valid_rows = ()
-        self._ssm_checkpoint_rows = tuple(checkpoint_rows)
+        # Views of the pinned plan.
+        self.ssm_snapshot_src_idx_cpu = torch.from_numpy(src)
+        self.ssm_snapshot_dst_idx_cpu = torch.from_numpy(dst)
+        self._ssm_snapshot_valid_rows = tuple(rows.tolist())
+        self._ssm_checkpoints_cpu = None if checkpoints is None else torch.from_numpy(checkpoints)
 
         # Spec-decode 2D block table for hybrid MTP: each row's ``1+k`` state
         # blocks, which the engine core keeps with the committed state first.
@@ -497,7 +486,7 @@ class InputData:
         # ``recurrent_state_slot_per_seq`` is all there is.
         if state is not None and state.shape[1] > 1:
             self.ssm_block_table_2d_cpu = torch.from_numpy(state.astype(np.int32))
-            self.ssm_num_accepted_cpu = torch.ones(len(ctx), dtype=torch.int32)
+            self.ssm_num_accepted_cpu = torch.ones(step.num_rows, dtype=torch.int32)
         else:
             self.ssm_block_table_2d_cpu = None
             self.ssm_num_accepted_cpu = None
@@ -582,44 +571,16 @@ class InputData:
         )
 
     def _materialize_ssm_snapshot_targets(self) -> None:
-        """Upload the step's chunk checkpoints and snapshot copy indices."""
+        """Upload the step's chunk checkpoints."""
         self.ssm_chunk_checkpoints = None
         if not self.use_ssm_cache:
             return
-        inside = getattr(self, "_ssm_checkpoint_rows", ())
-        targets = self.ssm_snapshot_write_slot_per_seq_cpu
-        if inside:
-            metadata = torch.full(
-                (targets.numel(), 2), -1, dtype=torch.int32,
-                device="cpu", pin_memory=True,
-            )
-            for row, offset, slot in inside:
-                metadata[row, 0] = offset
-                metadata[row, 1] = slot
-            view = self._ssm_checkpoint_buffer[:targets.numel()]
+        metadata = getattr(self, "_ssm_checkpoints_cpu", None)
+        if metadata is not None:
+            view = self._ssm_checkpoint_buffer[:metadata.shape[0]]
             view.copy_(metadata, non_blocking=True)
             view._cpu_view = metadata
             self.ssm_chunk_checkpoints = view
-
-        self._materialize_ssm_snapshot_copy_indices()
-
-    def _materialize_ssm_snapshot_copy_indices(self) -> None:
-        """Build layer-independent snapshot source/destination slot lists."""
-        targets = self.ssm_snapshot_write_slot_per_seq_cpu
-        valid_rows = torch.nonzero(targets >= 0, as_tuple=False).flatten()
-        self._ssm_snapshot_valid_rows = tuple(valid_rows.tolist())
-        count = valid_rows.numel()
-        src_idx = torch.empty(
-            count, dtype=torch.long, device="cpu", pin_memory=True
-        )
-        dst_idx = torch.empty_like(src_idx, pin_memory=True)
-        if count:
-            src_idx.copy_(
-                self.recurrent_state_slot_per_seq_cpu.index_select(0, valid_rows)
-            )
-            dst_idx.copy_(targets.index_select(0, valid_rows))
-        self.ssm_snapshot_src_idx_cpu = src_idx
-        self.ssm_snapshot_dst_idx_cpu = dst_idx
 
     def mark_gpu_buffer_shapes(
         self,
@@ -698,7 +659,7 @@ class InputData:
         for name, tensor in shapes.items():
             setattr(self, name, tensor)
         self.block_table_cols = self.max_num_block
-        self._ssm_checkpoint_rows = ()
+        self._ssm_checkpoints_cpu = None
         self._ssm_snapshot_valid_rows = ()
         self.ssm_chunk_checkpoints = None
         self.seqs = seqs
@@ -800,7 +761,7 @@ class InputData:
         "ssm_snapshot_src_idx_cpu",
         "ssm_snapshot_dst_idx_cpu",
         "_ssm_snapshot_valid_rows",
-        "_ssm_checkpoint_rows",
+        "_ssm_checkpoints_cpu",
         "ssm_block_table_2d_cpu",
         "ssm_num_accepted_cpu",
     )

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 HEADER = 22
-VERSION = 17
+VERSION = 18
 ROW_W = 8
 
 # Header word of each count.
@@ -144,6 +144,7 @@ class Plan:
             ("mm_alloc", h[_MM_ALLOC]), ("mm_rows", h[_MM_ROWS]),
             ("mm_zero", h[_MM_ZERO]),
             ("lens", (5 * n + 5) // 2 if self.staged else 0),
+            ("ssm_rows", 2 + 4 * n if self.staged and self.state_width else 0),
         ):
             self._host[name] = (at, at + size)
             at += size
@@ -184,6 +185,20 @@ class Plan:
         + 1), then the longest sequence, the longest query and the
         page-table width (the most pages of a row, at least 1)."""
         return self.view("lens").view(np.int32)[: 5 * self.num_rows + 4]
+
+    def ssm_rows(self):
+        """With recurrent state, the step's snapshot work: ``(checkpoints,
+        rows, src, dst)``. ``checkpoints`` (``int32 [rows, 2]``) is each
+        row's snapshot inside the row, its offset in the row and block (-1
+        and -1 for none), ``None`` when no row has one; ``rows``, ``src``
+        and ``dst`` the rows whose state is copied to a snapshot block at
+        the row end, their committed blocks and the snapshot blocks."""
+        w, n = self.view("ssm_rows"), self.num_rows
+        num_checkpoints, copies = w[:2].tolist()
+        checkpoints = w[2:2 + n].view(np.int32).reshape(n, 2) if num_checkpoints else None
+        at = 2 + n
+        return (checkpoints, w[at:at + copies], w[at + n:at + n + copies],
+                w[at + 2 * n:at + 2 * n + copies])
 
     def set_row_ctx(self, ctx) -> None:
         """Give the leading rows the context ``ctx``, in the row meta and
