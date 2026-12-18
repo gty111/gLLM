@@ -459,6 +459,24 @@ SERVING_CONFIG_FIELDS: Tuple[str, ...] = (
 )
 
 
+def check_vision_attention_backend(model, backend: str) -> None:
+    """Fail when a vision tower's attention layers were not built with the
+    resolved ``backend`` (a constructor that drops the argument silently
+    falls back to its default kernel)."""
+    visual = getattr(model, "visual", None)
+    if visual is None:
+        return
+    built = {
+        m.attention_backend for m in visual.modules()
+        if isinstance(getattr(m, "attention_backend", None), str)
+    }
+    if built and built != {backend}:
+        raise RuntimeError(
+            f"vision tower built with attention backends {sorted(built)}, "
+            f"resolved {backend!r}"
+        )
+
+
 def propagate_serving_config(
     config,
     propagate_to: Tuple[str, ...] = ("text_config",),

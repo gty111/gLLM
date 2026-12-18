@@ -56,7 +56,8 @@ from gllm.runtime.flashinfer_autotune import flashinfer_autotune
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
-    ModelLoader, load_dspark_draft, propagate_serving_config,
+    ModelLoader, check_vision_attention_backend, load_dspark_draft,
+    propagate_serving_config,
 )
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.runtime.sequence import GenerationSequence
@@ -591,6 +592,7 @@ class ModelRunner(
         # mode is on; a no-op context otherwise.
         with sleep_memory_pool(WEIGHTS_TAG):
             self.model = self.model_loader.load_model(mp_load_progress)
+            check_vision_attention_backend(self.model, self.attention_backend)
             if self.dspark_enabled:
                 self.dspark = load_dspark_draft(
                     self.config.dspark_model_path, self.model, self.model_max_length,
