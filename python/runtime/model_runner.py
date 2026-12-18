@@ -57,7 +57,7 @@ from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
     ModelLoader, check_vision_attention_backend, load_dspark_draft,
-    propagate_serving_config,
+    propagate_serving_config, resolve_vision_attention_backend,
 )
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.runtime.sequence import GenerationSequence
@@ -188,6 +188,7 @@ class ModelRunner(
         self.use_mm = self.model_loader.use_mm
         self.use_mla = self.model_loader.use_mla
         self.attention_backend = (config.attention_backend or "flashinfer").lower()
+        self.vision_attention_backend = (config.vision_attention_backend or "auto").lower()
         if self.attention_backend not in ("auto",) + QKV_ATTENTION_BACKENDS:
             raise ValueError(
                 "attention_backend must be 'auto', 'fa4', 'flashinfer', or 'fa3', "
@@ -489,6 +490,11 @@ class ModelRunner(
 
         self.attention_backend = resolved
         self.model_loader.config.attention_backend = resolved
+        if self.use_mm and not self.model_loader.skip_visual:
+            self.vision_attention_backend = resolve_vision_attention_backend(
+                self.model_loader.config, self.vision_attention_backend,
+                self.model_loader.dtype,
+            )
 
         if self.use_mla:
             requested_mla = self.mla_decode_backend
@@ -592,7 +598,7 @@ class ModelRunner(
         # mode is on; a no-op context otherwise.
         with sleep_memory_pool(WEIGHTS_TAG):
             self.model = self.model_loader.load_model(mp_load_progress)
-            check_vision_attention_backend(self.model, self.attention_backend)
+            check_vision_attention_backend(self.model, self.vision_attention_backend)
             if self.dspark_enabled:
                 self.dspark = load_dspark_draft(
                     self.config.dspark_model_path, self.model, self.model_max_length,

@@ -20,7 +20,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--media-arena", type=str, required=True)
     p.add_argument("--mm-embed-cache-size", type=float, default=256.0)
     p.add_argument("--video-segments", type=int, default=1)
-    p.add_argument("--attention-backend", choices=["auto", "fa4", "flashinfer", "fa3"],
+    p.add_argument("--vision-attention-backend", choices=["auto", "fa4", "flashinfer", "fa3"],
                    default="auto")
     p.add_argument("--nixl-backend", choices=["UCX"], default="UCX")
     p.add_argument("--max-vis-tokens", type=int, default=16384)
@@ -54,7 +54,7 @@ def main():
         model_path=args.model_path,
         load_format=args.load_format,
         mm_embed_cache_mb=args.mm_embed_cache_size,
-        attention_backend=args.attention_backend,
+        attention_backend=args.vision_attention_backend,
     )
     runner.init()
 

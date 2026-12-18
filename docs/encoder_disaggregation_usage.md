@@ -200,7 +200,7 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 | `--media-arena-gb` (encoder) | `2` | Shared memory for preprocessed tensors on their way to the GPU worker; an item larger than this is refused. |
 | `--prep-threads` (encoder) | `8` | Media items decoded and preprocessed at once. |
 | `--video-segments` (encoder) | `1` | A video is encoded and sent in up to this many runs of whole temporal groups (`1` = whole video, as the monolith encodes it). |
-| `--attention-backend` (encoder) | `auto` | Vision attention kernel: `auto` takes the first of fa4, flashinfer, fa3 (fa3 first on SM8x) that runs on the GPU for the tower's head shape. A server's vision tower uses the server's `--attention-backend` (default `flashinfer`); give both the same kernel for byte-identical embeddings. |
+| `--vision-attention-backend` (encoder, server) | `auto` | Vision attention kernel, chosen apart from the language model's `--attention-backend`: `auto` takes the first of fa4, flashinfer, fa3 (fa3 first on SM8x) that runs on the GPU for the tower's head shape. The same value on the encoder and on a server that encodes its own media gives byte-identical embeddings. |
 
 JPEGs decode exactly as Pillow does when `libturbojpeg.so.0` can be loaded;
 otherwise the encoder logs a warning and uses another decoder whose pixels

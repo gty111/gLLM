@@ -52,6 +52,7 @@ class EngineConfig:
     enable_prefix_caching: bool = True
     page_size: int = 16
     attention_backend: str = "flashinfer"
+    vision_attention_backend: str = "auto"
     mla_decode_backend: str = "fa4"
     mamba_ssm_cache_dtype: str = "auto"
     # Keep n-gram embedding (PLE) tables in host memory; the GPU reads the
