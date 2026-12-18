@@ -7,6 +7,7 @@
 //! off it as off a `GenerationSequence`, and prepares a request's media in
 //! Python (tensors in the media arena, processors) onto it.
 
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
@@ -298,9 +299,21 @@ impl WireRequest {
 #[allow(clippy::type_complexity)]
 pub fn decode_input(
     py: Python<'_>,
-    data: &[u8],
+    data: &Bound<'_, PyAny>,
 ) -> PyResult<(Vec<Py<WireRequest>>, Vec<u64>, Option<(String, Option<Vec<String>>)>, Option<bool>)> {
-    let msg = wire_in::decode_input(data).map_err(PyValueError::new_err)?;
+    // Any contiguous byte buffer (bytes, a zmq frame, a memoryview) is read
+    // in place.
+    let buf = PyBuffer::<u8>::get(data)?;
+    let cells = buf
+        .as_slice(py)
+        .ok_or_else(|| PyValueError::new_err("input message must be a contiguous byte buffer"))?;
+    // SAFETY: `ReadOnlyCell<u8>` is a transparent wrapper of `u8`. `buf`
+    // keeps the export alive, and the GIL is held while the slice is read
+    // (decoding runs no Python code and copies everything it keeps), so the
+    // bytes cannot change or go away under it.
+    let bytes = unsafe { std::slice::from_raw_parts(cells.as_ptr().cast::<u8>(), cells.len()) };
+    let msg = wire_in::decode_input(bytes).map_err(PyValueError::new_err)?;
+    drop(buf);
     let requests = msg
         .requests
         .into_iter()

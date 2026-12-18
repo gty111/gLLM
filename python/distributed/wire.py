@@ -321,8 +321,8 @@ def decode_input(data):
     """Decode into the :class:`IPCPackage` the driver worker consumes."""
     from gllm.distributed.comm import IPCPackage
 
-    # Frames arrive as memoryviews; ``bytes`` of bytes is the same object.
-    requests, aborts, control, log = _decode_input(bytes(data))
+    # Read in place: bytes, a zmq frame or a memoryview.
+    requests, aborts, control, log = _decode_input(data)
     for req in requests:
         _prepare(req)
     pkg = IPCPackage(requests)

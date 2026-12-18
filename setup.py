@@ -80,7 +80,7 @@ setup(
     long_description_content_type="text/markdown",
     packages=["gllm", *(f"gllm.{package}" for package in find_packages(where="python"))],
     package_dir={"gllm": "python"},
-    python_requires=">=3.9",
+    python_requires=">=3.11",
     install_requires=get_requirements(),
     package_data={
         "gllm": [
@@ -129,5 +129,5 @@ setup(
         ),
     ],
     zip_safe=False,
-    options={"bdist_wheel": {"py_limited_api": "cp39"}},
+    options={"bdist_wheel": {"py_limited_api": "cp311"}},
 )

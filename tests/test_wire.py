@@ -75,6 +75,18 @@ def test_malformed_messages_raise():
         wire.decode_input(data[:-3])
 
 
+def test_frames_decode_in_place():
+    # Received frames are read without a copy. Receivers hand over the
+    # frame's ``buffer`` (a zmq.Frame itself exports no strides).
+    import zmq
+
+    data = wire.encode_input(IPCPackage([_seq()]))
+    for frame in (data, bytearray(data), memoryview(data), zmq.Frame(data).buffer):
+        assert wire.decode_input(frame).schedule_lists[0].token_ids == [1, 2, 3]
+    with pytest.raises(ValueError, match="contiguous"):
+        wire.decode_input(memoryview(data + data)[::2])
+
+
 def test_records_survive_pickling():
     # The driver pickles media requests (and disaggregation events) to its
     # TP peers, after preparing them.
