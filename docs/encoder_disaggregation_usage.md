@@ -206,7 +206,8 @@ JPEGs decode exactly as Pillow does when `libturbojpeg.so.0` can be loaded;
 otherwise the encoder logs a warning and uses another decoder whose pixels
 differ slightly. The library is looked up in the `lib/` directory of the
 `--python` interpreter's environment (e.g. libjpeg-turbo installed in that
-conda environment), then in the system paths.
+conda environment), then in the system paths, as a server that preprocesses
+its own media looks it up.
 
 ### Environment variables
 

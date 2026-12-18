@@ -61,6 +61,7 @@ pub async fn start(options: EngineOptions) -> Result<Engine> {
     let ready = launcher.start(None).await?;
     info!(dp_size = ready.dp_size, max_model_len = ready.max_model_len, "engine ready");
     if ready.use_mm && !ready.disagg_lm {
+        preload_turbojpeg(&options.python.clone().unwrap_or_else(default_python));
         check_media_runtime();
     }
     let loaded = backends.await?.context("loading tokenizer and chat template")?;
@@ -169,6 +170,36 @@ fn tool_parser_for(model_path: &str) -> Option<&'static str> {
         Some("deepseek_v4")
     } else {
         None
+    }
+}
+
+/// Load libturbojpeg by full path from the engine's Python environment (or
+/// the one this binary is installed in), so the server and the encoder
+/// service decode JPEGs alike. The image decoder later dlopens it by bare
+/// soname, which only searches the system paths; a conda environment's `lib/`
+/// is reachable from its own python (RPATH) but not from this binary. Once
+/// loaded here, that soname lookup reuses the loaded copy.
+pub fn preload_turbojpeg(python: &str) {
+    let python = if python.contains('/') {
+        Some(std::path::PathBuf::from(python))
+    } else {
+        std::env::var_os("PATH")
+            .and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join(python)).find(|p| p.is_file()))
+    };
+    let prefixes = [python.and_then(|p| p.canonicalize().ok()), std::env::current_exe().ok()];
+    for lib in prefixes.into_iter().flatten().filter_map(|bin| Some(bin.parent()?.parent()?.join("lib/libturbojpeg.so.0"))) {
+        if !lib.is_file() {
+            continue;
+        }
+        // SAFETY: libturbojpeg's initializers have no preconditions.
+        match unsafe { libloading::Library::new(&lib) } {
+            Ok(handle) => {
+                info!("loaded {}", lib.display());
+                std::mem::forget(handle);
+                return;
+            }
+            Err(e) => warn!("loading {}: {e}", lib.display()),
+        }
     }
 }
 
