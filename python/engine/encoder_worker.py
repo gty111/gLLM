@@ -37,8 +37,9 @@ import torch
 import zmq
 from logger import logger
 
+from gllm._offline_tokenizer import nixl_write_pieces
 from gllm.disagg import protocol
-from gllm.disagg.paging import copy_runs, num_pages, rows_per_page
+from gllm.disagg.paging import num_pages, rows_per_page
 from gllm.disagg.protocol import emb_fail_notif, emb_notif, emb_partial_notif
 from gllm.distributed.wire import MODEL_INPUTS, decode_tensor
 from gllm.engine.encoder_pipeline import (
@@ -336,33 +337,13 @@ class EncoderWorker:
         job = w.job
         lo, hi = w.seg_rows[seg]
         st = self.staging
-        rb = st.row_bytes
-        runs = copy_runs(
-            t["pages"], st.rows_per_page, 0, t["dst"], job.dst_rows_per_page, lo, hi - lo
+        local, remote = nixl_write_pieces(
+            t["pages"], st.rows_per_page, self.send_reg.base_addr, self.send_reg.dev_id,
+            t["dst"], job.dst_rows_per_page, lo, job.dst_page_stride,
+            [(r.agent_name, r.base_addr, r.dev_id) for r in job.dst_regions],
+            hi - lo, st.row_bytes,
         )
-        src_base, src_dev = self.send_reg.base_addr, self.send_reg.dev_id
-        local: list = []
-        remote: Dict[str, list] = {r.agent_name: [] for r in job.dst_regions}
-
-        for sp, so, dp, do, n in runs:
-            src = src_base + (sp * st.rows_per_page + so) * rb
-            dst = {
-                r.agent_name: r.base_addr + dp * job.dst_page_stride + do * rb
-                for r in job.dst_regions
-            }
-            # Merge with the previous run when adjacent on every side.
-            if local and local[-1][0] + local[-1][1] == src and all(
-                remote[a][-1][0] + remote[a][-1][1] == dst[a] for a in remote
-            ):
-                local[-1] = (local[-1][0], local[-1][1] + n * rb, src_dev)
-                for r in job.dst_regions:
-                    last = remote[r.agent_name][-1]
-                    remote[r.agent_name][-1] = (last[0], last[1] + n * rb, last[2])
-            else:
-                local.append((src, n * rb, src_dev))
-                for r in job.dst_regions:
-                    remote[r.agent_name].append((dst[r.agent_name], n * rb, r.dev_id))
-        return local, remote
+        return local, dict(remote)
 
     def _post_segment(self, t: dict) -> bool:
         """Post the NIXL writes of one staged segment into every LM TP rank's

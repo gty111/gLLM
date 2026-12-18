@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import torch
 
-from gllm.disagg.paging import PagedRows, copy_runs, row_index
+from gllm.disagg.paging import PagedRows, row_index
 from gllm.disagg.protocol import emb_fail_notif, emb_notif, emb_partial_notif
 from gllm.disagg.runner_mixin import DisaggMixin, DisaggSeqState
 
@@ -14,13 +14,6 @@ def test_notifs_match_what_the_coordinator_parses():
     assert emb_notif(7, 1) == b"emb:7:1"
     assert emb_partial_notif(7, 1, 4096) == b"embp:7:1:4096"
     assert emb_fail_notif(7, 1) == b"embf:7:1"
-
-
-def test_copy_runs_split_at_both_page_boundaries():
-    # Source pages of 4 rows, destination pages of 3 rows starting at row 2.
-    runs = copy_runs([5, 1], 4, 0, [7, 3, 9], 3, 2, 6)
-    assert runs == [(5, 0, 7, 2, 1), (5, 1, 3, 0, 3), (1, 0, 9, 0, 2)]
-    assert sum(r[-1] for r in runs) == 6
 
 
 def test_paged_rows_gathers_in_row_order():

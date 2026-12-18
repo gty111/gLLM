@@ -237,5 +237,6 @@ fn _offline_tokenizer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(resolve_advertise_host, module)?)?;
     module.add_function(wrap_pyfunction!(render_deepseek, module)?)?;
     module.add_function(wrap_pyfunction!(mrope_segments, module)?)?;
+    module.add_function(wrap_pyfunction!(crate::encoder::paging::python::nixl_write_pieces, module)?)?;
     Ok(())
 }

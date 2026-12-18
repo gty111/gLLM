@@ -3,6 +3,7 @@
 //! discovery registry both find each other through.
 
 pub mod coordinator;
+pub mod paging;
 pub mod discovery;
 pub mod prep;
 pub mod registry;
