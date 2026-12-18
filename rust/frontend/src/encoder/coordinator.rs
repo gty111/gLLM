@@ -124,6 +124,24 @@ struct Item {
     gave_up: bool,
     /// The encoder reported giving up on it.
     encoder_failed: bool,
+    /// When the item first reached each stage, for the latency breakdown.
+    marks: Marks,
+}
+
+/// First times an item reached each stage.
+#[derive(Debug, Default, Clone, Copy)]
+struct Marks {
+    dispatched: Option<Instant>,
+    meta: Option<Instant>,
+    pages: Option<Instant>,
+    target: Option<Instant>,
+    ready: Option<Instant>,
+}
+
+impl Marks {
+    fn set(slot: &mut Option<Instant>) {
+        slot.get_or_insert_with(Instant::now);
+    }
 }
 
 impl Item {
@@ -148,6 +166,7 @@ impl Item {
             attempts: 0,
             gave_up: false,
             encoder_failed: false,
+            marks: Marks::default(),
         }
     }
 
@@ -186,6 +205,8 @@ struct Seq {
     /// Aborted while pages are pinned or being claimed for it.
     aborted: bool,
     budget: Budget,
+    submitted_at: Instant,
+    admitted_at: Option<Instant>,
 }
 
 /// The context window an expanded prompt must leave room in, as the
@@ -503,6 +524,7 @@ impl Coordinator {
         it.target_sent |= sent_target;
         it.encoder = Some(encoder);
         it.dispatched_at = Instant::now();
+        Marks::set(&mut it.marks.dispatched);
         it.attempts += 1;
         true
     }
@@ -524,7 +546,7 @@ impl Coordinator {
         );
         let h = self.next_handle;
         self.next_handle += 1;
-        self.seqs.insert(h, Seq { id: seq_id, skeleton, items, n_sentinels, admitted: false, aborted: false, budget });
+        self.seqs.insert(h, Seq { id: seq_id, skeleton, items, n_sentinels, admitted: false, aborted: false, budget, submitted_at: Instant::now(), admitted_at: None });
         self.admission.push_back(h);
     }
 
@@ -627,6 +649,7 @@ impl Coordinator {
         let rows = token_ids.iter().filter(|&&t| t == sentinel).count() as u64;
         let malformed = rows != meta.num_tokens;
         it.meta = Some(Meta { num_tokens: meta.num_tokens, grid: meta.grid_thw, hash: meta.content_hash.into_vec(), token_ids });
+        Marks::set(&mut it.marks.meta);
         if malformed {
             let why = format!("media item {} expands to {rows} placeholders for {} embedding rows", meta.item_idx, meta.num_tokens);
             error!("[lm-disagg {lm}] seq={} {why}; aborting seq", meta.seq_id);
@@ -711,12 +734,14 @@ impl Coordinator {
                 continue;
             };
             it.pages = Some(pages);
+            Marks::set(&mut it.marks.pages);
             if live {
                 self.page_q.retain(|q| *q != (h, idx));
             }
             if cached {
                 // Another prompt's encode of the same content: no write.
                 it.ready = true;
+                Marks::set(&mut it.marks.ready);
                 let encoder = it.encoder.clone();
                 if !s.admitted {
                     // Held for the request until admitted (or unpinned once
@@ -763,6 +788,7 @@ impl Coordinator {
                 }
                 out.push((enc.clone(), Self::target_bytes(s.id, it.idx, pages)));
                 it.target_sent = true;
+                Marks::set(&mut it.marks.target);
                 // Waiting for pages is not encoder silence.
                 it.dispatched_at = now;
             }
@@ -944,6 +970,7 @@ impl Coordinator {
             ("emb", None) => {
                 if let Some(it) = h.and_then(|h| self.seqs.get_mut(&h)).and_then(|s| s.items.get_mut(idx)) {
                     it.ready = true;
+                    Marks::set(&mut it.marks.ready);
                 }
             }
             _ => {}
@@ -1084,10 +1111,12 @@ impl Coordinator {
                 );
                 events.admits.push(expand(s, self.cfg.image_token_id, self.cfg.video_token_id));
                 s.admitted = true;
+                s.admitted_at = Some(Instant::now());
             }
             if s.admitted {
                 emit_ready(s, &mut events);
                 if s.items.iter().all(|it| it.emitted_final) {
+                    debug!("[lm-disagg {}] seq={seq_id} timeline: {}", self.cfg.lm_id, timeline(s));
                     self.pending.shift_remove(&seq_id);
                     self.done.insert(seq_id, h);
                     freed = true;
@@ -1125,6 +1154,29 @@ fn expand(s: &Seq, image: i64, video: i64) -> Admit {
         grids: metas.iter().map(|m| m.grid.clone()).collect(),
         hashes: metas.iter().map(|m| m.hash.clone()).collect(),
     }
+}
+
+/// Milliseconds from the request's submission to each stage of its items,
+/// and to its admission: where a disaggregated request waits.
+fn timeline(s: &Seq) -> String {
+    let ms = |t: Option<Instant>| t.map_or("-".to_owned(), |t| format!("{}", t.duration_since(s.submitted_at).as_millis()));
+    let items: Vec<String> = s
+        .items
+        .iter()
+        .map(|it| {
+            let m = &it.marks;
+            format!(
+                "item{} dispatch {} meta {} pages {} target {} ready {}",
+                it.idx,
+                ms(m.dispatched),
+                ms(m.meta),
+                ms(m.pages),
+                ms(m.target),
+                ms(m.ready)
+            )
+        })
+        .collect();
+    format!("{}; admit {} ms", items.join("; "), ms(s.admitted_at))
 }
 
 /// Report the rows of an admitted request that landed since the last poll.

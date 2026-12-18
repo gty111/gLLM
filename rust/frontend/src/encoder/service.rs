@@ -21,7 +21,7 @@ use base64::Engine as _;
 use serde_bytes::ByteBuf;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 
 use super::discovery::{self, Change};
@@ -70,6 +70,10 @@ struct PrepDone {
     modality: String,
     job: Vec<u8>,
     result: Result<Prepared, String>,
+    /// When the job arrived, and when a preprocessing slot was free.
+    received: Instant,
+    started: Instant,
+    prepared: Instant,
 }
 
 struct Service {
@@ -169,13 +173,17 @@ impl Service {
         self.active.insert(key, self.generation);
         let (prep, slots, done) = (self.prep.clone(), self.slots.clone(), self.prep_tx.clone());
         let generation = self.generation;
+        let received = Instant::now();
         tokio::spawn(async move {
+            let mut started = received;
             let result = async {
                 let _slot = slots.acquire_owned().await.map_err(|e| e.to_string())?;
+                started = Instant::now();
                 prep.run(&job.modality, &job.content).await.map_err(|e| format!("{e:#}"))
             }
             .await;
-            let _ = done.send(PrepDone { key, generation, modality: job.modality, job: raw, result });
+            let prepared = Instant::now();
+            let _ = done.send(PrepDone { key, generation, modality: job.modality, job: raw, result, received, started, prepared });
         });
         Ok(())
     }
@@ -247,7 +255,8 @@ impl Service {
             }
             tensors.push(tensor);
         }
-        let PrepDone { key, modality, job, result, .. } = done;
+        let PrepDone { key, modality, job, result, received, started, prepared, .. } = done;
+        let prep_ms = prepared.duration_since(started).as_millis();
         let Ok(Prepared { token_ids, num_tokens, grid, hash, .. }) = result else { unreachable!() };
         let meta = MmItemMeta {
             num_tokens,
@@ -262,6 +271,15 @@ impl Service {
             }
             return self.fail(key, job).await;
         }
+        debug!(
+            "[encoder {}] job seq={} item={}: waited {} ms for a prep slot, prepared in {} ms, sent {} ms after arrival",
+            self.cfg.encoder_id,
+            key.0,
+            key.1,
+            started.duration_since(received).as_millis(),
+            prep_ms,
+            received.elapsed().as_millis()
+        );
         self.token += 1;
         self.ranges.insert(self.token, ranges);
         self.command(Command::Encode {
