@@ -71,6 +71,13 @@ pub async fn start(options: EngineOptions) -> Result<Engine> {
     let llm = GllmLlm::connect(ready, output, Some(tokenizer), arena, Some(launcher.clone())).await?;
     let text = TextLlm::new(llm, loaded.text_backend);
     let chat = ChatLlm::new(text, loaded.chat_backend);
+    let media_placeholders = if disagg_lm {
+        let found = crate::http::chat::media_placeholders(&chat).context("finding the chat template's media placeholders")?;
+        info!(?found, "media placeholders of the chat template");
+        found
+    } else {
+        Default::default()
+    };
     let model_names = if options.served_model_names.is_empty() {
         vec![options.model_path.clone()]
     } else {
@@ -83,6 +90,7 @@ pub async fn start(options: EngineOptions) -> Result<Engine> {
         model_names,
         max_model_len,
         disagg_lm,
+        media_placeholders,
         legacy_v4_effort: legacy_v4_effort(&options.model_path),
     });
     Ok(Engine { state, launcher, exited })

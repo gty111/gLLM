@@ -47,7 +47,10 @@ impl MediaPrep {
                 .map(|v| v as u32)
                 .with_context(|| format!("config.json has no {key}"))
         };
-        let (image_pad, video_pad) = (id("image_token_id")?, id("video_token_id")?);
+        // Models with one placeholder for every medium (Kimi-K2.5) name it
+        // `media_placeholder_token_id`.
+        let pad = |key: &str| id(key).or_else(|_| id("media_placeholder_token_id"));
+        let (image_pad, video_pad) = (pad("image_token_id")?, pad("video_token_id")?);
         let model = model.to_str().context("model path is not UTF-8")?;
         let (chat, _) = crate::offline::chat_llm(model, dtype, LoadModelBackendsOptions::default()).await?;
         ensure!(chat.supports_multimodal(), "{model} has no multimodal processor");
@@ -111,6 +114,8 @@ mod tests {
     /// on the LM node of encoder disaggregation.
     async fn render(model: &str, disagg_lm: bool, body: Value) -> GenerateRequest {
         let (chat, seen) = crate::offline::chat_llm(model, "bfloat16", LoadModelBackendsOptions::default()).await.unwrap();
+        let media_placeholders =
+            if disagg_lm { crate::http::chat::media_placeholders(&chat).unwrap() } else { Default::default() };
         let state = crate::http::AppState {
             chat,
             responses: Default::default(),
@@ -118,11 +123,25 @@ mod tests {
             model_names: vec![model.to_owned()],
             max_model_len: 1 << 20,
             disagg_lm,
+            media_placeholders,
             legacy_v4_effort: false,
         };
         let prepared = crate::http::render_prepare(&state, body).map_err(|e| e.message).unwrap();
         let _ = state.chat.chat(prepared).await;
         seen.lock().unwrap().take().expect("the request reached the engine")
+    }
+
+    /// The placeholder text the LM's skeleton prompt uses for each modality,
+    /// from the model's own template:
+    /// `GLLM_RENDER_MODEL=<VL dir> cargo test --release encoder::prep -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn placeholders_come_from_the_template() {
+        let model = std::env::var("GLLM_RENDER_MODEL").unwrap();
+        let (chat, _) = crate::offline::chat_llm(&model, "bfloat16", LoadModelBackendsOptions::default()).await.unwrap();
+        let found = crate::http::chat::media_placeholders(&chat).unwrap();
+        println!("{model}: {found:?}");
+        assert!(found.contains_key("image"), "{found:?}");
     }
 
     /// The encoder's expansion and tensors equal the server's own, item by

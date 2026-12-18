@@ -238,8 +238,11 @@ class DisaggCoordinator:
         self.redispatch_timeout_s = float(os.environ.get("GLLM_DISAGG_REDISPATCH_TIMEOUT_S", "20.0"))
         self.max_redispatch_attempts = int(os.environ.get("GLLM_DISAGG_MAX_REDISPATCH", "5"))
         cfg = self.mr.model.config
-        self.image_token_id = int(cfg.image_token_id)
-        self.video_token_id = int(cfg.video_token_id)
+        # Models with one placeholder for every medium (Kimi-K2.5) name it
+        # ``media_placeholder_token_id``.
+        shared = getattr(cfg, "media_placeholder_token_id", None)
+        self.image_token_id = int(getattr(cfg, "image_token_id", None) or shared)
+        self.video_token_id = int(getattr(cfg, "video_token_id", None) or shared)
         self.ctl = None  # DisaggControl, built in setup()
         self._polls = 0
         # Submitted seqs until admitted (or dropped).
