@@ -232,10 +232,12 @@ def _ple_verify_checkpoints(input_data, state, inputs, history):
     if count:
         table = input_data.get_ssm_block_table_2d()[:count]
         tokens = count * table.shape[1]
+        # Limit snapshots to the verify token budget. Keep the packed row
+        # metadata because padded graph slots may index into prefill rows.
         checkpoints = packed_token_histories(
-            inputs, input_data.get_query_start_loc(), history
+            inputs[:tokens], input_data.get_query_start_loc(), history
         )
-        state.index_copy_(0, table.flatten().long(), checkpoints[:tokens])
+        state.index_copy_(0, table.flatten().long(), checkpoints)
 
 
 class QSAIndexer(nn.Module):

@@ -2,6 +2,7 @@
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -22,7 +23,7 @@ from gllm.layers.position_learning import (
     ngram_multipliers,
     ngram_vocab_layout,
 )
-from gllm.models.qwen4_exp import parse_text_config, validate_tp_config
+from gllm.models.qwen4_exp import _ple_verify_checkpoints, parse_text_config, validate_tp_config
 from gllm.models.weight_utils import ShardedEmbeddingLookup
 
 
@@ -387,6 +388,40 @@ def test_ple_chunk_and_decode_state_match_full_prefill(config, device, dtype):
     # Reusing the module for another request must start with fresh history.
     again, _ = ple(streams, embeddings)
     torch.testing.assert_close(again, full, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("active_verify_rows", [0, 1, 2])
+@torch.inference_mode()
+def test_ple_verify_checkpoints_exclude_mixed_prefill(active_verify_rows):
+    device = torch.device("cuda")
+    width, history_len, channels = 4, 6, 256
+    verify_rows, prefill_tokens = 2, 8192
+    verify_tokens = verify_rows * width
+    inputs = torch.randn(verify_tokens + prefill_tokens, channels, device=device, dtype=torch.bfloat16)
+    history = torch.randn(3, history_len, channels, device=device, dtype=inputs.dtype)
+    verify_starts = [min(row, active_verify_rows) * width for row in range(verify_rows + 1)]
+    starts = torch.tensor([*verify_starts, inputs.shape[0]], device=device)
+    table = torch.tensor([[2, 4, 6, 8], [1, 3, 5, 7], [0, 0, 0, 0]], device=device)
+    state = history.new_full((9, history_len, channels), -1)
+    input_data = SimpleNamespace(
+        num_mtp_verify_rows=verify_rows,
+        get_query_start_loc=lambda: starts,
+        get_ssm_block_table_2d=lambda: table,
+    )
+
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    baseline = torch.cuda.memory_allocated(device)
+    _ple_verify_checkpoints(input_data, state, inputs, history)
+    peak = torch.cuda.max_memory_allocated(device) - baseline
+    assert peak < 4 * 1024**2, f"verify checkpoint allocated {peak / 1024**2:.2f} MiB"
+
+    for token, slot in enumerate(table[:verify_rows].flatten().tolist()):
+        row = token // width if token < active_verify_rows * width else verify_rows
+        expected = torch.cat((history[row], inputs[verify_starts[row]:token + 1]))[-history_len:]
+        torch.testing.assert_close(state[slot], expected, rtol=0, atol=0)
+    assert (state[0] == -1).all()
 
 
 def test_ple_convolution_is_dilated_and_retains_only_its_history():
