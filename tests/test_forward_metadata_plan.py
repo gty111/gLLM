@@ -110,6 +110,15 @@ def test_host_rows_encode_as_a_staged_plan():
     assert step.writes is None
     assert step.query_start.tolist() == [0, 1, 4, 6]
     assert step.sampling[6:9].tolist() == [1, 20, 1000]
+    # The runner's host lengths: ctx, qlen, pages, seq lens, query starts,
+    # then the longest sequence and query and the page-table width.
+    assert plan.lens.dtype == np.int32
+    assert plan.lens.tolist() == [4, 0, 9, 1, 3, 2, 1, 1, 2, 5, 3, 11, 0, 1, 4, 6, 11, 3, 2]
+    # The eager MTP path gives verify rows their real context.
+    copy = Plan(None, words=plan.words.copy())
+    copy.set_row_ctx([20])
+    assert copy.meta[:, 0].tolist() == [20, 0, 9]
+    assert copy.lens.tolist() == [20, 0, 9, 1, 3, 2, 1, 1, 2, 21, 3, 11, 0, 1, 4, 6, 21, 3, 2]
 
 
 def test_host_rows_default_to_the_dummy_row():

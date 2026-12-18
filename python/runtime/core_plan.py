@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 HEADER = 22
-VERSION = 16
+VERSION = 17
 ROW_W = 8
 
 # Header word of each count.
@@ -143,6 +143,7 @@ class Plan:
             ("released", h[_RELEASED]),
             ("mm_alloc", h[_MM_ALLOC]), ("mm_rows", h[_MM_ROWS]),
             ("mm_zero", h[_MM_ZERO]),
+            ("lens", (5 * n + 5) // 2 if self.staged else 0),
         ):
             self._host[name] = (at, at + size)
             at += size
@@ -175,6 +176,25 @@ class Plan:
     @property
     def ids(self) -> np.ndarray:
         return self._dev(self.ids_at)
+
+    @property
+    def lens(self) -> np.ndarray:
+        """A staged step's lengths (``int32``): each row's ctx, qlen,
+        pages and sequence length (``ctx + qlen``), the query starts (rows
+        + 1), then the longest sequence, the longest query and the
+        page-table width (the most pages of a row, at least 1)."""
+        return self.view("lens").view(np.int32)[: 5 * self.num_rows + 4]
+
+    def set_row_ctx(self, ctx) -> None:
+        """Give the leading rows the context ``ctx``, in the row meta and
+        the lengths."""
+        k, n = len(ctx), self.num_rows
+        self.meta[:k, 0] = ctx  # the row meta's ctx column
+        lens = self.lens
+        lens[:k] = ctx
+        seq = lens[3 * n:4 * n]
+        seq[:k] = lens[:k] + lens[n:n + k]
+        lens[5 * n + 1] = seq.max()
 
     @property
     def sampling(self) -> np.ndarray:

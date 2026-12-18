@@ -403,16 +403,12 @@ class InputData:
         self.sample_first_row = 0
         self.tokens_cpu = torch.from_numpy(step.ids)
         self.mrope_positions_cpu = None
-        ctx = meta[:, RowField.CTX].astype(np.int32)
-        qlen = meta[:, RowField.QLEN].astype(np.int32)
-        seq_lens_np = ctx + qlen
-        qsl_np = np.empty(n + 1, dtype=np.int32)
-        qsl_np[0] = 0
-        np.cumsum(qlen, out=qsl_np[1:])
-        self.seq_lens_cpu = torch.from_numpy(seq_lens_np)
-        self.max_seq_len = int(seq_lens_np.max())
-        self.query_start_loc_cpu = torch.from_numpy(qsl_np)
-        self.max_query_len = int(qlen.max())
+        # The core's lengths, views of the pinned plan.
+        lens = step.lens
+        ctx, qlen = lens[:n], lens[n:2 * n]
+        self.seq_lens_cpu = torch.from_numpy(lens[3 * n:4 * n])
+        self.query_start_loc_cpu = torch.from_numpy(lens[4 * n:5 * n + 1])
+        self.max_seq_len, self.max_query_len, self.block_table_cols = lens[5 * n + 1:].tolist()
         self.row_ctx_cpu = ctx
         self.row_qlen_cpu = qlen
         # Each row's request slot and whether it samples (a host-built step
@@ -437,9 +433,7 @@ class InputData:
         self.row_prompt_logprobs_cpu = step.view("prompt_logprobs")
         # The token after a row that runs short of its prompt end, else -1.
         self.row_next_cpu = step.view("next")
-        pages = meta[:, RowField.PAGES].astype(np.int32)
-        self.row_pages_cpu = pages
-        self.block_table_cols = max(1, int(pages.max()))
+        self.row_pages_cpu = lens[2 * n:3 * n]
         state = step.state
         if self.use_recurrent_state:
             if state is None:

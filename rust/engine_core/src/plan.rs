@@ -193,7 +193,37 @@ impl Output {
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
 pub const PLAN_HEADER: usize = 22;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 16;
+pub const PLAN_VERSION: i64 = 17;
+
+/// A staged step's lengths as the runner's host reads them (`i32`, two to
+/// a word, the last word padded): each row's ctx, qlen, pages and sequence
+/// length (`ctx + qlen`), the query starts (`rows + 1`), then the longest
+/// sequence, the longest query and the page-table width (the most pages of
+/// a row, at least 1).
+fn lens_words(ctx: &[i64], qlen: &[i64], pages: &[i64]) -> Vec<i64> {
+    let n = ctx.len();
+    let mut halves: Vec<i32> = Vec::with_capacity(5 * n + 5);
+    halves.extend(ctx.iter().map(|&x| x as i32));
+    halves.extend(qlen.iter().map(|&x| x as i32));
+    halves.extend(pages.iter().map(|&x| x as i32));
+    halves.extend((0..n).map(|i| (ctx[i] + qlen[i]) as i32));
+    let mut start = 0i64;
+    halves.push(0);
+    for &q in qlen {
+        start += q;
+        halves.push(start as i32);
+    }
+    let max_seq = (0..n).map(|i| ctx[i] + qlen[i]).max().unwrap_or(0);
+    let max_query = qlen.iter().copied().max().unwrap_or(0);
+    let cols = pages.iter().copied().max().unwrap_or(0).max(1);
+    halves.extend_from_slice(&[max_seq as i32, max_query as i32, cols as i32]);
+    if halves.len() % 2 == 1 {
+        halves.push(0);
+    }
+    halves.as_chunks::<2>().0.iter()
+        .map(|p| ((p[1] as u32 as u64) << 32 | p[0] as u32 as u64) as i64)
+        .collect()
+}
 
 impl BatchPlan {
     /// The plan as little-endian `i64` words, the runner's view of a step.
@@ -234,7 +264,8 @@ impl BatchPlan {
     /// logprobs, prompt logprobs, prev row, seq, tokens, admitted `(req, seq_id)` pairs, state ops
     /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released,
     /// media encodes (`req, item, n, n slots` each), media rows, media
-    /// zeroes. Media rows, present with prefill rows to embed: the
+    /// zeroes, and for a staged step the lengths (see [`lens_words`]).
+    /// Media rows, present with prefill rows to embed: the
     /// placeholders and MTP placeholders of the step, flags (1: an MTP
     /// input waits for an encoder, 2: a placeholder's item holds no slots,
     /// 4: a prompt without media shows a placeholder id, 8: the MTP head
@@ -393,6 +424,12 @@ impl BatchPlan {
             w.extend_from_slice(&mm.mtp);
         }
         w.extend(self.mm_zero.iter().map(|&x| x as i64));
+        if staged {
+            let ctx: Vec<i64> = self.ctx.iter().map(|&x| x as i64).collect();
+            let qlen: Vec<i64> = self.qlen.iter().map(|&x| x as i64).collect();
+            let pages: Vec<i64> = self.row_pages.iter().map(|&x| x as i64).collect();
+            w.extend(lens_words(&ctx, &qlen, &pages));
+        }
         let mut out = Vec::with_capacity(8 * w.len());
         for x in w {
             out.extend_from_slice(&x.to_le_bytes());
@@ -428,7 +465,8 @@ impl HostRows {
     /// the state blocks and, with state, whether each row starts from
     /// cached context and no snapshots. No row names a request: the
     /// `last_token` slots and the host section's request fields are 0,
-    /// `next`, logprobs, prompt logprobs and predecessor rows -1.
+    /// `next`, logprobs, prompt logprobs and predecessor rows -1; then the
+    /// lengths.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         let n = self.ctx.len();
         if self.ids.len() != n || self.table.len() != n || self.pages.len() != n {
@@ -481,10 +519,46 @@ impl HostRows {
             w.extend(std::iter::repeat_n(-1, n));
         }
         // Host section: req, ctx, qlen, device_input, samples, then next,
-        // logprobs, prompt logprobs, prev row, then seq.
+        // logprobs, prompt logprobs, prev row, seq and the lengths.
         w.extend(std::iter::repeat_n(0, 5 * n));
         w.extend(std::iter::repeat_n(-1, 4 * n));
         w.extend(std::iter::repeat_n(0, n));
+        let qlen: Vec<i64> = self.ids.iter().map(|r| r.len() as i64).collect();
+        w.extend(lens_words(&self.ctx, &qlen, &self.pages));
         Ok(w.iter().flat_map(|x| x.to_le_bytes()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn halves(words: &[i64]) -> Vec<i32> {
+        words.iter().flat_map(|&w| [w as i32, (w >> 32) as i32]).collect()
+    }
+
+    #[test]
+    fn lens_carry_rows_starts_and_maxima() {
+        let h = halves(&lens_words(&[3, 0], &[1, 5], &[1, 2]));
+        assert_eq!(h, [3, 0, 1, 5, 1, 2, 4, 5, 0, 1, 6, 5, 5, 2]);
+        // An odd count pads the last word; no pages still means one column.
+        let h = halves(&lens_words(&[7], &[2], &[0]));
+        assert_eq!(h, [7, 2, 0, 9, 0, 2, 9, 2, 1, 0]);
+    }
+
+    #[test]
+    fn host_rows_end_with_their_lens() {
+        let rows = HostRows {
+            ctx: vec![4, 0],
+            ids: vec![vec![1], vec![2, 3, 4]],
+            table: vec![0, 1],
+            pages: vec![1, 1],
+            sampling: vec![0; 10],
+            ..Default::default()
+        };
+        let bytes = rows.encode().unwrap();
+        let words: Vec<i64> = bytes.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b)).collect();
+        let tail = halves(&words[words.len() - 7..]);
+        assert_eq!(tail, [4, 0, 1, 3, 1, 1, 5, 3, 0, 1, 4, 5, 3, 1]);
     }
 }

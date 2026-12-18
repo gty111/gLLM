@@ -436,7 +436,7 @@ class MtpMixin:
         ids = copy.ids[: nd * width].reshape(nd, width)
         ids[:, 0] = x1[:nd]
         ids[:, 1:] = drafts[:nd]
-        copy.meta[:nd, RowField.CTX] = ctx_lens
+        copy.set_row_ctx(ctx_lens)
         return copy, staging.upload(copy, torch.cuda.current_stream())
 
     def _mtp_staged_sampling(self, nd: int):
