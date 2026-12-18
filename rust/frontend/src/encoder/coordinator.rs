@@ -1002,7 +1002,10 @@ impl Coordinator {
                 if !(orphaned || it.encoder_failed || timed_out) {
                     continue;
                 }
-                if !(orphaned || it.encoder_failed) && !self.encoders.keys().any(|e| Some(e) != it.encoder.as_ref()) {
+                // A slow item with no other encoder to move to keeps waiting.
+                let merely_slow = !(orphaned || it.encoder_failed);
+                let elsewhere = self.encoders.keys().any(|e| Some(e) != it.encoder.as_ref());
+                if merely_slow && !elsewhere {
                     it.dispatched_at = now;
                     continue;
                 }
