@@ -116,6 +116,9 @@ class Output(msgspec.Struct, array_like=True):
     # Prompt tokens read from / newly written to the prefix cache, sent with
     # a request's first token.
     prompt_cache: Dict[int, Tuple[int, int]] = {}
+    # Prompts expanded after the front end submitted them (media an outside
+    # encoder fills), sent with a request's first token.
+    prompts: Dict[int, List[int]] = {}
 
 
 _encoder = msgspec.msgpack.Encoder()
@@ -350,6 +353,7 @@ def encode_output(pkg) -> bytes:
         pkg.control_ack,
         getattr(pkg, "request_error_codes", None) or {},
         getattr(pkg, "prompt_cache", None) or {},
+        getattr(pkg, "prompts", None) or {},
     ))
 
 
@@ -367,4 +371,5 @@ def decode_output(data: bytes):
     pkg.control_ack = msg.control_ack
     pkg.request_error_codes = msg.error_codes
     pkg.prompt_cache = msg.prompt_cache
+    pkg.prompts = msg.prompts
     return pkg

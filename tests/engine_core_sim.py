@@ -642,6 +642,8 @@ class RustDriver:
         # Requests that report sampled-token logprobs; requests that want
         # prompt logprobs, and those whose prompt logprobs the core received.
         self.logprobs = set(logprobs)
+        # Requests whose prompt the core sends back with the first token.
+        self.report_prompts = set()
         self.wants_prompt: set = set()
         self.prompt_sent: set = set()
         # Per launched step, the rows that return their prompt's logprobs.
@@ -981,6 +983,7 @@ class RustDriver:
                                   logprobs=2 if s.seq_id in self.logprobs else -1,
                                   prompt_logprobs=0 if s.prompt_logprobs else -1,
                                   repetition_penalty=penalty_of(s.seq_id),
+                                  report_prompt=s.seq_id in self.report_prompts,
                                   **self._media_of(s))
             if s.prompt_logprobs:
                 self.wants_prompt.add(s.seq_id)

@@ -131,6 +131,10 @@ pub struct Output {
     /// a request's first token.
     #[serde(default)]
     pub prompt_cache: HashMap<u32, (usize, usize)>,
+    /// Prompts expanded after the front end submitted them (media an
+    /// outside encoder fills), with a request's first token.
+    #[serde(default)]
+    pub prompts: HashMap<u32, Vec<u32>>,
 }
 
 impl Output {
@@ -152,5 +156,10 @@ mod tests {
         new[0] = 0x99;
         new.extend([0x81, 0x07, 0x92, 0x20, 0xcd, 0x01, 0x2c]);
         assert_eq!(Output::decode(&new).unwrap().prompt_cache[&7], (32, 300));
+        assert!(Output::decode(&new).unwrap().prompts.is_empty());
+        let mut with_prompt = new.clone();
+        with_prompt[0] = 0x9a;
+        with_prompt.extend([0x81, 0x07, 0x92, 0x01, 0xce, 0x00, 0x01, 0x11, 0x70]);
+        assert_eq!(Output::decode(&with_prompt).unwrap().prompts[&7], vec![1, 70000]);
     }
 }

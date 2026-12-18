@@ -287,7 +287,7 @@ impl EngineCore {
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
         *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, temperature=0.0, top_p=1.0, top_k=-1, repetition_penalty=1.0, mrope_delta=0, media=Vec::new(),
-        placeholders=None, segments=Vec::new()))]
+        placeholders=None, segments=Vec::new(), report_prompt=false))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -307,11 +307,15 @@ impl EngineCore {
         media: Vec<(u64, usize, usize, usize)>,
         placeholders: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
         segments: Vec<i64>,
+        report_prompt: bool,
     ) -> PyResult<()> {
         let sampling = self.sampling(seq_id, temperature, top_p, top_k)?;
         let (pos, item, row) = placeholders.unwrap_or_default();
         let layout = MediaLayout { pos, item, row, segments };
-        let extras = Extras { hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, media, layout };
+        let extras = Extras {
+            hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, media, layout,
+            report_prompt,
+        };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
             .map_err(err)
@@ -340,6 +344,8 @@ impl EngineCore {
             mrope_delta,
             media,
             layout: MediaLayout { pos, item, row, segments },
+            // The front end submitted placeholders an encoder expands.
+            report_prompt: r.disagg_items.is_some(),
         };
         self.core
             .add_request(

@@ -571,11 +571,13 @@ impl Core {
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
             let extras = Self::take_extras(&mut req, &mut got, d.idx);
             let cache = if computed_prompt { req.take_prompt_cache() } else { None };
+            let prompt = if computed_prompt { req.take_prompt() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
                 out.push_row(d.seq_id, vec![tok], extras);
                 out.push_prompt_cache(d.seq_id, cache);
+                out.push_prompt(d.seq_id, prompt);
                 if eos || at_max {
                     self.retire(d.req, &mut out, Release::NextLaunch)?;
                 }
@@ -648,11 +650,13 @@ impl Core {
                     || req.generated() >= req.output_len);
             let extras = Self::take_extras(&mut req, &mut got, d.idx);
             let cache = if computed_prompt { req.take_prompt_cache() } else { None };
+            let prompt = if computed_prompt { req.take_prompt() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
                 out.push_row(d.seq_id, row[..kept].to_vec(), extras);
                 out.push_prompt_cache(d.seq_id, cache);
+                out.push_prompt(d.seq_id, prompt);
             }
             if finished {
                 let release = match defer.as_deref_mut() {

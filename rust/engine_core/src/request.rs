@@ -55,6 +55,9 @@ pub struct Extras {
     /// Where the prompt's placeholders take their media rows, and its
     /// rotary segment table.
     pub layout: MediaLayout,
+    /// Send the prompt back with the first token: it was expanded after the
+    /// front end submitted it (media an outside encoder fills).
+    pub report_prompt: bool,
 }
 
 impl Default for Extras {
@@ -68,6 +71,7 @@ impl Default for Extras {
             mrope_delta: 0,
             media: Vec::new(),
             layout: MediaLayout::default(),
+            report_prompt: false,
         }
     }
 }
@@ -162,6 +166,12 @@ impl Request {
     /// The runner still has to compute and return the prompt's logprobs.
     pub fn owes_prompt_logprobs(&self) -> bool {
         self.extras.prompt_logprobs >= 0 && !self.prompt_logprobs_sent
+    }
+
+    /// The prompt, once, if the front end does not know it: for the row
+    /// carrying the request's first token.
+    pub fn take_prompt(&mut self) -> Option<Vec<i32>> {
+        std::mem::take(&mut self.extras.report_prompt).then(|| self.tokens[..self.raw_prompt_len].to_vec())
     }
 
     /// The prompt's cache usage, once: for the row carrying the request's

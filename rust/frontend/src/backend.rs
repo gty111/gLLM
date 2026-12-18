@@ -758,7 +758,8 @@ impl Actor {
             }
         }
         let Output {
-            seq_ids, tokens, logprobs, mut prompt_logprobs, finished, mut errors, mut error_codes, mut prompt_cache, ..
+            seq_ids, tokens, logprobs, mut prompt_logprobs, finished, mut errors, mut error_codes, mut prompt_cache,
+            mut prompts, ..
         } = output;
         let mut error = |seq_id: u32| errors.remove(&seq_id).map(|m| (error_codes.remove(&seq_id), m));
         let mut finished_set: std::collections::HashSet<u32> = finished.iter().copied().collect();
@@ -772,6 +773,13 @@ impl Actor {
             if let Some((cached, created)) = prompt_cache.remove(&seq_id) {
                 out.prompt_cache_usage =
                     PromptCacheUsage { cached_token_count: cached, cache_creation_token_count: created };
+            }
+            if let Some(expanded) = prompts.remove(&seq_id)
+                && req.prompt.is_some()
+            {
+                // The engine expanded the prompt's media placeholders; usage
+                // and prompt logprobs count the prompt it ran.
+                req.prompt = Some(expanded.into());
             }
             if let Some(prompt) = req.prompt.take() {
                 let prompt_lp = prompt_logprobs.remove(&seq_id).map(prompt_logprobs_for_response);

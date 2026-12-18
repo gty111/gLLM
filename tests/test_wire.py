@@ -128,6 +128,7 @@ def test_output_roundtrip():
     pkg.request_errors = {9: "too long"}
     pkg.control_ack = {"cmd": "sleep", "ok": True, "freed_bytes": 123}
     pkg.prompt_cache = {1: (32, 16)}
+    pkg.prompts = {1: [5, 6, 6, 7]}
     out = wire.decode_output(wire.encode_output(pkg))
     assert out.act_schedule_ids == [1, 2]
     assert out.next_tokens == [11, [12, 13, 14]]
@@ -136,6 +137,7 @@ def test_output_roundtrip():
     assert out.free_ids == [2, 9] and out.request_errors == {9: "too long"}
     assert out.control_ack == pkg.control_ack
     assert out.prompt_cache == {1: (32, 16)}
+    assert out.prompts == {1: [5, 6, 6, 7]}
 
 
 @pytest.mark.parametrize("logprobs,prompt", [
