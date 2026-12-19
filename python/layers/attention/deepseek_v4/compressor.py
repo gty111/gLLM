@@ -384,11 +384,10 @@ class DeepseekV4Compressor(torch.nn.Module):
             # Lazy import avoids coupling the compressor primitive to the
             # higher-level indexer module at import time.
             from gllm.layers.attention.deepseek_v4.indexer import (
-                mxfp4_fake_quantize,
-                normalized_hadamard,
+                rotate_and_quantize,
             )
 
-            return mxfp4_fake_quantize(normalized_hadamard(value))
+            return rotate_and_quantize(value)
         fp8_fake_quantize_inplace(value[..., : -self.rope_dim], group_size=64)
         return value
 
