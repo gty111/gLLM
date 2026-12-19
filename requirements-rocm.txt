@@ -1,0 +1,5 @@
+# Install from the AMD ROCm wheel index.
+rocm[libraries]==10.2.0
+torch==2.14.0+rocm10.2.0
+torchvision==0.29.0+rocm10.2.0
+hip-python==10.0.0.0.1.2 # HIP virtual memory management for the cache arena

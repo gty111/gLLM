@@ -13,35 +13,36 @@ from typing import Optional
 import torch
 from gllm.layers.ops.flashinfer_utils import ensure_ninja_on_path
 
-ensure_ninja_on_path()
+if torch.version.hip is None:
+    ensure_ninja_on_path()
 
-from flashinfer.activation import (
-    gelu_and_mul as _flashinfer_gelu_and_mul,
-    silu_and_mul as _flashinfer_silu_and_mul,
-)
-from flashinfer.fused_moe import (
-    convert_to_block_layout as _flashinfer_convert_to_block_layout,
-    fused_topk_deepseek as _flashinfer_fused_topk_deepseek,
-    trtllm_mxint4_block_scale_moe as _flashinfer_mxint4_moe,
-)
-from flashinfer.norm import (
-    fused_add_rmsnorm as _flashinfer_fused_add_rmsnorm,
-    rmsnorm as _flashinfer_rmsnorm,
-)
-from flashinfer.rope import (
-    apply_rope_with_cos_sin_cache_inplace as _flashinfer_rotary_embedding,
-)
+    from flashinfer.activation import (
+        gelu_and_mul as _flashinfer_gelu_and_mul,
+        silu_and_mul as _flashinfer_silu_and_mul,
+    )
+    from flashinfer.fused_moe import (
+        convert_to_block_layout as _flashinfer_convert_to_block_layout,
+        fused_topk_deepseek as _flashinfer_fused_topk_deepseek,
+        trtllm_mxint4_block_scale_moe as _flashinfer_mxint4_moe,
+    )
+    from flashinfer.norm import (
+        fused_add_rmsnorm as _flashinfer_fused_add_rmsnorm,
+        rmsnorm as _flashinfer_rmsnorm,
+    )
+    from flashinfer.rope import (
+        apply_rope_with_cos_sin_cache_inplace as _flashinfer_rotary_embedding,
+    )
 
-# sgl-kernel imports
-from sgl_kernel import (
-    moe_align_block_size as _sgl_moe_align_block_size,
-    moe_sum as _sgl_moe_sum,
-    moe_sum_reduce as _sgl_moe_sum_reduce,
-    topk_softmax as _sgl_topk_softmax,
-    topk_sigmoid as _sgl_topk_sigmoid,
-    merge_state_v2 as _sgl_merge_state_v2,
-    sgl_per_token_quant_fp8 as _sgl_per_token_quant_fp8,
-)
+    # sgl-kernel imports
+    from sgl_kernel import (
+        moe_align_block_size as _sgl_moe_align_block_size,
+        moe_sum as _sgl_moe_sum,
+        moe_sum_reduce as _sgl_moe_sum_reduce,
+        topk_softmax as _sgl_topk_softmax,
+        topk_sigmoid as _sgl_topk_sigmoid,
+        merge_state_v2 as _sgl_merge_state_v2,
+        sgl_per_token_quant_fp8 as _sgl_per_token_quant_fp8,
+    )
 
 # Custom Triton kernels
 from gllm.layers.ops.cache_kernels import (
@@ -243,7 +244,7 @@ def silu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
     """
     # sgl_kernel requires output rows to be 16-byte aligned for subsequent ops
     d = x.shape[-1] // 2
-    if d * x.element_size() % 16 != 0:
+    if torch.version.hip is not None or d * x.element_size() % 16 != 0:
         # Fallback: output dim not 16-byte aligned (e.g., vision encoder dim=3420 in bf16)
         x_flat = x.view(-1, x.shape[-1])
         out_flat = out.view(-1, d)
@@ -263,7 +264,7 @@ def gelu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
     Falls back to PyTorch native when alignment is not met.
     """
     d = x.shape[-1] // 2
-    if d * x.element_size() % 16 != 0:
+    if torch.version.hip is not None or d * x.element_size() % 16 != 0:
         x_flat = x.view(-1, x.shape[-1])
         out_flat = out.view(-1, d)
         out_flat.copy_(torch.nn.functional.gelu(x_flat[..., :d]) * x_flat[..., d:])
@@ -285,6 +286,12 @@ def rotary_embedding(
     is_neox: bool,
 ) -> None:
     """Apply rotary positional embedding in-place."""
+    if torch.version.hip is not None:
+        _triton_batched_rotary_embedding(
+            positions, query, key, head_size, cos_sin_cache, is_neox,
+            cos_sin_cache.shape[-1], torch.zeros_like(positions),
+        )
+        return
     _flashinfer_rotary_embedding(
         positions, query, key, head_size, cos_sin_cache, is_neox
     )
@@ -319,6 +326,11 @@ def rms_norm(
 
     FlashInfer RMSNorm requires 2D input; reshape if needed.
     """
+    if torch.version.hip is not None:
+        x = input.float()
+        normalized = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + epsilon)
+        out.copy_(normalized.to(input.dtype) * weight)
+        return
     input = input.contiguous()
     if input.ndim != 2:
         input = input.view(-1, input.shape[-1])
@@ -338,6 +350,12 @@ def fused_add_rms_norm(
 
     FlashInfer requires 2D tensors; reshape if needed.
     """
+    if torch.version.hip is not None:
+        x = input.float() + residual.float()
+        residual.copy_(x)
+        normalized = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + epsilon)
+        input.copy_(normalized.to(input.dtype) * weight)
+        return
     if input.ndim != 2:
         input_2d = input.view(-1, input.shape[-1])
         residual_2d = residual.view(-1, residual.shape[-1])

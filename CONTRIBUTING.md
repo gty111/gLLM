@@ -10,8 +10,7 @@ set up a development environment, make changes, and open a pull request.
 git clone git@github.com:<your-user>/gLLM.git
 cd gLLM
 
-# 2. Create an environment and install in editable mode (Linux + CUDA required)
-uv pip install -e .
+# 2. Create a Linux environment and follow the CUDA or ROCm installation in README.md.
 
 # 3. Create a branch
 git checkout -b feat/my-change

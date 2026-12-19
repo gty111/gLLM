@@ -191,7 +191,7 @@ class ModelRunner(
         self.vision_attention_backend = (config.vision_attention_backend or "auto").lower()
         if self.attention_backend not in ("auto",) + QKV_ATTENTION_BACKENDS:
             raise ValueError(
-                "attention_backend must be 'auto', 'fa4', 'flashinfer', or 'fa3', "
+                f"attention_backend must be one of {('auto',) + QKV_ATTENTION_BACKENDS}, "
                 f"got {self.attention_backend!r}."
             )
         self.hidden_size = self.model_loader.hidden_size
@@ -413,6 +413,31 @@ class ModelRunner(
     def verify_config(self) -> None:
         """Resolve hardware-dependent backend preferences once per worker."""
         requested = self.attention_backend
+        if torch.version.hip is not None:
+            if requested not in ("auto", "flashinfer", "sdpa"):
+                raise ValueError("ROCm paged attention requires --attention-backend sdpa or auto")
+            if not self.disable_cuda_graph or self.config.sleep_mode:
+                raise ValueError("ROCm requires --disable-cuda-graph and --no-sleep-mode")
+            if any(size != 1 for size in (self.config.tp_size, self.config.pp_size, self.config.dp_size)):
+                raise ValueError("ROCm SDPA currently requires a single GPU")
+            if (
+                self.use_mm or self.use_mla or self.model_loader.use_hybrid_state
+                or self.speculative_num_draft_tokens or self.dspark_enabled
+                or self.model_loader.quantization_config is not None
+                or self.kv_cache_dtype != "auto" or self.config.disagg_config is not None
+            ):
+                raise ValueError("ROCm SDPA requires non-speculative dense text inference without quantization")
+            self.attention_backend = "sdpa"
+            self._validated_qkv_attention_backend = create_qkv_attention_backend(
+                self.attention_backend, self.model_max_length, self.max_running_seqs,
+            )
+            self.model_loader.config.attention_backend = self.attention_backend
+            self.model_loader.config.page_size = self.page_size
+            propagate_serving_config(self.model_loader.config)
+            logger.info("Verified attention backend: sdpa (ROCm)")
+            return
+        if requested == "sdpa":
+            raise ValueError("--attention-backend sdpa is currently supported only on ROCm")
         capability = torch.cuda.get_device_capability()
 
         # Instantiate candidates and launch the FlashInfer/FA3 kernels.
@@ -590,7 +615,7 @@ class ModelRunner(
             )
         sleep_mode = getattr(self.config, "sleep_mode", False)
         if sleep_mode:
-            SleepAllocator.get()  # turns the releasable pools on
+            SleepAllocator.get(enable_sleep=True)
         # ``gpu_memory_util`` is a share of the memory free before the weights.
         free_before_load = torch.cuda.mem_get_info()[0]
         # Everything allocated while loading (parameters, buffers, derived

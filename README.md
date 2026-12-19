@@ -66,15 +66,44 @@ gLLM is an efficient and versatile inference engine for distributed LLM serving.
 
 ## Installation
 
-- For development:
+Install from source with one GPU backend on Linux. The Rust frontend and
+engine core are built for both backends. Install the Rust toolchain, a C
+compiler, and the Python and OpenSSL development headers for your system.
+
+**NVIDIA (CUDA 13.0)**
+
 ```bash
-uv pip install -e .
+uv pip install --torch-backend cu130 \
+  --extra-index-url https://docs.sglang.ai/whl/cu130/ -e '.[cuda]'
 ```
 
-- For release:
+**AMD (ROCm)**
+
+Install the ROCm 10.2 wheels from AMD's index. Select the architecture
+extras for your GPU. The following example uses `gfx950` on MI350:
+
 ```bash
-uv pip install "git+https://github.com/gty111/gLLM.git"
+uv pip install --index https://stable.repo.amd.com/rocm/whl-next/ \
+  'rocm[device-gfx950]==10.2.0' \
+  'torch[device-gfx950]==2.14.0+rocm10.2.0' \
+  'torchvision[device-gfx950]==0.29.0+rocm10.2.0' -e '.[rocm]'
 ```
+
+If the host also has a system ROCm installation, use the SDK from the
+Python environment for runtime library discovery:
+
+```bash
+export ROCM_HOME="$(python -c 'from pathlib import Path; import _rocm_sdk_core; print(Path(_rocm_sdk_core.__file__).resolve().parent)')"
+export ROCM_PATH="$ROCM_HOME"
+export LD_LIBRARY_PATH="$ROCM_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+The ROCm reference path supports eager, single-GPU inference for unquantized dense text models.
+For a Qwen3 checkpoint, pass `--attention-backend sdpa`,
+`--disable-cuda-graph`, and `--no-sleep-mode` after the frontend's `--`
+separator. Both backends reserve virtual space for the KV arena and commit
+its final size after profiling. `--gpu-memory-util` optionally caps that
+budget. GPU support for HIP virtual memory management is required on ROCm.
 
 ## Quickstart
 

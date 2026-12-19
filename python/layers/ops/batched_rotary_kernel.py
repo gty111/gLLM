@@ -25,7 +25,6 @@ def _batched_rotary_embedding_kernel(
     rot_dim,
     cache_stride,
     IS_NEOX: tl.constexpr,
-    BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     """
@@ -41,13 +40,10 @@ def _batched_rotary_embedding_kernel(
     Supports both NeoX-style (split half) and GPT-J-style (interleaved) rotation.
     """
     token_idx = tl.program_id(0)
-    head_block_idx = tl.program_id(1)
+    head_idx = tl.program_id(1)
     is_key = tl.program_id(2)  # 0 = query, 1 = key
 
     total_heads = tl.where(is_key == 0, num_heads, num_kv_heads)
-
-    head_idx = head_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    head_mask = head_idx < total_heads
 
     pos = tl.load(positions_ptr + token_idx)
     offset = tl.load(cos_sin_cache_offsets_ptr + token_idx)
@@ -74,12 +70,8 @@ def _batched_rotary_embedding_kernel(
 
     # For NeoX-style: x = [x1, x2], rotated = [x1*cos - x2*sin, x2*cos + x1*sin]
     # For GPT-J-style: x = [x0, x1, x2, x3, ...], pairs are (x0,x1), (x2,x3), ...
-    for h_offset in range(BLOCK_H):
-        h = head_block_idx * BLOCK_H + h_offset
-        if h >= total_heads:
-            break
-
-        base = token_idx * tensor_stride + h * head_size
+    if head_idx < total_heads:
+        base = token_idx * tensor_stride + head_idx * head_size
 
         if IS_NEOX:
             x1 = tl.load(tensor_ptr + base + dim_offs, mask=dim_mask, other=0.0)
@@ -144,11 +136,10 @@ def batched_rotary_embedding(
 
     half_rot_dim = rot_dim // 2
     BLOCK_D = triton.next_power_of_2(half_rot_dim)
-    BLOCK_H = 1  # Process one head at a time for simplicity
 
     grid = (
         num_tokens,
-        triton.cdiv(max(num_heads, num_kv_heads), BLOCK_H),
+        max(num_heads, num_kv_heads),
         2,  # 0=query, 1=key
     )
 
@@ -166,6 +157,5 @@ def batched_rotary_embedding(
         rot_dim,
         cos_sin_cache.stride(0),
         IS_NEOX=is_neox,
-        BLOCK_H=BLOCK_H,
         BLOCK_D=BLOCK_D,
     )
