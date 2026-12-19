@@ -800,6 +800,9 @@ impl KvCache {
             self.num_hit_pages -= 1;
         }
         let prefix = self.prefix.as_mut().unwrap();
+        // Remember the branch point even if we must replay all these pages.
+        // A later sibling can then restore the state recorded during replay.
+        req.shared_prefix_end = req.computed;
         while req.computed > 0 {
             let page = req.page_table[req.computed / self.page_size - 1] as usize;
             if let Some(src) = prefix.valid_snapshot(page)? {

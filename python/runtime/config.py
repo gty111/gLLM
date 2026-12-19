@@ -59,6 +59,7 @@ class EngineConfig:
     # rows each step selects.
     ple_cpu_offload: bool = False
     ssm_snapshot_stride_tokens: int = 256
+    ssm_shared_prefix_snapshots: bool = False
     mla_cache_dtype: str = "bf16"
     kv_cache_dtype: str = "auto"
     # CUDA graphs

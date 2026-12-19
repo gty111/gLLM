@@ -175,6 +175,7 @@ class CoreWorker(Worker):
                 state_span=state_cache.slot_bytes // arena.physical_page_bytes,
                 snapshot_stride=mm.ssm_snapshot_stride,
                 snapshot_alignment=alignment,
+                shared_prefix_snapshots=mr.config.ssm_shared_prefix_snapshots,
             )
         # Snapshot blocks come from the plan; the runner only writes them.
         return hybrid

@@ -214,6 +214,92 @@ def test_internal_snapshot_merges_prefill_and_restores(pp, spec_k):
     assert any(row[:3] == (3, 64, 23) for row in rows)
 
 
+@pytest.mark.parametrize("alignment,pp,spec_k", [(0, 1, 0), (8, 1, 0), (8, 2, 0), (8, 1, 3)])
+def test_hybrid_shared_prefix_checkpoint(alignment, pp, spec_k):
+    # 111 KV pages match. The usual snapshot at 1792 includes the suffix.
+    prefix = [91] * 1776
+    specs = [
+        Spec(i, prefix + [suffix] * 24, 4, 20 * (i - 1))
+        for i, suffix in enumerate((7, 8, 9, 9), 1)
+    ]
+    driver = RustDriver(
+        pages=1600, prefix=True, method="chunked_prefill", state=16,
+        pp=pp, spec_k=spec_k, snapshot_alignment=alignment, maxp=2048,
+        shared_prefix_snapshots=True,
+    )
+    trace = run(driver, specs)
+    assert not trace.errors
+    _check_oracle(trace, specs)
+    rows = [row for group, _ in trace.plans for row in group]
+    starts = [next(row[1] for row in rows if row[0] == i) for i in range(1, 5)]
+    # Discovery still replays. The next sibling hits the shared point,
+    # and repeating its exact prompt retains the deeper suffix checkpoint.
+    assert starts == [0, 0, 1536, 1792]
+    assert any(row[:3] == (2, 0, 1536) and row[-1] >= 0 for row in rows)
+    if alignment:
+        assert any(row[:3] == (1, 0, 1800) for row in rows)
+        assert any(row[:3] == (3, 1536, 264) for row in rows)
+
+
+@pytest.mark.parametrize("enabled,shared,expected", [
+    (True, 240, 0), (True, 256, 256), (False, 256, 0),
+])
+def test_hybrid_shared_replay_threshold(enabled, shared, expected):
+    specs = [Spec(i, [91] * shared + [i] * (327 - shared), 4, i * 20)
+             for i in (1, 2, 3)]
+    driver = RustDriver(pages=400, prefix=True, method="chunked_prefill",
+                        state=4, snapshot_alignment=8, maxp=512, shared_prefix_snapshots=enabled)
+    trace = run(driver, specs)
+    assert not trace.errors
+    _check_oracle(trace, specs)
+    rows = [row for group, _ in trace.plans for row in group]
+    assert next(row[1] for row in rows if row[0] == 3) == expected
+    if not expected:
+        assert any(row[:3] == (2, 0, 327) for row in rows)
+
+
+def test_shared_checkpoint_after_partial_restore():
+    # A 512-token chunk already provides a shallow restore point.
+    # A prompt-logprobs request must replay without seeding a junction.
+    specs = [
+        Spec(i, [91] * 816 + [i] * 89, 4, 20 * (i - 1), prompt_logprobs=i == 2)
+        for i in range(1, 5)
+    ]
+    driver = RustDriver(
+        pages=400, prefix=True, method="chunked_prefill", state=4,
+        snapshot_alignment=8, maxp=512, shared_prefix_snapshots=True,
+    )
+    free = driver.num_free_pages()
+    trace = run(driver, specs)
+    assert not trace.errors
+    _check_oracle(trace, specs)
+    rows = [row for group, _ in trace.plans for row in group]
+    assert [next(row[1] for row in rows if row[0] == i) for i in range(1, 5)] == [0, 0, 512, 768]
+    assert any(row[:3] == (3, 512, 256) and row[-1] >= 0 for row in rows)
+    assert driver.num_free_pages() == free
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("pp,spec_k", [(1, 0), (1, 3), (2, 0)])
+@pytest.mark.parametrize("pages", [96, 400])
+@pytest.mark.parametrize("alignment", [0, 64])
+def test_shared_checkpoint_overlapping_siblings(method, pp, spec_k, pages, alignment):
+    driver = RustDriver(
+        pages=pages, prefix=True, method=method, state=4, pp=pp, spec_k=spec_k,
+        snapshot_alignment=alignment, shared_prefix_snapshots=True, maxp=512,
+    )
+    free = driver.num_free_pages()
+    # Multiple siblings can discover the same junction while work is in flight.
+    specs = [
+        Spec(k, [73] * 432 + [k + 10] * 23, 16, tick)
+        for k, tick in enumerate([0, 25, 25, 26, 27, 50, 50, 100], 1)
+    ]
+    trace = run(driver, specs)
+    assert not trace.errors
+    _check_oracle(trace, specs)
+    assert driver.num_free_pages() == free
+
+
 def test_pipeline_internal_snapshot_waits_for_collection():
     prefix = list(range(20, 84))
     specs = [

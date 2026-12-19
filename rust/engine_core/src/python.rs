@@ -222,7 +222,7 @@ impl EngineCore {
         min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
         spec_max_batch=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1,
         state_kind="ssm", reserved_pages=Vec::new(), table_rows=0, snapshot_alignment=0,
-        vocab_size=0))]
+        shared_prefix_snapshots=false, vocab_size=0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         page_size: usize,
@@ -248,6 +248,7 @@ impl EngineCore {
         reserved_pages: Vec<u32>,
         table_rows: usize,
         snapshot_alignment: usize,
+        shared_prefix_snapshots: bool,
         vocab_size: i32,
     ) -> PyResult<Self> {
         let kind = match state_kind {
@@ -263,7 +264,7 @@ impl EngineCore {
             kv_span,
             // A hybrid model passes the arena span of one state block.
             state: (state_span > 0).then_some(StateConfig {
-                kind, span: state_span, snapshot_stride, snapshot_alignment,
+                kind, span: state_span, snapshot_stride, snapshot_alignment, shared_prefix_snapshots,
             }),
             reserved_pages,
             prefix_cache,

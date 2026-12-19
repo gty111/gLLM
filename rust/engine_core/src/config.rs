@@ -44,6 +44,8 @@ pub struct StateConfig {
     /// Required token alignment for an internal prefill snapshot, or zero
     /// when the runner can only export the state at the end of a forward.
     pub snapshot_alignment: usize,
+    /// Allow an extra prefill cut to checkpoint a shared prefix.
+    pub shared_prefix_snapshots: bool,
 }
 
 #[derive(Clone, Debug)]

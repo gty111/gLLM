@@ -177,6 +177,11 @@ graph-captured rows and is never handed out.
   page whose snapshot is valid, and a `Restore` copies that snapshot into the
   request's running block. A full hit gives back its last page rather than
   one token, because recomputing one token would apply its recurrence twice.
+- **Shared prefixes.** With [shared-prefix snapshots](shared-prefix/README.md)
+  enabled, remember how far the KV pages matched before recurrent-state
+  fallback. When replay crosses a shared grid point and a later private
+  checkpoint, the scheduler can split once to save both. Only a published
+  snapshot counts as a hit. Preemption discards the hint with the page table.
 - **Ops.** Resets of newly claimed blocks and restores are recorded while a
   step is scheduled and run, in that order, before the next launched step's
   forward. A block deferred and freed in the same pass may still appear in

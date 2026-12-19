@@ -15,6 +15,10 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 #[path = "check.rs"]
 mod check;
 
+// Don't add a forward to save less than one default snapshot interval
+// of replay on a later request. The actual checkpoint grid is unchanged.
+const MIN_SHARED_REPLAY: usize = 256;
+
 /// One row of a scheduled step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {
@@ -1038,7 +1042,16 @@ impl Core {
                 let end = ctx + to_compute;
                 let aligned = end / stride * stride;
                 let can_export = self.can_export_in_chunk_snapshot(ctx, stride);
-                if !end.is_multiple_of(stride) && aligned > ctx && !can_export {
+                // One snapshot per row. If the usual checkpoint lies in the
+                // private suffix, stop once at the last shared grid point.
+                // The next row can still export the deeper checkpoint.
+                let shared = req.shared_prefix_end / stride * stride;
+                if shared < aligned
+                    && shared.saturating_sub(ctx) >= MIN_SHARED_REPLAY
+                    && self.cfg.state.as_ref().is_some_and(|s| s.shared_prefix_snapshots)
+                {
+                    to_compute = shared - ctx;
+                } else if !end.is_multiple_of(stride) && aligned > ctx && !can_export {
                     to_compute = aligned - ctx;
                 }
             }
