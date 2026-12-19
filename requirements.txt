@@ -18,7 +18,7 @@ einops # qwen2_5_vl
 av # video
 # Install the +cu130 wheel from https://docs.sglang.ai/whl/cu130/.
 sglang-kernel==0.4.9
-sgl-deep-gemm==0.1.5.post2 # DeepSeek V3.2 DSA FP8 index scoring
+sgl-deep-gemm==0.2.9 # DeepSeek V3.2 DSA FP8 index scoring
 flashinfer-python[cu13]==0.7.6.post1 # Blackwell kernels, incl. QSA block-sparse prefill (prims_ts)
 flashinfer-cubin==0.7.6.post1 # prebuilt cubins for flashinfer (avoids first-run JIT)
 flashinfer-jit-cache==0.7.6.post1+cu130
