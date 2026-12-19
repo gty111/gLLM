@@ -3,7 +3,8 @@
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+cuda_sleep_only = pytest.mark.skipif(torch.version.hip is not None, reason="ROCm serving does not support sleep")
 _KEEP_ALIVE = []
 
 
@@ -29,6 +30,17 @@ def test_normalize_tags():
         normalize_tags(["bogus"])
 
 
+def test_creating_cache_allocator_does_not_enable_sleep(monkeypatch):
+    from gllm.runtime.sleep_mode import SleepAllocator, sleep_mode_enabled
+
+    monkeypatch.setattr(SleepAllocator, "_instance", None)
+    allocator = SleepAllocator.get()
+    assert not sleep_mode_enabled()
+    assert SleepAllocator.get(enable_sleep=True) is allocator
+    assert sleep_mode_enabled()
+
+
+@cuda_sleep_only
 def test_sleep_wake_preserves_weights_and_addresses(allocator):
     with allocator.use_pool("weights"):
         w = torch.randn(64 << 20, device="cuda")  # 256 MiB
@@ -73,6 +85,7 @@ def test_sleep_wake_preserves_weights_and_addresses(allocator):
     torch.testing.assert_close(out, ref * 2)
 
 
+@cuda_sleep_only
 def test_partial_tags_and_repeat_cycles(allocator):
     with allocator.use_pool("weights"):
         w = torch.randn(1 << 20, device="cuda")
@@ -88,6 +101,7 @@ def test_partial_tags_and_repeat_cycles(allocator):
     assert allocator.sleeping_tags == ()
 
 
+@cuda_sleep_only
 def test_close_and_trim_releases_free_segments():
     from gllm.runtime.sleep_mode import SleepAllocator
 
@@ -115,7 +129,7 @@ def test_close_and_trim_releases_free_segments():
     assert float(more.min()) == 3.0
 
 
-def test_extend_cache_commits_one_handle_at_the_same_address():
+def test_extend_cache_preserves_views_and_graph_addresses(monkeypatch):
     from gllm.runtime.sleep_mode import SleepAllocator
 
     allocator = SleepAllocator()  # private instance: the cache tag is single-use
@@ -138,10 +152,24 @@ def test_extend_cache_commits_one_handle_at_the_same_address():
             out.copy_(prefix)
     torch.cuda.current_stream().wait_stream(s)
 
-    allocator.extend_cache(backing, final - g // 2)
     alloc = allocator._allocations[ptr]
-    # One physical handle spans the whole commit; nothing is mapped beside it.
+    map_memory = allocator._map
+
+    def fail_final_mapping(address, size):
+        if size > initial:
+            raise RuntimeError("Injected VMM allocation failure")
+        return map_memory(address, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(allocator, "_map", fail_final_mapping)
+        with pytest.raises(RuntimeError, match="Injected VMM allocation failure"):
+            allocator.extend_cache(backing, final - g // 2)
+    assert alloc.size == initial
+    torch.testing.assert_close(prefix, ref)
+
+    allocator.extend_cache(backing, final - g // 2)
     assert backing.data_ptr() == ptr and alloc.size == final
+    assert alloc.handle is not None
     assert allocator.tag_bytes("kv_cache") == final
     torch.testing.assert_close(prefix, ref)
     backing[:final].fill_(5)
@@ -152,7 +180,13 @@ def test_extend_cache_commits_one_handle_at_the_same_address():
     with pytest.raises(ValueError):
         allocator.extend_cache(backing, final)
 
-    freed = allocator.sleep(["kv_cache"])
-    assert freed["kv_cache"] == final
-    allocator.wake_up(["kv_cache"])
-    assert int(backing[:final].max()) == 0  # discarded and zero-filled
+    if torch.version.hip is None:
+        freed = allocator.sleep(["kv_cache"])
+        assert freed["kv_cache"] == final
+        allocator.wake_up(["kv_cache"])
+        assert int(backing[:final].max()) == 0  # discarded and zero-filled
+
+    tail = backing[final - g:final]
+    del backing
+    tail.fill_(17)
+    assert int(tail.min()) == int(tail.max()) == 17

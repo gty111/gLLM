@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 # Shared validation list: ``gllm.runtime.model_runner`` syntax-checks the
 # configured name against this, ``create_qkv_attention_backend`` re-checks
 # the resolved one, and ``gllm.layers.attention.mla`` validates against it.
-QKV_ATTENTION_BACKENDS = ("fa4", "flashinfer", "fa3")
+QKV_ATTENTION_BACKENDS = ("fa4", "flashinfer", "fa3", "sdpa")
 
 # Resolved absorbed-MLA decode backend names, also validated by
 # ``gllm.layers.attention.mla``.
@@ -92,6 +92,55 @@ class QKVAttentionBackend(ABC):
         ``out`` (shaped like ``q``) is a hint: a backend that can write into
         it does and returns it, others return a new tensor.
         """
+
+
+@dataclass
+class SDPAPagedAttentionMetadata:
+    block_table: torch.Tensor
+    query_starts: list[int]
+    context_lengths: list[int]
+
+
+class SDPAAttentionBackend(QKVAttentionBackend):
+    """Eager reference backend for paged attention on ROCm."""
+
+    name = "sdpa"
+
+    def prepare_metadata(self, input_data, plan):
+        return SDPAPagedAttentionMetadata(
+            input_data.get_block_table(),
+            input_data.query_start_loc_cpu[:plan.batch_size + 1].tolist(),
+            input_data.row_ctx_cpu[:plan.batch_size].tolist(),
+        )
+
+    def forward(self, q, k_cache, v_cache, metadata, softmax_scale, out=None):
+        if out is None:
+            out = torch.empty_like(q)
+        page_size = k_cache.shape[1]
+        for row, context in enumerate(metadata.context_lengths):
+            start, end = metadata.query_starts[row:row + 2]
+            query_len = end - start
+            total_len = context + query_len
+            pages = (total_len + page_size - 1) // page_size
+            page_ids = metadata.block_table[row, :pages].long()
+            k = k_cache.index_select(0, page_ids).flatten(0, 1)[:total_len]
+            v = v_cache.index_select(0, page_ids).flatten(0, 1)[:total_len]
+            mask = None
+            if context and query_len > 1:
+                keys = torch.arange(total_len, device=q.device)
+                queries = torch.arange(context, total_len, device=q.device)
+                mask = keys[None, :] <= queries[:, None]
+            value = torch.nn.functional.scaled_dot_product_attention(
+                q[start:end].transpose(0, 1).unsqueeze(0),
+                k.transpose(0, 1).unsqueeze(0),
+                v.transpose(0, 1).unsqueeze(0),
+                attn_mask=mask,
+                is_causal=context == 0,
+                scale=softmax_scale,
+                enable_gqa=q.shape[1] != k.shape[1],
+            )
+            out[start:end].copy_(value.squeeze(0).transpose(0, 1))
+        return out
 
 
 class FA4AttentionBackend(QKVAttentionBackend):
@@ -552,27 +601,21 @@ def create_qkv_attention_backend(
     resolved = (resolved or "").lower()
     if resolved not in QKV_ATTENTION_BACKENDS:
         raise ValueError(
-            "attention_backend must already be resolved to 'fa4' or "
-            f"'flashinfer' or 'fa3', got {resolved!r}."
+            f"attention_backend must be one of {QKV_ATTENTION_BACKENDS}, got {resolved!r}."
         )
 
-    capability = torch.cuda.get_device_capability()
     backend_cls = {
         "fa4": FA4AttentionBackend,
         "flashinfer": FlashInferAttentionBackend,
         "fa3": FA3AttentionBackend,
+        "sdpa": SDPAAttentionBackend,
     }[resolved]
     backend = backend_cls(model_max_length, max_running_seqs)
     # Construction is also used by startup probing and may be followed by a
     # real-kernel rejection plus fallback. Keep candidate attempts out of the
     # default INFO stream; ModelRunner emits one authoritative "Verified"
     # line after smoke testing has selected the runnable backend.
-    logger.debug(
-        "Probing QKV attention backend: %s (compute capability SM%d%d)",
-        resolved,
-        capability[0],
-        capability[1],
-    )
+    logger.debug("Probing QKV attention backend: %s (%s)", resolved, torch.cuda.get_device_name())
     return backend
 
 
