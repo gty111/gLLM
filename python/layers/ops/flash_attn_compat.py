@@ -5,6 +5,7 @@ module only dispatches to the final backend and never changes that decision at
 kernel-call time. It never loops over individual sequences.
 """
 
+import itertools
 import math
 import os
 from typing import Optional
@@ -264,3 +265,71 @@ def flash_attn_varlen_func(
     # FA4 uses [heads, total_q]; MLA's adapter turns it back into
     # [total_q, heads] for state merging.
     return output, lse.transpose(0, 1).contiguous()
+
+
+def varlen_backend_preference(requested: str, capability) -> tuple:
+    """Candidates for ``requested``, best first. Same order as the model
+    runner's startup validation, so ``auto`` picks what a server on the same
+    GPU would pick."""
+    if requested == "auto":
+        return ("fa3", "fa4", "flashinfer") if capability[0] == 8 else ("fa4", "flashinfer", "fa3")
+    return {
+        "fa4": ("fa4", "flashinfer", "fa3"),
+        "flashinfer": ("flashinfer", "fa4", "fa3"),
+        "fa3": ("fa3", "fa4", "flashinfer"),
+    }[requested]
+
+
+def _varlen_unsupported(candidate: str, capability) -> Optional[str]:
+    if candidate == "fa4" and _fa4_varlen_func is None:
+        return "flash-attn-4 is not importable"
+    if candidate == "fa4" and capability[0] not in (9, 10, 11):
+        return f"unsupported on SM{capability[0]}{capability[1]}"
+    if candidate == "fa3" and capability[0] not in (8, 9):
+        return "requires SM8x or SM90"
+    return None
+
+
+def resolve_varlen_backend(requested: str, num_heads: int, head_dim: int,
+                           dtype: torch.dtype, device: torch.device):
+    """Pick the first candidate of ``requested`` whose noncausal varlen kernel
+    runs on ``device`` for this head shape and matches a reference result;
+    returns it with why each earlier candidate was skipped.
+    Some wheels import fine but carry no kernel for the GPU or head size; only
+    a launch finds out."""
+    requested = requested.lower()
+    capability = torch.cuda.get_device_capability(device)
+    lens = (37, 64, 5)
+    cu = torch.tensor([0, *itertools.accumulate(lens)], dtype=torch.int32)
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    q, k, v = (
+        torch.randn(cu[-1].item(), num_heads, head_dim, generator=gen).to(device, dtype)
+        for _ in range(3)
+    )
+    ref = torch.cat([
+        torch.nn.functional.scaled_dot_product_attention(
+            *(t[lo:hi].float().transpose(0, 1) for t in (q, k, v))
+        ).transpose(0, 1)
+        for lo, hi in zip(cu[:-1].tolist(), cu[1:].tolist())
+    ])
+    errors = {}
+    for candidate in varlen_backend_preference(requested, capability):
+        reason = _varlen_unsupported(candidate, capability)
+        if reason is None:
+            try:
+                cu_dev = cu.to(device)
+                out = flash_attn_varlen_func(
+                    q, k, v, cu_dev, cu_dev, backend=candidate,
+                    max_seqlen_q=max(lens), max_seqlen_k=max(lens),
+                )
+                err = (out.float() - ref).abs().max().item()
+                if err < 5e-2:
+                    return candidate, errors
+                reason = f"max error {err:.3g} against the reference"
+            except Exception as exc:  # noqa: BLE001 - backend probe boundary
+                reason = str(exc)
+        errors[candidate] = reason
+    raise RuntimeError(
+        f"No vision attention backend runs here (requested {requested!r}): "
+        + "; ".join(f"{name}: {why}" for name, why in errors.items())
+    )

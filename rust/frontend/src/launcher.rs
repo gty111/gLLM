@@ -5,6 +5,8 @@
 //! GPU memory they own, and starts them again on wake-up. An exit nobody asked
 //! for is reported on the `fatal` channel.
 
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -17,12 +19,41 @@ use futures::stream::FuturesUnordered;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::backend::EngineReady;
 
 /// Grace period for the workers after SIGTERM.
 const STOP_GRACE: Duration = Duration::from_secs(30);
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct Checkpoint {
+    executable: PathBuf,
+    library_path: Option<OsString>,
+}
+
+impl Checkpoint {
+    fn discover() -> Option<Self> {
+        let search = std::env::var_os("PATH")?;
+        let executable = std::env::split_paths(&search)
+            .map(|dir| dir.join("cuda-checkpoint"))
+            .find_map(|candidate| {
+                let path = candidate.canonicalize().ok()?;
+                let metadata = path.metadata().ok()?;
+                (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(path)
+            })?;
+        Some(Self { executable, library_path: std::env::var_os("LD_LIBRARY_PATH") })
+    }
+
+    fn set_library_path(&self, command: &mut Command) {
+        // The worker and helper must use the same user-mode CUDA driver.
+        if let Some(path) = &self.library_path {
+            command.env("LD_LIBRARY_PATH", path);
+        } else {
+            command.env_remove("LD_LIBRARY_PATH");
+        }
+    }
+}
 
 pub struct Launcher {
     pub python: String,
@@ -39,6 +70,7 @@ pub struct Launcher {
 struct Running {
     /// The first worker's pid, which is also the workers' process group.
     pid: i32,
+    checkpoint: Option<Checkpoint>,
     stopping: Arc<AtomicBool>,
     exited: oneshot::Receiver<()>,
 }
@@ -72,6 +104,9 @@ impl Launcher {
             stop(old).await;
         }
         let topology = Topology::parse(&self.engine_args)?;
+        let mut checkpoint = (cfg!(target_os = "linux") && topology.nnodes == 1 && topology.num_workers == 1)
+            .then(Checkpoint::discover)
+            .flatten();
         // Every worker must agree on the rendezvous port, so pick it here.
         let master_port = match topology.master_port.clone() {
             Some(port) => port,
@@ -91,6 +126,9 @@ impl Launcher {
                 .args(["--worker-index", &index.to_string(), "--num-workers", &topology.num_workers.to_string()]);
             if topology.master_port.is_none() {
                 command.args(["--master-port", &master_port]);
+            }
+            if let Some(checkpoint) = &checkpoint {
+                checkpoint.set_library_path(&mut command);
             }
             let spawned = command
                 .stdout(Stdio::piped())
@@ -188,8 +226,45 @@ impl Launcher {
             // Reap the rest so the process group empties.
             while exits.next().await.is_some() {}
         });
-        *running = Some(Running { pid, stopping, exited });
+        if !ready.sleep_mode || !ready.full_sleep || !ready.cuda {
+            checkpoint = None;
+        }
+        if let Some(checkpoint) = &checkpoint {
+            info!(executable = %checkpoint.executable.display(), "CUDA checkpoint available for full level 1 sleep");
+        }
+        *running = Some(Running { pid, checkpoint, stopping, exited });
         Ok(ready)
+    }
+
+    pub async fn checkpoint_enabled(&self) -> bool {
+        self.running.lock().await.as_ref().is_some_and(|worker| worker.checkpoint.is_some())
+    }
+
+    /// Toggle CUDA on the single worker this launcher started.
+    pub async fn toggle_checkpoint(&self) -> Result<f64> {
+        let running = self.running.lock().await;
+        let worker = running.as_ref().context("the worker is stopped")?;
+        let checkpoint = worker.checkpoint.as_ref().context("CUDA checkpoint is unavailable")?;
+        anyhow::ensure!(worker.exited.is_empty(), "the worker has exited");
+        let start = std::time::Instant::now();
+        let mut command = Command::new(&checkpoint.executable);
+        command.args(["--toggle", "--pid", &worker.pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        checkpoint.set_library_path(&mut command);
+        let mut child = command.spawn().context("starting cuda-checkpoint")?;
+        let status = match tokio::time::timeout(CHECKPOINT_TIMEOUT, child.wait()).await {
+            Ok(status) => status.context("waiting for cuda-checkpoint")?,
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                bail!("cuda-checkpoint timed out after {}s", CHECKPOINT_TIMEOUT.as_secs());
+            }
+        };
+        anyhow::ensure!(status.success(), "cuda-checkpoint exited with {status}");
+        Ok(start.elapsed().as_secs_f64())
     }
 
     /// Stop the workers and wait until they are gone.
@@ -201,7 +276,7 @@ impl Launcher {
 }
 
 async fn stop(running: Running) {
-    let Running { pid, stopping, mut exited } = running;
+    let Running { pid, stopping, mut exited, .. } = running;
     stopping.store(true, Ordering::SeqCst);
     signal_group(pid, libc::SIGTERM);
     if tokio::time::timeout(STOP_GRACE, &mut exited).await.is_err() {
@@ -229,16 +304,24 @@ fn free_port(addr: &str) -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+/// Whether these engine arguments run a node other than node 0: workers
+/// only, which node 0's front end reaches over the network.
+pub fn is_headless(engine_args: &[String]) -> bool {
+    Topology::parse(engine_args).is_ok_and(|t| t.node_rank > 0)
+}
+
 /// The part of the engine arguments that decides which workers this node runs.
 #[derive(Debug, PartialEq)]
 struct Topology {
     num_workers: usize,
+    nnodes: usize,
+    node_rank: usize,
     master_addr: String,
     master_port: Option<String>,
 }
 
 impl Topology {
-    /// Reads `--tp/--pp/--dp`, `--launch-mode`, `--ranks` and the rendezvous
+    /// Reads `--tp/--pp/--dp`, `--nnodes`, `--node-rank` and the rendezvous
     /// address the way the engine's argument parser does (`--flag value` or
     /// `--flag=value`). The workers check the count against their own layout.
     fn parse(args: &[String]) -> Result<Self> {
@@ -263,14 +346,23 @@ impl Topology {
         let tp = size(value("--tp"), "--tp")?;
         let pp = size(value("--pp"), "--pp")?;
         let dp = size(value("--dp"), "--dp")?;
-        let mode = value("--launch-mode").unwrap_or_else(|| "normal".into());
-        let num_workers = match mode.as_str() {
-            "normal" => tp * pp * dp,
-            "master" => value("--ranks").context("--ranks is required with --launch-mode master")?.split(',').count(),
-            other => bail!("the front end cannot run --launch-mode {other}; slave nodes run gllm.entrypoints.engine_server"),
-        };
+        let nnodes = size(value("--nnodes"), "--nnodes")?;
+        let node_rank = value("--node-rank").map_or(Ok(0), |v| v.parse::<usize>().with_context(|| format!("invalid --node-rank {v:?}")))?;
+        if node_rank >= nnodes {
+            bail!("--node-rank {node_rank} is not below --nnodes {nnodes}");
+        }
+        let world = tp * pp * dp;
+        if world % nnodes != 0 {
+            bail!("{world} ranks (pp x dp x tp) do not split evenly over {nnodes} nodes");
+        }
+        if nnodes > 1 && value("--master-port").is_none() {
+            bail!("--master-port is required with --nnodes > 1: every node must use the same one");
+        }
+        let num_workers = world / nnodes;
         Ok(Self {
             num_workers,
+            nnodes,
+            node_rank,
             master_addr: value("--master-addr").unwrap_or_else(|| "0.0.0.0".into()),
             master_port: value("--master-port"),
         })
@@ -311,14 +403,23 @@ mod tests {
     #[test]
     fn topology_counts_local_workers() {
         let t = Topology::parse(&args(&["--tp", "2", "--pp=2", "--max-model-len", "8192"])).unwrap();
-        assert_eq!(t, Topology { num_workers: 4, master_addr: "0.0.0.0".into(), master_port: None });
+        assert_eq!(t, Topology { num_workers: 4, nnodes: 1, node_rank: 0, master_addr: "0.0.0.0".into(), master_port: None });
         let t = Topology::parse(&args(&["--dp", "2", "--tp", "4", "--master-port", "29600"])).unwrap();
         assert_eq!((t.num_workers, t.master_port.as_deref()), (8, Some("29600")));
-        let t = Topology::parse(&args(&["--launch-mode", "master", "--ranks", "0,1,2,3", "--tp", "8"])).unwrap();
-        assert_eq!(t.num_workers, 4);
         assert_eq!(Topology::parse(&args(&[])).unwrap().num_workers, 1);
-        assert!(Topology::parse(&args(&["--launch-mode", "slave", "--ranks", "4"])).is_err());
         assert!(Topology::parse(&args(&["--tp", "0"])).is_err());
+    }
+
+    #[test]
+    fn nodes_split_the_world_evenly() {
+        let t = Topology::parse(&args(&["--tp", "8", "--pp", "2", "--nnodes", "2", "--node-rank", "1", "--master-port", "1"])).unwrap();
+        assert_eq!((t.num_workers, t.node_rank), (8, 1));
+        // Every node must use the same rendezvous port.
+        assert!(Topology::parse(&args(&["--tp", "8", "--nnodes", "2"])).is_err());
+        assert!(Topology::parse(&args(&["--tp", "3", "--nnodes", "2", "--master-port", "1"])).is_err());
+        assert!(Topology::parse(&args(&["--tp", "2", "--nnodes", "2", "--node-rank", "2", "--master-port", "1"])).is_err());
+        assert!(is_headless(&args(&["--tp", "2", "--nnodes", "2", "--node-rank", "1", "--master-port", "1"])));
+        assert!(!is_headless(&args(&["--tp", "2", "--nnodes", "2", "--master-port", "1"])));
     }
 
     #[tokio::test]

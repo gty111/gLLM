@@ -43,17 +43,7 @@ from gllm.layers.attention.qkv_backends import (
 from gllm.disagg.runner_mixin import DisaggMixin
 from gllm.layers.fused_allreduce_norm import prepare_fused_allreduce_norm
 from gllm.layers.sampler import Sampler
-from gllm.multimodal.mixin import (
-    EmbeddingInfo,
-    MmMixin,
-    MultiModalEmbeddingCache,
-)
-# Re-exported for ``gllm.runtime.vision_encoder_runner`` and tests that import
-# these helpers from their historical ``gllm.runtime.model_runner`` location.
-from gllm.multimodal.mixin import (  # noqa: F401
-    _build_item_content_hash as _build_item_content_hash,
-    _concat_mrope_positions_pinned as _concat_mrope_positions_pinned,
-)
+from gllm.multimodal.mixin import MmMixin
 # Re-exported from its historical location for callers and tests.
 from gllm.disagg.runner_mixin import DisaggSeqState as DisaggSeqState  # noqa: F401
 from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
@@ -66,7 +56,8 @@ from gllm.runtime.flashinfer_autotune import flashinfer_autotune
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
-    ModelLoader, load_dspark_draft, propagate_serving_config,
+    ModelLoader, check_vision_attention_backend, load_dspark_draft,
+    propagate_serving_config, resolve_vision_attention_backend,
 )
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.runtime.sequence import GenerationSequence
@@ -94,11 +85,8 @@ def apply_mm_processor_pixels(
 ) -> None:
     """Apply mm processor min/max pixel bounds to the image/video processors.
 
-    Shared by :class:`ModelRunner` and
-    :class:`gllm.runtime.vision_encoder_runner.VisionEncoderRunner` so the
-    monolith and the encoder-disaggregation paths resize identically. Sets
-    both the ``*_pixels`` attributes and the ``size`` edge entries the HF
-    processors actually consult.
+    Sets both the ``*_pixels`` attributes and the ``size`` edge entries the
+    HF processors actually consult.
     """
     if min_pixels is not None:
         image_processor.min_pixels = min_pixels
@@ -188,17 +176,19 @@ class ModelRunner(
         # sampled tokens (incl. over the token socket under PP>1). ``None`` when
         # the last batch requested no logprobs.
         self._last_logprobs = None
-        # Prompt logprobs that finished prefill on the most recent forward,
-        # keyed by seq_id (``{seq_id: prompt_logprobs_data}``). Only used under
-        # PP>1, where the output-rank follower computes them and ships them to
-        # rank 0 over the token socket alongside the sampled tokens; rank 0
-        # attaches them in ``process_output``. Empty on the common path. (PP=1
-        # attaches directly from the local seq in the scheduler instead.)
-        self._last_prompt_logprobs = {}
+        # Prompt logprobs per request slot: lists still filling across
+        # prefill chunks, and completed lists not yet claimed (by the first
+        # stage's collect, or the PP output rank's sidecar). The plan asks
+        # for a prompt's logprobs only until the engine core received them,
+        # so a prompt recomputed after a preemption computes none. Both
+        # dropped in ``free_follower_state``.
+        self._prompt_logprobs: Dict[int, list] = {}
+        self._prompt_logprobs_ready: Dict[int, list] = {}
 
         self.use_mm = self.model_loader.use_mm
         self.use_mla = self.model_loader.use_mla
         self.attention_backend = (config.attention_backend or "flashinfer").lower()
+        self.vision_attention_backend = (config.vision_attention_backend or "auto").lower()
         if self.attention_backend not in ("auto",) + QKV_ATTENTION_BACKENDS:
             raise ValueError(
                 "attention_backend must be 'auto', 'fa4', 'flashinfer', or 'fa3', "
@@ -244,6 +234,12 @@ class ModelRunner(
             )
         self.model_loader.config.mamba_ssm_cache_dtype = self.mamba_ssm_cache_dtype
         self.model_loader.config.ple_cpu_offload = bool(config.ple_cpu_offload)
+        self.kv_cache_dtype = (config.kv_cache_dtype or "auto").lower()
+        if self.kv_cache_dtype not in ("auto", "fp8"):
+            raise ValueError(
+                f"kv_cache_dtype must be 'auto' or 'fp8', got {self.kv_cache_dtype!r}."
+            )
+        self.model_loader.config.kv_cache_dtype = self.kv_cache_dtype
         # Stamp the resolved preference + final page size onto the model config
         # so ``MLAAttention`` can pick them up at construction time.
         self.model_loader.config.mla_decode_backend = (
@@ -319,21 +315,11 @@ class ModelRunner(
         self.output_hidden_states: torch.Tensor = None
         self.output_residual: torch.Tensor = None
 
-        # embedding cache: seq_id => embedding
-        self.embedding_cache: Dict[int, EmbeddingInfo] = {}
         # ``(seq_id, mrope delta)`` learned since the worker last handed them
         # to the engine core, which stages each request's delta in its rows.
-        self._new_mrope_deltas: List[tuple] = []
 
         self._init_disagg_state()
 
-        # Multimodal vision-tower output cache, keyed by the content hash of
-        # the prompt's MM items. Hits skip ``model.embed_multimodal``
-        # entirely. Independent of ``self.embedding_cache`` (which is per
-        # seq_id) so it survives across requests. Disabled cheaply when the
-        # model isn't multimodal: the put/get paths are guarded by
-        # ``self.use_mm`` callers.
-        self.mm_embed_cache = MultiModalEmbeddingCache(max_entries=64, max_mb=256.0)
 
         # cuda graph
         self.disable_cuda_graph = config.disable_cuda_graph
@@ -504,6 +490,11 @@ class ModelRunner(
 
         self.attention_backend = resolved
         self.model_loader.config.attention_backend = resolved
+        if self.use_mm and not self.model_loader.skip_visual:
+            self.vision_attention_backend = resolve_vision_attention_backend(
+                self.model_loader.config, self.vision_attention_backend,
+                self.model_loader.dtype,
+            )
 
         if self.use_mla:
             requested_mla = self.mla_decode_backend
@@ -570,10 +561,14 @@ class ModelRunner(
     # representation. All are populated in ``init`` (or ``__init__`` where
     # noted) and read only afterwards.
 
-    @property
-    def last_prompt_logprobs(self):
-        """Prompt logprobs that finished prefill on the latest forward."""
-        return self._last_prompt_logprobs
+    def take_prompt_logprobs(self, req: Optional[int] = None):
+        """Claim the completed prompt logprobs of request slot ``req``
+        (``None`` while incomplete), or every completed list as
+        ``{req: list}``."""
+        if req is not None:
+            return self._prompt_logprobs_ready.pop(req, None)
+        ready, self._prompt_logprobs_ready = self._prompt_logprobs_ready, {}
+        return ready
 
     @property
     def mtp_max_batch(self) -> int:
@@ -603,6 +598,7 @@ class ModelRunner(
         # mode is on; a no-op context otherwise.
         with sleep_memory_pool(WEIGHTS_TAG):
             self.model = self.model_loader.load_model(mp_load_progress)
+            check_vision_attention_backend(self.model, self.vision_attention_backend)
             if self.dspark_enabled:
                 self.dspark = load_dspark_draft(
                     self.config.dspark_model_path, self.model, self.model_max_length,
@@ -711,15 +707,18 @@ class ModelRunner(
             # KV budget computation downstream.
             kv_head_num=max(1, self.model.num_kv_heads // get_tp_size()),
             kv_head_dim=self.model.head_dim,
+            kv_dtype=self._kv_cache_torch_dtype(),
             vocab_size=self.model_loader.vocab_size,
             use_mla=self.model_loader.use_mla,
             ssm_cache_config=ssm_cache_config,
             dsv4_state_cache_config=dsv4_state_cache_config,
             dsv4_kv_cache_config=dsv4_kv_cache_config,
             max_running_seqs=self.max_running_seqs,
-            # DeepSeek Sparse Attention (V3.2): non-zero => allocate a parallel
-            # paged indexer key cache. 0 for every other model.
+            # Indexer key cache width (DSA, Qwen4 QSA): non-zero => allocate a
+            # parallel paged indexer key cache. 0 for every other model.
             index_head_dim=getattr(self.model, "index_head_dim", 0),
+            # DSA's packed FP8 copy of the indexer key cache, on request only.
+            index_key_fp8=getattr(self.model, "index_key_fp8", False),
             # MLA rope head dim (needed to size the native FP8 MLA cache for DSA).
             qk_rope_head_dim=getattr(self.model, "qk_rope_head_dim", 0),
             # Sparse attention kernels that bind one K/V view for every layer.
@@ -926,12 +925,6 @@ class ModelRunner(
         # draft / verify input arrays with persistent pinned staging + a few
         # vectorized CUDA ops writing straight into the static graph buffers.
         self._mtp_gpu_prep = None
-        # Persistent pinned/device staging for the per-seq sampling params (see
-        # ``_mtp_sample_params``); lazily allocated on first use.
-        self._sp_host_f = None
-        self._sp_host_k = None
-        self._sp_dev_f = None
-        self._sp_dev_k = None
         if self.mtp_enabled:
             self._mtp_gpu_prep = MtpGpuPrep(
                 max_bs=max(self.max_running_seqs, 1),
@@ -984,10 +977,8 @@ class ModelRunner(
         # The arena reserves its whole address range but maps only the pages
         # the warmup forwards touch; the rest is mapped once their peak is
         # known (``finalize_auto_capacity``).
-        warmup_pages = 1 + sum(
-            -(-seq.seq_len // self.page_size)
-            for seq in self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
-        )
+        _, (_, prefill_ids) = self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
+        warmup_pages = 1 + sum(-(-len(ids) // self.page_size) for ids in prefill_ids)
         if self._full_cuda_graph_on:
             warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
         self.memory_manager.init(reserve_dummy_page=True, warmup_kv_pages=warmup_pages)
@@ -999,20 +990,60 @@ class ModelRunner(
         prepare_fused_allreduce_norm(
             self.hidden_size, self.output_hidden_states.dtype
         )
-        # The peak forward (and graph capture) measures the runtime headroom
-        # the rest of the arena must leave.
-        # Peaks are taken above what stays resident (graph pools included),
-        # which the free memory seen afterwards already accounts for.
-        torch.cuda.reset_peak_memory_stats()
         if self._full_cuda_graph_on or self._piecewise_runner is not None:
             self.capture_graph()
         else:
             with self.flashinfer_autotune():
                 self.profile_run()
-        transient_peak = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
-        reserve_growth = torch.cuda.max_memory_reserved() - torch.cuda.memory_reserved()
+        # The runtime headroom the rest of the arena must leave: one eager
+        # forward at the peak shape (a batch the graphs cannot take falls back
+        # to it) with a speculative step's tensors, measured on its own. The
+        # peaks of the startup runs above also hold autotuning scratch and
+        # graph-capture blocks, which stay in the graph pools (already out of
+        # the free memory) or are never needed again.
+        transient_peak, reserve_growth = self._measure_peak(self.profile_run)
+        logger.info(
+            "Forward profile: %.2f GiB transient peak, %.2f GiB allocator growth",
+            transient_peak / (1 << 30), reserve_growth / (1 << 30),
+        )
+        if self.use_mm and is_first_pp_rank() and self.config.disagg_config is None:
+            # A step encodes its media before its forward, so the larger of
+            # the two peaks bounds it.
+            rows = []
+            encoder_peak, encoder_growth = self._measure_peak(
+                lambda: rows.append(self.mm_profile_encoder()))
+            if rows[0] is not None:
+                logger.info(
+                    "Encoder profile: %d rows, %.2f GiB transient peak, %.2f GiB allocator growth",
+                    rows[0], encoder_peak / (1 << 30), encoder_growth / (1 << 30),
+                )
+                transient_peak = max(transient_peak, encoder_peak)
+                reserve_growth = max(reserve_growth, encoder_growth)
         self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
         self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
+
+    def _kv_cache_torch_dtype(self) -> Optional[torch.dtype]:
+        """The K/V bank dtype ``--kv-cache-dtype`` asks for (``None``: the
+        activation dtype)."""
+        if self.kv_cache_dtype == "auto":
+            return None
+        if not getattr(self.model, "supports_fp8_kv_cache", False):
+            raise ValueError(
+                f"--kv-cache-dtype fp8 is not supported by {type(self.model).__name__}"
+            )
+        return torch.float8_e4m3fn
+
+    @staticmethod
+    def _measure_peak(run) -> Tuple[int, int]:
+        """Live and allocator-footprint growth of ``run`` over an emptied
+        allocator."""
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        allocated, reserved = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
+        run()
+        return (torch.cuda.max_memory_allocated() - allocated,
+                torch.cuda.max_memory_reserved() - reserved)
 
     def prepare_input_embeddings(self, hidden_states=None):
         if hidden_states is not None:
@@ -1022,16 +1053,15 @@ class ModelRunner(
 
     def prepare_input(
         self, seqs: List[GenerationSequence] = None, input_data: InputData = None,
-        *, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
-        lead=None, layout=None,
+        *, rows=None, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
+        layout=None,
     ):
-        """Stage ``seqs`` (see :meth:`InputData.stage_sequences` for the
-        partition, ``lead`` rows and row ``layout``) or install a prebuilt
+        """Stage ``seqs`` over ``rows`` (see :meth:`InputData.stage_sequences`
+        for the rows, partition and row ``layout``) or install a prebuilt
         input."""
-        # An explicit partition is only for caller-owned sequence metadata.
-        # Prebuilt inputs already carry their own immutable partition.
+        # Prebuilt inputs already carry their own rows and partition.
         if input_data is not None and (
-            num_decodes is not None or num_mtp_verify_rows or lead is not None
+            rows is not None or num_decodes is not None or num_mtp_verify_rows
             or layout is not None
         ):
             raise ValueError("prebuilt input already owns its decode partition")
@@ -1040,15 +1070,13 @@ class ModelRunner(
         else:
             assert seqs is not None
             self.input_data.stage_and_set_input(
-                seqs, num_decodes=num_decodes,
-                num_mtp_verify_rows=num_mtp_verify_rows, lead=lead, layout=layout,
+                seqs, rows, num_decodes=num_decodes or 0,
+                num_mtp_verify_rows=num_mtp_verify_rows, layout=layout,
             )
         if self.use_mm and is_first_pp_rank():
             # Verify rows embed and position like decode rows.
-            if num_mtp_verify_rows:
-                num_decodes = num_mtp_verify_rows
             input_embeddings, mrope_positions = self.mm_prepare_inputs(
-                self.input_data.seqs, num_decodes=num_decodes,
+                self.input_data.seqs, num_decodes=self.input_data.num_decode_rows(),
                 rows=self.input_data.staged_rows(),
             )
             # Kimi keeps the plain 1-D positions set by ``stage_and_set_input``
@@ -1058,7 +1086,8 @@ class ModelRunner(
             self.prepare_input_embeddings(input_embeddings)
 
     def create_dummy_seqs(self, size):
-        """Dummy 1-token decode seqs (graph capture / bucket padding).
+        """``(seqs, rows)`` of ``size`` dummy 1-token decode rows (graph
+        capture / bucket padding): one cached token, token id 2.
 
         Host staging puts every row on the page table's dummy row, so its
         dummy KV goes to the reserved ``dummy_page``, as ``pad_for_cuda_graph``
@@ -1070,14 +1099,11 @@ class ModelRunner(
         seqs = [
             GenerationSequence(idx, [1, 2], [], output_len=1) for idx in range(size)
         ]
-        for seq in seqs:
-            seq.prompt_len = 1
-            seq.computed_token_num = 1
-            seq.to_compute_token_num = 1
-        return seqs
+        return seqs, ([1] * size, [[2]] * size)
 
     def create_dummy_prefill_seqs(self, total_tokens):
-        """Build a dummy *prefill* batch totalling ``total_tokens`` tokens.
+        """``(seqs, rows)`` of a dummy *prefill* batch totalling
+        ``total_tokens`` tokens.
 
         The largest single forward the engine can issue is a full prefill of
         ``max_num_batched_tokens`` tokens (the input buffers are sized to
@@ -1101,19 +1127,14 @@ class ModelRunner(
         # valid; tile as many as needed (peak activation depends on the *total*
         # token count, not how it is split across sequences).
         per_seq = max(1, min(total_tokens, self.model_max_length))
-        seqs = []
+        seqs, ids = [], []
         remaining = total_tokens
-        idx = 0
         while remaining > 0:
             length = min(per_seq, remaining)
-            seq = GenerationSequence(idx, [1] * length, [], output_len=1)
-            seq.prompt_len = length
-            seq.computed_token_num = 0
-            seq.to_compute_token_num = length
-            seqs.append(seq)
+            seqs.append(GenerationSequence(len(seqs), [1] * length, [], output_len=1))
+            ids.append([1] * length)
             remaining -= length
-            idx += 1
-        return seqs
+        return seqs, ([0] * len(seqs), ids)
 
     def flashinfer_autotune(self):
         """Context that tunes FlashInfer kernels on the forwards run inside.
@@ -1147,8 +1168,8 @@ class ModelRunner(
         workspace there *before* graph capture begins; the run is synchronized
         on return so all that lazy init has completed).
         """
-        seqs = self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
-        self.input_data.stage_and_set_input(seqs)
+        self.input_data.stage_and_set_input(
+            *self.create_dummy_prefill_seqs(self.max_num_batched_tokens))
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         if self.uses_mrope:
             self.input_data.set_mrope_position(
@@ -1157,6 +1178,9 @@ class ModelRunner(
         stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullcontext()
         # The startup profile also covers a speculative step's own tensors.
         step_ctx = self.mtp_profile_step() if stream is None else _nullcontext()
+        # It also holds the selection scratch of a step with the longest
+        # history, which a dummy prefill from an empty prefix never reaches.
+        self.input_data.full_width_selection = stream is None
         with stream_ctx, step_ctx:
             self._prepare_attention_metadata(self.input_data)
             if is_first_pp_rank():
@@ -1167,6 +1191,7 @@ class ModelRunner(
                     self.input_hidden_states[:num_cal_tokens],
                     self.input_residual[:num_cal_tokens],
                 )
+        self.input_data.full_width_selection = False
         # Wait for the dummy forward to finish before returning so all lazy
         # init has completed (required by the capture-stream warmup) and the
         # startup memory profile reflects the real peak.
@@ -1182,8 +1207,7 @@ class ModelRunner(
         if is_first_pp_rank() and self.use_mm:
             # See ``_fixup_vl_decode_embeddings`` for why this is required
             # without overlap scheduling.
-            num_decode_tokens = self.input_data.num_leading_decode_tokens()
-            self._fixup_vl_decode_embeddings(num_decode_tokens)
+            self._fixup_vl_decode_embeddings()
             output = self.model(
                 self.input_data,
                 (
@@ -1231,36 +1255,27 @@ class ModelRunner(
                     plan.sparse_attention_metadata = None
 
     def check_decode_batch(self):
-        data = self.input_data
-        if getattr(data, "row_meta_cpu", None) is not None:
-            # Staged by the engine core: its partition is authoritative, and a
-            # request's record need not follow its progress.
-            return data.num_prefills == 0
-        # Since the scheduler put prefill seqs at the end
-        # we only check the last seq
-        return data.seqs[-1].computed_prompt
+        return self.input_data.num_prefills == 0
 
     @staticmethod
-    def _build_logprob_rows(seqs, logprobs):
+    def _build_logprob_rows(tops, logprobs):
         """Materialize per-batch-row generation logprobs as a Python list.
 
         ``logprobs`` is the GPU tuple from ``Sampler.compute_logprobs``
-        (``sampled`` ``[B]``, ``top_vals`` ``[B, k]``, ``top_ids`` ``[B, k]``).
-        Returns a list aligned with ``seqs`` (batch order): ``None`` for seqs
-        that did not request logprobs, else ``(sampled, top_ids, top_vals)``
-        sliced to that seq's own ``num_top_logprobs``. The scheduler keys into
-        this by batch index.
+        (``sampled`` ``[B]``, ``top_vals`` ``[B, k]``, ``top_ids`` ``[B, k]``)
+        and ``tops`` each row's top-token count from the plan (-1: none).
+        Returns a list in batch order: ``None`` for rows without logprobs,
+        else ``(sampled, top_ids, top_vals)`` sliced to the row's own count.
         """
         sampled, top_vals, top_ids = logprobs
         sampled = sampled.cpu().tolist()
         top_vals = top_vals.cpu().tolist()
         top_ids = top_ids.cpu().tolist()
         rows = []
-        for i, seq in enumerate(seqs):
-            if not seq.logprobs_enabled:
+        for i, k in enumerate(tops):
+            if k < 0:
                 rows.append(None)
                 continue
-            k = seq.num_top_logprobs
             rows.append((sampled[i], top_ids[i][:k], top_vals[i][:k]))
         return rows
 
@@ -1271,15 +1286,15 @@ class ModelRunner(
         run the LM head over this chunk's positions, then record the logprob of
         the *actual* next prompt token at each position (plus top-k). Handles
         chunked prefill by filling only the positions this chunk covers;
-        prefix-cache-skipped positions stay ``None``. Needs the full prompt
-        ``token_ids`` + ``raw_prompt_len``: works on the real ``GenerationSequence``
-        (PP=1) and on the ``FollowerSeq`` mirror (PP>1), which carries those
-        fields when ``prompt_logprobs_enabled``.
+        prefix-cache-skipped positions stay ``None``. The targets come from
+        the staged rows: a chunk's own input ids, then the plan's next prompt
+        token after a chunk that stops short; a record supplies only its
+        ``raw_prompt_len`` and settings.
 
-        Runs on both PP=1 and the PP>1 output-rank follower. Under PP>1 the
-        completed lists are stashed in ``self._last_prompt_logprobs`` (keyed on
-        the prefill-completing step) for the worker to ship to rank 0 over the
-        token socket; under PP=1 the scheduler attaches directly from the seq.
+        Runs on both PP=1 and the PP>1 output-rank follower. A completed list
+        waits in ``self._prompt_logprobs_ready`` until claimed through
+        :meth:`take_prompt_logprobs`: by the collect of the step under PP=1,
+        or by the output rank's sidecar to the first stage under PP>1.
 
         TP>1: ``logits_from_hidden`` -> ``ParallelLMHead`` issues a
         ``tensor_model_parallel_all_gather``, so this MUST be invoked on *every*
@@ -1291,9 +1306,8 @@ class ModelRunner(
         ranks, so the collective is balanced. Each rank computes the same
         result; only the output rank's copy is actually shipped (others drop).
         """
-        # Reset each call so stale completions don't re-ship under PP>1.
-        self._last_prompt_logprobs = {}
-        if not any(getattr(s, "prompt_logprobs_enabled", False) for s in seqs):
+        tops = self.input_data.row_prompt_logprobs_cpu
+        if not (tops >= 0).any():
             return
         # Models expose ``logits_from_hidden`` to project arbitrary positions to
         # full-vocab logits (LM-head placement stays a model-internal detail).
@@ -1301,31 +1315,35 @@ class ModelRunner(
         project = getattr(self.model, "logits_from_hidden", None)
         if project is None:
             return
-        qsl = self.input_data.query_start_loc_cpu
+        rows = self.input_data.staged_rows()
         vocab_size = getattr(getattr(self, "model_loader", None), "vocab_size", None)
         rows_per_step = max(
             1, _PROMPT_LOGPROBS_STEP_BYTES // (4 * (vocab_size or (1 << 18)))
         )
+        reqs = self.input_data.row_req_cpu
         for i, seq in enumerate(seqs):
-            if not getattr(seq, "prompt_logprobs_enabled", False):
+            k = int(tops[i])
+            if k < 0:
                 continue
-            if seq.computed_prompt:
-                continue
-            c0 = seq.computed_token_num
+            req = int(reqs[i])
+            c0, end, ids = rows.span(i)
             prompt_len = seq.raw_prompt_len
-            start = int(qsl[i])
-            n = int(qsl[i + 1]) - start
+            start = int(rows.qsl[i])
+            n = end - c0
             # positions p=c0+j predict prompt token p+1; only p+1 <= prompt_len-1
             # is a prompt token (the last position predicts the first generated
             # token, handled by the generation-logprobs path).
             jmax = min(n, prompt_len - 1 - c0)
             if jmax <= 0:
                 continue
-            target_ids = seq.token_ids[c0 + 1 : c0 + 1 + jmax]
+            # The chunk's later inputs, then (when every position predicts a
+            # prompt token) the next prompt token, which the plan names.
+            target_ids = ids[1:1 + jmax].tolist()
+            if jmax == n:
+                target_ids.append(int(rows.next[i]))
             target = torch.tensor(
                 target_ids, device=hidden_states.device, dtype=torch.long
             ).view(-1, 1)
-            k = seq.num_prompt_logprobs
             sampled, top_vals, top_ids = [], [], []
             # Full-vocab logprobs for a whole prefill chunk would need
             # rows x vocab floats (GiBs for a long prompt); project a bounded
@@ -1345,11 +1363,12 @@ class ModelRunner(
             if k == 0:
                 top_vals = [[] for _ in range(jmax)]
                 top_ids = [[] for _ in range(jmax)]
-            if seq.prompt_logprobs_data is None:
-                seq.prompt_logprobs_data = [None] * prompt_len
+            data = self._prompt_logprobs.get(req)
+            if data is None:
+                data = self._prompt_logprobs[req] = [None] * prompt_len
             for j in range(jmax):
                 pos = c0 + 1 + j
-                seq.prompt_logprobs_data[pos] = (
+                data[pos] = (
                     target_ids[j],
                     sampled[j],
                     top_ids[j],
@@ -1357,10 +1376,10 @@ class ModelRunner(
                 )
             # The prompt finishes prefill this step once the chunk reaches the
             # end of the prompt (c0 + n >= prompt_len). At that point every
-            # position 1..prompt_len-1 is filled, so the list is complete --
-            # record it for the PP>1 socket path (harmless/ignored under PP=1).
+            # position 1..prompt_len-1 is filled, so the list is complete.
             if c0 + n >= prompt_len:
-                self._last_prompt_logprobs[seq.seq_id] = seq.prompt_logprobs_data
+                del self._prompt_logprobs[req]
+                self._prompt_logprobs_ready[req] = data
 
     @torch.inference_mode()
     def step_once(self, dp_padded_size: Optional[int] = None):
@@ -1368,7 +1387,8 @@ class ModelRunner(
         # Fused MTP path: every seq's uncached token already has a draft seed
         # (recorded by whichever target forward sampled it), so the step goes
         # straight to draft/verify. Anything else runs the ordinary forward
-        # below, which records the seeds for the next step.
+        # below, which records the seeds for the next step. The engine core
+        # never speculates a step that reports logprobs.
         if (
             self.mtp_enabled
             and dp_padded_size is None
@@ -1378,7 +1398,6 @@ class ModelRunner(
             and self.input_data.num_decodes > 0
             and self.mtp_speculate_batch(self.input_data.num_decodes)
             and self.check_decode_batch()
-            and self.mtp_sampling_compatible(self.input_data.seqs)
         ):
             seqs = self.input_data.seqs[: self.input_data.num_decodes]
             if seqs:
@@ -1431,29 +1450,27 @@ class ModelRunner(
             # and travels with ``next_tokens`` -- including back to rank 0 over
             # the token socket under PP>1, where the sampling rank is a follower.
             seqs = self.input_data.seqs
+            structured = self.sampler.structured_step(self.input_data)
             self._last_logprobs = None
-            if is_output_rank() and any(s.logprobs_enabled for s in seqs):
-                num_logprobs = max(
-                    (s.num_top_logprobs for s in seqs if s.logprobs_enabled),
-                    default=0,
-                )
+            tops = self.input_data.row_logprobs_cpu
+            if is_output_rank() and (tops >= 0).any():
                 next_tokens_gpu, logprobs = self.sampler.forward_gpu(
-                    logits, self.input_data, True, num_logprobs
+                    logits, self.input_data, True, int(tops.max())
                 )
-                self._last_logprobs = self._build_logprob_rows(seqs, logprobs)
+                self._last_logprobs = self._build_logprob_rows(tops.tolist(), logprobs)
                 next_tokens = next_tokens_gpu.cpu().tolist()
-            elif any(getattr(s, "structured_output", None) is not None for s in seqs):
+            elif structured:
                 next_tokens_gpu = self.sampler.forward_gpu(logits, self.input_data)
                 next_tokens = None
             else:
                 next_tokens = self.sampler.forward(logits, self.input_data)
-            if any(getattr(s, "structured_output", None) is not None for s in seqs):
+            if structured:
                 # Matchers on all sampling ranks must consume the same token.
                 # Preserve the tensor identity retained by StructuredSampler.
                 if get_tp_size() > 1:
                     src = get_rank() - get_tp_rank() if is_dp_attn() else get_output_rank()
                     dist.broadcast(next_tokens_gpu, src=src, group=get_tp_group())
-                self.sampler.stage_structured_feedback(next_tokens_gpu, seqs)
+                self.sampler.stage_structured_feedback(next_tokens_gpu)
                 next_tokens = next_tokens_gpu.cpu().tolist()
             # Prompt logprobs re-enter the LM head (a TP all-gather), so this
             # runs on ALL last-PP TP ranks (not just the output rank) to keep
@@ -1482,15 +1499,17 @@ class ModelRunner(
         """Drop a released request's per-seq runner state; pages and state
         blocks belong to the engine core.
 
-        Drops the draft seed of the request's slot ``req`` (when it held
-        one) and, for VL on the first PP rank, the ``embedding_cache`` row
-        (otherwise each finished VL request leaks a multimodal-embedding
-        tensor).
+        Drops the prompt logprobs and draft seed of the request's slot
+        ``req`` (when it held one) and, for VL on the first PP rank, its
+        encoder-disaggregation state.
         """
-        if req is not None and self.mtp_enabled:
-            self._mtp_seeds.release(req)
+        if req is not None:
+            self.sampler.release(req)
+            self._prompt_logprobs.pop(req, None)
+            self._prompt_logprobs_ready.pop(req, None)
+            if self.mtp_enabled:
+                self._mtp_seeds.release(req)
         if self.use_mm and is_first_pp_rank():
-            self.embedding_cache.pop(seq_id, None)
             self._disagg_free(seq_id)
 
 
@@ -1548,11 +1567,6 @@ class OverlapModelRunner(ModelRunner):
     @property
     def lp_topid_bufs(self):
         return self._lp_topid_bufs
-
-    @property
-    def pending_mm_ctx(self):
-        """mm prep context carried between the CPU and GPU input-prep phases."""
-        return self._pending_mm_ctx
 
     def _init_overlap_buffers(self, num_prefill_chunks: int = 256) -> None:
         device = self.forward_stream.device
@@ -1651,7 +1665,8 @@ class OverlapModelRunner(ModelRunner):
                 "prepare_input_gpu"
             )
             self._pending_mm_ctx = self._mm_prepare_cpu(
-                self.input_data.seqs, rows=self.input_data.staged_rows()
+                self.input_data.seqs, num_decodes=self.input_data.num_decode_rows(),
+                rows=self.input_data.staged_rows(),
             )
         else:
             self._pending_mm_ctx = None
@@ -1778,15 +1793,9 @@ class OverlapModelRunner(ModelRunner):
                     self.model.ret_residual,
                 )
 
-            # This per-row Python sum only feeds the VL re-embed, which is a
-            # no-op unless ``use_mm``. It runs between the previous batch's
-            # last GPU work and this batch's forward, so on a text model it
-            # was pure bubble.
+            # The VL re-embed of the leading text tokens.
             if self.use_mm:
-                num_decode_tokens = (
-                    self.input_data.num_leading_decode_tokens()
-                )
-                self._fixup_vl_decode_embeddings(num_decode_tokens)
+                self._fixup_vl_decode_embeddings()
 
             num_cal_tokens = self._run_forward_on_stream(
                 num_cal_tokens, dp_padded_size=dp_padded_size
@@ -1840,29 +1849,20 @@ class OverlapModelRunner(ModelRunner):
             # All ranks therefore run the sampler for timing symmetry; the
             # broadcast below keeps the output rank's draw authoritative for
             # correctness (sampling amplifies fp all-reduce epsilon).
-            _all_greedy = all(s.top_k == 1 for s in self.input_data.seqs)
             # MTP verifies on every TP rank, including greedy batches. Keep
             # grammar histories alive on all ranks already during prefill and
             # ordinary decode, so entering MTP never starts a fresh matcher
             # after tokens have been emitted on the output rank.
-            _sample_here = (is_output_rank() or not _all_greedy or any(
-                getattr(s, "structured_output", None) is not None
-                for s in self.input_data.seqs
-            ))
+            _sample_here = (is_output_rank() or not self.input_data.sample_flags.all_greedy
+                            or self.sampler.structured_step(self.input_data))
             if _sample_here:
-                seqs = self.input_data.seqs
                 # The current forward is already enqueued. Advance grammar
                 # from the previous authoritative D2H result while it runs;
                 # only mask application and sampling follow on the GPU stream.
-                structured = self.sampler.prepare_structured(logits, seqs)
-                if is_output_rank() and any(s.logprobs_enabled for s in seqs):
-                    lp_k = min(
-                        self._max_top_logprobs,
-                        max(
-                            (s.num_top_logprobs for s in seqs if s.logprobs_enabled),
-                            default=0,
-                        ),
-                    )
+                structured = self.sampler.prepare_structured(logits, self.input_data)
+                tops = self.input_data.row_logprobs_cpu
+                if is_output_rank() and (tops >= 0).any():
+                    lp_k = min(self._max_top_logprobs, int(tops.max()))
                     next_tokens_gpu, lp_gpu = self.sampler.forward_gpu(
                         logits, self.input_data, True, lp_k, structured=structured
                     )
@@ -1873,7 +1873,8 @@ class OverlapModelRunner(ModelRunner):
                     next_tokens_gpu = _nt
             # Prompt logprobs accumulate directly onto the (real) seqs; the
             # scheduler ships the completed list once the prompt finishes
-            # prefill. Gated inside the helper on ``prompt_logprobs_enabled``.
+            # prefill. Gated inside the helper on the plan's prompt-logprobs
+            # counts.
             # Run on ALL last-PP TP ranks (outside the output-rank block): it
             # re-enters the LM head (a TP all-gather) and must stay balanced
             # across the TP group. Every rank has identical seqs, so the result
@@ -1908,9 +1909,7 @@ class OverlapModelRunner(ModelRunner):
                     group=get_tp_group(),
                 )
             if next_tokens_gpu is not None:
-                self.sampler.stage_structured_feedback(
-                    next_tokens_gpu, self.input_data.seqs, stream=self.copy_stream
-                )
+                self.sampler.stage_structured_feedback(next_tokens_gpu, stream=self.copy_stream)
             # Same MTP head KV maintenance as the synchronous ``step_once``:
             # this is the non-speculative overlap step (pure prefill, an MTP
             # batch-size crossover, ...), and without it those tokens leave a

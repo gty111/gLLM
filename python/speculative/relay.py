@@ -14,22 +14,12 @@ class DraftSeeds:
     single uncached input. Seeds live in one device table indexed by the
     engine core's request slot, so a step gathers its rows' seeds in one
     ``index_select``; the contexts stay on the host for the readiness gate.
-    ``last`` holds each request's last committed token, the first input of
-    a speculative step that does not continue one on the device, and
-    ``penalty`` its repetition penalty (1 for none).
     """
 
     def __init__(self, num_slots: int, device, hidden_size: int = 0, dtype=torch.float32):
         self.device = torch.device(device)
         self.ctx = np.full(num_slots, -1, dtype=np.int64)
-        self.last = np.zeros(num_slots, dtype=np.int64)
-        self.penalty = np.ones(num_slots, dtype=np.float32)
         self.hidden = torch.zeros((num_slots, hidden_size), dtype=dtype, device=self.device)
-
-    def commit(self, reqs, tokens) -> None:
-        """The last committed token of each of ``reqs``."""
-        if len(reqs):
-            self.last[np.asarray(reqs, dtype=np.int64)] = np.asarray(tokens, dtype=np.int64)
 
     def record(self, reqs, ctxs, hidden: torch.Tensor) -> None:
         """Set the seeds of ``reqs`` (host ints) to ``hidden`` rows."""
@@ -51,10 +41,19 @@ class DraftSeeds:
             return torch.tensor(list(reqs), dtype=torch.int64)
         return async_tensor_h2d(list(reqs), torch.int64, self.device, True)
 
-    def admit(self, req: int, penalty: float) -> None:
+    def admit(self, req: int) -> None:
+        # Slots number every live request, queued ones included, so they can
+        # pass the running-request bound the table was sized for.
+        if req >= len(self.ctx):
+            self._grow(max(req + 1, 2 * len(self.ctx)))
         self.ctx[req] = -1
-        self.penalty[req] = penalty
+
+    def _grow(self, num_slots: int) -> None:
+        n = len(self.ctx)
+        self.ctx = np.concatenate([self.ctx, np.full(num_slots - n, -1, dtype=np.int64)])
+        hidden = self.hidden.new_zeros((num_slots, self.hidden.shape[1]))
+        hidden[:n].copy_(self.hidden)
+        self.hidden = hidden
 
     def release(self, req: int) -> None:
         self.ctx[req] = -1
-        self.penalty[req] = 1.0

@@ -26,18 +26,22 @@ from engine_core_sim import (  # noqa: E402
     EOS, PAGE_SIZE, S0, draft, fold, fold_all, model, oracle, repeat_workload, workload,
 )
 
-from gllm.distributed.wire import decode_output  # noqa: E402
+from gllm.distributed.comm import IPCPackage  # noqa: E402
+from gllm.distributed.wire import decode_input, decode_output, encode_input  # noqa: E402
 from gllm.runtime.sequence import GenerationSequence  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
 from gllm.workers.core_worker import CoreWorker  # noqa: E402
 from gllm.speculative.relay import DraftSeeds  # noqa: E402
+from gllm.layers.sampler import Sampler  # noqa: E402
 
 
 
 # Whether each request's latest staged row samples, by seq_id (follower
 # records take no new attributes).
 _SAMPLES = {}
+# ``id(record) -> (ctx, qlen, inputs)``: each stage record's latest staged row.
+_ROWS = {}
 
 
 def _stage_rows(seqs, plan, first=0):
@@ -47,8 +51,7 @@ def _stage_rows(seqs, plan, first=0):
     samples = plan.view("samples").tolist()
     for i, seq in enumerate(seqs, first):
         ctx, qlen, start = meta[i, :3].tolist()
-        seq.computed_token_num, seq.to_compute_token_num = ctx, qlen
-        seq.to_compute_tokens = ids[start:start + qlen]
+        _ROWS[id(seq)] = (ctx, qlen, ids[start:start + qlen])
         _SAMPLES[seq.seq_id] = bool(samples[i])
 
 
@@ -66,15 +69,15 @@ class _InputData:
         assert plan.staged and plan.num_rows == len(seqs)
         self.memory_manager._device_page_tables.bind(seqs, plan)
         _stage_rows(seqs, plan)
+        for name in ("req", "samples", "logprobs", "prompt_logprobs"):
+            setattr(self, f"row_{name}_cpu", plan.view(name))
+        if num_decodes is None:
+            # A later pipeline stage: the plan says which rows decode.
+            num_decodes = plan.num_decode
         state = None if plan.state is None else plan.state[:, 0].tolist()
         self._stage(seqs, num_decodes, plan.view("snapshot").tolist(), state)
 
     def _stage(self, seqs, num_decodes, snapshots, state_blocks):
-        if num_decodes is None:
-            # A later pipeline stage: the records' progress says which rows decode.
-            num_decodes = sum(1 for s in seqs if s.computed_prompt)
-        assert all(s.computed_prompt for s in seqs[:num_decodes])
-        assert not any(s.computed_prompt for s in seqs[num_decodes:])
         self.seqs = list(seqs)
         # Each row's committed state block, as the plan names it.
         self.state_blocks = state_blocks
@@ -211,7 +214,7 @@ class _Runner:
         self.memory_manager = SimpleNamespace(
             cache_arena=arena, num_pages=pages, page_size=PAGE_SIZE, dummy_page=self.dummy,
             vocab_size=1000,
-            free_rep_slot=lambda seq: None, ssm_segment=self.ssm, dsv4_state_segment=None,
+            ssm_segment=self.ssm, dsv4_state_segment=None,
             segment=SimpleNamespace(), ssm_snapshot_stride=1,
         )
         # The worker takes the device page table from here at start.
@@ -228,6 +231,7 @@ class _Runner:
         # Host draft seeds: the position of the token each one predicts.
         self.relay = {}
         self._mtp_seeds = DraftSeeds(64, "cpu")
+        self.sampler = Sampler()
         # Requests whose acceptance stays on the device for a successor.
         self.live = None
         self.mtp_decode = None
@@ -253,6 +257,8 @@ class _Runner:
 
     def free_follower_state(self, seq_id, req=None):
         self.freed.append(seq_id)
+        if req is not None:
+            self.sampler.release(req)
 
     def prepare_input_cpu(self, input_data):
         self.input_data = input_data
@@ -262,7 +268,7 @@ class _Runner:
 
     # ---- speculation --------------------------------------------------
 
-    def mtp_begin_iter(self, n, *, seqs=None, ctx=None):
+    def mtp_begin_iter(self, n, *, seq_ids=None, reqs=None, ctx=None):
         if not n:
             return False
         # Now and then a plain step, as past the batch-size crossover.
@@ -270,30 +276,22 @@ class _Runner:
         if self.begin_calls % 7 == 0:
             return False
         live = self.live or ()
-        for s, c in zip(seqs, ctx):
-            if s.seq_id not in live and s._tracked:
-                # The core's progress is the record's: everything before the
-                # one uncached token.
-                assert c == len(s.token_ids) - 1, (s.seq_id, c, len(s.token_ids))
-        return all(s.seq_id in live or self.relay.get(s.seq_id) == c
-                   for s, c in zip(seqs, ctx))
+        return all(seq_id in live or self.relay.get(seq_id) == c
+                   for seq_id, c in zip(seq_ids, ctx))
 
-    @staticmethod
-    def mtp_sampling_compatible(seqs):
-        return True
-
-    def mtp_async_can_chain(self, seqs):
-        # Now and then a bucket miss: the predecessor drains first.
+    def mtp_async_can_chain(self, top_ks):
+        # Now and then a bucket miss: the predecessor drains first. The core
+        # itself chains only rows of the cohort in flight.
         self.spec_steps += 1
-        return (self.live is not None and self.spec_steps % 5 != 0
-                and {s.seq_id for s in seqs} <= self.live)
+        return self.live is not None and self.spec_steps % 5 != 0
 
-    def mtp_publish_last_tokens(self, req_of):
-        for seq_id in self.live:
-            self.future_map.last[req_of[seq_id]] = self.dev_last[req_of[seq_id]]
+    def mtp_publish_last_tokens(self):
+        for req in self.live_reqs:
+            self.future_map.last[req] = self.dev_last[req]
 
-    def mtp_async_remap(self, seqs):
-        assert self.live is not None and {s.seq_id for s in seqs} <= self.live
+    def mtp_async_remap(self, nd):
+        seq_ids = self._mtp_staged_step[0].view("seq")[:nd].tolist()
+        assert self.live is not None and set(seq_ids) <= self.live
         self.chained += 1
 
     def prepare_input_mtp(self, seqs):
@@ -317,15 +315,14 @@ class _Runner:
             if self.live is not None and seq.seq_id in self.live:
                 x1 = self.dev_last[req]
             else:
-                # Host relay: the last committed token is the uncached one.
+                # Host relay: the core names the last committed token,
+                # the uncached one.
                 assert self.relay.get(seq.seq_id) == staged_ctx[i], seq.seq_id
-                x1 = int(self._mtp_seeds.last[req])
+                x1 = int(plan.meta[i][5])
                 assert x1 == self.dev_last[req], (seq.seq_id, x1)
             ctx = self.dev_ctx[req]
             # The staged context bounds the device's from above.
             assert ctx <= staged_ctx[i]
-            if seq._tracked:
-                assert staged_ctx[i] == len(seq.token_ids) - 1
             context = self._read(seq, ctx) + [x1]
             drafts = []
             for _ in range(k):
@@ -346,13 +343,18 @@ class _Runner:
         _stage_rows(prefill, plan, first=len(decode))
         for seq in prefill:
             rows.append([self._run_row(seq, seq._core_req, scatter=False)])
-        self.live = {s.seq_id for s in decode} | {s.seq_id for s in prefill if _SAMPLES[s.seq_id]}
+        live = decode + [s for s in prefill if _SAMPLES[s.seq_id]]
+        self.live = {s.seq_id for s in live}
+        self.live_reqs = [s._core_req for s in live]
+        # The plan names each row's request.
+        assert plan.view("seq").tolist() == [s.seq_id for s in decode + prefill]
         ids = tuple(s.seq_id for s in decode)
         return _Completion(ids, ids + tuple(s.seq_id for s in prefill), rows)
 
-    def finalize_mtp_async(self, completion, seqs, *, materialize_state=True,
+    def finalize_mtp_async(self, completion, seqs, seq_ids, *, materialize_state=True,
                            materialize_seqs=None):
-        assert tuple(s.seq_id for s in seqs) == completion.seq_ids
+        # The plan's ids name the records the step ran.
+        assert tuple(s.seq_id for s in seqs) == tuple(seq_ids) == completion.seq_ids
         if materialize_state:
             for seq in materialize_seqs:
                 if seq.seq_id in self.live and seq._core_req is not None:
@@ -375,7 +377,7 @@ class _Runner:
         return [self.kv[(pages[p // PAGE_SIZE], p % PAGE_SIZE)] for p in range(end)]
 
     def _resolve(self, seq, req):
-        inputs = list(seq.to_compute_tokens)
+        inputs = list(_ROWS[id(seq)][2])
         if inputs and inputs[0] < 0:
             assert inputs[0] == -(req + 1)
             inputs[0] = self.future_map.last[req]
@@ -391,8 +393,8 @@ class _Runner:
         assert self._pages(seq)[0] != self.dummy
         if inputs is None:
             inputs = self._resolve(seq, req)
-        assert len(inputs) == seq.to_compute_token_num
-        ctx = seq.computed_token_num
+        ctx, qlen, _ = _ROWS[id(seq)]
+        assert len(inputs) == qlen
         for j, tok in enumerate(inputs):
             self._write(seq, ctx + j, tok)
         end = ctx + len(inputs)
@@ -421,9 +423,7 @@ class _Runner:
 
     def create_dummy_seqs(self, size):
         seqs = [GenerationSequence(i, [1, 2], [], output_len=1) for i in range(size)]
-        for seq in seqs:
-            seq.prompt_len = seq.computed_token_num = seq.to_compute_token_num = 1
-        return seqs
+        return seqs, ([1] * size, [[2]] * size)
 
     def run_batch_async(self, dp_padded_size=None):
         seqs = self.input_data.seqs
@@ -609,6 +609,11 @@ def _worker(pages, hybrid=False, spec_k=0):
     return w
 
 
+def _wire(seqs):
+    """The requests as the driver receives them from the front end."""
+    return decode_input(encode_input(IPCPackage(seqs))).schedule_lists
+
+
 def _run(w, specs):
     arrivals = deque(sorted(specs, key=lambda s: s.arrive))
     aborts = {s.seq_id: s.abort for s in specs if s.abort is not None}
@@ -620,7 +625,7 @@ def _run(w, specs):
             new.append(GenerationSequence(s.seq_id, list(s.prompt), [EOS], s.output_len,
                                           temperature=0))
         if new:
-            w.scheduler.add_new_requests(new)
+            w.scheduler.add_new_requests(_wire(new))
         due = [sid for sid, t in aborts.items() if t == tick]
         if due:
             w.scheduler.add_abort_ids(due)
@@ -693,7 +698,7 @@ def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
     follower = pipe.follower
     assert follower.model_runner.steps > 0 and not pipe.payloads
     # Every release reached the later stage.
-    assert follower.follower_store.active_count() == 0
+    assert follower.followers.active_count() == 0
     if hybrid and seed < 0:
         assert follower.model_runner.ssm.restores > 0
 
@@ -725,9 +730,25 @@ def _check(w, specs, aborts):
     assert w._ready_for_memory_cmd()
     assert w.core.drop_cached_contents() > 0
     _, hits = w.core.cache_stats
-    w.scheduler.add_new_requests([GenerationSequence(999, list(specs[0].prompt), [EOS], 4,
-                                                     temperature=0)])
+    w.scheduler.add_new_requests(_wire([GenerationSequence(999, list(specs[0].prompt), [EOS], 4,
+                                                           temperature=0)]))
     while not w.core.idle() or w._launched or w.core.num_live_requests():
         w.core.tick(w)
         w._publish()
     assert w.core.cache_stats[1] == hits
+
+
+def test_pipelined_step_takes_prompt_logprobs_from_the_sidecar():
+    """A pipelined first stage reports the prompt logprobs the last stage
+    shipped with the step, keyed by request slot, on the row that finished
+    the prompt; the plan's rows say which ask for logprobs."""
+    worker = CoreWorker.__new__(CoreWorker)
+    worker._pipelined = True
+    data = [None, (5, -0.5, [], [])]
+    sidecar = ("overlap_logprobs", [(-0.1, [3, 4], [-0.1, -2.0]), None], {3: data})
+    worker.comm = SimpleNamespace(recv_tokens=lambda block: sidecar)
+    entry = SimpleNamespace(seqs=[None, None], samples=[1, 0], reqs=[3, 5],
+                            logprobs=[1, -1], prompt_logprobs=[0, -1])
+    rows, shipped = worker._collect_sidecar(entry)
+    assert rows == [(-0.1, [3], [-0.1]), None]
+    assert worker._prompt_logprobs(entry, shipped) == [(0, data)]

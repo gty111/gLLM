@@ -2,9 +2,28 @@
 import numpy as np
 import torch
 
-from gllm.runtime.core_plan import DeviceStep, Plan, encode_rows
-from gllm.runtime.input_data import InputData, RowLayout, pack_sampling
-from gllm.runtime.input_kernels import ROW_W, RowField
+from gllm.runtime.core_plan import DeviceStep, Plan
+from gllm._engine_core import encode_host_rows, pack_sampling as _pack
+from gllm.runtime.input_data import InputData, RowLayout, sample_flags
+
+
+def pack_sampling(seqs, vocab_size):
+    """``int32 [5, n]``: the rows' settings as the engine core packs a
+    host-built step's."""
+    return np.frombuffer(_pack(seqs, vocab_size), dtype=np.int32).reshape(5, len(seqs))
+
+
+def sample_rows(seqs, vocab_size=1 << 16, reqs=None):
+    """The host fields the sampler reads for ``seqs``, as one staged step
+    of sampling rows names them: their packed flags, request slots
+    (``reqs``, ``0..n-1`` by default) and that each row samples."""
+    n = len(seqs)
+    sampling = pack_sampling(seqs, vocab_size).reshape(-1)
+    return dict(
+        sample_flags=sample_flags(sampling, 0, n), sample_first_row=0,
+        row_req_cpu=np.asarray(range(n) if reqs is None else reqs, dtype=np.int64),
+        row_samples_cpu=np.ones(n, dtype=np.int64), needs_repetition_penalty=False,
+    )
 
 
 def recorded_state(seqs, width):
@@ -38,15 +57,35 @@ def recorded_layout(data, seqs) -> RowLayout:
                      recorded_state(seqs, data.state_width()))
 
 
-class RecordedInputData(InputData):
-    """Host staging whose rows use the pages and state blocks the test
-    recorded on each sequence, for tests that drive the runner without an
-    engine core."""
+def recorded_rows(seqs):
+    """``(ctx, ids)`` of the span each test record describes: its
+    ``to_compute_token_num`` tokens after ``computed_token_num`` cached
+    ones (``to_compute_tokens`` when set, else its own)."""
+    ctx, ids = [], []
+    for seq in seqs:
+        c = getattr(seq, "computed_token_num", 0)
+        n = getattr(seq, "to_compute_token_num", 0)
+        own = getattr(seq, "to_compute_tokens", None)
+        ctx.append(c)
+        ids.append(list(own) if own is not None else list(seq.token_ids[c:c + n]))
+    return ctx, ids
 
-    def stage_sequences(self, seqs, *, layout=None, **kwargs):
+
+class RecordedInputData(InputData):
+    """Host staging of the spans, pages and state blocks the test recorded
+    on each sequence, for tests that drive the runner without an engine
+    core."""
+
+    def stage_sequences(self, seqs, rows=None, *, layout=None, **kwargs):
+        if rows is None:
+            rows = recorded_rows(seqs)
         if layout is None:
             layout = recorded_layout(self, seqs)
-        return super().stage_sequences(seqs, layout=layout, **kwargs)
+        return super().stage_sequences(seqs, rows, layout=layout, **kwargs)
+
+    def stage_and_set_input(self, seqs, rows=None, **kwargs):
+        self.stage_sequences(seqs, rows, **kwargs)
+        self.copy_to_input_buffer()
 
 
 def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
@@ -54,19 +93,23 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
     the worker hands it to the runner: ``width`` ids per row, the context
     before each row's uncached last token (``ctx``, default the records')
     and the rows' sampling parameters, and the records' recurrent-state
-    blocks when they hold any. Page-table rows are 0."""
+    blocks when they hold any; the host section names the records' ids and
+    request slots. Page-table rows are 0."""
     n = len(seqs)
-    meta = np.zeros((n, ROW_W), dtype=np.int64)
-    meta[:, RowField.CTX] = [len(s.token_ids) - 1 for s in seqs] if ctx is None else ctx
-    meta[:, RowField.QLEN] = width
-    meta[:, RowField.PAGES] = 1
+    ctx = [len(s.token_ids) - 1 for s in seqs] if ctx is None else list(ctx)
     blocks = [getattr(s, "state_blocks", None) for s in seqs]
     state = (np.asarray(blocks, dtype=np.int64)
-             if blocks and all(b is not None for b in blocks) else None)
-    plan = Plan(encode_rows(
-        meta, np.zeros(n * width, dtype=np.int64), pack_sampling(seqs, vocab_size),
-        num_decode=n, decode_width=width, state=state,
-    ))
+             if blocks and all(b is not None for b in blocks) else np.zeros((n, 0), dtype=np.int64))
+    words = np.frombuffer(encode_host_rows(
+        seqs, ctx, [[0] * width] * n, vocab_size=vocab_size,
+        layout=(np.zeros(n, dtype=np.int64).tobytes(), np.ones(n, dtype=np.int64).tobytes(),
+                state.tobytes()),
+        state_width=state.shape[1], num_decode=n, decode_width=width,
+    ), dtype=np.int64).copy()
+    plan = Plan(None, words)
+    # The rows' requests, as the engine core names them.
+    plan.view("seq")[:] = [getattr(s, "seq_id", 0) for s in seqs]
+    plan.view("req")[:] = [getattr(s, "_core_req", None) or 0 for s in seqs]
     return plan, DeviceStep(plan, torch.from_numpy(plan.words.copy()).to(device))
 
 

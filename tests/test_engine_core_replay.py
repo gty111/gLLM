@@ -51,6 +51,31 @@ def _check_oracle(trace, specs, *, aborted=()):
             assert got == want, spec.seq_id
 
 
+def test_prefetched_verify_fills_prefill_at_launch():
+    requests = [
+        Spec(1, [91, 92, 93, 94], 48, 0),
+        Spec(2, list(range(100, 112)), 8, 2),
+        Spec(3, list(range(200, 500)), 8, 2),
+    ]
+    driver = RustDriver(
+        pages=500, prefix=True, method="chunked_prefill", state=2,
+        spec_k=3, snapshot_alignment=8, maxp=64,
+    )
+    driver.policy.speculate = lambda seq_ids: bool(seq_ids)
+    free = driver.num_free_pages()
+    trace = run(driver, requests)
+    mixed = next(rows for rows, _ in trace.plans if any(row[0] == 2 for row in rows))
+    assert [row[0] for row in mixed] == [1, 2, 3]
+    assert mixed[0][4] and mixed[0][2] == 4
+    assert mixed[1][1:3] == (0, 12)
+    assert mixed[2][1:3] == (0, 48)
+    assert all(len({row[0] for row in rows}) == len(rows) for rows, _ in trace.plans)
+    _check_oracle(trace, requests)
+    assert trace.finished == {1, 2, 3}
+    assert not trace.errors
+    assert driver.num_free_pages() == free
+
+
 def _blocks_as_sets(plan):
     """A recorded plan with each row's state blocks as a set: the core
     moves a verify's committed block first, which the recorded scheduler
@@ -298,3 +323,132 @@ def test_pipeline_aborts_return_every_page(pp, method, pages, seed):
     _check_oracle(trace, specs, aborted=aborted)
     assert trace.finished == {s.seq_id for s in specs}
     assert driver.num_free_pages() == pages
+
+
+@pytest.mark.parametrize("pp,spec_k,pages", [(1, 3, 400), (1, 3, 60), (2, 0, 60)])
+def test_logprob_rows_follow_their_requests(pp, spec_k, pages):
+    """Each row carries its request's logprob counts, and prompt logprobs
+    only until the core received them (the driver checks every plan; a
+    small cache preempts some prompts after that). No speculative step
+    carries either, and every prompt's logprobs arrive."""
+    specs = mm_workload(91)
+    with_logprobs = {s.seq_id for s in specs if s.seq_id % 5 == 0}
+    driver = RustDriver(pages=pages, prefix=True, method="chunked_prefill", pp=pp,
+                        spec_k=spec_k, logprobs=with_logprobs)
+    trace = run(driver, specs)
+    _check_oracle(trace, specs)
+    assert driver.wants_prompt and driver.wants_prompt <= driver.prompt_sent | set(trace.errors)
+    if spec_k:
+        # Requests without logprobs still speculate.
+        assert any(row[4] for rows, _ in trace.plans for row in rows)
+
+
+@pytest.mark.parametrize("pages,prefix,state,spec_k,per_slot,disagg", [
+    pytest.param(400, True, None, 0, 4, 0.0, marks=pytest.mark.core),
+    pytest.param(40, True, 1, 0, 16, 0.0, marks=pytest.mark.core),
+    (24, False, None, 3, 4, 0.0),
+    (60, True, 4, 3, 16, 0.5),
+    (16, True, None, 0, 8, 0.0),
+])
+def test_media_rows_live_in_core_slots(pages, prefix, state, spec_k, per_slot, disagg):
+    """The core claims arena slots for a prompt's image rows and releases them
+    once the prompt is computed or the request retires; the device writes the
+    rows there when a plan names the slots and every prefill reads its images
+    back from them. Slots share the arena with KV pages and state blocks."""
+    specs = mm_workload(95 + pages, disagg_rate=disagg)
+    kw = dict(pages=pages, prefix=prefix, method="chunked_prefill", state=state,
+              spec_k=spec_k, spec_max_batch=4 if spec_k else 0, mm_rows_per_slot=per_slot,
+              remote_media=disagg > 0)
+    free = RustDriver(**kw).num_free_pages()
+    driver = RustDriver(**kw)
+    trace = run(driver, specs)
+    _check_oracle(trace, specs)
+    assert driver.mm_claims > 0
+    assert driver.num_free_pages() == free
+
+
+def test_media_items_are_shared_and_pinned():
+    """An item claimed for an outside encoder before admission is cached
+    only once it is unpinned whole; then another prompt with the same key
+    shares it. Unheld items stay cached until their slots are wanted, and a
+    claim never admitted is dropped at its unpin."""
+    from engine_core_sim import PAD, VOCAB, media_items
+
+    kw = dict(pages=40, prefix=False, method="chunked_prefill", mm_rows_per_slot=4,
+              remote_media=True)
+    free = RustDriver(**kw).num_free_pages()
+    driver = RustDriver(**kw)
+    core = driver.core
+    image = [VOCAB + 100 + j for j in range(10)]
+    head, tail = list(range(3, 15)), list(range(3, 9))
+    spec = Spec(9, head + [PAD] * 10 + tail, 3, 0, hash_prompt=head + image + tail)
+    (key, rows, _, _), = media_items(spec)
+    hit, slots, zero, _ = core.claim_media(7, 0, key, 3)
+    assert not hit and len(slots) == 3 and zero == [] and core.media_slots() == 3
+    # Still pinned: another prompt with the same key gets its own copy.
+    hit, other, _, _ = core.claim_media(8, 0, key, 3)
+    assert not hit and not set(other) & set(slots)
+    driver.gpu.write_mm(slots, rows, 4)
+    core.unpin(7, 0, True)
+    core.unpin(8, 0, False)  # partly written, and never admitted
+    # Cached, and held by no request: reclaimable, not in use.
+    assert core.media_slots() == 0
+    trace = run(driver, [spec])
+    _check_oracle(trace, [spec])
+    assert driver.mm_hits == 1 and driver.mm_claims == 0
+    core.check()
+    # Finished, the item stays cached and counts as free pages.
+    assert core.media_slots() == 0 and driver.num_free_pages() == free
+    # An unpin drops a claim whose request never came.
+    core.claim_media(10, 0, key + 1, 2)
+    assert core.media_slots() == 2
+    core.unpin(10, 0, True)
+    assert core.media_slots() == 0
+    core.check()
+
+
+def test_sleep_drops_cached_media():
+    """Sleep mode discards the arena: a cached media item must not be hit
+    after ``drop_cached_contents`` (it would read zeroed rows), with or
+    without a prefix cache."""
+    from engine_core_sim import PAD, VOCAB, media_items
+
+    for prefix in (False, True):
+        driver = RustDriver(pages=40, prefix=prefix, method="chunked_prefill",
+                            mm_rows_per_slot=4, remote_media=True)
+        core = driver.core
+        image = [VOCAB + 100 + j for j in range(10)]
+        head, tail = list(range(3, 15)), list(range(3, 9))
+        spec = Spec(9, head + [PAD] * 10 + tail, 3, 0, hash_prompt=head + image + tail)
+        (key, rows, _, _), = media_items(spec)
+        _, slots, _, _ = core.claim_media(7, 0, key, 3)
+        driver.gpu.write_mm(slots, rows, 4)
+        core.unpin(7, 0, True)
+        assert core.media_slots() == 0  # cached, held by nobody
+        assert core.drop_cached_contents() >= 3
+        core.check()
+        hit, _, _, _ = core.claim_media(10, 0, key, 3)
+        assert not hit
+        core.unpin(10, 0, False)
+        core.check()
+
+
+@pytest.mark.parametrize("spec_k", [0, 3])
+def test_host_buffers_collect_like_lists(spec_k):
+    """A runner may hand the core its host buffers' bytes (sampled tokens,
+    a speculative step's token grid, sampled-token logprobs) instead of
+    lists: the front end receives the same packages either way."""
+    specs = mm_workload(91)
+    with_logprobs = {s.seq_id for s in specs if s.seq_id % 5 == 0}
+    traces = []
+    for host in (False, True):
+        driver = RustDriver(pages=400, prefix=True, method="chunked_prefill", spec_k=spec_k,
+                            logprobs=with_logprobs, host_buffers=host)
+        traces.append(run(driver, specs))
+    _check_oracle(traces[1], specs)
+    assert traces[0].events == traces[1].events
+    assert traces[0].packages == traces[1].packages
+    from gllm.distributed.wire import decode_output
+
+    sent = [lp for data in traces[1].packages for lp in (decode_output(data).logprobs or []) if lp]
+    assert sent, "no sampled-token logprobs reached the front end"

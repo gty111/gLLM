@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures::{Stream, StreamExt as _};
 use serde_json::{Map, Value, json};
-use vllm_chat::{AssistantBlockKind, AssistantContentBlock, ChatEvent, FinishReason};
+use vllm_chat::{AssistantBlockKind, AssistantContentBlock, ChatEvent, ChatTokenUsage, FinishReason};
 
 use super::chat::{finish_error, submit_error};
 use super::types::ChatCompletionRequest;
@@ -684,9 +684,13 @@ fn base_response(req: &Value, id: &str, created_at: u64, model: &str, has_tools:
     })
 }
 
-fn usage(prompt: usize, completion: usize) -> Value {
-    json!({"input_tokens": prompt, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-           "output_tokens": completion, "output_tokens_details": {"reasoning_tokens": 0},
+fn usage(u: &ChatTokenUsage) -> Value {
+    let (prompt, completion) = (u.prompt_token_count, u.output_token_count);
+    let cache = &u.prompt_cache_usage;
+    json!({"input_tokens": prompt,
+           "input_tokens_details": {"cached_tokens": cache.cached_token_count,
+                                    "cache_write_tokens": cache.cache_creation_token_count},
+           "output_tokens": completion, "output_tokens_details": {"reasoning_tokens": u.reasoning_tokens},
            "total_tokens": prompt + completion})
 }
 
@@ -947,7 +951,7 @@ async fn collect(
                 let has_output = !text.trim().is_empty() || !calls.is_empty();
                 merge(&mut response, completion_fields(&finish_reason, &reasoning, has_output, None));
                 response["output"] = json!(output);
-                response["usage"] = usage(u.prompt_token_count, u.output_token_count);
+                response["usage"] = usage(&u);
                 ctx.save(&response);
                 return Ok(Json(response).into_response());
             }
@@ -1089,7 +1093,7 @@ fn stream_events(
                         tool_error = Some(err.message);
                     }
                     finish = finish_reason;
-                    usage_v = usage(u.prompt_token_count, u.output_token_count);
+                    usage_v = usage(&u);
                     break;
                 }
                 _ => {}
@@ -1127,5 +1131,23 @@ fn stream_events(
         ctx.save(&final_response);
         let kind = format!("response.{}", final_response["status"].as_str().unwrap_or("completed"));
         yield Ok(ev(&kind, json!({"response": final_response})));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_reports_cache_and_reasoning_tokens() {
+        let mut u = ChatTokenUsage { reasoning_tokens: 7, ..Default::default() };
+        u.engine.prompt_token_count = 100;
+        u.engine.output_token_count = 20;
+        u.engine.prompt_cache_usage.cached_token_count = 64;
+        u.engine.prompt_cache_usage.cache_creation_token_count = 32;
+        let v = usage(&u);
+        assert_eq!(v["input_tokens_details"], json!({"cached_tokens": 64, "cache_write_tokens": 32}));
+        assert_eq!(v["output_tokens_details"], json!({"reasoning_tokens": 7}));
+        assert_eq!(v["total_tokens"], 120);
     }
 }

@@ -264,6 +264,7 @@ class Qwen3_VisionTransformer(nn.Module):
                     act_fn=self.act_fn,
                     norm_layer=norm_layer,
                     quant_config=quant_config,
+                    attention_backend=attention_backend,
                 )
                 for layer_idx in range(vision_config.depth)
             ]
@@ -479,6 +480,10 @@ class Qwen3LLMForCausalLM(Qwen3ForCausalLM):
                 self.lm_head.tie_weights(self.model.embed_tokens)
 
 class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
+    # Prompts put a timestamp before each temporal frame group of a video, so
+    # each group takes its own rotary positions (see ``multimodal/mrope.py``).
+    mrope_per_frame_video = True
+
 
     def __init__(self, config, language_model_type=Qwen3LLMForCausalLM):
         super().__init__()
@@ -524,11 +529,13 @@ class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=quant_config,
                 attention_backend=getattr(
-                    config, "attention_backend", "flashinfer"
+                    config, "vision_attention_backend", "flashinfer"
                 ),
             )
 
         if self.use_deepstack:
+            # One fixed buffer per level, read in place by the forward (and
+            # the graphs that capture it); rows without media stay zero.
             self.deepstack_input_embeds = [
                 torch.zeros(
                     config.max_num_batched_tokens,
@@ -613,20 +620,11 @@ class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
 
         num_tokens = deepstack_input_embeds.size(1)
         end = offset + num_tokens
-        cur_len = self.deepstack_input_embeds[0].size(0)
-        if end > cur_len:
-            # Grow to at least ``end`` rows. We don't preserve the existing
-            # contents because the runner zeros the buffer before writing
-            # chunks anyway; a fresh ``zeros`` is cheaper than a copy.
-            self.deepstack_input_embeds = [
-                torch.zeros(
-                    end,
-                    self.config.text_config.hidden_size,
-                    device=self.deepstack_input_embeds[0].device,
-                    dtype=self.deepstack_input_embeds[0].dtype,
-                )
-                for _ in range(self.deepstack_num_level)
-            ]
+        # The buffer keeps its address: captured graphs read it in place.
+        if end > self.deepstack_input_embeds[0].size(0):
+            raise RuntimeError(
+                f"deepstack rows {offset}:{end} exceed the "
+                f"{self.deepstack_input_embeds[0].size(0)}-row buffer")
         for idx in range(self.deepstack_num_level):
             self.deepstack_input_embeds[idx][offset:end].copy_(
                 deepstack_input_embeds[idx]

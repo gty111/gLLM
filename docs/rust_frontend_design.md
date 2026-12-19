@@ -100,6 +100,7 @@ Output {
   logprobs, prompt_logprobs, finished,
   errors: {seq_id: message}, control_ack: None | map,
   error_codes: {seq_id: code},  # absent = KV-cache capacity error
+  prompt_cache: {seq_id: [cached, written]},  # prefix-cache tokens, with the first token
 }
 ```
 
@@ -159,8 +160,10 @@ Behaviour that differs from the Python front end:
   the reasoning (free text up to `</think>`, then the schema), so the tokens
   right after `</think>` may differ; the output still satisfies the schema.
 - Media are passed as data URLs or http(s) URLs; bare local paths are not
-  fetched. JPEG decoding matches PIL only with libturbojpeg on the loader path;
-  video needs an `ffmpeg` executable on `PATH`.
+  fetched. JPEG decoding matches PIL only with libturbojpeg, looked up in the
+  `lib/` directory of the `--python` environment, then on the loader path
+  (the encoder service looks it up the same way); video needs an `ffmpeg`
+  executable on `PATH`.
 
 Also done: encoder disaggregation (the LM front end sends skeleton prompts and
 raw items as `disagg_items`), multi-node launch modes, the binary built by

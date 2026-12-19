@@ -96,7 +96,7 @@ The server is the `gllm-frontend` binary (Rust, built and installed by
 engine arguments go after `--`:
 
 ```bash
-# Front-end flags: 'gllm-frontend -h'; engine flags: 'python -m gllm.entrypoints.engine_server -h'
+# Front-end flags: 'gllm-frontend -h'; engine flags: 'python -m gllm.entrypoints.worker -h'
 gllm-frontend --model-path $MODEL_PATH --port 8000 -- --tp 2
 ```
 
@@ -106,13 +106,28 @@ Media are given as data URLs or http(s) URLs (request bodies up to
 `conda install libjpeg-turbo`), and video inputs need an `ffmpeg` executable on
 `PATH`; the server warns at startup when a multimodal model is missing either.
 
-### Interactive Offline Chat
-```bash
-python examples/chat.py --model $MODEL_PATH
+### Offline Inference
+
+`gllm.LLM` runs the same Rust front end in-process (tokenizer, chat template,
+media preprocessing, sampling defaults), so offline and online requests behave
+the same. Engine arguments are the ones after `--` above, with underscores:
+
+```python
+from gllm import LLM
+
+llm = LLM(MODEL_PATH, tp_size=2)
+# Raw prompts or token ids, no chat template (POST /inference/v1/generate).
+outputs = llm.generate(prompts=["The capital of France is"], output_lens=[16])
+print(outputs[0].text, outputs[0].token_ids)
+# Chat messages, images included (POST /v1/chat/completions).
+replies = llm.chat([{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+    {"type": "text", "text": "What is in this image?"}]}], max_tokens=64)
+print(replies[0].text)
 ```
 
-### Offline Batch Inference
 ```bash
+python examples/chat.py --model $MODEL_PATH
 python examples/batch_inference.py --model $MODEL \
     --sharegpt-path $SHARE_GPT_PATH --num-prompt $NUM_PROMPT \
     --gpu-memory-util $GPU_MEMORY_UTIL
@@ -120,25 +135,23 @@ python examples/batch_inference.py --model $MODEL \
 
 ### Launch OpenAI-Compatible Server (Multi-node)
 
-gLLM supports three launch modes: (1) `normal` for single-node multiple GPUs, (2) `master` for multi-node deployment, and (3) `slave` for multi-node deployment.
+`--tp/--pp/--dp` give the global sizes; with `--nnodes N` every node runs an
+even, contiguous share of the ranks. Node 0 runs the front end, the other nodes
+run only workers:
 
-To launch the master instance (front end plus its workers):
 ```bash
+# Node 0
 gllm-frontend --model-path $MODEL_PATH --port $PORT -- \
-    --master-port $MASTER_PORT --pp $PP --launch-mode master --ranks $RANKS
-```
-To launch the slave instance (workers only):
-```bash
-python -m gllm.entrypoints.engine_server --host $HOST \
-    --master-addr $MASTER_ADDR --master-port $MASTER_PORT \
-    --model-path $MODEL_PATH --pp $PP --launch-mode slave --ranks $RANKS
+    --pp $PP --nnodes 2 --node-rank 0 --master-addr $NODE0_ADDR --master-port $MASTER_PORT
+# Node 1
+gllm-frontend --model-path $MODEL_PATH -- \
+    --pp $PP --nnodes 2 --node-rank 1 --master-addr $NODE0_ADDR --master-port $MASTER_PORT
 ```
 
 > **Notes:**
-> - Ensure `$MASTER_PORT` and `$MASTER_ADDR` in the slave instance match those in the master instance
-> - Ensure the slave instance can connect to the master instance using `$MASTER_ADDR`
-> - Ensure the master instance can connect to the slave instance using `$HOST`
-> - Ensure `$PP` matches `$RANKS` across instances (e.g., if `$PP=4` and master has `$RANKS=0,1`, then slave must have `$RANKS=2,3`)
+> - Every node passes the same engine arguments except `--node-rank`
+> - The nodes reach each other at the address of the interface that routes to
+>   `--master-addr`; pass `--node-addr` to choose another one
 > - Set environment variables `NCCL_SOCKET_IFNAME` and `NCCL_IB_DISABLE` properly
 
 ### Client Completions
@@ -199,6 +212,18 @@ numpages = {17},
 keywords = {LLM, Inference, Parallelism, Pipeline Bubbles, Throttling, Runtime},
 location = {},
 series = {SC '25}
+}
+```
+
+```
+@misc{guo2025rserveoverlappingencodingprefill,
+title={RServe: Overlapping Encoding and Prefill for Efficient LMM Inference},
+author={Tianyu Guo and Tianming Xu and Xianjie Chen and Junru Chen and Nong Xiao and Xianwei Zhang},
+year={2025},
+eprint={2509.24381},
+archivePrefix={arXiv},
+primaryClass={cs.DC},
+url={https://arxiv.org/abs/2509.24381}
 }
 ```
 

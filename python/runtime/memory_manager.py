@@ -1,8 +1,8 @@
-from collections import deque
 from dataclasses import dataclass, field
 from math import lcm
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from logger import logger
@@ -686,6 +686,7 @@ class Segment:
         qk_rope_head_dim: int = 0,
         mla_cache_fp8: bool = False,
         dsv4_kv_cache_config: Optional[DeepseekV4KVCacheConfig] = None,
+        index_key_fp8: bool = False,
     ):
         """``num_layers`` here is the number of layers that *actually consume
         KV pages*. For text-only / non-hybrid models that's the full decoder
@@ -699,7 +700,8 @@ class Segment:
         post-norm+rope key is a single-head ``index_head_dim`` (128) vector per
         token that cannot be derived from the MLA latent (it comes from a
         separate ``wk`` projection), so it needs its own paged cache written by
-        the same ``slot_mapping`` as the MLA latent.
+        the same ``slot_mapping`` as the MLA latent. ``index_key_fp8`` adds
+        the packed FP8 copy that DSA's FP8 scoring reads.
         """
         self.num_layers = num_layers
         self.num_pages = cache.num_slots
@@ -761,16 +763,18 @@ class Segment:
         if index_head_dim > 0 and dsv4_kv_cache_config is None:
             index = cache.tensor("index_key")
             self.index_k_cache = [index[:, layer] for layer in range(num_layers)]
-            # DSA FP8 indexer scoring: a parallel paged FP8 index-K cache in the
-            # 132-byte block-contiguous layout the deep_gemm paged-MQA-logits
-            # kernel reads (per page: [page_size*index_head_dim fp8][page_size*
-            # (index_head_dim/128)*4 scale]). ``index_head_dim`` (128) => 128 fp8
-            # + 4 scale = 132 bytes/token.
-            index_fp8 = cache.tensor("index_key_fp8")
-            self.index_fp8_bytes = index_fp8.shape[-1] // page_size
-            self.index_k_fp8_cache = [
-                index_fp8[:, layer] for layer in range(num_layers)
-            ]
+            self.index_k_fp8_cache = None
+            if index_key_fp8:
+                # DSA FP8 indexer scoring: a parallel paged FP8 index-K cache in
+                # the 132-byte block-contiguous layout the deep_gemm paged-MQA-
+                # logits kernel reads (per page: [page_size*index_head_dim fp8]
+                # [page_size*(index_head_dim/128)*4 scale]). ``index_head_dim``
+                # (128) => 128 fp8 + 4 scale = 132 bytes/token.
+                index_fp8 = cache.tensor("index_key_fp8")
+                self.index_fp8_bytes = index_fp8.shape[-1] // page_size
+                self.index_k_fp8_cache = [
+                    index_fp8[:, layer] for layer in range(num_layers)
+                ]
         else:
             self.index_k_cache = None
             self.index_k_fp8_cache = None
@@ -871,11 +875,13 @@ class MemoryManager:
         kv_head_dim: int,
         vocab_size: int,
         use_mla: bool = False,
+        kv_dtype: Optional[torch.dtype] = None,
         ssm_cache_config: Optional[SSMCacheConfig] = None,
         dsv4_state_cache_config: Optional[DeepseekV4StateCacheConfig] = None,
         dsv4_kv_cache_config: Optional[DeepseekV4KVCacheConfig] = None,
         max_running_seqs: int = 256,
         index_head_dim: int = 0,
+        index_key_fp8: bool = False,
         qk_rope_head_dim: int = 0,
         mla_cache_fp8: bool = False,
         speculative_num_draft_tokens: int = 0,
@@ -903,6 +909,10 @@ class MemoryManager:
             kv_layer_rows_aligned: pad each explicit K/V cache entry to a
                 whole number of one layer's K page, so a single page-major
                 view addresses every layer's K (or V) page as one row.
+            kv_dtype: dtype of the explicit K/V banks (``None``: ``dtype``).
+            index_head_dim: width of a per-layer indexer key bank (0: none).
+            index_key_fp8: also keep DSA's packed FP8 copy of that bank. Each
+                optional bank is allocated only when its model asks for it.
         """
         self.gpu_memory_util = gpu_memory_util
         self.num_layers = num_layers
@@ -910,10 +920,13 @@ class MemoryManager:
         self.kv_head_num = kv_head_num
         self.kv_head_dim = kv_head_dim
         self.dtype = dtype
+        self.kv_dtype = dtype if kv_dtype is None else kv_dtype
         self.vocab_size = vocab_size
         self.use_mla = use_mla
-        # DeepSeek Sparse Attention indexer key cache head dim (0 = disabled).
+        # Indexer key cache head dim (0 = disabled), and whether DSA's packed
+        # FP8 copy is kept beside it.
         self.index_head_dim = index_head_dim
+        self.index_key_fp8 = index_head_dim > 0 and index_key_fp8
         # MLA rope head dim, needed to size the native FP8 MLA cache layout.
         self.qk_rope_head_dim = qk_rope_head_dim
         # Whether the MLA latent cache is stored natively in FP8 (DSA). Default
@@ -943,14 +956,17 @@ class MemoryManager:
         # not even GPU memory). ``_rep_pool`` is a ``[num_slots + 1, vocab]``
         # tensor: row 0 is an immutable all-ones sentinel reused for every
         # seq with ``repetition_penalty == 1.0`` (multiplying through it is a
-        # no-op), rows ``1..num_slots`` are per-seq persistent rows. Each seq
-        # incrementally scatters only its newly generated token(s) into its
-        # row, and the per-step ``[batch, vocab]`` mask is a single
-        # ``index_select`` gather over the slot ids -- O(batch) work per step
-        # instead of the previous O(sum(len(token_ids))) full rebuild.
+        # no-op), rows ``1..num_slots`` are per-request persistent rows. A row
+        # is seeded with its request's prompt; each output reaches it on the
+        # device, and the per-step ``[batch, vocab]`` mask is a single
+        # ``index_select`` gather over the rows.
         self.max_running_seqs = max_running_seqs
         self._rep_pool: Optional[torch.Tensor] = None
-        self._rep_free_slots: Optional[deque] = None
+        # The request (seq id) whose history each pool row holds, -1 for
+        # none. The engine core hands each request with a penalty its row and
+        # passes it to a later request once the holder is released, which
+        # then seeds it afresh.
+        self._rep_owner: Optional[np.ndarray] = None
 
     @property
     def use_ssm_cache(self) -> bool:
@@ -1040,6 +1056,7 @@ class MemoryManager:
             qk_rope_head_dim=self.qk_rope_head_dim,
             mla_cache_fp8=self.mla_cache_fp8,
             dsv4_kv_cache_config=self.dsv4_kv_cache_config,
+            index_key_fp8=self.index_key_fp8,
         )
 
         if self.ssm_cache_config is not None:
@@ -1091,7 +1108,7 @@ class MemoryManager:
         cache_names = ", ".join(arena.allocator.cache_type_names)
         logger.info(
             "%s cache arena: %.2f GiB, physical page %.2f KB; registered caches: "
-            "%s; KV=%d pages (%d tokens/page, %.2f KB/token)",
+            "%s; KV=%d pages (%d tokens/page, %.2f KB/token: %s)",
             "Warmup",
             committed_bytes / (1 << 30),
             physical_page_bytes / 1024,
@@ -1099,6 +1116,7 @@ class MemoryManager:
             self.num_pages,
             self.page_size,
             kv_slot_bytes / (1024 * self.page_size),
+            self.kv_bank_summary(kv_layout),
         )
         if usable_ssm_slots is not None:
             logger.info(
@@ -1125,6 +1143,14 @@ class MemoryManager:
         self.kv_cache_dtype = "auto"
         self.k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
         self.v_scale = self.k_scale
+
+    def kv_bank_summary(self, layout: CacheLayout) -> str:
+        """Each K/V-page bank's share of a token, so an allocated but unused
+        bank shows in the startup log."""
+        return ", ".join(
+            f"{tensor.name} {tensor.nbytes / (1024 * self.page_size):.2f} KB"
+            for tensor in layout.tensors
+        )
 
     @staticmethod
     def _agree_page_grid(layouts) -> Tuple[int, Dict[str, int]]:
@@ -1174,8 +1200,13 @@ class MemoryManager:
         torch.cuda.empty_cache()
         free_mem = self.usable_free()
         initial_bytes = arena.allocator.num_physical_pages * arena.physical_page_bytes
-        margin = max(1 << 30, 3 * transient_peak // 4)
-        headroom = max(transient_peak, reserve_growth) + margin
+        # ``reserve_growth`` is the allocator's footprint for the peak forward,
+        # fragmentation included; the margin on the live peak covers the
+        # fragmentation other batch shapes may add.
+        headroom = max(
+            reserve_growth + (1 << 30),
+            transient_peak + max(1 << 30, 3 * transient_peak // 4),
+        )
         # Allow for driver allocation granularity at the end of the mapping.
         candidate_slots = 0
         if free_mem >= headroom:
@@ -1322,8 +1353,8 @@ class MemoryManager:
             )
             tensors.extend(
                 (
-                    CacheTensorLayout("key", self.dtype, shape),
-                    CacheTensorLayout("value", self.dtype, shape),
+                    CacheTensorLayout("key", self.kv_dtype, shape),
+                    CacheTensorLayout("value", self.kv_dtype, shape),
                 )
             )
         else:
@@ -1357,36 +1388,34 @@ class MemoryManager:
                 )
 
         if self.index_head_dim > 0 and self.dsv4_kv_cache_config is None:
-            if self.index_head_dim % _DSA_FP8_TILE:
-                raise ValueError(
-                    f"index_head_dim {self.index_head_dim} must be divisible by "
-                    f"{_DSA_FP8_TILE}"
+            tensors.append(
+                CacheTensorLayout(
+                    "index_key",
+                    self.dtype,
+                    (self.num_layers, self.page_size, self.index_head_dim),
                 )
-            index_fp8_bytes = self.index_head_dim + (
-                self.index_head_dim // _DSA_FP8_TILE
-            ) * 4
-            tensors.extend(
-                (
-                    CacheTensorLayout(
-                        "index_key",
-                        self.dtype,
-                        (self.num_layers, self.page_size, self.index_head_dim),
-                    ),
+            )
+            if self.index_key_fp8:
+                if self.index_head_dim % _DSA_FP8_TILE:
+                    raise ValueError(
+                        f"index_head_dim {self.index_head_dim} must be divisible by "
+                        f"{_DSA_FP8_TILE}"
+                    )
+                index_fp8_bytes = self.index_head_dim + (
+                    self.index_head_dim // _DSA_FP8_TILE
+                ) * 4
+                tensors.append(
                     CacheTensorLayout(
                         "index_key_fp8",
                         torch.uint8,
-                        (
-                            self.num_layers,
-                            self.page_size * index_fp8_bytes,
-                        ),
-                    ),
+                        (self.num_layers, self.page_size * index_fp8_bytes),
+                    )
                 )
-            )
         if self.kv_layer_rows_aligned and self.dsv4_kv_cache_config is None:
             # K and V banks start at multiples of one layer's page (row); a
             # trailing pad makes the entry a multiple too, so row r of layer l
             # in entry p is row ``p * rows_per_entry + l`` of a row view.
-            row = self.page_size * self.kv_head_num * self.kv_head_dim * get_dtype_bytes(self.dtype)
+            row = self.page_size * self.kv_head_num * self.kv_head_dim * get_dtype_bytes(self.kv_dtype)
             used = CacheLayout("kv_cache", tuple(tensors)).entry_bytes
             pad = -used % row
             if pad:
@@ -1512,116 +1541,67 @@ class MemoryManager:
             self.v_scale,
         )
 
-    def _ensure_rep_pool(self) -> None:
-        if self._rep_pool is not None:
+    def _ensure_rep_rows(self, rows: int) -> None:
+        """Grow the pool (all-ones rows) to hold rows ``0 .. rows - 1``.
+
+        The engine core hands out rows compactly to running requests with a
+        penalty, so the pool stays within ``max_running_seqs`` rows in
+        steady state and is allocated in steps of that size."""
+        have = 0 if self._rep_pool is None else self._rep_pool.shape[0]
+        if rows <= have:
             return
-        num_slots = max(self.max_running_seqs, 1)
-        # +1 for the row-0 all-ones sentinel.
-        self._rep_pool = torch.ones(
-            (num_slots + 1, self.vocab_size), dtype=self.dtype, device="cuda"
-        )
-        self._rep_free_slots = deque(range(1, num_slots + 1))
+        rows = max(rows, have + max(self.max_running_seqs, 1) + (have == 0))
+        new_rows = torch.ones((rows - have, self.vocab_size), dtype=self.dtype, device="cuda")
+        self._rep_pool = new_rows if self._rep_pool is None else torch.cat([self._rep_pool, new_rows])
+        owner = np.full(rows, -1, dtype=np.int64)
+        if self._rep_owner is not None:
+            owner[:have] = self._rep_owner
+        self._rep_owner = owner
 
-    def _grow_rep_pool(self, extra: int) -> None:
-        """Append ``extra`` fresh all-ones rows to the pool.
-
-        Concurrent decode is normally bounded by ``max_running_seqs`` (the
-        scheduler caps each batch at that many rows), so this is a rare
-        safety valve rather than a steady-state path.
-        """
-        old_rows = self._rep_pool.shape[0]
-        new_rows = torch.ones((extra, self.vocab_size), dtype=self.dtype, device="cuda")
-        self._rep_pool = torch.cat([self._rep_pool, new_rows], dim=0)
-        self._rep_free_slots.extend(range(old_rows, old_rows + extra))
-
-    def free_rep_slot(self, seq: GenerationSequence) -> None:
-        if seq.rep_slot is None:
-            return
-        # Lazy reset: the row is re-filled with ones when the slot is handed
-        # to the next seq (see ``build_repetition_penalty_mask``), so we only
-        # need to return the id and clear the per-seq bookkeeping here.
-        if self._rep_free_slots is not None:
-            self._rep_free_slots.append(seq.rep_slot)
-        seq.rep_slot = None
-        seq.rep_filled = 0
-
-    def build_repetition_penalty_mask(self, seqs: List[GenerationSequence]):
+    def build_repetition_penalty_mask(self, seqs: List[GenerationSequence], seq_ids, rows,
+                                      penalties):
         """Return a ``[batch, vocab]`` scaling-penalty mask, or ``None``.
 
-        Incremental + persistent: every seq with ``repetition_penalty != 1.0``
-        owns a pool row that is updated with only its newly appended tokens
-        each step; the batch mask is gathered from those rows in one op.
-        Mirrors the semantics of the old from-scratch builder (penalty value
-        at already-seen token positions, 1.0 elsewhere).
+        ``seq_ids``, ``rows`` and ``penalties`` give each row's request, pool
+        row and penalty, as the engine core packed them (row 0, the all-ones
+        row, for none); a record of ``seqs`` is read only to seed a row.
+        Persistent: a row is seeded with its request's prompt (the record as
+        admitted) the first time the request is seen there; its outputs
+        reach the row on the device, as the next step's inputs
+        (:meth:`apply_resolved_repetition_tokens`) or through the
+        speculative commit. The batch mask gathers those rows in one op.
         """
-        active = [
-            seq
-            for seq in seqs
-            if getattr(seq, "repetition_penalty", 1.0) != 1.0
-            and seq.token_ids is not None
-        ]
-        if not active:
+        rows = np.asarray(rows, dtype=np.int64)
+        if not rows.any():
             return None
-
-        self._ensure_rep_pool()
-
-        # 1) Allocate slots for new seqs and collect the (slot, token) pairs
-        #    that still need scattering -- only the suffix of token_ids that
-        #    has not been seen yet (one token per decode step in steady state).
-        new_slots: List[int] = []
+        self._ensure_rep_rows(int(rows.max()) + 1)
+        owner = self._rep_owner
+        new_rows: List[int] = []
         new_tokens: List[int] = []
         new_pens: List[float] = []
-        reset_slots: List[int] = []
-        for seq in active:
-            if seq.rep_slot is None:
-                if not self._rep_free_slots:
-                    self._grow_rep_pool(self.max_running_seqs)
-                seq.rep_slot = self._rep_free_slots.popleft()
-                # Reset a (possibly reused) row back to the all-ones baseline
-                # (done in bulk below, after ``_grow_rep_pool`` may have
-                # rebuilt ``self._rep_pool`` via torch.cat).
-                reset_slots.append(seq.rep_slot)
-                seq.rep_filled = 0
-            n_total = len(seq.token_ids)
-            if n_total > seq.rep_filled:
-                suffix = seq.token_ids[seq.rep_filled :]
-                # Overlap scheduling represents an in-flight sampled token as a
-                # negative FutureMap slot.  It is not a vocabulary id (negative
-                # indexing would accidentally penalize a token near the end of
-                # the vocabulary).  The overlap runner scatters the resolved GPU
-                # token through ``apply_resolved_repetition_tokens`` below.
-                resolved = [token for token in suffix if token >= 0]
-                new_slots.extend([seq.rep_slot] * len(resolved))
-                new_tokens.extend(resolved)
-                new_pens.extend([seq.repetition_penalty] * len(resolved))
-                seq.rep_filled = n_total
+        reset_rows: List[int] = []
+        for i in np.flatnonzero(rows).tolist():
+            row, seq_id = int(rows[i]), int(seq_ids[i])
+            if owner[row] == seq_id:
+                continue
+            owner[row] = seq_id
+            seq = seqs[i]
+            reset_rows.append(row)
+            prompt = [token for token in seq.token_ids if token >= 0]
+            new_rows.extend([row] * len(prompt))
+            new_tokens.extend(prompt)
+            new_pens.extend([float(penalties[i])] * len(prompt))
 
-        # ``self._rep_pool`` is only stable to capture *after* the allocation
-        # loop, since ``_grow_rep_pool`` may have replaced it via torch.cat.
         pool = self._rep_pool
-        if reset_slots:
-            pool[reset_slots] = 1.0
-        if new_slots:
-            slot_t = async_tensor_h2d(new_slots, torch.long, "cuda", True)
+        if reset_rows:
+            pool[reset_rows] = 1.0
+        if new_rows:
+            row_t = async_tensor_h2d(new_rows, torch.long, "cuda", True)
             token_t = async_tensor_h2d(new_tokens, torch.long, "cuda", True)
             pen_t = async_tensor_h2d(new_pens, self.dtype, "cuda", True)
-            pool[slot_t, token_t] = pen_t
-
-        # 2) Gather the per-batch rows in a single op. Seqs with penalty 1.0
-        #    (or no slot) map to the row-0 all-ones sentinel.
-        batch_slots = [
-            (
-                seq.rep_slot
-                if (
-                    getattr(seq, "repetition_penalty", 1.0) != 1.0
-                    and seq.rep_slot is not None
-                )
-                else 0
-            )
-            for seq in seqs
-        ]
-        batch_slots_t = async_tensor_h2d(batch_slots, torch.long, "cuda", True)
-        return pool.index_select(0, batch_slots_t)
+            pool[row_t, token_t] = pen_t
+        batch_rows_t = async_tensor_h2d(rows.tolist(), torch.long, "cuda", True)
+        return pool.index_select(0, batch_rows_t)
 
     def apply_resolved_repetition_tokens(self, input_data) -> None:
         """Add overlap-resolved decode tokens to persistent penalty rows.
@@ -1637,19 +1617,12 @@ class MemoryManager:
         if mask is None or num_decodes <= 0:
             return
 
-        rows = []
-        slots = []
-        penalties = []
-        for row, seq in enumerate(input_data.seqs[:num_decodes]):
-            if (
-                getattr(seq, "repetition_penalty", 1.0) != 1.0
-                and getattr(seq, "rep_slot", None) is not None
-            ):
-                rows.append(row)
-                slots.append(seq.rep_slot)
-                penalties.append(seq.repetition_penalty)
+        pool_rows = np.asarray(input_data.rep_rows[:num_decodes])
+        rows = np.flatnonzero(pool_rows).tolist()
         if not rows:
             return
+        slots = pool_rows[rows].tolist()
+        penalties = np.asarray(input_data.rep_penalties)[rows].tolist()
 
         # Pinned + non_blocking: this runs on ``forward_stream`` right after the
         # forward is enqueued, and a pageable ``as_tensor(..., device=cuda)``

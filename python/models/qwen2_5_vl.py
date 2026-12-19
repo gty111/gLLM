@@ -751,7 +751,7 @@ class Qwen2_5_VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
                 config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 attention_backend=getattr(
-                    config, "attention_backend", "flashinfer"
+                    config, "vision_attention_backend", "flashinfer"
                 ),
             )
 

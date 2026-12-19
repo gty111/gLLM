@@ -431,12 +431,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         copy_slot_snapshots(ssm_state_working, src_idx, dst_idx)
 
     def _is_decode_batch(self, input_data: InputData) -> bool:
-        """All-decode batches have exactly one query token per sequence and
-        the seq is past prompt (``computed_prompt``). gllm partitions prefill
-        and decode batches in the scheduler so a single forward is
-        homogeneous; we still derive the answer from the batch's max query
-        length to stay robust against future fused-batch scheduling.
-        """
+        """All-decode batches have exactly one query token per row."""
         return getattr(input_data, "max_query_len", 1) == 1
 
     def _verify_conv(

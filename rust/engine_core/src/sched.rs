@@ -5,11 +5,15 @@
 //! replaced; the replay tests hold its recorded traces.
 
 use crate::config::{Config, ScheduleMethod};
-use crate::kv::KvCache;
-use crate::plan::{BatchPlan, Collected, Output};
+use crate::kv::{KvCache, MediaClaim};
+use crate::mm_rows::{self, MmRowsConfig, RowRef};
+use crate::plan::{BatchPlan, Collected, LogprobRow, Output, PromptLogprob};
 use crate::request::{Extras, Request};
 use crate::{bail, Result};
 use std::collections::{BTreeSet, HashMap, VecDeque};
+
+#[path = "check.rs"]
+mod check;
 
 /// One row of a scheduled step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +37,8 @@ struct Batch {
     rows: Vec<Row>,
     /// Query tokens reserved in the page tables for each decode row.
     width: usize,
+    /// Fill the remaining token and row budget when this batch reaches launch.
+    prefill_pending: bool,
 }
 
 /// Output slots reserved at launch, filled at completion.
@@ -58,6 +64,10 @@ struct Launched {
     /// may still read; released when this step completes.
     release_after: Vec<u32>,
     snapshots: Vec<(u32, u32)>,
+    /// A speculative step's requests whose state the device keeps for a
+    /// chained successor, in the device's order: the verify rows, then the
+    /// prefill rows that sample their first token.
+    cohort: Vec<u32>,
 }
 
 /// Executes plans. Calls come from the thread that ticks the core.
@@ -68,13 +78,14 @@ pub trait Runner {
     /// row the committed tokens (empty for a row that samples nothing) and
     /// any logprobs the row's request asked for.
     fn collect(&mut self, step: u64) -> Result<Collected>;
-    /// Whether the decode rows `seq_ids`, with `ctx` cached tokens each,
-    /// speculate this step. Asked only when the core reserved the verify
-    /// window for them.
-    fn speculate(&mut self, seq_ids: &[u64], ctx: &[usize]) -> Result<bool>;
-    /// Whether the speculative step for `seq_ids` can continue the one in
-    /// flight on the device; otherwise the core collects it first.
-    fn can_chain(&mut self, seq_ids: &[u64]) -> Result<bool>;
+    /// Whether the decode rows `seq_ids`, in request slots `reqs` with
+    /// `ctx` cached tokens each, speculate this step. Asked only when the
+    /// core reserved the verify window for them.
+    fn speculate(&mut self, seq_ids: &[u64], reqs: &[u32], ctx: &[usize]) -> Result<bool>;
+    /// Whether the speculative step for decode rows `seq_ids`, of resolved
+    /// top-k `top_ks` (1 for greedy rows), can continue the one in flight
+    /// on the device; otherwise the core collects it first.
+    fn can_chain(&mut self, seq_ids: &[u64], top_ks: &[i32]) -> Result<bool>;
 }
 
 /// Where a retired request's pages go.
@@ -94,6 +105,10 @@ pub struct Core {
     pub kv: KvCache,
     reqs: Vec<Option<Request>>,
     free_slots: Vec<u32>,
+    /// Repetition-penalty pool rows: returned rows, and how many were ever
+    /// handed out (row 0 is the runner's no-penalty row).
+    free_penalty_rows: Vec<u32>,
+    penalty_rows: u32,
     by_seq: HashMap<u64, u32>,
     /// Unowned device page-table rows, highest first.
     free_rows: Vec<u32>,
@@ -127,9 +142,15 @@ pub struct Core {
     pending_frees: Vec<u32>,
     next_step: u64,
     released: Vec<u32>,
+    /// Requests forgotten without ever being admitted to the runner (no
+    /// plan named their slot), until the runner takes them.
+    dropped: Vec<u64>,
     /// Snapshots written by the step being launched: `(page, block)`.
     captures: Vec<(u32, u32)>,
     outbox: Vec<Output>,
+    /// Set for a multimodal model: plans then carry what each prefill row
+    /// embeds (see [`BatchPlan::mm`]).
+    mm_rows: Option<MmRowsConfig>,
 }
 
 const NEW_TOKEN_RATIO_STEP: f64 = 0.05;
@@ -148,12 +169,24 @@ fn commit_state_column(req: &mut Request, col: usize) {
 /// token, within its remaining output budget.
 fn output_prefix_length(tokens: &[i32], remaining: usize, finish: &[i32], ignore_eos: bool) -> usize {
     let count = tokens.len().min(remaining);
-    if !ignore_eos {
-        if let Some(i) = tokens[..count].iter().position(|t| finish.contains(t)) {
+    if !ignore_eos
+        && let Some(i) = tokens[..count].iter().position(|t| finish.contains(t)) {
             return i + 1;
         }
-    }
     count
+}
+
+/// Record a prefix lookup's outcome for the request's usage report: the
+/// prompt tokens it skips, and the complete prompt pages beyond the `found`
+/// indexed ones, which its prefill registers. A lookup after the first token
+/// went out changes nothing.
+fn note_prompt_cache(req: &mut Request, found: usize, page_size: usize) {
+    if req.prompt_cache_sent {
+        return;
+    }
+    let cached = req.computed.min(req.raw_prompt_len);
+    let created = (req.raw_prompt_len / page_size).saturating_sub(found) * page_size;
+    req.prompt_cache = Some((cached as u32, created as u32));
 }
 
 impl Core {
@@ -171,6 +204,8 @@ impl Core {
             kv,
             reqs: Vec::new(),
             free_slots: Vec::new(),
+            free_penalty_rows: Vec::new(),
+            penalty_rows: 0,
             by_seq: HashMap::new(),
             free_rows,
             row_owner: vec![None; table_rows],
@@ -192,8 +227,10 @@ impl Core {
             pending_frees: Vec::new(),
             next_step: 0,
             released: Vec::new(),
+            dropped: Vec::new(),
             captures: Vec::new(),
             outbox: Vec::new(),
+            mm_rows: None,
         })
     }
 
@@ -216,14 +253,6 @@ impl Core {
         self.by_seq.get(&seq_id).map(|&r| self.rq(r))
     }
 
-    pub fn set_mrope_delta(&mut self, seq_id: u64, delta: i64) -> bool {
-        let Some(&r) = self.by_seq.get(&seq_id) else {
-            return false;
-        };
-        self.rq_mut(r).extras.mrope_delta = delta;
-        true
-    }
-
     pub fn add_request(
         &mut self,
         seq_id: u64,
@@ -242,7 +271,22 @@ impl Core {
         if extras.hash_prompt.as_ref().is_some_and(|ids| ids.len() != tokens.len()) {
             bail!("request {seq_id}: hash ids do not cover the prompt");
         }
-        let req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
+        if extras.media.iter().any(|&(_, rows, start, end)| rows == 0 || start >= end || end > tokens.len()) {
+            bail!("request {seq_id}: a media item is empty or outside the prompt");
+        }
+        let layout = &extras.layout;
+        if layout.item.len() != layout.pos.len() || layout.row.len() != layout.pos.len()
+            || !layout.pos.windows(2).all(|w| w[0] < w[1])
+            || layout.pos.last().is_some_and(|&p| p as usize >= tokens.len())
+            || layout.item.iter().zip(&layout.row).any(|(&i, &row)| {
+                extras.media.get(i as usize).is_none_or(|m| row as usize >= m.1)
+            })
+            || !layout.segments.len().is_multiple_of(mm_rows::SEGMENT_W)
+        {
+            bail!("request {seq_id}: media layout does not match its items");
+        }
+        let mut req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
+        self.kv.attach_media(&mut req)?;
         let r = match self.free_slots.pop() {
             Some(r) => {
                 self.reqs[r as usize] = Some(req);
@@ -256,6 +300,11 @@ impl Core {
         self.by_seq.insert(seq_id, r);
         self.prefill.push_back(r);
         Ok(())
+    }
+
+    /// Describe each step's multimodal prefill rows in its plan.
+    pub fn set_mm_rows(&mut self, cfg: MmRowsConfig) {
+        self.mm_rows = Some(cfg);
     }
 
     /// Bound how far a request's prefill may advance, or lift the bound.
@@ -274,8 +323,8 @@ impl Core {
         std::mem::take(&mut self.outbox)
     }
 
-    /// Drop the prefix cache before the arena's memory is discarded. Only
-    /// when no request is live.
+    /// Drop the prefix cache and cached media before the arena's memory is
+    /// discarded. Only when no request is live.
     pub fn drop_cached_contents(&mut self) -> Result<usize> {
         if self.num_live_requests() != 0 || self.num_launched() != 0 {
             bail!("cannot drop cached pages while requests are live");
@@ -287,6 +336,12 @@ impl Core {
     /// runner only with the next one (`BatchPlan::released`).
     pub fn take_released(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.released)
+    }
+
+    /// Requests the core forgot without a plan ever admitting them (aborted
+    /// or failed while waiting): no later plan names them.
+    pub fn take_dropped(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.dropped)
     }
 
     pub fn num_launched(&self) -> usize {
@@ -320,6 +375,35 @@ impl Core {
             && self.pending_errors.is_empty()
     }
 
+    /// The repetition-penalty pool row of request `r`, handed out on its
+    /// first launch; 0 without a penalty.
+    /// Row `idx`'s logprobs from a collected step. A request's prompt
+    /// logprobs go out once: a copy the runner computed again after a
+    /// preemption is dropped.
+    fn take_extras(req: &mut Request, got: &mut Collected, idx: usize) -> (Option<LogprobRow>, Option<Vec<PromptLogprob>>) {
+        let (logprobs, mut prompt) = got.take_extras(idx);
+        if prompt.is_some() {
+            if req.prompt_logprobs_sent {
+                prompt = None;
+            }
+            req.prompt_logprobs_sent = true;
+        }
+        (logprobs, prompt)
+    }
+
+    fn penalty_row(&mut self, r: u32) -> u32 {
+        let req = self.rq(r);
+        if req.extras.repetition_penalty == 1.0 || req.penalty_row > 0 {
+            return req.penalty_row;
+        }
+        let row = self.free_penalty_rows.pop().unwrap_or_else(|| {
+            self.penalty_rows += 1;
+            self.penalty_rows
+        });
+        self.rq_mut(r).penalty_row = row;
+        row
+    }
+
     /// Release a request's pages and recurrent state. A retired request also
     /// gives up its slot.
     fn free_pages(&mut self, r: u32) -> Result<()> {
@@ -333,12 +417,18 @@ impl Core {
         self.reqs[r as usize] = Some(req);
         res?;
         if self.rq(r).retired {
+            self.release_mm(r)?;
             let req = self.reqs[r as usize].take().unwrap();
             self.by_seq.remove(&req.seq_id);
             self.free_slots.push(r);
+            if req.penalty_row > 0 {
+                self.free_penalty_rows.push(req.penalty_row);
+            }
             // The runner only knows slots a plan has admitted.
             if req.sent_epoch.is_some() {
                 self.released.push(r);
+            } else {
+                self.dropped.push(req.seq_id);
             }
         }
         Ok(())
@@ -479,10 +569,15 @@ impl Core {
             let computed_prompt = req.computed_prompt();
             let eos = !req.ignore_eos && req.finish_tokens.contains(&tok);
             let at_max = d.pos + 1 - req.raw_prompt_len >= req.output_len;
+            let extras = Self::take_extras(&mut req, &mut got, d.idx);
+            let cache = if computed_prompt { req.take_prompt_cache() } else { None };
+            let prompt = if computed_prompt { req.take_prompt() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.push_row(d.seq_id, vec![tok], got.take_extras(d.idx));
+                out.push_row(d.seq_id, vec![tok], extras);
+                out.push_prompt_cache(d.seq_id, cache);
+                out.push_prompt(d.seq_id, prompt);
                 if eos || at_max {
                     self.retire(d.req, &mut out, Release::NextLaunch)?;
                 }
@@ -553,10 +648,15 @@ impl Core {
             let finished = computed_prompt
                 && ((!req.ignore_eos && req.finish_tokens.contains(&row[kept - 1]))
                     || req.generated() >= req.output_len);
+            let extras = Self::take_extras(&mut req, &mut got, d.idx);
+            let cache = if computed_prompt { req.take_prompt_cache() } else { None };
+            let prompt = if computed_prompt { req.take_prompt() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.push_row(d.seq_id, row[..kept].to_vec(), got.take_extras(d.idx));
+                out.push_row(d.seq_id, row[..kept].to_vec(), extras);
+                out.push_prompt_cache(d.seq_id, cache);
+                out.push_prompt(d.seq_id, prompt);
             }
             if finished {
                 let release = match defer.as_deref_mut() {
@@ -575,7 +675,7 @@ impl Core {
     /// Index the page closed by the committed token at `pos` once a launched
     /// step has written that token; until then remember it.
     fn register_boundary(&mut self, req: &mut Request, pos: usize, written: bool) -> Result<()> {
-        if (pos + 1) % self.cfg.page_size != 0 {
+        if !(pos + 1).is_multiple_of(self.cfg.page_size) {
             return Ok(());
         }
         if written {
@@ -891,11 +991,16 @@ impl Core {
                 self.defer_prefill(r, fresh, counts, &mut deferred)?;
                 continue;
             }
-            if self.kv.has_prefix() && self.rq(r).computed == 0 && !self.rq(r).extras.prompt_logprobs {
+            if self.kv.has_prefix() && self.rq(r).computed == 0 && !self.rq(r).owes_prompt_logprobs() {
                 let mut req = self.reqs[r as usize].take().unwrap();
                 let res = self.kv.retain_prefix(&mut req);
+                if let Ok(found) = res {
+                    note_prompt_cache(&mut req, found, page_size);
+                }
                 self.reqs[r as usize] = Some(req);
                 res?;
+            } else if fresh && self.kv.has_prefix() {
+                note_prompt_cache(self.rq_mut(r), 0, page_size);
             }
             // Checked after the lookup: a hit must not jump past an item
             // whose embedding is still missing.
@@ -907,6 +1012,12 @@ impl Core {
                 } else {
                     gated.push(r);
                 }
+                continue;
+            }
+            // Media rows the prefill still embeds need their slots first;
+            // after the lookup, which may have passed every media item.
+            if !self.claim_mm(r)? {
+                self.defer_prefill(r, fresh, counts, &mut deferred)?;
                 continue;
             }
             let req = self.rq(r);
@@ -927,7 +1038,7 @@ impl Core {
                 let end = ctx + to_compute;
                 let aligned = end / stride * stride;
                 let can_export = self.can_export_in_chunk_snapshot(ctx, stride);
-                if end % stride != 0 && aligned > ctx && !can_export {
+                if !end.is_multiple_of(stride) && aligned > ctx && !can_export {
                     to_compute = aligned - ctx;
                 }
             }
@@ -947,6 +1058,9 @@ impl Core {
                 chunks.push(r);
             }
             let seq_id = self.rq(r).seq_id;
+            for u in &mut self.rq_mut(r).media {
+                u.new = false;
+            }
             batch.push(Row { req: r, seq_id, ctx, qlen: to_compute, chunk, decode: false });
         }
         for &r in deferred.iter().rev() {
@@ -964,7 +1078,7 @@ impl Core {
     fn can_export_in_chunk_snapshot(&self, ctx: usize, stride: usize) -> bool {
         self.cfg.state.as_ref().is_some_and(|state| {
             let align = state.snapshot_alignment;
-            align != 0 && ctx % align == 0 && stride % align == 0
+            align != 0 && ctx.is_multiple_of(align) && stride.is_multiple_of(align)
         })
     }
 
@@ -974,6 +1088,36 @@ impl Core {
         let res = self.kv.alloc_state(&mut req);
         self.reqs[r as usize] = Some(req);
         res
+    }
+
+    /// Hold the media items the request's prefill still embeds.
+    fn claim_mm(&mut self, r: u32) -> Result<bool> {
+        let mut req = self.reqs[r as usize].take().unwrap();
+        let res = self.kv.acquire_media(&mut req);
+        self.reqs[r as usize] = Some(req);
+        res
+    }
+
+    fn release_mm(&mut self, r: u32) -> Result<()> {
+        let mut req = self.reqs[r as usize].take().unwrap();
+        let res = self.kv.release_media(&mut req);
+        self.reqs[r as usize] = Some(req);
+        res
+    }
+
+    /// Claim media item `idx` of request `seq_id` for an encoder outside
+    /// the plans: for an admitted request (filling an item again), or
+    /// before its admission. See `KvCache::claim_media`.
+    pub fn claim_media(&mut self, seq_id: u64, idx: u32, key: u64, count: usize) -> Result<Option<MediaClaim>> {
+        match self.by_seq.get(&seq_id) {
+            Some(&r) => {
+                let mut req = self.reqs[r as usize].take().unwrap();
+                let res = self.kv.claim_media(seq_id, idx, key, count, Some(&mut req));
+                self.reqs[r as usize] = Some(req);
+                res
+            }
+            None => self.kv.claim_media(seq_id, idx, key, count, None),
+        }
     }
 
     /// Put back a request that cannot be scheduled now. A request admitted
@@ -987,6 +1131,13 @@ impl Core {
         deferred: &mut Vec<u32>,
     ) -> Result<()> {
         self.rq_mut(r).to_compute = 0;
+        // Items claimed in this pass go back unwritten.
+        {
+            let mut req = self.reqs[r as usize].take().unwrap();
+            let res = self.kv.release_new_media(&mut req);
+            self.reqs[r as usize] = Some(req);
+            res?;
+        }
         if fresh {
             self.free_pages(r)?;
             self.rq_mut(r).preempt();
@@ -1030,11 +1181,10 @@ impl Core {
             self.check_preempt(needed, rn)?;
         }
         let mut num = budget.min(self.decode.len());
-        if let Some(tb) = token_budget {
-            if num > 0 {
+        if let Some(tb) = token_budget
+            && num > 0 {
                 num = num.min(tb / self.cfg.reservation_width(num));
             }
-        }
         let mut rows = Vec::with_capacity(num);
         for _ in 0..num {
             let Some(r) = self.decode.pop_front() else { break };
@@ -1064,8 +1214,22 @@ impl Core {
         Ok((rows, width))
     }
 
+    fn fill_chunked_batch(&mut self, batch: &mut Batch, reserve: usize) -> Result<()> {
+        debug_assert!(batch.rows.iter().all(|row| row.decode));
+        let n = batch.rows.len();
+        let width = batch.width.max(self.cfg.reservation_width(n));
+        let budget = self.cfg.maxp.min(self.cfg.max_num_batched_tokens)
+            .saturating_sub(n * width);
+        let (prefill, _) = self.schedule_prefill_batch(
+            budget as i64, self.cfg.maxd - n, reserve, n != 0,
+        )?;
+        batch.rows.extend(prefill);
+        batch.prefill_pending = false;
+        Ok(())
+    }
+
     fn chunked_prefill(&mut self, rn: &mut dyn Runner) -> Result<Batch> {
-        let mut budget = self.cfg.maxp;
+        let budget = self.cfg.maxp;
         let reserve = self.decode_reserve_pages();
         let num_decode = self.num_decode_seqs();
         let mut decode_budget = self.balanced_decode_budget(num_decode).min(budget);
@@ -1075,19 +1239,23 @@ impl Core {
         if prefer_prefill {
             decode_budget = 0;
         }
-        let (mut decode, mut width) = self.schedule_decode_batch(decode_budget, Some(budget), rn)?;
-        budget = budget.saturating_sub(decode.len() * self.cfg.reservation_width(decode.len()));
-        let row_budget = self.cfg.maxd - decode.len();
-        let (prefill, _) =
-            self.schedule_prefill_batch(budget as i64, row_budget, reserve, !decode.is_empty())?;
-        if prefer_prefill && prefill.is_empty() && decode.is_empty() {
+        let (decode, width) = self.schedule_decode_batch(decode_budget, Some(budget), rn)?;
+        let prefill_pending = self.cfg.method == ScheduleMethod::ChunkedPrefill
+            && self.cfg.world_size == 1
+            && self.cfg.collect_lag > 0
+            && width > 1
+            && self.recovery_ids.is_empty();
+        let mut batch = Batch { rows: decode, width, prefill_pending };
+        if !prefill_pending {
+            self.fill_chunked_batch(&mut batch, reserve)?;
+        }
+        if prefer_prefill && batch.rows.is_empty() {
             let fallback = self.balanced_decode_budget(num_decode).min(self.cfg.maxp);
-            (decode, width) =
+            (batch.rows, batch.width) =
                 self.schedule_decode_batch(fallback, Some(self.cfg.max_num_batched_tokens), rn)?;
         }
         self.decay_token_ratio();
-        decode.extend(prefill);
-        Ok(Batch { rows: decode, width })
+        Ok(batch)
     }
 
     fn token_throttling(&mut self, rn: &mut dyn Runner) -> Result<Batch> {
@@ -1120,7 +1288,7 @@ impl Core {
         let (mut decode, width) = self.schedule_decode_batch(decode_budget, Some(capacity), rn)?;
         self.decay_token_ratio();
         decode.extend(prefill);
-        Ok(Batch { rows: decode, width })
+        Ok(Batch { rows: decode, width, prefill_pending: false })
     }
 
     fn schedule_once(&mut self, rn: &mut dyn Runner) -> Result<()> {
@@ -1169,6 +1337,22 @@ impl Core {
         Ok(())
     }
 
+    /// Reserve decode pages while prefetching, then fill prefill rows once
+    /// the worker has polled incoming requests and is ready to launch.
+    fn finalize_prefetched(&mut self) -> Result<()> {
+        let Some(batch) = self.running.front_mut() else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut batch.prefill_pending) || self.prefill.is_empty() {
+            return Ok(());
+        }
+        let reserve = self.decode_reserve_pages();
+        let mut batch = self.running.pop_front().unwrap();
+        self.fill_chunked_batch(&mut batch, reserve)?;
+        self.running.push_front(batch);
+        Ok(())
+    }
+
     // ---- launch --------------------------------------------------------
 
     /// The plan for `rows`, whose first `verify` rows check `width - 1`
@@ -1190,6 +1374,9 @@ impl Core {
             ..Default::default()
         };
         let mut capture = Vec::new();
+        let mut read_mm = Vec::new();
+        // Per prefill row with media held: the slots of each item.
+        let mut reads: Vec<(usize, Vec<Vec<u32>>)> = Vec::new();
         let checkpoint_grid = self.kv.snapshot_stride().filter(|&stride| {
             self.can_export_in_chunk_snapshot(0, stride)
         });
@@ -1221,6 +1408,7 @@ impl Core {
                     }
                 };
                 self.row_used[row as usize] = step + 1;
+                let penalty_row = self.penalty_row(r);
                 let req = self.reqs[r as usize].as_mut().unwrap();
                 for (col, &page) in req.page_table.iter().enumerate().skip(req.table_sent) {
                     plan.table_row.push(row);
@@ -1232,6 +1420,8 @@ impl Core {
                 plan.row_pages.push(req.page_table.len() as u32);
                 let (t, top_p, k) = req.extras.sampling;
                 plan.sampling.push((t.to_bits(), top_p.to_bits(), k));
+                plan.penalty.push(req.extras.repetition_penalty.to_bits());
+                plan.penalty_row.push(penalty_row);
                 plan.mrope_delta.push(req.extras.mrope_delta);
                 if plan.state_width > 0 {
                     if req.state.len() != plan.state_width {
@@ -1247,6 +1437,11 @@ impl Core {
             let ctx = if row.chunk { row.ctx } else { req.computed };
             let verifying = i < verify;
             let qlen = if verifying { width } else { row.qlen };
+            if self.cfg.table_rows > 0 {
+                // A verify row's first input is the request's newest token;
+                // absent while a launched step's tokens are pending.
+                plan.anchor.push(if verifying { req.tokens.get(ctx).copied().unwrap_or(0) } else { 0 });
+            }
             let device = verifying || ctx >= req.prompt_len;
             if device {
                 plan.num_decode += 1;
@@ -1258,17 +1453,35 @@ impl Core {
                 let end = checkpoint_grid.filter(|_| ctx % alignment == 0)
                     .map_or(end, |stride| end / stride * stride);
                 let page_size = self.cfg.page_size;
-                if end > ctx && end % page_size == 0 && end / page_size <= req.page_table.len() {
+                if end > ctx && end.is_multiple_of(page_size) && end / page_size <= req.page_table.len() {
                     capture.push((i, req.page_table[end / page_size - 1], end));
                 }
             }
+            if !device && req.media.iter().any(|u| u.item.is_some()) {
+                let req = self.reqs[r as usize].take().unwrap();
+                let (encode, read) = self.kv.media_for_row(&req);
+                let finishes = ctx + qlen >= req.prompt_len;
+                self.reqs[r as usize] = Some(req);
+                plan.mm_alloc.extend(encode.into_iter().map(|(i, slots)| (r, i, slots)));
+                reads.push((i, read));
+                if finishes {
+                    // The prompt is computed by this step, the last to read them.
+                    read_mm.push(r);
+                }
+            }
+            let req = self.reqs[r as usize].as_mut().unwrap();
+            plan.media_rows += !req.extras.media.is_empty() as usize;
             plan.req.push(r);
+            plan.seq.push(req.seq_id);
             plan.ctx.push(ctx as u32);
             plan.qlen.push(qlen as u32);
             plan.device_input.push(device);
             let samples = verifying || ctx + qlen >= req.prompt_len;
             plan.samples.push(samples);
             plan.next.push(if samples { -1 } else { req.tokens[ctx + qlen] });
+            plan.logprobs.push(req.extras.logprobs);
+            plan.prompt_logprobs.push(if req.owes_prompt_logprobs() { req.extras.prompt_logprobs } else { -1 });
+            plan.prev_row.push(-1);
         }
         if self.kv.has_state() {
             plan.snapshot = vec![-1; rows.len()];
@@ -1281,9 +1494,38 @@ impl Core {
                 }
             }
         }
+        // Only prefill rows embed anything but their ids.
+        if let Some(cfg) = self.mm_rows.as_ref().filter(|_| plan.num_decode < rows.len()) {
+            let mut at = 0;
+            let views: Vec<RowRef<'_>> = rows.iter().enumerate().map(|(i, row)| {
+                let reads = match reads.get(at) {
+                    Some((j, read)) if *j == i => {
+                        at += 1;
+                        Some(read.as_slice())
+                    }
+                    _ => None,
+                };
+                RowRef {
+                    req: self.reqs[row.req as usize].as_ref().unwrap(),
+                    ctx: plan.ctx[i] as usize,
+                    qlen: plan.qlen[i] as usize,
+                    reads,
+                }
+            }).collect();
+            plan.mm = mm_rows::build(cfg, &views, plan.num_decode, &plan.tokens,
+                                     !plan.mm_alloc.is_empty(), self.kv.mm_rows_per_slot());
+        }
         // Last: reserving a snapshot may reclaim one, whose reset belongs to
         // this step.
         plan.state_ops = std::mem::take(&mut self.kv.ops);
+        // Media slots released so far, by this plan's allocations too (a
+        // snapshot may evict a cached item): zeroed before its forward.
+        plan.mm_zero = std::mem::take(&mut self.kv.mm_zero);
+        // After every allocation of this plan: this forward reads the items,
+        // so the slots of any it releases are zeroed by the next plan.
+        for r in read_mm {
+            self.release_mm(r)?;
+        }
         Ok(plan)
     }
 
@@ -1299,11 +1541,10 @@ impl Core {
             .filter(|&i| self.row_used[i] != step + 1)
             .min_by_key(|&i| self.row_used[i])
             .ok_or_else(|| crate::EngineError(format!("step {step} has more rows than the device page table")))?;
-        if let Some(owner) = self.row_owner[row].take() {
-            if let Some(req) = self.reqs[owner as usize].as_mut() {
+        if let Some(owner) = self.row_owner[row].take()
+            && let Some(req) = self.reqs[owner as usize].as_mut() {
                 req.table_row = None;
             }
-        }
         Ok(row as u32)
     }
 
@@ -1360,7 +1601,7 @@ impl Core {
             }
         }
         let release_after = std::mem::take(&mut self.pending_frees);
-        self.in_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots });
+        self.in_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots, cohort: Vec::new() });
         Ok(())
     }
 
@@ -1426,11 +1667,35 @@ impl Core {
         let fits = n > 0
             && batch.width > 1
             && n * batch.width <= self.cfg.max_num_batched_tokens
-            && (self.cfg.spec_max_batch == 0 || n <= self.cfg.spec_max_batch);
-        Ok((fits && rn.speculate(&ids, &ctx)?).then_some(ids))
+            && (self.cfg.spec_max_batch == 0 || n <= self.cfg.spec_max_batch)
+            // A speculative step reports no logprobs: neither for its verify
+            // rows nor for the prompts it prefills alongside them, whose last
+            // chunk samples a first token.
+            && batch.rows.iter().enumerate().all(|(i, r)| {
+                self.reqs[r.req as usize].as_ref().filter(|q| q.seq_id == r.seq_id)
+                    .is_none_or(|q| q.extras.logprobs < 0 && (i < n || !q.owes_prompt_logprobs()))
+            });
+        let reqs: Vec<u32> = batch.rows[..n].iter().map(|r| r.req).collect();
+        Ok((fits && rn.speculate(&ids, &reqs, &ctx)?).then_some(ids))
     }
 
     /// Leading rows of the prefetched step that belong to `ids`.
+    /// Resolved top-k of the prefetched step's first `n` rows, as the plan
+    /// stages them.
+    fn top_ks(&self, n: usize) -> Vec<i32> {
+        self.running.front().map_or_else(Vec::new, |b| {
+            b.rows[..n]
+                .iter()
+                .map(|r| {
+                    self.reqs[r.req as usize]
+                        .as_ref()
+                        .filter(|q| q.seq_id == r.seq_id)
+                        .map_or(1, |q| q.extras.sampling.2)
+                })
+                .collect()
+        })
+    }
+
     fn verify_rows(&self, ids: &[u64]) -> usize {
         self.running
             .front()
@@ -1462,8 +1727,13 @@ impl Core {
         let mut verify = self.verify_rows(ids);
         let decode_ids: Vec<u64> =
             self.running.front().unwrap().rows[..verify].iter().map(|r| r.seq_id).collect();
+        // The successor continues on the device only if every verify row
+        // has device state from the step in flight.
+        let members = self.spec_flight.front().is_some_and(|prev| {
+            self.running.front().unwrap().rows[..verify].iter().all(|r| prev.cohort.contains(&r.req))
+        });
         let has_prev = !self.spec_flight.is_empty();
-        let chain = has_prev && rn.can_chain(&decode_ids)?;
+        let chain = has_prev && rn.can_chain(&decode_ids, &self.top_ks(verify))? && members;
         if has_prev && !chain {
             self.drain_spec(rn)?;
             self.refresh_prefetched();
@@ -1477,7 +1747,18 @@ impl Core {
         }
         let rows = self.running.front().unwrap().rows.clone();
         let step = self.next_step();
-        let plan = self.make_plan(step, &rows, verify, width, chain)?;
+        let mut plan = self.make_plan(step, &rows, verify, width, chain)?;
+        if chain {
+            // Each verify row's row in the device state of the step in flight.
+            let prev = &self.spec_flight.front().unwrap().cohort;
+            for (i, row) in rows[..verify].iter().enumerate() {
+                plan.prev_row[i] = prev.iter().position(|&r| r == row.req).unwrap() as i32;
+            }
+        }
+        let cohort: Vec<u32> = (0..rows.len())
+            .filter(|&i| i < verify || plan.samples[i])
+            .map(|i| plan.req[i])
+            .collect();
         self.spec_stats.0 += 1;
         let snapshots = self.enqueue(&plan, rn)?;
         self.note_launched(&rows)?;
@@ -1489,7 +1770,7 @@ impl Core {
         let batch = self.running.pop_front().unwrap();
         let deferred = self.spec_deferred(&batch.rows, verify, width);
         debug_assert!(snapshots.is_empty(), "pipelines do not speculate");
-        self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots });
+        self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots, cohort });
         self.build(rn)
     }
 
@@ -1502,6 +1783,7 @@ impl Core {
         if self.running.is_empty() {
             self.build(rn)?;
         }
+        self.finalize_prefetched()?;
         let mut spec = self.plan_spec(rn)?;
         if !self.spec_flight.is_empty() && spec.is_none() {
             // Leaving speculation: one-token inputs are host-derived, so the

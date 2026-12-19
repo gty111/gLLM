@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 
 try:
@@ -102,15 +103,67 @@ class Sampler:
     def __init__(self, tokenizer=None):
         self.tokenizer = tokenizer
         self._structured = None
+        # Which request slots of the engine core hold a structured-output
+        # request, so a step finds its grammar rows without its records.
+        self._structured_reqs = np.zeros(0, dtype=bool)
+        self._num_structured = 0
 
-    def prepare_structured(self, logits, seqs):
-        if not any(getattr(s, "structured_output", None) is not None for s in seqs):
+    def bind(self, req: int, seq) -> None:
+        """``seq`` now holds the core's request slot ``req``."""
+        structured = getattr(seq, "structured_output", None) is not None
+        mask = self._structured_reqs
+        if req >= mask.shape[0]:
+            if not structured:
+                return
+            grown = np.zeros(max(req + 1, 2 * mask.shape[0]), dtype=bool)
+            grown[:mask.shape[0]] = mask
+            self._structured_reqs = mask = grown
+        self._num_structured += int(structured) - int(mask[req])
+        mask[req] = structured
+
+    def release(self, req: int) -> None:
+        """Request slot ``req`` was released."""
+        mask = self._structured_reqs
+        if req < mask.shape[0] and mask[req]:
+            mask[req] = False
+            self._num_structured -= 1
+
+    def any_structured(self, reqs) -> bool:
+        """Whether any of request slots ``reqs`` holds a structured-output
+        request."""
+        if not self._num_structured:
+            return False
+        mask = self._structured_reqs
+        reqs = np.asarray(reqs)
+        return bool(mask[reqs[reqs < mask.shape[0]]].any())
+
+    def structured_step(self, input_data) -> bool:
+        """Whether a sampling row of ``input_data`` (the staged rows from
+        ``sample_first_row`` on) follows a grammar; only sampling rows
+        advance one."""
+        if not self._num_structured:
+            return False
+        lo = input_data.sample_first_row or 0
+        hi = lo + len(input_data.seqs)
+        samples = input_data.row_samples_cpu[lo:hi]
+        return self.any_structured(input_data.row_req_cpu[lo:hi][samples != 0])
+
+    def prepare_structured(self, logits, input_data):
+        """Advance the grammars of ``input_data.seqs`` to this step's rows
+        (the staged rows from ``input_data.sample_first_row`` on)."""
+        if not self.structured_step(input_data):
             return None
         if self._structured is None:
             from gllm.structured_output import StructuredSampler
 
             self._structured = StructuredSampler(self.tokenizer)
-        return self._structured.prepare(seqs, logits.shape[-1], logits.device)
+        seqs = input_data.seqs
+        rows = input_data.staged_rows()
+        first = input_data.sample_first_row or 0
+        span = range(first, first + len(seqs))
+        ends = [int(rows.ctx[i] + rows.qlen[i]) for i in span]
+        samples = [rows.finishes_prompt(i) for i in span]
+        return self._structured.prepare(seqs, ends, samples, logits.shape[-1], logits.device)
 
     def forward_gpu(
         self,
@@ -130,18 +183,18 @@ class Sampler:
         temperature-adjusted) logits used to sample, so they match the
         effective sampling distribution.
         """
-        flags = self._get_sampling_flags(input_data)
+        flags = input_data.sample_flags
 
-        if flags["need_repetition_penalty"]:
+        if input_data.needs_repetition_penalty:
             apply_scaling_penalties(logits, input_data.repetition_penalty)
 
         active = None
-        if any(getattr(s, "structured_output", None) is not None for s in input_data.seqs):
-            if structured is None:
-                structured = self.prepare_structured(logits, input_data.seqs)
+        if structured is None:
+            structured = self.prepare_structured(logits, input_data)
+        if structured is not None:
             active = self._structured.apply(logits, structured)
 
-        if flags["is_all_greedy"]:
+        if flags.all_greedy:
             # argmax is invariant to positive temperature scaling, so the
             # full-vocab div_ would be wasted work here -- skip it.
             next_tokens = torch.argmax(logits, dim=-1)
@@ -153,13 +206,13 @@ class Sampler:
                 )
             return next_tokens
 
-        if flags["need_temperature"]:
+        if flags.temperature:
             logits.div_(input_data.temperature.unsqueeze(1))
 
         probs = torch.softmax(logits, dim=-1)
         greedy_mask = None
         top_p = input_data.top_p
-        if flags["has_greedy"]:
+        if flags.has_greedy:
             greedy_mask = input_data.top_k == 1
             top_p = torch.where(greedy_mask, 1.0, top_p)
         next_tokens = _fused_top_k_top_p_sample(
@@ -178,10 +231,10 @@ class Sampler:
     def forward(self, logits: torch.Tensor, input_data: InputData) -> list[int]:
         return self.forward_gpu(logits, input_data).cpu().tolist()
 
-    def stage_structured_feedback(self, tokens, seqs, stream=None):
-        if self._structured is not None and any(
-            getattr(s, "structured_output", None) is not None for s in seqs
-        ):
+    def stage_structured_feedback(self, tokens, stream=None):
+        """Hand the step's authoritative tokens to the grammars it advanced
+        (none when it advanced none)."""
+        if self._structured is not None:
             self._structured.stage_feedback(tokens, stream=stream)
 
     @staticmethod
@@ -208,18 +261,3 @@ class Sampler:
             top_vals = logprobs.new_zeros((logprobs.shape[0], 0))
             top_ids = next_tokens.new_zeros((logprobs.shape[0], 0))
         return sampled, top_vals, top_ids
-
-    @staticmethod
-    def _get_sampling_flags(input_data: InputData) -> dict[str, bool]:
-        seqs = input_data.seqs
-        return {
-            "is_all_greedy": all(seq.temperature == 0 or seq.top_k == 1 for seq in seqs),
-            "has_greedy": any(seq.temperature == 0 or seq.top_k == 1 for seq in seqs),
-            "need_repetition_penalty": getattr(
-                input_data, "needs_repetition_penalty", False
-            ),
-            "need_temperature": any(
-                seq.temperature > 1e-5 and abs(seq.temperature - 1.0) > 1e-5
-                for seq in seqs
-            ),
-        }

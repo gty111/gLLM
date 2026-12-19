@@ -1323,6 +1323,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gllm-engine-core"
+version = "0.0.7"
+dependencies = [
+ "pyo3",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+]
+
+[[package]]
 name = "gllm-frontend"
 version = "0.0.7"
 dependencies = [
@@ -1331,11 +1341,15 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "blake3",
  "bytes",
  "clap",
  "futures",
  "icu_properties",
+ "indexmap 2.13.0",
  "libc",
+ "libloading",
+ "llm-multimodal",
  "memmap2",
  "pyo3",
  "regex",
@@ -1344,6 +1358,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-stream",

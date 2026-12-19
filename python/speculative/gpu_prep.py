@@ -43,8 +43,8 @@ from gllm.runtime.sequence import GenerationSequence
 # context length, page-table row and page count, plus the speculative anchor
 # token (``RowField.X1``), mrope delta and SSM resume column. A draft or verify
 # batch is uniform, so its query length and token offsets are passed to the
-# derivation kernel instead of staged. One ``[bucket, ROW_W]`` int64 H2D per
-# prepared batch.
+# derivation kernel instead of staged. The engine core stages these rows and
+# uploads them with its plan; preparing a batch copies them on the device.
 
 # A draft step's query sits at the position of the TARGET HIDDEN STATE it
 # consumes, not at the context length.  The MTP/EAGLE head stores the entry at
@@ -54,7 +54,7 @@ from gllm.runtime.sequence import GenerationSequence
 MTP_DRAFT_POS_OFFSET = -1
 
 # A CUDA-graph padding row holds what ``ModelRunner.create_dummy_seqs``'s
-# 1-token dummy sequence holds -- one cached token, token id 1, SSM resume
+# 1-token dummy row holds -- one cached token, token id 1, SSM resume
 # column 1 -- and reads one page from the page table's dummy-page row, so its
 # writes land in the reserved dummy page.
 PAD_ROW = {
@@ -144,20 +144,10 @@ class MtpGpuPrep:
         self.uses_mrope = uses_mrope
         self.device = device
 
-        # --- persistent host staging (pinned; filled through numpy views) ---
-        self._h_rows = torch.zeros((max_bs, ROW_W), dtype=torch.int64, device="cpu", pin_memory=True)
-
-        # The overlap worker launches N+1 before collecting N. Pinned H2D
-        # sources must remain immutable until their copies finish, even when
-        # the Python launch has returned. Alternate slots and guard reuse by
-        # an event recorded immediately after staging, rather than waiting for
-        # the entire model forward.
-        self._host_slots = [self._h_rows, torch.zeros_like(self._h_rows, pin_memory=True)]
-        self._host_copy_done = [torch.cuda.Event(), torch.cuda.Event()]
-        self._host_copy_pending = [False, False]
-
         # --- persistent device mirrors ---
         self._d_rows = torch.zeros((max_bs, ROW_W), dtype=torch.int64, device=device)
+        # Padding rows (:meth:`pad_row`) for rows past a step's batch.
+        self._d_pad = torch.from_numpy(self.pad_row()).to(device).expand(max_bs, ROW_W).contiguous()
         self._d_bt = torch.zeros(
             (max_bs, max(bt_width, 1)), dtype=torch.int32, device=device
         )
@@ -203,23 +193,24 @@ class MtpGpuPrep:
         *,
         epoch: int,
         row_meta: np.ndarray,
-        x1: List[int],
+        device_meta: torch.Tensor,
         dummy_page: int,
         row_state: Optional[torch.Tensor] = None,
         ctx_lens_gpu: Optional[torch.Tensor] = None,
         x1_gpu: Optional[torch.Tensor] = None,
         num_accepted_gpu: Optional[torch.Tensor] = None,
     ) -> None:
-        """Stage + H2D this step's per-sequence facts for rows ``[0, bucket)``.
+        """Lay out this step's per-sequence facts for rows ``[0, bucket)``.
 
-        ``row_meta`` is the engine core's staged row meta of ``seqs``
-        (``[nd, ROW_W]``): each row's cached tokens (where its first new token
-        lands), device page-table row and page count; ``row_state`` the
-        staged rows' recurrent-state blocks on the device (``[nd, width]``,
-        the committed state first), for a hybrid model. ``x1[i]`` is the first
-        new token id of ``seqs[i]``. Rows ``[len(seqs), bucket)`` are the CUDA-graph padding: they
-        get context length 1 and the page table's dummy-page row, so every
-        derived index lands in the reserved dummy page.
+        ``device_meta`` is the engine core's staged row meta of ``seqs``
+        (``[nd, ROW_W]``), already on the device: each row's cached tokens
+        (where its first new token lands), device page-table row and page
+        count, anchor token, mrope delta and accepted count; ``row_meta`` is
+        its host copy. ``row_state`` the staged rows' recurrent-state blocks
+        on the device (``[nd, width]``, the committed state first), for a
+        hybrid model. Rows ``[len(seqs), bucket)`` are the CUDA-graph padding:
+        they get context length 1 and the page table's dummy-page row, so
+        every derived index lands in the reserved dummy page.
 
         ``epoch`` identifies the MTP step; re-staging the same (epoch, bucket) is
         a no-op so the draft and verify phases only pay for it once.
@@ -232,49 +223,25 @@ class MtpGpuPrep:
         self.nd = nd
         self.bucket = bucket
 
-        slot = epoch % len(self._host_slots)
-        if self._host_copy_pending[slot]:
-            self._host_copy_done[slot].synchronize()
-        h_rows = self._host_slots[slot]
-
-        # Page-table rows (the plan's writes are already applied) and the SSM
-        # resume column / block table per row.
+        # The page-table rows hold the plan's writes already.
         self.page_tables.set_dummy_page(dummy_page)
-        rows_np, counts_np = row_meta[:, RowField.TABLE], row_meta[:, RowField.PAGES]
-        self.pt_cols = max(int(counts_np.max()) if nd else 1, 1)
-        w = self.bt_width
-
-        meta = h_rows.numpy()
-        meta[:bucket] = 0
-        meta[:nd, RowField.CTX] = row_meta[:, RowField.CTX]
-        meta[:nd, RowField.TABLE] = rows_np
-        meta[:nd, RowField.PAGES] = counts_np
-        meta[:nd, RowField.X1] = x1
-        # The host commits each accepted column to column 0 (see
-        # ``_mtp_decode``), so a host-staged row always resumes from it; a
-        # chained step overwrites this from the device state below.
-        meta[:nd, RowField.NUM_ACCEPTED] = 1
-        # Each request's multimodal rotary offset, as the engine core stages it.
-        meta[:nd, RowField.DELTA] = row_meta[:, RowField.DELTA]
+        self.pt_cols = max(int(row_meta[:, RowField.PAGES].max()) if nd else 1, 1)
+        self._d_rows[:nd].copy_(device_meta[:nd])
         if bucket > nd:
-            meta[nd:bucket] = self.pad_row()
-
-        self._d_rows[:bucket].copy_(h_rows[:bucket], non_blocking=True)
+            self._d_rows[nd:bucket].copy_(self._d_pad[nd:bucket])
+        w = self.bt_width
         if w:
             if row_state is None or row_state.shape[1] != w:
                 raise RuntimeError("an MTP step of a hybrid model needs its rows' state blocks")
             self._d_bt[:nd, :w].copy_(row_state[:nd])
             self._d_bt[nd:bucket].zero_()
 
-        self._host_copy_done[slot].record(torch.cuda.current_stream(self.device))
-        self._host_copy_pending[slot] = True
-
         # A chained overlap-MTP step is launched before the predecessor's CPU
-        # completion is finalized.  In that case the host values above are
-        # intentionally optimistic placeholders; overwrite the authoritative
-        # fields from the predecessor's GPU-resident state on the same stream.
-        # Page/block tables still come from the CPU allocator, whose optimistic
-        # reservation is a safe upper bound for the real accepted length.
+        # completion is finalized, so the core's context, anchor and accepted
+        # count are placeholders; take them from the predecessor's device
+        # state on the same stream. Page/block tables still come from the
+        # core, whose optimistic reservation is a safe upper bound for the
+        # real accepted length.
         if ctx_lens_gpu is not None:
             self._d_rows[:nd, RowField.CTX].copy_(ctx_lens_gpu[:nd])
         if x1_gpu is not None:
@@ -297,7 +264,7 @@ class MtpGpuPrep:
 
     def fill_padding(self) -> None:
         """Make every device row a padding row (graph capture warm-up)."""
-        self._d_rows.copy_(torch.from_numpy(self.pad_row()).expand_as(self._d_rows))
+        self._d_rows.copy_(self._d_pad)
 
     def x1_gpu(self, nd: int) -> torch.Tensor:
         """The staged ``x1`` token ids, already on the device (int64 ``[nd]``)."""

@@ -1,5 +1,5 @@
-"""Engine CLI arguments of ``engine_server`` (the engine the ``gllm-frontend``
-binary starts, or a multi-node slave).
+"""Engine CLI arguments of the workers the Rust front end starts
+(``gllm.entrypoints.worker``).
 
 Each group owns one part of the surface; :func:`engine_kwargs` builds the
 engine's kwargs from the parsed namespace, so an argument and its plumbing to
@@ -39,7 +39,8 @@ def add_model_args(p: argparse.ArgumentParser) -> None:
 
 
 def add_dist_args(p: argparse.ArgumentParser, *, tp_help: str = None) -> None:
-    p.add_argument("--master-addr", type=str, help="NCCL addr", default="0.0.0.0")
+    p.add_argument("--master-addr", type=str, default="0.0.0.0",
+                   help="Node 0's address: the NCCL rendezvous of a multi-node engine.")
     p.add_argument(
         "--master-port",
         type=str,
@@ -116,6 +117,18 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
         ),
     )
     p.add_argument(
+        "--vision-attention-backend",
+        type=str,
+        choices=["auto", "fa4", "flashinfer", "fa3"],
+        default="auto",
+        help=(
+            "Attention kernel of the vision tower, independent of "
+            "--attention-backend. 'auto' takes the first of fa4, flashinfer, "
+            "fa3 (fa3 first on SM8x) that runs on the GPU for the tower's "
+            "head shape. Give the encoder service the same value."
+        ),
+    )
+    p.add_argument(
         "--mla-decode-backend",
         type=str,
         choices=["fa4", "flashmla", "triton"],
@@ -169,6 +182,18 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
             "prefill chunk cuts to (a chunk must END on a boundary for its "
             "state to be cacheable). Only affects hybrid linear-attention "
             "models (e.g. Qwen3.5) with prefix caching enabled."
+        ),
+    )
+    p.add_argument(
+        "--kv-cache-dtype",
+        type=str,
+        choices=["auto", "fp8"],
+        default="auto",
+        help=(
+            "Attention K/V cache precision. 'auto' (default) stores the model's "
+            "activation dtype; 'fp8' stores float8_e4m3fn, dequantized by the "
+            "checkpoint's per-layer k_scale / v_scale (1.0 when absent). "
+            "Supported by Qwen4 (QSA) models."
         ),
     )
     p.add_argument(
@@ -366,16 +391,14 @@ def add_topology_args(p: argparse.ArgumentParser) -> None:
         help="If the model have 64 layers, we can set it to 16,16,16,16 or 16,16,17,15",
         default=None,
     )
-    # Multi-Node deployment
-    p.add_argument(
-        "--launch-mode",
-        type=str,
-        choices=["normal", "master", "slave"],
-        default="normal",
-    )
-    p.add_argument(
-        "--ranks", dest="worker_ranks", type=str, help="Specify the ranks of worker like 0,1", default=None
-    )
+    # Multi-node: --tp/--pp/--dp are the global sizes; each node runs an
+    # even, contiguous share of the ranks.
+    p.add_argument("--nnodes", type=int, default=1, help="Number of nodes.")
+    p.add_argument("--node-rank", type=int, default=0,
+                   help="This node's rank; node 0 runs the front end and the others only workers.")
+    p.add_argument("--node-addr", default=None,
+                   help="This node's address other nodes connect to (default: the "
+                   "interface that reaches --master-addr).")
 
 
 def add_engine_args(p: argparse.ArgumentParser, *, tp_help: str = None) -> None:
@@ -422,3 +445,40 @@ def engine_kwargs(args: argparse.Namespace) -> dict:
     }[args.piecewise_cuda_graph]
     kwargs["mtp_enabled"] = {"auto": None, "on": True, "off": False}[args.mtp_enabled]
     return kwargs
+
+
+_TRI_STATE = {None: "auto", True: "on", False: "off"}
+# Engine kwargs whose CLI dest has another name.
+_KWARG_DEST = {"tp_size": "tp"}
+
+
+def engine_parser() -> argparse.ArgumentParser:
+    """The engine arguments a worker parses, without the per-worker ones."""
+    p = argparse.ArgumentParser(add_help=False)
+    add_engine_args(p)
+    add_topology_args(p)
+    return p
+
+
+def engine_argv(**kwargs) -> list:
+    """The worker command line for engine kwargs (the inverse of
+    :func:`engine_kwargs`); kwargs left out keep the CLI defaults, so an
+    engine started from Python matches one started from the command line.
+    ``model_path`` is passed separately."""
+    actions = {a.dest: a for a in engine_parser()._actions if a.option_strings}
+    argv = []
+    for name, value in kwargs.items():
+        action = actions.get(_KWARG_DEST.get(name, name))
+        if action is None or name == "model_path":
+            raise TypeError(f"unknown engine argument {name!r}")
+        flag = action.option_strings[0]
+        if action.choices == ["auto", "on", "off"] and value in _TRI_STATE:
+            value = _TRI_STATE[value]
+        if isinstance(action, argparse.BooleanOptionalAction):
+            argv.append(flag if value else "--no-" + flag[2:])
+        elif isinstance(action, argparse._StoreTrueAction):
+            if value:
+                argv.append(flag)
+        elif value is not None:
+            argv += [flag, str(value)]
+    return argv

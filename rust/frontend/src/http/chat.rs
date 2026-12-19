@@ -1,5 +1,6 @@
 //! `POST /v1/chat/completions`.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -11,10 +12,10 @@ use axum::Json;
 use futures::{Stream, StreamExt as _};
 use serde_json::{Value, json};
 use vllm_chat::{
-    AssistantBlockKind, AssistantContentBlock, ChatEvent, ChatOptions, ChatRequest, ChatToolChoice,
+    AssistantBlockKind, AssistantContentBlock, ChatEvent, ChatLlm, ChatOptions, ChatRequest, ChatToolChoice,
     FinishReason, ResolvedToolContext,
 };
-use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs};
+use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs, Prompt};
 
 use super::types::{ChatCompletionRequest, PromptLogprobEntry, PromptTopLogprob, TokenLogprobOut, TopLogprob, Usage};
 use super::{ApiError, AppState, convert, unix_now};
@@ -112,18 +113,29 @@ pub fn submit_error(err: impl std::error::Error + 'static) -> ApiError {
 }
 
 /// Encoder disaggregation: the LM renders the text template with one
-/// placeholder token per media item (the encoders process the pixels), so
-/// media parts become their placeholder text and the references are returned
-/// in prompt order. Qwen-VL placeholders, the families disaggregation serves.
-fn skeleton_media(messages: &mut [Value]) -> Vec<(String, String)> {
+/// placeholder per media item (the encoders process the pixels), so media
+/// parts become their modality's placeholder text, as the model's template
+/// renders a media part ([`media_placeholders`]), and the references are
+/// returned in prompt order.
+fn skeleton_media(
+    messages: &mut [Value],
+    placeholders: &HashMap<String, String>,
+) -> Result<Vec<(String, String)>, ApiError> {
     let mut items = Vec::new();
     for message in messages {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else { continue };
         for part in parts {
-            let (modality, key, placeholder) = match part["type"].as_str() {
-                Some("image_url") => ("image", "image_url", "<|vision_start|><|image_pad|><|vision_end|>"),
-                Some("video_url") => ("video", "video_url", "<|vision_start|><|video_pad|><|vision_end|>"),
+            let (modality, key) = match part["type"].as_str() {
+                Some("image_url") => ("image", "image_url"),
+                Some("video_url") => ("video", "video_url"),
                 _ => continue,
+            };
+            let Some(placeholder) = placeholders.get(modality) else {
+                return Err(ApiError::invalid(
+                    format!("this model's chat template renders no {modality}"),
+                    Some("messages"),
+                    "invalid_request",
+                ));
             };
             let url = match &part[key] {
                 Value::String(s) => s.clone(),
@@ -133,7 +145,39 @@ fn skeleton_media(messages: &mut [Value]) -> Vec<(String, String)> {
             *part = json!({"type": "text", "text": placeholder});
         }
     }
-    items
+    Ok(items)
+}
+
+/// What the model's chat template renders for one image and one video part:
+/// the text between two marker text parts around it. Modalities the model
+/// does not take, or the template renders nothing for, are left out.
+pub fn media_placeholders(chat: &ChatLlm) -> anyhow::Result<HashMap<String, String>> {
+    const OPEN: &str = "\u{1}<media-start>";
+    const CLOSE: &str = "<media-end>\u{1}";
+    let mut out = HashMap::new();
+    for (modality, key) in [("image", "image_url"), ("video", "video_url")] {
+        let content = json!([
+            {"type": "text", "text": OPEN},
+            {"type": key, key: {"url": "data:,"}},
+            {"type": "text", "text": CLOSE},
+        ]);
+        let message = convert::message(&json!({"role": "user", "content": content}))
+            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        let request = ChatRequest { messages: vec![message], ..ChatRequest::for_test() };
+        // A modality the model takes no media of fails to render.
+        let Ok(rendered) = chat.request_processor().render(&request) else { continue };
+        let Prompt::Text(text) = rendered.prompt else {
+            anyhow::bail!("the chat template renders token ids; cannot find its {modality} placeholder")
+        };
+        let (Some(open), Some(close)) = (text.find(OPEN), text.rfind(CLOSE)) else {
+            anyhow::bail!("the chat template dropped the text around a {modality} part")
+        };
+        let placeholder = &text[open + OPEN.len()..close];
+        if !placeholder.trim().is_empty() {
+            out.insert(modality.to_owned(), placeholder.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 pub(super) struct Prepared {
@@ -204,7 +248,8 @@ pub(super) fn prepare(state: &AppState, mut body: ChatCompletionRequest) -> Resu
             other => other,
         });
     }
-    let disagg_items = if state.disagg_lm { skeleton_media(&mut body.messages) } else { Vec::new() };
+    let disagg_items =
+        if state.disagg_lm { skeleton_media(&mut body.messages, &state.media_placeholders)? } else { Vec::new() };
     let messages = body.messages.iter().map(convert::message).collect::<Result<Vec<_>, _>>()?;
     let tools = body.tools.iter().flatten().map(convert::tool).collect::<Result<Vec<_>, _>>()?;
     let tool_choice: Option<ChatToolChoice> = body.tool_choice.as_ref().map(convert::tool_choice).transpose()?;
@@ -283,24 +328,47 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -
 }
 
 async fn collect(
-    mut events: impl Stream<Item = vllm_chat::Result<ChatEvent>> + Unpin,
+    events: impl Stream<Item = vllm_chat::Result<ChatEvent>> + Unpin,
     id: String,
     model: String,
     want_logprobs: bool,
 ) -> Response {
+    match collect_value(events, id, model, want_logprobs).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Run one non-streaming request to completion and return the response body.
+pub async fn run(state: &AppState, body: ChatCompletionRequest) -> Result<Value, ApiError> {
+    if body.stream {
+        return Err(ApiError::unsupported("stream"));
+    }
+    let prepared = prepare(state, body)?;
+    let id = prepared.request.request_id.clone();
+    let events = state.chat.chat(prepared.request).await.map_err(submit_error)?;
+    collect_value(events, id, state.public_model().to_owned(), prepared.logprobs).await
+}
+
+async fn collect_value(
+    mut events: impl Stream<Item = vllm_chat::Result<ChatEvent>> + Unpin,
+    id: String,
+    model: String,
+    want_logprobs: bool,
+) -> Result<Value, ApiError> {
     let mut logprobs = Vec::new();
     let mut prompt_lp = None;
     while let Some(event) = events.next().await {
         let event = match event {
             Ok(e) => e,
-            Err(e) => return submit_error(e).into_response(),
+            Err(e) => return Err(submit_error(e)),
         };
         match event {
             ChatEvent::Start { prompt_logprobs: Some(p), .. } => prompt_lp = Some(prompt_logprobs(&p)),
             ChatEvent::LogprobsDelta { logprobs: Some(lp), .. } => logprobs.extend(token_logprobs(&lp)),
             ChatEvent::Done { message, usage, finish_reason, .. } => {
                 if let Some(err) = finish_error(&finish_reason) {
-                    return err.into_response();
+                    return Err(err);
                 }
                 let mut text = String::new();
                 let mut reasoning = String::new();
@@ -331,17 +399,16 @@ async fn collect(
                 if let Some(p) = &prompt_lp {
                     choice["prompt_logprobs"] = json!(p);
                 }
-                let usage = Usage::new(usage.prompt_token_count, usage.output_token_count);
-                return Json(json!({
+                let usage = Usage::finished(&usage).with_reasoning(usage.reasoning_tokens);
+                return Ok(json!({
                     "id": id, "object": "chat.completion", "created": unix_now(), "model": model,
                     "choices": [choice], "usage": usage,
-                }))
-                .into_response();
+                }));
             }
             _ => {}
         }
     }
-    ApiError::server("chat stream ended without a result").into_response()
+    Err(ApiError::server("chat stream ended without a result"))
 }
 
 fn stream_chunks(
@@ -412,7 +479,7 @@ fn stream_chunks(
                     let reason = finish_reason_str(&finish_reason, !tool_index.is_empty());
                     yield Ok(chunk(json!([{"index": 0, "delta": {}, "logprobs": null, "finish_reason": reason}]), None));
                     if include_usage {
-                        yield Ok(chunk(json!([]), Some(Usage::new(usage.prompt_token_count, usage.output_token_count))));
+                        yield Ok(chunk(json!([]), Some(Usage::finished(&usage).with_reasoning(usage.reasoning_tokens))));
                     }
                     break;
                 }

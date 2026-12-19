@@ -218,6 +218,36 @@ def test_attention_layout_matches_the_eager_split():
     torch.testing.assert_close(out[:tokens], expected, atol=0, rtol=0)
 
 
+
+def test_second_forward_of_a_step_reuses_the_prepared_layout():
+    from gllm.runtime.mixed_graph import MixedGraphLayout
+
+    layout = MixedGraphLayout(max_tokens=512, max_rows=32, width=1, device="cuda",
+                              gdn=False, attention=True, page_size=16,
+                              block_table=torch.zeros(32, 8, dtype=torch.int32, device="cuda"))
+    fills = []
+    layout._gather = lambda *args: fills.append(args)
+
+    def step():
+        return SimpleNamespace(
+            query_start_loc_cpu=torch.tensor([0, 1, 2, 40], dtype=torch.int32),
+            num_mtp_verify_rows=0, num_decodes=2, max_query_len=38,
+            seq_lens=torch.zeros(32, dtype=torch.int32, device="cuda"),
+            forward_metadata_plan=object(),
+        )
+
+    data = step()
+    assert layout.prepare(data, 64) and len(fills) == 1
+    # The head's refresh right after the target: same plan, same bucket.
+    assert layout.prepare(data, 64) and len(fills) == 1
+    # Reused once only, and never across buckets, steps or captures.
+    assert layout.prepare(data, 64) and len(fills) == 2
+    assert layout.prepare(data, 128) and len(fills) == 3
+    assert layout.prepare(step(), 128) and len(fills) == 4
+    assert layout.prepare(data, 64, capture=True) and len(fills) == 5
+    assert layout.prepare(data, 64) and len(fills) == 6
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="SM100 required",

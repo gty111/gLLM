@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 from flashinfer import top_k_ragged_transform
 
+from gllm.layers.ops.fp8_e4m3 import E4M3_HALF_SCALE, e4m3_to_half
+
 
 @triton.jit
 def _compress_index(
@@ -331,12 +333,18 @@ def _paged_gqa(
     BM: tl.constexpr,
     BN: tl.constexpr,
     DIRECT_PREFIX: tl.constexpr = False,
+    K_SCALE=1.0,
+    V_SCALE=1.0,
+    FP8: tl.constexpr = False,
+    STAGED_FP8: tl.constexpr = False,
 ):
     row, kv_head, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     h = kv_head * GROUP + tl.arange(0, BM)
     d = tl.arange(0, DIM)
     n = tl.arange(0, BN)
     request = tl.load(Requests + row)
+    if STAGED_FP8:
+        page_base = tl.load(Table + request)
     q = tl.load(
         Q + row * Q0 + h[:, None] * Q1 + d[None, :],
         tl.arange(0, BM)[:, None] < GROUP,
@@ -361,9 +369,11 @@ def _paged_gqa(
         # Every tile in a direct prefix has visible K/V; sparse selections
         # can contain entire padding tiles before the open block's tail.
         if DIRECT_PREFIX or tl.max(logical) >= 0:
-            page = tl.load(
-                Table + request * TS + tl.maximum(logical, 0) // PAGE, valid, 0
-            ).to(tl.int64)
+            logical_page = tl.maximum(logical, 0) // PAGE
+            if STAGED_FP8:
+                page = (page_base + logical_page).to(tl.int64)
+            else:
+                page = tl.load(Table + request * TS + logical_page, valid, 0).to(tl.int64)
             offset = tl.maximum(logical, 0) % PAGE
             k = tl.load(
                 K
@@ -383,7 +393,13 @@ def _paged_gqa(
                 valid[:, None],
                 0,
             )
+            if FP8:
+                # K_SCALE / V_SCALE carry the cache scales and the decode's 256.
+                k = e4m3_to_half(k).to(q.dtype)
+                v = e4m3_to_half(v).to(q.dtype)
             scores = tl.dot(q, k) * (SCALE * 1.4426950408889634)
+            if FP8 or STAGED_FP8:
+                scores = scores * K_SCALE
             scores = tl.where(valid[None, :], scores, -1.0e30)
             updated = tl.maximum(maximum, tl.max(scores, 1))
             alpha = tl.exp2(maximum - updated)
@@ -395,6 +411,8 @@ def _paged_gqa(
             )
             denominator = denominator * alpha + tl.sum(probability, 1)
             maximum = updated
+    if FP8 or STAGED_FP8:
+        accumulator = accumulator * V_SCALE
     if SPLITS == 1:
         tl.store(
             O + row * Q0 + h[:, None] * Q1 + d[None, :],
@@ -519,51 +537,19 @@ def selection_extent(max_context, search_context, *, page_size, ratio, budget):
     return context, min(budget // ratio, max(1, triton.cdiv(context, ratio)))
 
 
-def select_paged_query(
-    query,
-    cache,
-    table,
-    positions,
-    requests,
-    *,
-    max_context,
-    page_size,
-    ratio,
-    budget,
-    search_context=None,
-    block_ids=False,
-    prefill_layout=None,
+# Selection scores are fp32 ``[rows, blocks]``; a step whose rows and context
+# would need more than this scores in row slices.
+_SCORES_BYTES = 512 << 20
+
+
+def _choose_blocks(
+    query, cache, table, positions, requests, prefill_layout,
+    *, blocks, count, max_context, page_size, ratio, windowed_rows,
 ):
-    """Return each query's selected logical tokens, -1 padded.
+    """The ``count`` top-scoring visible blocks of each query row.
 
-    ``prefill_layout`` is ``(query_start_loc, max_query_len)`` for a ragged
-    eager batch whose rows are grouped by request; scoring then shares key
-    loads across each request's rows.
-
-    With ``block_ids`` it returns the selected completed blocks instead, as
-    int32 ``[queries, count]`` with the valid IDs first; the caller appends
-    the open block's causal tail itself.
+    ``windowed_rows``: the step has rows enough for the windowed top-k.
     """
-    context, count = selection_extent(
-        max_context, search_context, page_size=page_size, ratio=ratio, budget=budget
-    )
-    blocks = max(1, triton.cdiv(context, ratio))
-    width = count * ratio + ratio - 1
-    if block_ids and search_context is not None and context <= budget:
-        # Every completed visible block fits the budget, in order.
-        ids = torch.arange(count, device=query.device, dtype=torch.int32)
-        visible = (positions[:, None] + 1) // ratio
-        return torch.where(ids[None, :] < visible, ids[None, :], -1).to(torch.int32)
-    selected = torch.empty(
-        (query.shape[0], width), device=query.device, dtype=torch.int64
-    )
-    if search_context is not None and context <= budget:
-        # Every visible token fits. Scores cannot remove any key, so skip the
-        # index GEMM/top-k and emit the complete causal prefix directly.
-        _select_visible_tokens[(query.shape[0], triton.cdiv(width, 256))](
-            positions, selected, width, 256
-        )
-        return selected
     scores = torch.empty(
         query.shape[0], blocks, device=query.device, dtype=torch.float32
     )
@@ -641,11 +627,9 @@ def select_paged_query(
             tile,
             use_dot,
         )
-    # The windowed engine has a fixed cost (~40 us) and only wins from about
-    # a thousand rows; small mixed steps stay on the ragged kernel.
     windowed = (
         _windowed_topk(count, triton.cdiv(max_context, ratio))
-        if prefill_layout is not None and blocks % 4 == 0 and query.shape[0] >= 1024
+        if prefill_layout is not None and blocks % 4 == 0 and windowed_rows
         else None
     )
     if windowed is not None:
@@ -666,6 +650,87 @@ def select_paged_query(
             tie_break=1,
             dsa_graph_safe=True,
         )
+    return chosen
+
+
+def select_paged_query(
+    query,
+    cache,
+    table,
+    positions,
+    requests,
+    *,
+    max_context,
+    page_size,
+    ratio,
+    budget,
+    search_context=None,
+    block_ids=False,
+    prefill_layout=None,
+):
+    """Return each query's selected logical tokens, -1 padded.
+
+    ``prefill_layout`` is ``(query_start_loc, max_query_len)`` for a ragged
+    eager batch whose rows are grouped by request; scoring then shares key
+    loads across each request's rows.
+
+    With ``block_ids`` it returns the selected completed blocks instead, as
+    int32 ``[queries, count]`` with the valid IDs first; the caller appends
+    the open block's causal tail itself.
+    """
+    context, count = selection_extent(
+        max_context, search_context, page_size=page_size, ratio=ratio, budget=budget
+    )
+    blocks = max(1, triton.cdiv(context, ratio))
+    width = count * ratio + ratio - 1
+    if block_ids and search_context is not None and context <= budget:
+        # Every completed visible block fits the budget, in order.
+        ids = torch.arange(count, device=query.device, dtype=torch.int32)
+        visible = (positions[:, None] + 1) // ratio
+        return torch.where(ids[None, :] < visible, ids[None, :], -1).to(torch.int32)
+    selected = torch.empty(
+        (query.shape[0], width), device=query.device, dtype=torch.int64
+    )
+    if search_context is not None and context <= budget:
+        # Every visible token fits. Scores cannot remove any key, so skip the
+        # index GEMM/top-k and emit the complete causal prefix directly.
+        _select_visible_tokens[(query.shape[0], triton.cdiv(width, 256))](
+            positions, selected, width, 256
+        )
+        return selected
+    rows = query.shape[0]
+    # The windowed engine has a fixed cost (~40 us) and only wins from about
+    # a thousand rows; small mixed steps stay on the ragged kernel. Decided
+    # for the whole step, so row slices pick (and break ties) as one pass.
+    windowed_rows = rows >= 1024
+    step = rows
+    if rows * blocks * 4 > _SCORES_BYTES:
+        step = max(64, _SCORES_BYTES // (blocks * 4) // 64 * 64)
+    if step >= rows:
+        chosen = _choose_blocks(
+            query, cache, table, positions, requests, prefill_layout,
+            blocks=blocks, count=count, max_context=max_context, page_size=page_size, ratio=ratio,
+            windowed_rows=windowed_rows,
+        )
+    else:
+        # A long context scores in row slices: rows are independent, and the
+        # fp32 scores stay bounded whatever the context length.
+        chosen = None
+        for first in range(0, rows, step):
+            last = min(rows, first + step)
+            layout = None
+            if prefill_layout is not None:
+                starts, longest = prefill_layout
+                layout = (starts.clamp(first, last) - first, min(longest, last - first))
+            part = _choose_blocks(
+                query[first:last], cache, table, positions[first:last],
+                None if requests is None else requests[first:last], layout,
+                blocks=blocks, count=count, max_context=max_context, page_size=page_size, ratio=ratio,
+                windowed_rows=windowed_rows,
+            )
+            if chosen is None:
+                chosen = part.new_empty((rows, part.shape[1]))
+            chosen[first:last] = part
     if block_ids:
         return chosen.to(torch.int32).contiguous()
     _expand_selected_blocks[(query.shape[0], triton.cdiv(width, 256))](
@@ -674,13 +739,83 @@ def select_paged_query(
     return selected
 
 
+_QSA_FP8_STAGING_BYTES = 64 * 1024 * 1024
+
+
+@triton.jit
+def _stage_fp8_kv(
+    K, V, Table, PageOffsets, StagedK, StagedV,
+    TABLE_STRIDE: tl.constexpr, REQUESTS: tl.constexpr, REQUEST_BLOCK: tl.constexpr,
+    K_PAGE_STRIDE: tl.constexpr, V_PAGE_STRIDE: tl.constexpr,
+    PAGE_ELEMENTS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    destination = tl.program_id(0)
+    rows = tl.arange(0, REQUEST_BLOCK)
+    ends = tl.load(PageOffsets + rows + 1, rows < REQUESTS, other=0)
+    row = tl.sum(((rows < REQUESTS) & (ends <= destination)).to(tl.int32), 0)
+    column = destination - tl.load(PageOffsets + row)
+    page = tl.load(Table + row * TABLE_STRIDE + column)
+    chunk = tl.program_id(1)
+
+    offset = chunk * BLOCK + tl.arange(0, BLOCK)
+    in_page = offset < PAGE_ELEMENTS
+    valid = in_page & (page >= 0)
+    source = page.to(tl.int64)
+    key = tl.load(K + source * K_PAGE_STRIDE + offset, valid, other=0)
+    value = tl.load(V + source * V_PAGE_STRIDE + offset, valid, other=0)
+    target = destination * PAGE_ELEMENTS + offset
+    tl.store(StagedK + target, e4m3_to_half(key).to(tl.bfloat16), in_page)
+    tl.store(StagedV + target, e4m3_to_half(value).to(tl.bfloat16), in_page)
+
+
+def fp8_prefill_staging_pages(page_size, kv_heads, dim):
+    return _QSA_FP8_STAGING_BYTES // (4 * page_size * kv_heads * dim)
+
+
+def stage_prefill_fp8_kv(keys, values, table, page_offsets, pages):
+    """Unpack live pages once so each prefill query can read staged BF16 K/V."""
+    page_size, heads, dim = keys.shape[1:]
+    page_elements = page_size * heads * dim
+    page_strides = (heads * dim, dim, 1)
+    max_pages = fp8_prefill_staging_pages(page_size, heads, dim)
+    requests = table.shape[0]
+    if (
+        page_offsets.numel() != requests + 1
+        or not 0 < pages <= max_pages
+        or keys.stride()[1:] != page_strides
+        or values.stride()[1:] != page_strides
+        or table.stride(1) != 1
+    ):
+        return None
+
+    # Give the startup profile the same workspace bound as later prefills.
+    staged_keys = torch.empty(
+        (max_pages, page_size, heads, dim), device=keys.device, dtype=torch.bfloat16
+    )
+    staged_values = torch.empty_like(staged_keys)
+    block = 2048
+    _stage_fp8_kv[(pages, triton.cdiv(page_elements, block))](
+        keys.view(torch.uint8), values.view(torch.uint8), table, page_offsets,
+        staged_keys, staged_values, table.stride(0), requests, triton.next_power_of_2(requests),
+        keys.stride(0), values.stride(0),
+        page_elements, block,
+    )
+    return staged_keys, staged_values
+
+
 def paged_sparse_attention(
     query, keys, values, table, selected, requests, *, page_size, scale,
-    prefill_num_warps=4, causal_positions=None,
+    prefill_num_warps=4, causal_positions=None, k_scale=1.0, v_scale=1.0, staged_page_offsets=None,
 ):
-    """Attend sparse token indices or read a complete causal prefix from the page table."""
+    """Attend sparse token indices or read a complete causal prefix from the page table.
+
+    ``float8_e4m3fn`` K/V hold each value divided by ``k_scale`` / ``v_scale``.
+    """
     query = query.contiguous()
     output = torch.empty_like(query)
+    fp8 = keys.dtype == torch.float8_e4m3fn
+    if fp8:
+        keys, values = keys.view(torch.uint8), values.view(torch.uint8)
     if query.dtype in (torch.bfloat16, torch.float16) and query.shape[2] in (
         64,
         128,
@@ -725,7 +860,7 @@ def paged_sparse_attention(
             query,
             keys,
             values,
-            table,
+            table if staged_page_offsets is None else staged_page_offsets,
             indices,
             requests,
             output,
@@ -748,6 +883,10 @@ def paged_sparse_attention(
             max(16, triton.next_power_of_2(heads // kv_heads)),
             64,
             DIRECT_PREFIX=direct_prefix,
+            K_SCALE=k_scale * E4M3_HALF_SCALE,
+            V_SCALE=v_scale * E4M3_HALF_SCALE,
+            FP8=fp8,
+            STAGED_FP8=staged_page_offsets is not None,
             num_warps=prefill_num_warps if splits == 1 else 4,
         )
         if splits > 1:
@@ -765,6 +904,8 @@ def paged_sparse_attention(
         return output
     if causal_positions is not None:
         raise ValueError("Direct-prefix GQA requires a supported FP16 or BF16 head dimension")
+    if fp8:
+        raise ValueError("FP8 K/V requires a BF16 or FP16 query with head dimension 64, 128 or 256")
     _paged_sparse[(query.shape[0], query.shape[1])](
         query,
         keys,

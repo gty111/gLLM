@@ -121,6 +121,10 @@ impl MediaArena {
         }
     }
 
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
     pub fn release(&self, range: Range) {
         self.ranges.lock().unwrap().release(range.offset, range.len);
         self.freed.notify_waiters();

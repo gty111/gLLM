@@ -24,7 +24,7 @@ pip install -e . --no-deps
 
 The PEP 517 build environment installs `setuptools-rust`; Cargo compiles the
 PyO3 extension in release mode. Source distributions include the Cargo sources
-and lockfile. Wheels carry the Python 3.9+ stable ABI extension.
+and lockfile. Wheels carry the Python 3.11+ stable ABI extension.
 
 For an existing environment with build isolation disabled, install
 `setuptools-rust>=1.10,<2` first. Rust and the compiled extension are required;
@@ -100,5 +100,5 @@ content-derived ids in `GenerationSequence.hash_token_ids`.
 
 ```sh
 pytest -q tests/test_prefix_cache_reuse.py tests/test_ssm_snapshot_publication.py
-cargo test --manifest-path rust/engine_core/Cargo.toml
+cargo test --manifest-path rust/Cargo.toml -p gllm-engine-core
 ```

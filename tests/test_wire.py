@@ -54,6 +54,58 @@ def test_greedy_requests_still_normalize_top_k():
     assert _roundtrip_input(IPCPackage([seq])).schedule_lists[0].top_k == 1
 
 
+def test_no_top_k_limit_is_minus_one():
+    seq = GenerationSequence(1, [1], [2], 4, temperature=0.7, top_k=-1)
+    raw = msgspec.msgpack.decode(wire.encode_input(IPCPackage([seq])))
+    raw[0][0][9] = 0  # a front end may send 0 for "no limit"
+    assert wire.decode_input(msgspec.msgpack.encode(raw)).schedule_lists[0].top_k == -1
+
+
+def test_older_senders_omit_trailing_fields():
+    raw = msgspec.msgpack.decode(wire.encode_input(IPCPackage([_seq()])))
+    raw[0][0] = raw[0][0][:11]
+    out = wire.decode_input(msgspec.msgpack.encode([raw[0]])).schedule_lists[0]
+    assert (out.logprobs_enabled, out.prompt_logprobs_enabled, out.structured_output) == (False, False, None)
+    assert out.hash_token_ids is None and not out.has_media
+
+
+def test_malformed_messages_raise():
+    data = wire.encode_input(IPCPackage([_seq()]))
+    with pytest.raises(ValueError, match="malformed input message"):
+        wire.decode_input(data[:-3])
+
+
+def test_frames_decode_in_place():
+    # Received frames are read without a copy. Receivers hand over the
+    # frame's ``buffer`` (a zmq.Frame itself exports no strides).
+    import zmq
+
+    data = wire.encode_input(IPCPackage([_seq()]))
+    for frame in (data, bytearray(data), memoryview(data), zmq.Frame(data).buffer):
+        assert wire.decode_input(frame).schedule_lists[0].token_ids == [1, 2, 3]
+    with pytest.raises(ValueError, match="contiguous"):
+        wire.decode_input(memoryview(data + data)[::2])
+
+
+def test_records_survive_pickling():
+    # The driver pickles media requests (and disaggregation events) to its
+    # TP peers, after preparing them.
+    import pickle
+
+    spec = StructuredOutput('{"type": "object"}', prefix_tail=(3,))
+    seq = _seq(structured_output=spec, mm_items=[("image", "a.png")])
+    out = _roundtrip_input(IPCPackage([seq])).schedule_lists[0]
+    out.token_ids = [5, 6, 7, 8]
+    out.prompt_len = out.raw_prompt_len = 4
+    out.output_len = 9
+    out.hash_token_ids = [5, -1, -1, 8]
+    out.mm_contents = {"image": ["a.png"], "video": []}
+    out._media = ("layout", 1)
+    back = pickle.loads(pickle.dumps(out, protocol=pickle.HIGHEST_PROTOCOL))
+    for name in _FIELDS + ("hash_token_ids", "_media"):
+        assert getattr(back, name) == getattr(out, name), name
+
+
 @pytest.mark.parametrize("cmd", [None, "start_profile", "stop_profile",
                                  ("sleep", ("weights", "kv_cache")), ("wake_up", ())])
 def test_aborts_and_control_commands(cmd):
@@ -75,6 +127,8 @@ def test_output_roundtrip():
     pkg.free_ids = [2, 9]
     pkg.request_errors = {9: "too long"}
     pkg.control_ack = {"cmd": "sleep", "ok": True, "freed_bytes": 123}
+    pkg.prompt_cache = {1: (32, 16)}
+    pkg.prompts = {1: [5, 6, 6, 7]}
     out = wire.decode_output(wire.encode_output(pkg))
     assert out.act_schedule_ids == [1, 2]
     assert out.next_tokens == [11, [12, 13, 14]]
@@ -82,6 +136,8 @@ def test_output_roundtrip():
     assert out.prompt_logprobs == {2: [None, (5, -0.1, [5], [-0.1])]}
     assert out.free_ids == [2, 9] and out.request_errors == {9: "too long"}
     assert out.control_ack == pkg.control_ack
+    assert out.prompt_cache == {1: (32, 16)}
+    assert out.prompts == {1: [5, 6, 6, 7]}
 
 
 @pytest.mark.parametrize("logprobs,prompt", [
@@ -161,3 +217,37 @@ def test_arena_tensors_are_views_of_shared_memory(tmp_path, monkeypatch):
     assert set(pre) == {"pixel_values", "image_grid_thw"}
     assert torch.equal(pre["pixel_values"], pixels)
     assert pre["image_grid_thw"].tolist() == [[1, 2, 3]]
+
+
+def test_front_end_media_keys_skip_the_worker_hash():
+    import hashlib
+    from types import SimpleNamespace
+
+    import torch
+
+    from gllm.multimodal.mixin import MmMixin
+
+    hashes = [bytes([1] * 32), bytes([2] * 32)]
+    items = [wire.MediaItem("image", hash=h) for h in hashes]
+    keyed = [1, 1 << 30 | 5, 1 << 30 | 5, 2, 1 << 30 | 6]
+    req = wire.Request(3, [1, 9, 9, 2, 9], [9], 8, 8, 4096, False, 0.0, 1.0, 0, 1.0,
+                       media=items, hash_token_ids=keyed)
+    seq = wire.decode_input(msgspec.msgpack.encode(wire.Input([req]))).schedule_lists[0]
+    assert seq.mm_item_hashes == hashes and seq.hash_token_ids == keyed
+
+    def no_worker_hash(*_):
+        raise AssertionError("the worker hashed media the front end keyed")
+
+    runner = SimpleNamespace(_build_mm_content_hashes=no_worker_hash,
+                             _splice_mm_pad_ids=MmMixin._splice_mm_pad_ids)
+    mask = torch.tensor([False, True, True, False, True])
+    key, digests, prompt_order = MmMixin._mm_item_hashes(runner, seq, None, None, None, mask)
+    assert key == hashlib.sha256(b"".join(hashes)).digest()
+    assert digests == list(hashes) and prompt_order
+    assert seq.hash_token_ids == keyed
+    # Without the spliced prompt the worker splices the front end's digests.
+    seq.hash_token_ids = None
+    MmMixin._mm_item_hashes(runner, seq, None, None, None, mask)
+    spliced = seq.hash_token_ids
+    assert spliced[0] == 1 and spliced[3] == 2
+    assert spliced[1] == spliced[2] != spliced[4]

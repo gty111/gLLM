@@ -113,3 +113,46 @@ def test_close_and_trim_releases_free_segments():
     allocator.wake_up(["weights"])
     torch.testing.assert_close(keep, ref)
     assert float(more.min()) == 3.0
+
+
+def test_extend_cache_commits_one_handle_at_the_same_address():
+    from gllm.runtime.sleep_mode import SleepAllocator
+
+    allocator = SleepAllocator()  # private instance: the cache tag is single-use
+    _KEEP_ALIVE.append(allocator)
+    g = allocator.granularity
+    initial, final = 3 * g, 40 * g
+    backing = allocator.reserve_cache(64 * g, initial)
+    ptr = backing.data_ptr()
+    prefix = backing[:initial]
+    prefix.copy_(torch.randint(0, 256, (initial,), dtype=torch.uint8, device="cuda"))
+    ref = prefix.clone()
+    # A graph captured against the warmup prefix must survive the commit.
+    out = torch.zeros(initial, dtype=torch.uint8, device="cuda")
+    g_ = torch.cuda.CUDAGraph()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        out.copy_(prefix)
+        with torch.cuda.graph(g_, stream=s):
+            out.copy_(prefix)
+    torch.cuda.current_stream().wait_stream(s)
+
+    allocator.extend_cache(backing, final - g // 2)
+    alloc = allocator._allocations[ptr]
+    # One physical handle spans the whole commit; nothing is mapped beside it.
+    assert backing.data_ptr() == ptr and alloc.size == final
+    assert allocator.tag_bytes("kv_cache") == final
+    torch.testing.assert_close(prefix, ref)
+    backing[:final].fill_(5)
+    out.zero_()
+    g_.replay()
+    torch.cuda.synchronize()
+    assert int(out.min()) == int(out.max()) == 5
+    with pytest.raises(ValueError):
+        allocator.extend_cache(backing, final)
+
+    freed = allocator.sleep(["kv_cache"])
+    assert freed["kv_cache"] == final
+    allocator.wake_up(["kv_cache"])
+    assert int(backing[:final].max()) == 0  # discarded and zero-filled

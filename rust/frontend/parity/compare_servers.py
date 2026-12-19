@@ -200,7 +200,12 @@ sa = stream(A, "/v1/chat/completions", {"messages": msgs, **greedy, **NO_THINK,
                                         "stream_options": {"include_usage": True}})
 sb = stream(B, "/v1/chat/completions", {"messages": msgs, **greedy, **NO_THINK,
                                         "stream_options": {"include_usage": True}})
-check("chat streamed", stream_text(sa) == stream_text(sb) and sa[-1].get("usage") == sb[-1].get("usage"),
+def counts(chunk):
+    # Cache details depend on each server's cache state.
+    return {k: (chunk.get("usage") or {}).get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
+
+
+check("chat streamed", stream_text(sa) == stream_text(sb) and counts(sa[-1]) == counts(sb[-1]),
       f"{stream_text(sa)!r} vs {stream_text(sb)!r} | {sa[-1:]} vs {sb[-1:]}")
 sa = stream(A, "/v1/completions", {"prompt": "The capital of France is", "temperature": 0, "max_tokens": 16})
 sb = stream(B, "/v1/completions", {"prompt": "The capital of France is", "temperature": 0, "max_tokens": 16})

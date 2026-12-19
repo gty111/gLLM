@@ -19,7 +19,7 @@ pub struct Structured {
 }
 
 /// One processor output of one media item.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tensor {
     pub name: String,
     pub dtype: String,
@@ -37,6 +37,9 @@ pub struct MediaItem {
     pub modality: String,
     pub reference: Option<String>,
     pub tensors: Option<Vec<Tensor>>,
+    /// Digest of the item's processor outputs (see `backend::media_hash`).
+    #[serde(with = "serde_bytes")]
+    pub hash: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +62,11 @@ pub struct Request {
     pub disagg_items: Option<Vec<MediaItem>>,
     /// All media tensors, merged per name in prompt order.
     pub media_tensors: Option<Vec<Tensor>>,
+    /// The prompt as the prefix cache keys it: each media item's embedded
+    /// positions carry an id derived from the item's digest.
+    pub hash_token_ids: Option<Vec<u32>>,
+    /// The prompt's multimodal rotary segment table and offset.
+    pub mrope: Option<crate::mrope::Mrope>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,10 +127,39 @@ pub struct Output {
     /// Error code per `errors` entry; absent means a cache-capacity error.
     #[serde(default)]
     pub error_codes: HashMap<u32, String>,
+    /// Prompt tokens read from and newly written to the prefix cache, with
+    /// a request's first token.
+    #[serde(default)]
+    pub prompt_cache: HashMap<u32, (usize, usize)>,
+    /// Prompts expanded after the front end submitted them (media an
+    /// outside encoder fills), with a request's first token.
+    #[serde(default)]
+    pub prompts: HashMap<u32, Vec<u32>>,
 }
 
 impl Output {
     pub fn decode(data: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
         rmp_serde::from_slice(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_cache_usage_is_optional() {
+        // Eight empty fields, as an older worker sends them.
+        let old = [0x98, 0x90, 0x90, 0x90, 0x80, 0x90, 0x80, 0xc0, 0x80];
+        assert!(Output::decode(&old).unwrap().prompt_cache.is_empty());
+        let mut new = old.to_vec();
+        new[0] = 0x99;
+        new.extend([0x81, 0x07, 0x92, 0x20, 0xcd, 0x01, 0x2c]);
+        assert_eq!(Output::decode(&new).unwrap().prompt_cache[&7], (32, 300));
+        assert!(Output::decode(&new).unwrap().prompts.is_empty());
+        let mut with_prompt = new.clone();
+        with_prompt[0] = 0x9a;
+        with_prompt.extend([0x81, 0x07, 0x92, 0x01, 0xce, 0x00, 0x01, 0x11, 0x70]);
+        assert_eq!(Output::decode(&with_prompt).unwrap().prompts[&7], vec![1, 70000]);
     }
 }

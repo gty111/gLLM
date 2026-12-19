@@ -119,12 +119,11 @@ fn merge(mut ranges: Vec<Extent>) -> Vec<Extent> {
     ranges.sort_unstable();
     let mut result: Vec<Extent> = Vec::new();
     for (start, end) in ranges {
-        if let Some(last) = result.last_mut() {
-            if start <= last.1 {
+        if let Some(last) = result.last_mut()
+            && start <= last.1 {
                 last.1 = last.1.max(end);
                 continue;
             }
-        }
         result.push((start, end));
     }
     result

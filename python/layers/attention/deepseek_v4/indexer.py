@@ -8,11 +8,14 @@ from gllm.distributed.parallel_state import get_tp_size
 from gllm.layers.attention.deepseek_v4.ops import apply_rope_inplace
 from gllm.layers.attention.deepseek_v4.compressor import DeepseekV4Compressor
 from gllm.layers.linear import ColumnParallelLinear
-from gllm.layers.ops.deepseek_v4 import mxfp4_fake_quantize_fused
+from gllm.layers.ops.deepseek_v4 import (
+    hadamard_mxfp4_fake_quantize_fused,
+    mxfp4_fake_quantize_fused,
+    normalized_hadamard_fused,
+)
 
 
-def normalized_hadamard(x: torch.Tensor) -> torch.Tensor:
-    """Apply the exact normalized Hadamard transform used by DeepSeek-V4."""
+def _check_hadamard_input(x: torch.Tensor) -> None:
     width = x.shape[-1]
     if width <= 0 or width & (width - 1):
         raise ValueError(f"Hadamard width must be a power of two, got {width}")
@@ -21,14 +24,12 @@ def normalized_hadamard(x: torch.Tensor) -> torch.Tensor:
             "DeepSeek-V4 Hadamard input must be bfloat16, "
             f"got {x.dtype}"
         )
-    try:
-        from fast_hadamard_transform import hadamard_transform
-    except ImportError as error:
-        raise ImportError(
-            "DeepSeek-V4 requires fast-hadamard-transform. "
-            "Install gLLM's pinned requirements to enable this model."
-        ) from error
-    return hadamard_transform(x, scale=width**-0.5)
+
+
+def normalized_hadamard(x: torch.Tensor) -> torch.Tensor:
+    """Apply the exact normalized Hadamard transform used by DeepSeek-V4."""
+    _check_hadamard_input(x)
+    return normalized_hadamard_fused(x)
 
 
 def mxfp4_fake_quantize(x: torch.Tensor, group_size: int = 32) -> torch.Tensor:
@@ -38,6 +39,12 @@ def mxfp4_fake_quantize(x: torch.Tensor, group_size: int = 32) -> torch.Tensor:
             f"last dimension {x.shape[-1]} must be divisible by {group_size}"
         )
     return mxfp4_fake_quantize_fused(x, group_size)
+
+
+def rotate_and_quantize(x: torch.Tensor) -> torch.Tensor:
+    """``mxfp4_fake_quantize(normalized_hadamard(x))`` in one kernel."""
+    _check_hadamard_input(x)
+    return hadamard_mxfp4_fake_quantize_fused(x)
 
 
 def indexer_scores(
@@ -117,7 +124,7 @@ def prepare_indexer_query_and_weights(
         raise ValueError("query/head_weights local shapes do not match")
     if num_heads <= 0 or num_heads % query.shape[-2]:
         raise ValueError("global num_heads must be a multiple of local heads")
-    query = mxfp4_fake_quantize(normalized_hadamard(query))
+    query = rotate_and_quantize(query)
     scale = query.shape[-1] ** -0.5 * num_heads**-0.5
     return query, head_weights * scale
 
@@ -185,4 +192,5 @@ __all__ = [
     "mxfp4_fake_quantize",
     "normalized_hadamard",
     "prepare_indexer_query_and_weights",
+    "rotate_and_quantize",
 ]

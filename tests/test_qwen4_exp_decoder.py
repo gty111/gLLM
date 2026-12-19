@@ -3,11 +3,10 @@
 import json
 from copy import deepcopy
 
-import numpy as np
 import pytest
 import torch
 from qwen4_exp_checkpoint_utils import text_tensor_shapes
-from staged_steps import RecordedInputData, recorded_state
+from staged_steps import RecordedInputData, recorded_rows
 from safetensors.torch import save_file
 from transformers import AutoConfig
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
@@ -31,13 +30,11 @@ def stage(data, seqs, *, num_mtp_verify_rows=0, snapshots=None, snapshot_ends=No
     the given snapshot blocks per row (capturing ``snapshot_ends``, by
     default each row's end), and verify rows resuming from the given columns
     (a chained step's device state)."""
-    data.stage_sequences(seqs, num_mtp_verify_rows=num_mtp_verify_rows)
     if snapshots is not None:
-        ends = (data.row_ctx_cpu + data.row_qlen_cpu if snapshot_ends is None
-                else np.asarray(snapshot_ends))
-        data._cal_ssm_metadata(seqs, data.row_ctx_cpu, data.row_qlen_cpu,
-                               recorded_state(seqs, data.state_width()), np.asarray(snapshots),
-                               ends)
+        ends = ([c + len(ids) for c, ids in zip(*recorded_rows(seqs))]
+                if snapshot_ends is None else list(snapshot_ends))
+        snapshots = (list(snapshots), ends)
+    data.stage_sequences(seqs, num_mtp_verify_rows=num_mtp_verify_rows, snapshots=snapshots)
     data.copy_to_input_buffer()
     if num_accepted is not None:
         data.ssm_num_accepted[:len(num_accepted)].copy_(
@@ -162,6 +159,8 @@ def make_inputs(model, speculative_num_draft_tokens=0):
     manager.kv_head_num = model.num_kv_heads
     manager.kv_head_dim = model.head_dim
     manager.index_head_dim = model.index_head_dim
+    manager.index_key_fp8 = False
+    manager.kv_dtype = torch.bfloat16
     manager.use_mla = False
     manager.kv_layer_rows_aligned = model.kv_layer_rows_aligned
     manager.dsv4_kv_cache_config = manager.dsv4_state_cache_config = None
@@ -193,6 +192,8 @@ def make_inputs(model, speculative_num_draft_tokens=0):
 
 def make_request(manager, seq_id, tokens):
     seq = GenerationSequence(seq_id, list(tokens), [], output_len=8)
+    # The span this test stages next (the engine core keeps it in serving).
+    seq.computed_token_num = 0
     seq.page_table = take_pages(manager, 4)
     seq.state_blocks = take_blocks(manager.ssm_segment, 1)
     seq.state_slot = seq.state_blocks[0]
@@ -436,7 +437,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
     for length in (11, 7):
         decode.to_compute_token_num = 1
         prefill.to_compute_token_num = length
-        data.stage_and_set_input([decode, prefill])
+        data.stage_and_set_input([decode, prefill], num_decodes=1)
         assert data.num_decodes == 1
         embedded = model.model.embed_tokens(data.get_tokens())
         baseline = [tensor.clone() for tensor in tensors]

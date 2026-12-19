@@ -1,8 +1,9 @@
 //! OpenAI-compatible HTTP API plus gLLM's control routes.
 
-mod chat;
+pub mod chat;
 mod completions;
 mod convert;
+pub mod generate;
 mod responses;
 pub mod types;
 
@@ -31,6 +32,9 @@ pub struct AppState {
     pub max_model_len: u32,
     /// LM node of encoder disaggregation (see `backend::DISAGG_ITEMS_KEY`).
     pub disagg_lm: bool,
+    /// On an LM node: each modality's placeholder text in the chat template
+    /// (`chat::media_placeholders`).
+    pub media_placeholders: std::collections::HashMap<String, String>,
     /// DeepSeek V4 checkpoint whose own encoder predates the 0731 effort
     /// prompts (see `chat::legacy_v4_effort`).
     pub legacy_v4_effort: bool,
@@ -156,6 +160,7 @@ pub fn router(state: Arc<AppState>, max_body: usize) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::completions))
+        .route("/inference/v1/generate", post(generate::generate))
         .route("/v1/responses", post(responses::create_response))
         .route("/server_info", get(server_info))
         .route("/start_profile", post(start_profile))
@@ -295,5 +300,8 @@ async fn wake_up(State(state): State<Arc<AppState>>, RawQuery(raw): RawQuery) ->
 async fn is_sleeping(State(state): State<Arc<AppState>>) -> Json<Value> {
     let sleep = &state.engine().sleep;
     let tags = sleep.sleeping_tags();
-    Json(json!({"is_sleeping": !tags.is_empty(), "sleeping_tags": tags, "level": sleep.level()}))
+    Json(json!({
+        "is_sleeping": !tags.is_empty(), "sleeping_tags": tags,
+        "level": sleep.level(), "checkpointed": sleep.checkpointed(),
+    }))
 }

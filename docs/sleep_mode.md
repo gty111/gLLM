@@ -36,7 +36,7 @@ back. Its first-token latency therefore includes the wake-up time.
 | --- | --- |
 | `POST /sleep` | Release memory. Query: `level=1` (default) or `level=2`, `mode=wait` (default: let in-flight requests finish) or `mode=abort` (cancel them), and `tags` (repeatable, default all). Level 2 requires all tags. |
 | `POST /wake_up` | Restore memory. Query: `tags` (repeatable, default all). Waking from level 2 requires all tags. |
-| `GET /is_sleeping` | `{"is_sleeping": bool, "sleeping_tags": [...], "level": 0|1|2}` (level 0 is awake). |
+| `GET /is_sleeping` | Reports `is_sleeping`, `sleeping_tags`, `level` (0, 1, or 2), and `checkpointed`. |
 
 ```sh
 curl -X POST localhost:8000/sleep
@@ -63,6 +63,33 @@ the CUDA context and the allocator's cached activation blocks stay resident,
 so once both tags are back a forward pass cannot run out of memory because of
 what another process took while the server was asleep.
 
+### CUDA checkpoint for level 1
+
+On Linux, a frontend with one local CUDA worker automatically uses NVIDIA's
+`cuda-checkpoint` executable for full level 1 sleep when it is on `PATH`.
+Enable sleep with the usual engine options:
+
+```sh
+gllm-frontend --model-path <model> -- --sleep-mode --sleep-idle-timeout 300
+```
+
+Without the executable, the frontend uses ordinary level 1 sleep. When both
+tags are asleep, checkpointing moves the remaining CUDA state to host memory
+and releases the worker's remaining GPU allocations while keeping the process
+alive. On wake the frontend restores CUDA before sending a worker memory
+command. Level 1 discards the KV and prefix cache contents.
+
+The checkpoint executable uses the same `LD_LIBRARY_PATH` as the worker,
+including any CUDA forward-compatibility libraries. The GPU must have enough
+free memory to restore the worker. The endpoints report `checkpointed` and,
+when the corresponding step succeeds, `checkpoint_seconds` or
+`restore_seconds` in addition to the tagged sleep or wake timing.
+
+A failed checkpoint stops the worker and reports an error. The next wake
+starts a fresh worker. A failed restore also stops the worker, and a full wake
+restarts it. After either error the frontend uses ordinary level 1 sleep
+until the frontend restarts.
+
 ## Level 2
 
 After in-flight requests have drained or been canceled, `gllm-frontend`
@@ -75,7 +102,7 @@ graphs again. Allow startup time when planning the first request after a
 level 2 sleep. `/start_profile` and `/stop_profile` answer 500 while the
 workers are stopped.
 
-Level 2 supports workers launched locally by the frontend (`--launch-mode normal`)
+Level 2 supports a single-node engine (`--nnodes 1`, the default)
 without encoder disaggregation. It releases memory owned by those workers.
 
 ## Failures

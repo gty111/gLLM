@@ -338,9 +338,10 @@ The core schedules every model family the engine serves.
 - DeepSeek-V4 compressor state, handled like recurrent state with one block
   per request and no snapshots: a prefix hit keeps its pages but computes
   the prompt again.
-- Multimodal requests: the runner computes content-derived hash ids before
-  admission and passes them with the request. Encoder-disaggregation
-  embedding arrivals are events that bound how far a prefill may advance.
+- Multimodal requests: the runner computes content-derived hash ids and the
+  prompt's media items before admission and passes them with the request.
+  Encoder-disaggregation embedding arrivals are events that bound how far a
+  prefill may advance.
 - Prompt logprobs (such requests skip prefix hits).
 - Pipeline parallelism through the forwarded plan and per-step feedback events.
 
@@ -389,11 +390,32 @@ outputs to the frontend as `IPCPackage`s.
 - DP attention: see "Multi-rank consistency". With pipeline stages, a
   filler step travels to the later stages like a plan, carrying the agreed
   counts and graph bucket, so DP and PP combine with overlap scheduling.
-- Encoder disaggregation: embedding pages come out of the core's arena
-  (`register_pages`, `allocate_pages`, `free_pages`), so they compete with KV
-  pages exactly as before. Each admission and embedding arrival updates the
-  request's prefill bound (`set_prefill_limit`). Freed embedding pages are
-  zeroed before they can come back as KV pages.
+- Media items: a request passes its prompt's media items at admission
+  (`media`: content key, rows and token span per image or video, in prompt
+  order). Their encoded rows live in arena slots of one group
+  (`register_mm`), which compete with KV pages. The core caches items by
+  key and shares them across requests by reference count; an item no
+  request holds stays cached in an LRU, counted as free and reclaimed under
+  pressure. A prefill holds every item it has yet to read. Each plan names
+  the items the runner encodes before the forward (`mm_alloc`) and the slots
+  of every item each prefill row reads (`mm_read`); the plan that computes
+  the prompt is the request's last reader. A preempted request keeps its
+  items; a recompute after the prompt finished finds them cached or, missed,
+  claims them again. Released slots are zeroed by the next plan (`mm_zero`)
+  before anything else lands on their pages.
+- Encoder disaggregation: the same runner path reads the rows; only the
+  writer differs. The coordinator's fanned-out events claim each item before
+  admission (`claim_media`), identically on every TP rank: a cached item
+  needs no write, otherwise it stays pinned until no encoder writes it
+  (`unpin`), and only a complete item is cached for other prompts.
+  Admission hands the claims to the request. A claim also hands over the
+  next plan's pending zeroes and state commands, which may cover the slots;
+  the runner runs them at once, and TP0 sends the encoder its target only
+  after an event recorded behind the next step has passed. A recompute that
+  misses a reclaimed item asks for it again (`take_media_wants`): the
+  coordinator encodes it anew into a fresh claim. Each admission, embedding
+  arrival and refetch updates the request's prefill bound
+  (`set_prefill_limit`).
 
 ## Verification
 
@@ -404,8 +426,15 @@ outputs to the frontend as `IPCPackage`s.
    commands), page ids included: both drove the same arena code in the same
    order. `tests/record_engine_core_golden.py` records them again from the
    core, for an intended change in scheduling only.
-2. **Live parity.** Greedy outputs with the core matched the Python scheduler
+2. **Invariants and fuzzing.** The simulator calls `EngineCore.check` after
+   every tick: request slots and queues, device page-table row ownership,
+   prefix reference counts against the page tables that hold each page, and
+   working state blocks against the arena. `tests/test_engine_core_fuzz.py`
+   draws a configuration and workload per seed, with no reference trace, and
+   requires the oracle outputs and a fully free cache at the end
+   (`--fuzz-seeds N` for a longer run).
+3. **Live parity.** Greedy outputs with the core matched the Python scheduler
    on the parity configurations, within the run-to-run noise of hybrid and
    speculative models.
-3. **Performance.** Scheduling CPU time per step, GPU idle time between steps
+4. **Performance.** Scheduling CPU time per step, GPU idle time between steps
    and TPOT at several concurrencies, A/B inside one job.

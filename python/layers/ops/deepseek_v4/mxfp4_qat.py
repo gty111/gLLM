@@ -12,6 +12,10 @@ registers.
 
 Bit-exact with the reference -- same fp32 arithmetic, same thresholds, same
 LUT; ``tests/test_deepseek_v4_indexer.py`` pins it.
+
+The indexer rotates q and k with a normalized Hadamard transform before this
+quantization. The same kernel can apply it first: a fp32 butterfly over the
+row, scaled, then rounded to bf16 as the unfused transform's output would be.
 """
 
 from __future__ import annotations
@@ -22,22 +26,21 @@ import triton.language as tl
 
 
 @triton.jit
-def _mxfp4_fake_quant_kernel(
-    x_ptr,
-    out_ptr,
-    n_rows,
-    row_width: tl.constexpr,
-    GROUP: tl.constexpr,
-    BLOCK: tl.constexpr,   # row_width padded to a power of two
-):
-    row = tl.program_id(0)
-    if row >= n_rows:
-        return
+def _hadamard(x, WIDTH: tl.constexpr, LOG_WIDTH: tl.constexpr, SCALE: tl.constexpr):
+    """Butterfly Walsh-Hadamard transform of one fp32 row, times SCALE."""
+    for i in tl.static_range(LOG_WIDTH):
+        pairs = tl.permute(
+            tl.reshape(x, (WIDTH // (2 << i), 2, 1 << i)), (0, 2, 1)
+        )
+        low, high = tl.split(pairs)
+        x = tl.reshape(
+            tl.permute(tl.join(low + high, low - high), (0, 2, 1)), (WIDTH,)
+        )
+    return x * SCALE
 
-    offs = tl.arange(0, BLOCK)
-    mask = offs < row_width
-    x = tl.load(x_ptr + row * row_width + offs, mask=mask, other=0.0).to(tl.float32)
 
+@triton.jit
+def _mxfp4_fake_quant(x, BLOCK: tl.constexpr, GROUP: tl.constexpr):
     # Per-group E8M0 scale: the smallest power of two that maps the group's
     # amax onto E2M1's largest magnitude (6.0).
     g = tl.reshape(x, (BLOCK // GROUP, GROUP))
@@ -65,14 +68,40 @@ def _mxfp4_fake_quant_kernel(
 
     # ``torch.sign`` is zero at zero, and so is the quantized magnitude there.
     sign = tl.where(scaled > 0, 1.0, tl.where(scaled < 0, -1.0, 0.0))
-    q = tl.reshape(mag * sign * scale[:, None], (BLOCK,))
-    tl.store(out_ptr + row * row_width + offs, q, mask=mask)
+    return tl.reshape(mag * sign * scale[:, None], (BLOCK,))
 
 
-def mxfp4_fake_quantize_fused(
-    x: torch.Tensor, group_size: int = 32
+@triton.jit
+def _mxfp4_fake_quant_kernel(
+    x_ptr,
+    out_ptr,
+    n_rows,
+    row_width: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK: tl.constexpr,   # row_width padded to a power of two
+    LOG_BLOCK: tl.constexpr,
+    ROTATE: tl.constexpr,  # apply the normalized Hadamard transform first
+    QUANTIZE: tl.constexpr,
+    SCALE: tl.constexpr,   # the transform's normalization, row_width**-0.5
+):
+    row = tl.program_id(0)
+    if row >= n_rows:
+        return
+
+    offs = tl.arange(0, BLOCK)
+    mask = offs < row_width
+    x = tl.load(x_ptr + row * row_width + offs, mask=mask, other=0.0).to(tl.float32)
+    if ROTATE:
+        # Round to bf16 as the standalone transform's output is.
+        x = _hadamard(x, BLOCK, LOG_BLOCK, SCALE).to(tl.bfloat16).to(tl.float32)
+    if QUANTIZE:
+        x = _mxfp4_fake_quant(x, BLOCK, GROUP)
+    tl.store(out_ptr + row * row_width + offs, x, mask=mask)
+
+
+def _launch(
+    x: torch.Tensor, group_size: int, rotate: bool, quantize: bool
 ) -> torch.Tensor:
-    """Drop-in fused replacement for the reference ``mxfp4_fake_quantize``."""
     shape = x.shape
     width = shape[-1]
     flat = x.reshape(-1, width)
@@ -85,9 +114,36 @@ def mxfp4_fake_quantize_fused(
         row_width=width,
         GROUP=group_size,
         BLOCK=block,
+        LOG_BLOCK=block.bit_length() - 1,
+        ROTATE=rotate,
+        QUANTIZE=quantize,
+        SCALE=width**-0.5,
         num_warps=4,
     )
     return out.reshape(shape)
 
 
-__all__ = ["mxfp4_fake_quantize_fused"]
+def mxfp4_fake_quantize_fused(
+    x: torch.Tensor, group_size: int = 32
+) -> torch.Tensor:
+    """Drop-in fused replacement for the reference ``mxfp4_fake_quantize``."""
+    return _launch(x, group_size, rotate=False, quantize=True)
+
+
+def normalized_hadamard_fused(x: torch.Tensor) -> torch.Tensor:
+    """Normalized Hadamard transform of each bf16 row (power-of-two width)."""
+    return _launch(x, 32, rotate=True, quantize=False)
+
+
+def hadamard_mxfp4_fake_quantize_fused(
+    x: torch.Tensor, group_size: int = 32
+) -> torch.Tensor:
+    """``mxfp4_fake_quantize_fused(normalized_hadamard_fused(x))`` in one pass."""
+    return _launch(x, group_size, rotate=True, quantize=True)
+
+
+__all__ = [
+    "hadamard_mxfp4_fake_quantize_fused",
+    "mxfp4_fake_quantize_fused",
+    "normalized_hadamard_fused",
+]

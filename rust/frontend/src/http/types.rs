@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use vllm_llm::TokenUsage;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -114,11 +115,53 @@ pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Only where generated tokens are attributed to reasoning (chat).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PromptTokensDetails {
+    /// Prompt tokens served from the prefix cache.
+    pub cached_tokens: usize,
+    /// Prompt tokens newly written to the prefix cache.
+    pub cache_write_tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompletionTokensDetails {
+    pub reasoning_tokens: usize,
 }
 
 impl Usage {
+    /// Running counts, without details.
     pub fn new(prompt: usize, completion: usize) -> Self {
-        Self { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion }
+        Self {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            prompt_tokens_details: None,
+            completion_tokens_details: None,
+        }
+    }
+
+    /// A finished request's usage, with its prefix-cache counts.
+    pub fn finished(u: &TokenUsage) -> Self {
+        let cache = &u.prompt_cache_usage;
+        Self {
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: cache.cached_token_count,
+                cache_write_tokens: cache.cache_creation_token_count,
+            }),
+            ..Self::new(u.prompt_token_count, u.output_token_count)
+        }
+    }
+
+    pub fn with_reasoning(mut self, reasoning_tokens: usize) -> Self {
+        self.completion_tokens_details = Some(CompletionTokensDetails { reasoning_tokens });
+        self
     }
 }
 
@@ -153,4 +196,24 @@ pub struct PromptTopLogprob {
     pub token: String,
     pub logprob: f32,
     pub bytes: Vec<u8>,
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn finished_usage_has_details_and_running_usage_none() {
+        let mut u = TokenUsage { prompt_token_count: 100, output_token_count: 20, ..Default::default() };
+        u.prompt_cache_usage.cached_token_count = 64;
+        u.prompt_cache_usage.cache_creation_token_count = 32;
+        let v = serde_json::to_value(Usage::finished(&u).with_reasoning(5)).unwrap();
+        assert_eq!(v["prompt_tokens_details"], serde_json::json!({"cached_tokens": 64, "cache_write_tokens": 32}));
+        assert_eq!(v["completion_tokens_details"], serde_json::json!({"reasoning_tokens": 5}));
+        assert_eq!(v["total_tokens"], 120);
+        let v = serde_json::to_value(Usage::finished(&u)).unwrap();
+        assert!(v.get("completion_tokens_details").is_none());
+        let v = serde_json::to_value(Usage::new(3, 4)).unwrap();
+        assert_eq!(v, serde_json::json!({"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}));
+    }
 }

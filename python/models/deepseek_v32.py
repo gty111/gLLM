@@ -792,6 +792,8 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
         # Surface the DSA indexer key-cache head dim so the ModelRunner sizes a
         # parallel paged index cache in the MemoryManager (see Segment).
         self.index_head_dim = config.index_head_dim
+        # FP8 decode scoring reads a packed FP8 copy of the index-K cache.
+        self.index_key_fp8 = True
         # MLA rope head dim, needed to size the native FP8 MLA latent cache
         # (DSA sparse decode on SM90 requires the FP8-packed layout).
         self.qk_rope_head_dim = config.qk_rope_head_dim

@@ -39,7 +39,6 @@ from gllm.runtime.input_data import InputData
 from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
-from gllm.scheduling.distributed import FollowerSeqStore
 
 
 # Sleep mode, requested by the front end.
@@ -400,41 +399,43 @@ class Worker(TorchProfilerMixin):
         Runs identically on every PP0 TP rank (TP0 applies the authoritative
         objects it built; peers apply their freshly-pickled copies). ``ADMIT``
         registers the gate state + adds the expanded seq to this column's
-        scheduler; ``ALLOC`` / ``FREE`` change *this rank's* cache arena;
-        ``EMB_READY`` advances readiness (the rows are read in place later).
+        scheduler; ``ALLOC`` / ``UNPIN`` claim and release media slots in
+        *this rank's* engine core; ``EMB_READY`` advances readiness (the rows
+        are read in place later).
         Keeping all of them on the same fanned-out stream guarantees every
         column mutates its scheduler / model runner / arena in lockstep.
         """
         if not events:
             return
         mr = self.model_runner
-        if events.frees:
-            mr.disagg_free_pages(events.frees)
         if events.allocs:
-            pages = mr.disagg_alloc_pages(events.allocs)
+            pages = self._disagg_claim(events.allocs)
             if self._disagg_coord is not None:
                 self._disagg_coord.on_pages(events.allocs, pages)
         for seq, state in events.admits:
             mr.disagg_register(seq.seq_id, state)
             self.scheduler.add_new_requests([seq])
-        for seq_id, ordered_idx, _lo, hi, final in events.emb_ready:
-            mr.disagg_mark_ready(seq_id, ordered_idx, hi, final)
+        for seq_id, idx in events.refetch:
+            mr.disagg_refetch(seq_id, idx)
+        for seq_id, idx, _lo, hi, final in events.emb_ready:
+            mr.disagg_mark_ready(seq_id, idx, hi, final)
         if events.aborts:
             # An admitted seq whose encode failed unrecoverably (coordinator
             # watchdog gave up). Drop it from every column's scheduler in this
             # same iteration; ``check_abort_seqs`` -> ``model_runner.free``
             # reclaims its page / SSM slot + disagg state on each rank.
             self.scheduler.add_abort_ids(events.aborts)
+        # After the admits, which hand the requests their claimed slots.
+        self._disagg_unpin(events.unpins)
 
     def _init_role_state(self):
-        """A later pipeline stage keeps one :class:`FollowerSeqStore` record
-        per request the first stage admitted; VL models need
-        ``seq.token_ids`` on the follower for every prefill."""
+        """A later pipeline stage keeps one record per request the first
+        stage admitted, in the engine core's ``Followers`` table."""
         if is_first_pp_rank():
             return
-        self.follower_store = FollowerSeqStore(
-            mm_needs_token_ids=self.model_runner.use_mm,
-        )
+        from gllm._engine_core import Followers
+
+        self.followers = Followers()
 
     def _build_dummy_input(self, size: int = 1) -> InputData:
         """Build a throwaway ``size``-token decode batch for an idle DP group.
@@ -445,14 +446,14 @@ class Worker(TorchProfilerMixin):
         memory manager's dummy pages, so it never touches real KV state.
         """
         mm = self.model_runner.memory_manager
-        seqs = self.model_runner.create_dummy_seqs(size)
+        seqs, rows = self.model_runner.create_dummy_seqs(size)
         # Host staging puts the rows on the page table's dummy row.
         dummy = InputData(
             use_buffer=False,
             memory_manager=mm,
             max_seq_length=self.model_runner.model_max_length,
         )
-        dummy.stage_sequences(seqs, stream=self.model_runner.forward_stream)
+        dummy.stage_sequences(seqs, rows, num_decodes=size, stream=self.model_runner.forward_stream)
         return dummy
 
     def _polls_frontend(self) -> bool:
@@ -481,10 +482,6 @@ class Worker(TorchProfilerMixin):
         per-layer all-reduce.
         """
         self._maybe_run_memory_cmd()
-        if self._disagg_recv is not None:
-            # Return embedding pages freed by earlier iterations before this
-            # iteration's events, identically on every rank.
-            self.model_runner.disagg_tick()
         cum: Optional[IPCPackage] = None
         frames: List[bytes] = []
         refused: List[int] = []
@@ -512,6 +509,9 @@ class Worker(TorchProfilerMixin):
         # before the broadcast so peers receive them.
         if self.rank == 0 and self._disagg_coord is not None:
             events = self._disagg_coord.poll()
+            errors = self._disagg_coord.take_errors()
+            if errors:
+                self._send_request_errors(errors)
             if events:
                 if cum is None:
                     cum = IPCPackage([])
@@ -585,12 +585,17 @@ class Worker(TorchProfilerMixin):
                     continue
             admitted.append(seq)
         if errors:
-            pkg = IPCPackage([])
-            pkg.free_ids = list(errors)
-            pkg.request_errors = errors
-            pkg.request_error_codes = {seq_id: "invalid_request" for seq_id in errors}
-            self.comm.send_output(pkg)
+            self._send_request_errors(
+                {seq_id: ("invalid_request", msg) for seq_id, msg in errors.items()})
         return admitted
+
+    def _send_request_errors(self, errors) -> None:
+        """Answer requests no scheduler will see: ``seq_id -> (code, message)``."""
+        pkg = IPCPackage([])
+        pkg.free_ids = list(errors)
+        pkg.request_errors = {seq_id: msg for seq_id, (_, msg) in errors.items()}
+        pkg.request_error_codes = {seq_id: code for seq_id, (code, _) in errors.items()}
+        self.comm.send_output(pkg)
 
     def _translate_control_cmd(self, control_cmd):
         """rank-0-only string -> (code, data) translation for broadcast."""

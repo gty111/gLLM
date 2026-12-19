@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -51,7 +53,7 @@ def test_mtp_window_respects_context_but_not_output_budget(limit, length, output
     seq = _decode_seq(output_len=output_len)
     seq.token_ids = [10] * length
     runner._mtp_seeds.record([seq._core_req], [length - 1], torch.zeros(1, 4))
-    assert runner.mtp_begin_iter(1, seqs=[seq], ctx=[length - 1]) is expected
+    assert runner.mtp_begin_iter(1, seq_ids=[seq.seq_id], reqs=[seq._core_req], ctx=[length - 1]) is expected
     # Execution must agree with the iteration decision.
     assert runner.mtp_speculate_batch(1) is expected
 
@@ -66,16 +68,18 @@ def test_stale_draft_seed_is_never_a_relay_hit():
     runner = _relay_runner()
     seq = _decode_seq(1)
     ctx = len(seq.token_ids) - 1
-    assert not runner.mtp_relay_ready([seq], [ctx])
+    assert not runner.mtp_relay_ready([seq.seq_id], [seq._core_req], [ctx])
     runner._mtp_seeds.record([seq._core_req], [ctx], torch.zeros(1, 4))
-    assert runner.mtp_relay_ready([seq], [ctx])
+    assert runner.mtp_relay_ready([seq.seq_id], [seq._core_req], [ctx])
     # A later step (plain or speculative) moved the request on without
     # refreshing this seed: it now describes an already-consumed position.
-    assert not runner.mtp_relay_ready([seq], [ctx + 1])
-    assert not runner.mtp_begin_iter(1, seqs=[seq], ctx=[ctx + 1])
+    assert not runner.mtp_relay_ready([seq.seq_id], [seq._core_req], [ctx + 1])
+    assert not runner.mtp_begin_iter(1, seq_ids=[seq.seq_id], reqs=[seq._core_req], ctx=[ctx + 1])
     rows = np.zeros((1, ROW_W), dtype=np.int64)
     rows[0, RowField.CTX] = ctx + 1
-    runner._mtp_staged_rows = lambda nd: rows
+    # The staged plan names the row's request slot and context.
+    plan = SimpleNamespace(meta=rows, view=lambda name: np.array([seq._core_req]))
+    runner._mtp_staged = lambda nd: (plan, None)
     with pytest.raises(RuntimeError, match="draft seeds"):
         runner._mtp_step_inputs([seq], async_publish=False)
 
