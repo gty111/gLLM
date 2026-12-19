@@ -79,11 +79,12 @@ uv pip install --torch-backend cu130 \
 
 **AMD (ROCm)**
 
-Install the ROCm 10.2 wheels from AMD's index. Detect the target GPU
-architecture to select the matching device wheels:
+Install the ROCm 10.2 wheels from AMD's index. Set `GPU_ARCH` to your
+GPU's architecture target to select the matching device wheels.
+[AMD GPU compatibility matrix](https://rocm.docs.amd.com/en/docs-10.2.0/compatibility/compatibility-matrix.html)
 
 ```bash
-GPU_ARCH=$(uvx --from rocm-bootstrap rocm-bootstrap-detect --unique)
+: "${GPU_ARCH:?Set GPU_ARCH to the ROCm architecture target for your GPU}"
 uv pip install --index https://stable.repo.amd.com/rocm/whl-next/ \
   "rocm[device-${GPU_ARCH}]==10.2.0" \
   "torch[device-${GPU_ARCH}]==2.14.0+rocm10.2.0" \
