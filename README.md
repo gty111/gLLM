@@ -79,14 +79,15 @@ uv pip install --torch-backend cu130 \
 
 **AMD (ROCm)**
 
-Install the ROCm 10.2 wheels from AMD's index. Select the architecture
-extras for your GPU. The following example uses `gfx950` on MI350:
+Install the ROCm 10.2 wheels from AMD's index. Detect the target GPU
+architecture to select the matching device wheels:
 
 ```bash
+GPU_ARCH=$(uvx --from rocm-bootstrap rocm-bootstrap-detect --unique)
 uv pip install --index https://stable.repo.amd.com/rocm/whl-next/ \
-  'rocm[device-gfx950]==10.2.0' \
-  'torch[device-gfx950]==2.14.0+rocm10.2.0' \
-  'torchvision[device-gfx950]==0.29.0+rocm10.2.0' -e '.[rocm]'
+  "rocm[device-${GPU_ARCH}]==10.2.0" \
+  "torch[device-${GPU_ARCH}]==2.14.0+rocm10.2.0" \
+  "torchvision[device-${GPU_ARCH}]==0.29.0+rocm10.2.0" -e '.[rocm]'
 ```
 
 If the host also has a system ROCm installation, use the SDK from the
