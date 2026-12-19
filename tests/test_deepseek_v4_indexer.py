@@ -7,18 +7,53 @@ from gllm.layers.attention.deepseek_v4.indexer import (
     mxfp4_fake_quantize,
     normalized_hadamard,
     prepare_indexer_query_and_weights,
+    rotate_and_quantize,
 )
 
 
+def _reference_hadamard(x):
+    """Plain-PyTorch oracle: fp32 butterfly, then the 1/sqrt(width) scale.
+
+    Pairing and order follow the official fast-hadamard-transform kernel,
+    whose output this reproduces bit for bit.
+    """
+    width = x.shape[-1]
+    y = x.float().reshape(-1, width)
+    half = 1
+    while half < width:
+        y = y.view(-1, width // (2 * half), 2, half)
+        low, high = y[:, :, 0], y[:, :, 1]
+        y = torch.stack((low + high, low - high), dim=2)
+        half *= 2
+    return (y.reshape(x.shape) * width**-0.5).to(torch.bfloat16)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_normalized_hadamard_matches_official_dependency():
-    fast_hadamard_transform = pytest.importorskip("fast_hadamard_transform")
+@pytest.mark.parametrize("magnitude", [1e-3, 1.0, 1e3])
+def test_normalized_hadamard_is_bit_exact(magnitude):
     torch.manual_seed(53)
-    x = torch.randn(5, 128, device="cuda", dtype=torch.bfloat16)
-    expected = fast_hadamard_transform.hadamard_transform(
-        x, scale=128**-0.5
+    x = torch.randn(4, 64, 128, device="cuda", dtype=torch.bfloat16) * magnitude
+    x[..., 7] *= 50  # an outlier channel, the case the rotation exists for
+    assert torch.equal(normalized_hadamard(x), _reference_hadamard(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_normalized_hadamard_is_orthonormal():
+    eye = torch.eye(128, device="cuda", dtype=torch.bfloat16)
+    rows = normalized_hadamard(eye).float()
+    # bf16 rounds 128**-0.5 (0.0884) by ~1e-4 relative, so the diagonal is too.
+    torch.testing.assert_close(
+        rows @ rows.T, torch.eye(128, device="cuda"), rtol=0, atol=1e-3
     )
-    torch.testing.assert_close(normalized_hadamard(x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_rotate_and_quantize_matches_the_two_steps():
+    torch.manual_seed(57)
+    x = torch.randn(3, 64, 128, device="cuda", dtype=torch.bfloat16)
+    x[..., 3] *= 50
+    expected = _reference_mxfp4(_reference_hadamard(x))
+    assert torch.equal(rotate_and_quantize(x), expected)
 
 
 def test_normalized_hadamard_rejects_non_bfloat16_input():
