@@ -584,7 +584,7 @@ class Worker(TorchProfilerMixin):
             self._pending_memory_cmd = (cum.control_cmd_code, cum.control_data)
         elif cum.control_cmd_code != 0:
             # Apply locally on this column driver, then forward to
-            # PP-other followers via the SchedulePayload mechanism so
+            # PP-other followers on the stage-payload socket so
             # they enable / disable the profiler in the same iter.
             self._apply_control_cmd(cum.control_cmd_code, cum.control_data)
             if get_pp_size() > 1:

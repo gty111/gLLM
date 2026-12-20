@@ -206,14 +206,21 @@ def test_reasoning_cannot_finish_before_answer(backend):
     assert logits[0, 130] == 0
 
 
-def test_follower_spec_roundtrip():
-    from gllm._engine_core import FollowerSeq
-    from gllm.scheduling.distributed import build_register
+def _follower(s):
+    """A later stage's record of ``s``, as the worker builds it."""
+    from gllm._engine_core import Followers
+    from gllm.distributed import wire
 
-    a = seq()
-    reg = build_register(a)
-    follower = FollowerSeq(pickle.loads(pickle.dumps(reg)))
+    (follower,) = Followers().register(wire.encode_registers([s]))
+    follower.structured_output = wire.structured_output(follower.structured)
+    return follower
+
+
+def test_follower_spec_roundtrip():
+    a = seq(so.StructuredOutput('{"const":7}', 129, 130, True, True, (5, 6), tag=None))
+    follower = _follower(a)
     assert follower.structured_output == a.structured_output
+    assert follower.mm_contents is None
     import weakref
     assert weakref.ref(follower)() is follower
 
@@ -416,14 +423,11 @@ def test_reprefill_keeps_grammar_on_the_same_record(backend, follower, chunk_end
     """A preemption keeps the request's slot, so the record (a later
     stage's included) and its grammar outlive it: the re-prefill's spans
     alone bring the grammar back to the committed outputs."""
-    from gllm._engine_core import Followers
-    from gllm.scheduling.distributed import build_register
-
     spec = so.StructuredOutput(so.normalize_format(fmt()), 129, 130, thinking)
     s = seq(spec)
     current = s
     if follower:
-        current = Followers().register(pickle.loads(pickle.dumps(build_register(s))))
+        current = _follower(s)
         assert current.token_ids is None
     # The plan's rows; a later stage's record carries no progress.
     span = SimpleNamespace(computed_token_num=0, to_compute_token_num=1,

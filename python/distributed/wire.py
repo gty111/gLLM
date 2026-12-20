@@ -121,8 +121,71 @@ class Output(msgspec.Struct, array_like=True):
     prompts: Dict[int, List[int]] = {}
 
 
+# ---------------------------------------------------------------------------
+# First pipeline stage -> later stages
+# ---------------------------------------------------------------------------
+class Register(msgspec.Struct, array_like=True):
+    """What a later stage keeps of a request the first stage admits, sent
+    once at admission (decoded by the engine core's ``Followers``). Media
+    are prepared on the first stage only."""
+    seq_id: int
+    prompt_token_ids: List[int]
+    prompt_len: int
+    finish_tokens: List[int]
+    ignore_eos: bool
+    output_len: int
+    temperature: float
+    top_p: float
+    top_k: int
+    repetition_penalty: float
+    raw_prompt_len: int
+    # Whether the stage seeds a repetition-penalty mask from the prompt.
+    keep_prompt: bool
+    # The output constraint as the first stage validated it.
+    structured: Optional[Structured] = None
+
+
+class StagePayload(msgspec.Struct, array_like=True):
+    """One message from a first-stage rank to the same TP rank of a later
+    stage: the engine core's encoded plan of one launched step and what the
+    plan does not carry."""
+    plan: Optional[bytes] = None
+    # msgpack ``Register``s of the requests the plan admits, in its order.
+    registers: bytes = b""
+    # Requests released since the last plan.
+    frees: List[int] = []
+    control_cmd: int = 0
+    control_data: Any = None
+    # DP+PP: the group-wide token counts and graph bucket the first stage
+    # agreed on, so later stages size their MoE collectives alike without
+    # another barrier. ``dp_dummy_size > 0`` marks an idle group's filler
+    # step of that many tokens, whose output is discarded.
+    dp_counts: Optional[List[int]] = None
+    dp_padded_size: Optional[int] = None
+    dp_dummy_size: int = 0
+
+    def is_empty(self) -> bool:
+        return (
+            self.plan is None
+            and not self.registers
+            and not self.frees
+            and self.control_cmd == 0
+            and self.dp_counts is None
+            and self.dp_dummy_size == 0
+        )
+
+
+class StageLogprobs(msgspec.Struct, array_like=True):
+    """The last stage's logprobs of one step, back to the first stage:
+    per row of the step, and completed prompt logprobs by request slot."""
+    rows: Optional[List[Optional[LogprobRow]]] = None
+    prompt: Dict[int, List[Optional[PromptLogprob]]] = {}
+
+
 _encoder = msgspec.msgpack.Encoder()
 _output_decoder = msgspec.msgpack.Decoder(Output)
+_stage_payload_decoder = msgspec.msgpack.Decoder(StagePayload)
+_stage_logprobs_decoder = msgspec.msgpack.Decoder(StageLogprobs)
 
 
 # ---------------------------------------------------------------------------
@@ -276,18 +339,24 @@ def _preprocessed(items, arena=None) -> Dict[str, Any]:
     }
 
 
+def structured_output(spec):
+    """The output constraint of a raw ``structured`` tuple ``(schema, tag,
+    think_start, think_end, thinking, allow_think_start, prefix_tail)``."""
+    from gllm.structured_output import StructuredOutput
+
+    schema, tag, think_start, think_end, thinking, allow_think_start, tail = spec
+    return StructuredOutput(
+        schema, think_start=think_start, think_end=think_end,
+        thinking=thinking, allow_think_start=allow_think_start,
+        prefix_tail=tuple(tail), tag=tag,
+    )
+
+
 def _prepare(req, arena=None) -> None:
     """Give a decoded request its output constraint and media inputs."""
     spec = req.structured
     if spec is not None:
-        from gllm.structured_output import StructuredOutput
-
-        schema, tag, think_start, think_end, thinking, allow_think_start, tail = spec
-        req.structured_output = StructuredOutput(
-            schema, think_start=think_start, think_end=think_end,
-            thinking=thinking, allow_think_start=allow_think_start,
-            prefix_tail=tuple(tail), tag=tag,
-        )
+        req.structured_output = structured_output(spec)
     mrope = req.mrope
     if mrope is not None:
         import numpy as np
@@ -396,3 +465,32 @@ def decode_output(data: bytes):
     pkg.prompt_cache = msg.prompt_cache
     pkg.prompts = msg.prompts
     return pkg
+
+
+# ---------------------------------------------------------------------------
+# Between pipeline stages
+# ---------------------------------------------------------------------------
+def encode_registers(seqs) -> bytes:
+    """The msgpack ``Register``s of first-stage request records."""
+    regs = []
+    for seq in seqs:
+        so = getattr(seq, "structured_output", None)
+        regs.append(Register(
+            seq.seq_id, list(seq.token_ids[:seq.prompt_len]), seq.prompt_len,
+            list(seq.finish_tokens), bool(seq.ignore_eos), seq.output_len,
+            float(seq.temperature), float(seq.top_p), seq.top_k,
+            float(seq.repetition_penalty), seq.raw_prompt_len,
+            seq.repetition_penalty != 1.0,
+            None if so is None else Structured(
+                so.schema, so.tag, so.think_start, so.think_end, so.thinking,
+                so.allow_think_start, list(so.prefix_tail)),
+        ))
+    return _encoder.encode(regs) if regs else b""
+
+
+def decode_stage_payload(data) -> StagePayload:
+    return _stage_payload_decoder.decode(data)
+
+
+def decode_stage_logprobs(data) -> StageLogprobs:
+    return _stage_logprobs_decoder.decode(data)

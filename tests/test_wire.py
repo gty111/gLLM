@@ -251,3 +251,34 @@ def test_front_end_media_keys_skip_the_worker_hash():
     spliced = seq.hash_token_ids
     assert spliced[0] == 1 and spliced[3] == 2
     assert spliced[1] == spliced[2] != spliced[4]
+
+
+def test_stage_payload_roundtrip():
+    """The first stage's message to a later one is msgpack, plan bytes and
+    registrations included; sleep tags come back as a list."""
+    from gllm._engine_core import Followers
+
+    seq = GenerationSequence(4, [1, 2, 3, 9], [0], 8, repetition_penalty=1.1)
+    seq.prompt_len = 3
+    payload = wire.StagePayload(
+        plan=b"\x01\x02", registers=wire.encode_registers([seq]), frees=[2, 5],
+        control_cmd=3, control_data=("kv_cache",), dp_counts=[4, 0], dp_padded_size=8)
+    got = wire.decode_stage_payload(wire.encode_raw(payload))
+    assert (got.plan, got.frees, got.control_cmd, got.control_data) == (b"\x01\x02", [2, 5], 3, ["kv_cache"])
+    assert (got.dp_counts, got.dp_padded_size, got.dp_dummy_size) == ([4, 0], 8, 0)
+    (rec,) = Followers().register(got.registers)
+    assert (rec.seq_id, rec.prompt_len, rec.output_len, rec.finish_tokens) == (4, 3, 8, [0])
+    assert rec.token_ids == [1, 2, 3]  # the prompt, for the penalty mask
+    assert rec.structured is None and rec.structured_output is None
+    assert wire.StagePayload().is_empty() and wire.encode_registers([]) == b""
+    assert not wire.decode_stage_payload(wire.encode_raw(wire.StagePayload(frees=[1]))).is_empty()
+
+
+def test_stage_logprobs_keep_their_tuples():
+    """Logprobs from the last stage decode into the tuples the core encodes."""
+    rows = [(-0.5, [3, 4], [-0.5, -1.0]), (-0.1, [], [])]
+    prompt = {7: [None, (5, -2.0, [5], [-2.0])]}
+    got = wire.decode_stage_logprobs(wire.encode_raw(wire.StageLogprobs(rows, prompt)))
+    assert got.rows == rows and got.prompt == prompt
+    assert isinstance(got.rows[0], tuple) and isinstance(got.prompt[7][1], tuple)
+    assert wire.decode_stage_logprobs(wire.encode_raw(wire.StageLogprobs())).rows is None

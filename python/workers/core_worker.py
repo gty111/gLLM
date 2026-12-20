@@ -29,7 +29,7 @@ Every PP-0 TP rank runs its own core on the same inputs, so the ranks of a
 stage stay in lockstep; only the frontend poller sends output.
 
 With pipeline parallelism the first stage forwards each plan to the same TP
-rank of every later stage, as a :class:`SchedulePayload` that also carries
+rank of every later stage, as a msgpack ``StagePayload`` that also carries
 the plan's request column, state commands and snapshot blocks. Every stage
 keeps a ``LastTokens`` array: the last stage samples into it, and earlier
 stages receive each step's tokens and scatter them by request.
@@ -46,6 +46,7 @@ import torch
 from logger import logger
 
 from gllm._engine_core import EngineCore, WireRequest
+from gllm.distributed import wire
 from gllm.distributed.parallel_state import (
     get_pp_size,
     get_world_size,
@@ -59,10 +60,6 @@ from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
-from gllm.scheduling.distributed import (
-    SchedulePayload,
-    build_register,
-)
 from gllm.workers.worker import Worker
 
 # How long an idle worker blocks waiting for input before it looks again.
@@ -421,7 +418,7 @@ class CoreWorker(Worker):
         mr.future_map.set_rows([-1], mr.forward_stream)
         mr.prepare_input_cpu(input_data)
         if self._pipelined:
-            self.comm.send_schedule_payload(SchedulePayload(
+            self.comm.send_schedule_payload(wire.StagePayload(
                 dp_counts=counts, dp_padded_size=padded, dp_dummy_size=1,
             ))
         mr.prepare_input_gpu()
@@ -600,12 +597,11 @@ class CoreWorker(Worker):
 
     def _send_plan(self, plan, dp_counts=None, dp_padded_size=None) -> None:
         """Forward the step to the later pipeline stages."""
-        mr = self.model_runner
         frees, self._follower_frees = self._follower_frees, []
-        payload = SchedulePayload(
+        payload = wire.StagePayload(
             plan=plan.words.tobytes(),
-            registers=[build_register(self._waiting[seq_id], mr.use_mm)
-                       for _, seq_id in plan["admitted"]],
+            registers=wire.encode_registers(
+                [self._waiting[seq_id] for _, seq_id in plan["admitted"]]),
             frees=frees,
             dp_counts=dp_counts,
             dp_padded_size=dp_padded_size,
@@ -617,7 +613,7 @@ class CoreWorker(Worker):
         if not self._follower_frees:
             return
         frees, self._follower_frees = self._follower_frees, []
-        self.comm.send_schedule_payload(SchedulePayload(frees=frees))
+        self.comm.send_schedule_payload(wire.StagePayload(frees=frees))
 
     def _launch_speculative(self, plan, seqs, num_decode) -> _Launched:
         """A verify step for the decode prefix, with any prefill rows fused."""
@@ -712,11 +708,8 @@ class CoreWorker(Worker):
         as ``_logprob_rows``, and the prompt logprobs it completed."""
         if max(entry.logprobs, default=-1) < 0 and max(entry.prompt_logprobs, default=-1) < 0:
             return None, None
-        sidecar = self.comm.recv_tokens(block=True)
-        if not (isinstance(sidecar, tuple) and len(sidecar) == 3
-                and sidecar[0] == "overlap_logprobs"):
-            raise RuntimeError(f"invalid PP logprobs sidecar: {sidecar!r}")
-        _, logprobs, prompt_logprobs = sidecar
+        sidecar = self.comm.recv_logprobs()
+        logprobs, prompt_logprobs = sidecar.rows, sidecar.prompt
         rows = [None] * len(entry.seqs)
         for i, n in enumerate(entry.logprobs):
             if logprobs is None or not (entry.samples[i] and n >= 0):
@@ -772,7 +765,10 @@ class CoreWorker(Worker):
         if payload.control_cmd != 0:
             # Sleep and wake come once stage 0 is idle; settle this stage too.
             self._retire(0)
-            self._apply_control_cmd(payload.control_cmd, payload.control_data)
+            data = payload.control_data
+            # Sleep-mode tags arrive as a list.
+            self._apply_control_cmd(
+                payload.control_cmd, tuple(data) if isinstance(data, list) else data)
         for seq_id in payload.frees:
             self._drop(seq_id)
         if payload.dp_dummy_size > 0:
@@ -800,6 +796,9 @@ class CoreWorker(Worker):
         for seq_id, req in released:
             mr.free_follower_state(seq_id, req)
         for req, seq in admitted:
+            spec = seq.structured
+            if spec is not None and seq.structured_output is None:
+                seq.structured_output = wire.structured_output(spec)
             mr.sampler.bind(req, seq)
         return seqs
 
@@ -865,7 +864,7 @@ class CoreWorker(Worker):
                 data = mr.take_prompt_logprobs(int(reqs[i]))
                 if data is not None:
                     prompt[int(reqs[i])] = data
-            self.comm.send_tokens(("overlap_logprobs", logprobs, prompt))
+            self.comm.send_logprobs(wire.StageLogprobs(logprobs, prompt))
         self._in_flight.append((copy_done, input_data))
         self._retire(self._lag)
 

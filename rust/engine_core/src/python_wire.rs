@@ -251,22 +251,7 @@ impl WireRequest {
     /// thinking, allow_think_start, prefix_tail)`, or `None`.
     #[getter]
     fn structured<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        self.req
-            .structured
-            .as_ref()
-            .map(|s| {
-                (
-                    s.schema.as_deref(),
-                    s.tag.as_deref(),
-                    s.think_start,
-                    s.think_end,
-                    s.thinking,
-                    s.allow_think_start,
-                    s.prefix_tail.clone(),
-                )
-                    .into_pyobject(py)
-            })
-            .transpose()
+        structured_tuple(py, self.req.structured.as_ref())
     }
 
     /// `[(modality, ref, tensors, hash)]` with tensors `[(name, dtype,
@@ -320,4 +305,25 @@ pub fn decode_input(
         .map(|req| Py::new(py, WireRequest::new(py, req)))
         .collect::<PyResult<Vec<_>>>()?;
     Ok((requests, msg.aborts, msg.control.map(|c| (c.cmd, c.tags)), msg.log))
+}
+
+/// An output constraint as `(schema, tag, think_start, think_end, thinking,
+/// allow_think_start, prefix_tail)`.
+pub(crate) fn structured_tuple<'py>(
+    py: Python<'py>,
+    s: Option<&crate::wire_in::Structured>,
+) -> PyResult<Option<Bound<'py, PyTuple>>> {
+    s.map(|s| {
+        (
+            s.schema.as_deref(),
+            s.tag.as_deref(),
+            s.think_start,
+            s.think_end,
+            s.thinking,
+            s.allow_think_start,
+            s.prefix_tail.clone(),
+        )
+            .into_pyobject(py)
+    })
+    .transpose()
 }

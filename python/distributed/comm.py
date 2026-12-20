@@ -20,7 +20,6 @@ from gllm.distributed.parallel_state import (
     send_obj_list,
 )
 from gllm.runtime.sequence import GenerationSequence
-from gllm.scheduling.distributed import SchedulePayload
 from gllm.utils import make_pull_random, make_socket
 
 _SHUTDOWN = object()  # sentinel pushed onto a sender queue to drain it
@@ -143,7 +142,7 @@ class zmqComm:
         # Worker socket layout: every PP-0 TP rank is a *column driver*. Column
         # ``k`` consists of (PP=0,TP=k), (PP=1,TP=k), ..., (PP=N-1,TP=k);
         # the driver runs its own deterministic scheduler and only sends
-        # ``SchedulePayload`` to *its own column's* PP-other ranks. New
+        # ``wire.StagePayload`` to *its own column's* PP-other ranks. New
         # requests / aborts / control commands arrive at rank 0 from the
         # frontend and are fanned out to PP=0 TP peers via zmq PUSH/PULL
         # (:meth:`send_input_to_tp`). The fan-out deliberately avoids
@@ -318,20 +317,13 @@ class zmqComm:
                     zmq.PUSH,
                 )
 
-    def send_tokens(self, tokens):
-        # ``tokens`` is either a plain ``list`` of token ids or a
-        # ``(tokens, gen_logprobs, prompt_logprobs)`` tuple (PP>1 logprobs ride
-        # the same socket back to rank 0). ``recv_tokens`` returns it verbatim
-        # for the caller to unpack.
-        assert type(tokens) in (list, tuple)
-        self.token_socket.send_pyobj(tokens)
+    def send_logprobs(self, logprobs: "wire.StageLogprobs") -> None:
+        """The last stage's logprobs of one step, back to the first stage."""
+        self.token_socket.send(wire.encode_raw(logprobs), copy=False)
 
-    def recv_tokens(self, block: bool = False):
-        if block or self.token_socket.poll(timeout=0) != 0:
-            next_tokens = self.token_socket.recv_pyobj()
-            return next_tokens
-        else:
-            return None
+    def recv_logprobs(self) -> "wire.StageLogprobs":
+        """Block for the last stage's next :meth:`send_logprobs`."""
+        return wire.decode_stage_logprobs(self.token_socket.recv(copy=False).buffer)
 
     def send_output(self, output):
         self.output_socket.send(wire.encode_output(output), copy=False)
@@ -347,10 +339,11 @@ class zmqComm:
             return None
 
     def _get_sender(self, socket: "zmq.Socket") -> "queue.SimpleQueue":
-        """Return a persistent FIFO that ships pyobjs to ``socket``.
+        """Return a persistent FIFO whose thread encodes payloads and ships
+        them to ``socket``.
 
-        Originally we spun up a fresh ``threading.Thread(target=socket.send_pyobj)``
-        for every send. Profiler showed ~205 us per ``threading.start()`` call
+        Originally we spun up a fresh sending ``threading.Thread`` for every
+        send. Profiler showed ~205 us per ``threading.start()`` call
         and ~28 ms / run of pure thread-creation overhead (Qwen3-0.6B TP=2,
         137 batches, two sends per batch). Replacing those one-shot threads
         with one long-lived sender per socket drops each send to a
@@ -369,13 +362,12 @@ class zmqComm:
         q: "queue.SimpleQueue" = queue.SimpleQueue()
 
         def _run() -> None:
-            send_pyobj = socket.send_pyobj
             while True:
                 payload = q.get()
                 if payload is _SHUTDOWN:
                     return
                 try:
-                    send_pyobj(payload)
+                    socket.send(wire.encode_raw(payload), copy=False)
                 except Exception:
                     # Mirror the prior fire-and-forget behaviour: a failing
                     # send used to crash a one-shot thread silently. Don't
@@ -389,9 +381,10 @@ class zmqComm:
 
     def send_schedule_payload(
         self,
-        payload: SchedulePayload,
+        payload: "wire.StagePayload",
     ):
-        """Ship one :class:`SchedulePayload` to this column's PP-other ranks.
+        """Ship one :class:`~gllm.distributed.wire.StagePayload` to this
+        column's PP-other ranks (encoded on the sender thread).
 
         With the per-column scheduler design each PP-0 TP rank runs its
         own deterministic scheduler and fans new front-end work out via
@@ -424,7 +417,7 @@ class zmqComm:
         followers). For PP=1 the socket list is empty and this is a
         no-op.
         """
-        payload = SchedulePayload(
+        payload = wire.StagePayload(
             control_cmd=control_cmd_code,
             control_data=profile_session_dir,
         )
@@ -446,8 +439,8 @@ class zmqComm:
     # (zmq, not NCCL, for the NVLink-contention reason documented there).
     #
     # Determinism rule: every PP=0 TP rank MUST call this every iteration
-    # in the same order. Rank 0 sends EXACTLY ONE pyobj per iter (possibly
-    # ``None``); peers block-recv exactly once. Skipping the call would
+    # in the same order. Rank 0 sends EXACTLY ONE message per iter (possibly
+    # the empty one); peers block-recv exactly once. Skipping the call would
     # desync the column-driver schedulers across TP ranks.
 
     def _ensure_tp_broadcast_state(self) -> None:
@@ -550,14 +543,9 @@ class zmqComm:
         dist.broadcast(tok_tensor, src=src, group=tp_group)
         return tok_tensor.cpu().tolist()
 
-    def recv_schedule_payload(self) -> Optional[SchedulePayload]:
+    def recv_schedule_payload(self) -> Optional["wire.StagePayload"]:
         if self.schedule_socket.poll(timeout=0) != 0:
-            payload = self.schedule_socket.recv_pyobj()
-            assert isinstance(payload, SchedulePayload), (
-                f"unexpected schedule payload {type(payload).__name__!r}: "
-                "all schedule sends should go through send_schedule_payload"
-            )
-            return payload
+            return wire.decode_stage_payload(self.schedule_socket.recv(copy=False).buffer)
         return None
 
     def send_ipc_package(self, ipc_package):

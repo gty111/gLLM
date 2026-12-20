@@ -198,7 +198,7 @@ every MoE layer sizes/slices its gather identically. Two layouts:
   variable-length gather. The graph/eager decision is derived from `decode_flags`
   gathered in the barrier, so it is identical on all ranks.
 - **Overlap (async) scheduling.** The DP path is compatible; the per-iter barrier and
-  the published counts flow through the same `SchedulePayload` mechanism. For `pp > 1`
+  the published counts flow through the same stage payload (`wire.StagePayload`). For `pp > 1`
   the barrier result (counts + graph bucket) rides the payload to PP-other stages so
   they replay without re-running the barrier (`_schedule_forward_dp_pp`).
 

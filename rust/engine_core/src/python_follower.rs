@@ -1,7 +1,8 @@
 //! A later pipeline stage's request records (`gllm._engine_core.Followers`).
 //!
 //! The first stage's engine core admits a request to a slot and ships its
-//! immutable fields once (a `SeqRegister`); the plans then name it by slot.
+//! immutable fields once (a msgpack [`Register`]); the plans then name it by
+//! slot.
 //! A later stage keeps one [`FollowerSeq`] per registered request and maps
 //! the plans' slots to them here, so applying a plan's releases and
 //! admissions and listing its rows' records needs no Python loop.
@@ -10,7 +11,10 @@ use std::collections::HashMap;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyList, PyTuple};
+
+use crate::python_wire::structured_tuple;
+use crate::wire_in::{Register, Structured, decode_registers};
 
 /// A later stage's record of one request: every field of a
 /// `GenerationSequence` the sampler, the repetition-penalty mask and prompt
@@ -38,10 +42,11 @@ pub struct FollowerSeq {
     repetition_penalty: f64,
     #[pyo3(get)]
     raw_prompt_len: usize,
-    #[pyo3(get)]
-    mm_contents: Py<PyAny>,
-    #[pyo3(get)]
+    /// The compiled output constraint, which the worker builds from
+    /// [`FollowerSeq::structured`].
+    #[pyo3(get, set)]
     structured_output: Py<PyAny>,
+    structured: Option<Structured>,
     #[pyo3(get)]
     token_ids: Option<Vec<i64>>,
     /// The request slot it holds, while admitted.
@@ -49,29 +54,39 @@ pub struct FollowerSeq {
     req: Option<u32>,
 }
 
+impl FollowerSeq {
+    fn from_register(py: Python<'_>, reg: Register) -> Self {
+        FollowerSeq {
+            seq_id: reg.seq_id,
+            prompt_len: reg.prompt_len,
+            finish_tokens: reg.finish_tokens,
+            ignore_eos: reg.ignore_eos,
+            output_len: reg.output_len,
+            temperature: reg.temperature,
+            top_p: reg.top_p,
+            top_k: reg.top_k,
+            repetition_penalty: reg.repetition_penalty,
+            raw_prompt_len: reg.raw_prompt_len,
+            structured_output: py.None(),
+            structured: reg.structured,
+            token_ids: reg.keep_prompt.then_some(reg.prompt_token_ids),
+            req: None,
+        }
+    }
+}
+
 #[pymethods]
 impl FollowerSeq {
-    /// The record of a `SeqRegister`.
-    #[new]
-    fn new(reg: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let get = |name: &str| reg.getattr(name);
-        let keep_prompt: bool = get("needs_token_id_accumulation")?.extract()?;
-        Ok(FollowerSeq {
-            seq_id: get("seq_id")?.extract()?,
-            prompt_len: get("prompt_len")?.extract()?,
-            finish_tokens: get("finish_tokens")?.extract()?,
-            ignore_eos: get("ignore_eos")?.extract()?,
-            output_len: get("output_len")?.extract()?,
-            temperature: get("temperature")?.extract()?,
-            top_p: get("top_p")?.extract()?,
-            top_k: get("top_k")?.extract()?,
-            repetition_penalty: get("repetition_penalty")?.extract()?,
-            raw_prompt_len: get("raw_prompt_len")?.extract()?,
-            mm_contents: get("mm_contents")?.unbind(),
-            structured_output: get("structured_output")?.unbind(),
-            token_ids: if keep_prompt { Some(get("prompt_token_ids")?.extract()?) } else { None },
-            req: None,
-        })
+    /// The raw output constraint, as `WireRequest.structured`, or `None`.
+    #[getter]
+    fn structured<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        structured_tuple(py, self.structured.as_ref())
+    }
+
+    /// Media are prepared on the first stage only.
+    #[getter]
+    fn mm_contents(&self, py: Python<'_>) -> Py<PyAny> {
+        py.None()
     }
 }
 
@@ -121,12 +136,18 @@ impl Followers {
         Self::default()
     }
 
-    /// Keep the record of a `SeqRegister`; returns it.
-    fn register(&mut self, py: Python<'_>, reg: &Bound<'_, PyAny>) -> PyResult<Py<FollowerSeq>> {
-        let rec = Py::new(py, FollowerSeq::new(reg)?)?;
-        let seq_id = rec.borrow(py).seq_id;
-        self.records.insert(seq_id, rec.clone_ref(py));
-        Ok(rec)
+    /// Keep the records of msgpack-encoded `Register`s; returns them.
+    fn register(&mut self, py: Python<'_>, registers: &[u8]) -> PyResult<Vec<Py<FollowerSeq>>> {
+        decode_registers(registers)
+            .map_err(PyValueError::new_err)?
+            .into_iter()
+            .map(|reg| {
+                let rec = Py::new(py, FollowerSeq::from_register(py, reg))?;
+                let seq_id = rec.borrow(py).seq_id;
+                self.records.insert(seq_id, rec.clone_ref(py));
+                Ok(rec)
+            })
+            .collect()
     }
 
     fn get(&self, py: Python<'_>, seq_id: u64) -> Option<Py<FollowerSeq>> {
@@ -144,7 +165,7 @@ impl Followers {
     }
 
     /// Apply a plan, given its host fields as int64 bytes: the slots it
-    /// releases, then the payload's `SeqRegister`s, then its admitted
+    /// releases, then the payload's msgpack `Register`s, then its admitted
     /// `(slot, request id)` pairs; and list each row's record by slot. Returns `(released, admitted, rows)`: `(request id, slot)` of
     /// each released request, `(slot, record)` of each admitted one, and the
     /// rows' records.
@@ -153,7 +174,7 @@ impl Followers {
         &mut self,
         py: Python<'py>,
         released: &[u8],
-        registers: &Bound<'py, PyAny>,
+        registers: &[u8],
         admitted: &[u8],
         reqs: &[u8],
     ) -> PyResult<(Vec<(u64, u32)>, Vec<(u32, Py<FollowerSeq>)>, Bound<'py, PyList>)> {
@@ -167,8 +188,8 @@ impl Followers {
                 gone.push((seq_id, held));
             }
         }
-        for reg in registers.try_iter()? {
-            self.register(py, &reg?)?;
+        if !registers.is_empty() {
+            self.register(py, registers)?;
         }
         let pairs: Vec<i64> = i64s(admitted, "admitted")?.collect();
         if !pairs.len().is_multiple_of(2) {
