@@ -835,6 +835,14 @@ impl KvCache {
         Ok(())
     }
 
+    /// Check a prefix snapshot without changing its eviction order.
+    pub fn has_valid_snapshot(&self, page: u32) -> Result<bool> {
+        let Some(prefix) = &self.prefix else {
+            return Ok(false);
+        };
+        Ok(prefix.has_valid_snapshot(page as usize)?)
+    }
+
     /// Snapshot block for the state after the first `n_tokens` tokens, held
     /// by `page` (the page those tokens end), or `None` when that boundary is
     /// off the snapshot grid, the page is not indexed, or the arena has no

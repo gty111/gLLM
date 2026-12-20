@@ -315,6 +315,28 @@ def test_shared_checkpoint_overlapping_siblings(method, pp, spec_k, pages, align
     assert driver.num_free_pages() == free
 
 
+def test_shared_checkpoint_skips_split_after_sibling_publishes():
+    prefix = [91] * 1776
+    specs = [
+        Spec(i, prefix + [suffix] * 24, 4, tick)
+        for i, (suffix, tick) in enumerate([(7, 0), (8, 30), (9, 30), (10, 60), (9, 80)], 1)
+    ]
+    driver = RustDriver(
+        pages=2000, prefix=True, method="chunked_prefill", state=16,
+        snapshot_alignment=8, maxp=2048, shared_prefix_snapshots=True,
+    )
+    trace = run(driver, specs)
+    assert not trace.errors
+    rows = [row for group, _ in trace.plans for row in group]
+    assert any(row[:3] == (2, 0, 1536) and row[-1] >= 0 for row in rows)
+    sibling_prefills = [
+        row[:3] for row in rows if row[0] == 3 and row[1] < len(specs[2].prompt)
+    ]
+    assert sibling_prefills == [(3, 0, 512), (3, 512, 1288)]
+    assert [next(row[1] for row in rows if row[0] == i) for i in (4, 5)] == [1536, 1792]
+    _check_oracle(trace, specs)
+
+
 def test_prefix_checkpoint_has_one_writer_per_batch():
     prefix = [91] * 1536
     specs = [
