@@ -84,11 +84,26 @@ def _blocks_as_sets(plan):
     return [[row[:5] + [sorted(row[5])] + row[6:] for row in rows], *rest]
 
 
+def _recorded_single_writer_plan(plan):
+    """Keep the first writer when a historical plan repeats a snapshot target."""
+    rows, ops = plan
+    targets = set()
+    normalized = []
+    for row in rows:
+        target = row[-1]
+        if target >= 0 and target in targets:
+            row = row[:-1] + [-1]
+        targets.add(target)
+        normalized.append(row)
+    return [normalized, ops]
+
+
 def _assert_identical(ref, rs, specs):
     """The core took the recorded steps and emitted the recorded outputs."""
     got = normal(rs)
     for tick, (a, b) in enumerate(zip(ref["plans"], got["plans"])):
-        assert _blocks_as_sets(a) == _blocks_as_sets(b), f"tick {tick}"
+        expected = _blocks_as_sets(_recorded_single_writer_plan(a))
+        assert expected == _blocks_as_sets(b), f"tick {tick}"
     assert len(ref["plans"]) == len(got["plans"])
     assert ref["events"] == got["events"]
     _check_oracle(rs, specs)
@@ -298,6 +313,33 @@ def test_shared_checkpoint_overlapping_siblings(method, pp, spec_k, pages, align
     assert not trace.errors
     _check_oracle(trace, specs)
     assert driver.num_free_pages() == free
+
+
+def test_prefix_checkpoint_has_one_writer_per_batch():
+    prefix = [91] * 1536
+    specs = [
+        Spec(1, prefix + [7] * 264, 4, 0),
+        Spec(2, prefix + [8], 4, 30),
+        Spec(3, prefix + [9], 4, 30),
+        Spec(4, prefix + [10] * 24, 4, 60),
+    ]
+    driver = RustDriver(
+        pages=2000, prefix=True, method="chunked_prefill", state=16,
+        snapshot_alignment=8, maxp=4096,
+    )
+    trace = run(driver, specs)
+    assert not trace.errors
+    # The first request cached at 1792. Both shorter siblings replay from
+    # zero in the same forward and can checkpoint the shared page at 1536.
+    replaying = [
+        [row for row in rows if row[0] in (2, 3) and row[1:3] == (0, 1537)]
+        for rows, _ in trace.plans
+    ]
+    siblings, = [batch for batch in replaying if len(batch) == 2]
+    targets = [row[-1] for row in siblings if row[-1] >= 0]
+    assert len(targets) == 1, f"expected one writer for the shared checkpoint, got {targets}"
+    assert next(row[1] for rows, _ in trace.plans for row in rows if row[0] == 4) == 1536
+    _check_oracle(trace, specs)
 
 
 def test_pipeline_internal_snapshot_waits_for_collection():
