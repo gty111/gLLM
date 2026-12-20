@@ -312,8 +312,10 @@ The core schedules for `pp_size` stages: at most
 `pp_size` steps scheduled ahead, decode requests rotating through `pp_size`
 cohorts, and a step collected `pp_size + 2` launches after it.
 
-Stage 0 forwards each plan to the same TP rank of every later stage as the
-existing `SchedulePayload`, so later stages keep their `FollowerSeq` mirror.
+Stage 0 forwards each plan to the same TP rank of every later stage in a
+msgpack `StagePayload` (`python/distributed/wire.py`), with a msgpack
+`Register` for each request the plan admits, so later stages keep their
+`FollowerSeq` mirror (decoded by the core's `Followers`).
 The payload's row inputs are the plan's (`-(req + 1)` for a device row), and
 it also carries the plan's `req` column, its state commands and its snapshot
 blocks: every stage runs the state commands on its own layers and writes the

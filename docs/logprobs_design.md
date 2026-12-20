@@ -218,13 +218,12 @@ latching `_prompt_logprobs_sent` so later decode steps don't resend it.
 ### 5.2 Pipeline Parallelism (PP > 1)
 
 - **Generation logprobs: supported.** The sampling rank is a follower on the last
-  PP stage. `SeqRegister` / `FollowerSeq` carry `logprobs_enabled` and
-  `num_top_logprobs` so the follower knows what to compute. The sampled tokens
-  **and** their logprobs ride the same token ZMQ socket back to rank 0
-  (`send_tokens((next_tokens, logprobs))` / `recv_tokens`), where
-  `process_output` attaches them.
+  PP stage. The plan names which rows want logprobs and how many top tokens.
+  The logprobs ride the token ZMQ socket back to rank 0 as a msgpack
+  `StageLogprobs` (`send_logprobs` / `recv_logprobs`), where the core attaches
+  them.
 - **Prompt logprobs: supported.** The output-rank follower has the hidden
-  states + LM head, so it computes prompt logprobs locally. `SeqRegister` /
+  states + LM head, so it computes prompt logprobs locally. `Register` /
   `FollowerSeq` now mirror `prompt_logprobs_enabled`, `num_prompt_logprobs` and
   `raw_prompt_len`, and the follower keeps the full prompt `token_ids`
   (`_keeps_token_ids` is forced on) to look up the target token at each
@@ -329,6 +328,6 @@ curl -s localhost:8200/v1/chat/completions -H 'Content-Type: application/json' -
 | `python/scheduling/scheduler.py` | queue logprobs with tokens, `_attach_prompt_logprobs` |
 | `python/distributed/comm.py` | `IPCPackage.logprobs` / `prompt_logprobs`, token socket tuple |
 | `python/workers/worker.py`, `workers/overlap.py` | carry logprobs alongside tokens (incl. PP>1) |
-| `python/scheduling/distributed.py` | `SeqRegister` / `FollowerSeq` logprob flags (PP>1) |
+| `python/distributed/wire.py` | `Register` / `StageLogprobs` between pipeline stages (PP>1) |
 | `python/runtime/sequence.py` | per-seq logprob flags + `prompt_logprobs_data` |
 | `python/distributed/wire.py` | logprob rows on the front end <-> worker wire |

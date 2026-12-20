@@ -13,7 +13,6 @@ predecessor, else from the host relay, which needs the record's placeholders
 to be exactly where the runner expects them.
 """
 import contextlib
-import pickle
 from collections import deque
 from types import SimpleNamespace
 
@@ -26,6 +25,7 @@ from engine_core_sim import (  # noqa: E402
     EOS, PAGE_SIZE, S0, draft, fold, fold_all, model, oracle, repeat_workload, workload,
 )
 
+from gllm.distributed import wire  # noqa: E402
 from gllm.distributed.comm import IPCPackage  # noqa: E402
 from gllm.distributed.wire import decode_input, decode_output, encode_input  # noqa: E402
 from gllm.runtime.sequence import GenerationSequence  # noqa: E402
@@ -471,7 +471,7 @@ class _Pipe:
 
     def send(self, payload):
         # Through the wire format, as across processes.
-        self.payloads.append(pickle.loads(pickle.dumps(payload)))
+        self.payloads.append(wire.decode_stage_payload(wire.encode_raw(payload)))
 
     def recv(self):
         return self.payloads.popleft() if self.payloads else None
@@ -745,8 +745,8 @@ def test_pipelined_step_takes_prompt_logprobs_from_the_sidecar():
     worker = CoreWorker.__new__(CoreWorker)
     worker._pipelined = True
     data = [None, (5, -0.5, [], [])]
-    sidecar = ("overlap_logprobs", [(-0.1, [3, 4], [-0.1, -2.0]), None], {3: data})
-    worker.comm = SimpleNamespace(recv_tokens=lambda block: sidecar)
+    sidecar = wire.encode_raw(wire.StageLogprobs([(-0.1, [3, 4], [-0.1, -2.0]), None], {3: data}))
+    worker.comm = SimpleNamespace(recv_logprobs=lambda: wire.decode_stage_logprobs(sidecar))
     entry = SimpleNamespace(seqs=[None, None], samples=[1, 0], reqs=[3, 5],
                             logprobs=[1, -1], prompt_logprobs=[0, -1])
     rows, shipped = worker._collect_sidecar(entry)

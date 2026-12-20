@@ -95,6 +95,32 @@ impl Request {
     }
 }
 
+/// What a later pipeline stage keeps of a request the first stage admits
+/// (`python/distributed/wire.py` `Register`), sent once at admission.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Register {
+    pub seq_id: u64,
+    pub prompt_token_ids: Vec<i64>,
+    pub prompt_len: usize,
+    pub finish_tokens: Vec<i64>,
+    pub ignore_eos: bool,
+    pub output_len: usize,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: i64,
+    pub repetition_penalty: f64,
+    pub raw_prompt_len: usize,
+    /// Whether the stage seeds a repetition-penalty mask from the prompt.
+    pub keep_prompt: bool,
+    /// The output constraint as the first stage validated it.
+    #[serde(default)]
+    pub structured: Option<Structured>,
+}
+
+pub fn decode_registers(data: &[u8]) -> Result<Vec<Register>, String> {
+    rmp_serde::from_slice(data).map_err(|e| format!("malformed request registrations: {e}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Control {
     pub cmd: String,
