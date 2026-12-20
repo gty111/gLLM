@@ -108,12 +108,11 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--attention-backend",
         type=str,
-        choices=["auto", "fa4", "flashinfer", "fa3", "sdpa"],
-        default="flashinfer",
+        choices=["auto", "fa4", "flashinfer", "fa3", "sdpa", "aiter"],
+        default=None,
         help=(
-            "Attention backend for paged-QKV attention and varlen prefill "
-            "paths. FlashInfer is used by default; startup config validation "
-            "resolves the selected backend before model construction."
+            "Attention backend for paged-QKV attention and varlen prefill. "
+            "Defaults to flashinfer on CUDA and auto (AITER, then SDPA) on ROCm."
         ),
     )
     p.add_argument(

@@ -57,6 +57,8 @@ _STATS = {"fused": 0, "fallback": 0}
 @functools.lru_cache(maxsize=1)
 def _flashinfer_comm():
     """Return ``flashinfer.comm`` plus the fusion pattern, or ``(None, None)``."""
+    if torch.version.hip is not None:
+        return None, None
     try:
         import flashinfer.comm as comm
 

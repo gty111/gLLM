@@ -4,7 +4,6 @@ import pytest
 import torch
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-cuda_sleep_only = pytest.mark.skipif(torch.version.hip is not None, reason="ROCm serving does not support sleep")
 _KEEP_ALIVE = []
 
 
@@ -40,7 +39,6 @@ def test_creating_cache_allocator_does_not_enable_sleep(monkeypatch):
     assert sleep_mode_enabled()
 
 
-@cuda_sleep_only
 def test_sleep_wake_preserves_weights_and_addresses(allocator):
     with allocator.use_pool("weights"):
         w = torch.randn(64 << 20, device="cuda")  # 256 MiB
@@ -62,6 +60,7 @@ def test_sleep_wake_preserves_weights_and_addresses(allocator):
     torch.cuda.current_stream().wait_stream(s)
     torch.cuda.synchronize()
 
+    allocator.prepare_sleep(["weights", "kv_cache"])
     before = _used()
     freed = allocator.sleep(["weights", "kv_cache"])
     assert freed["weights"] >= w.numel() * 4
@@ -85,7 +84,6 @@ def test_sleep_wake_preserves_weights_and_addresses(allocator):
     torch.testing.assert_close(out, ref * 2)
 
 
-@cuda_sleep_only
 def test_partial_tags_and_repeat_cycles(allocator):
     with allocator.use_pool("weights"):
         w = torch.randn(1 << 20, device="cuda")
@@ -101,7 +99,6 @@ def test_partial_tags_and_repeat_cycles(allocator):
     assert allocator.sleeping_tags == ()
 
 
-@cuda_sleep_only
 def test_close_and_trim_releases_free_segments():
     from gllm.runtime.sleep_mode import SleepAllocator
 
@@ -180,11 +177,10 @@ def test_extend_cache_preserves_views_and_graph_addresses(monkeypatch):
     with pytest.raises(ValueError):
         allocator.extend_cache(backing, final)
 
-    if torch.version.hip is None:
-        freed = allocator.sleep(["kv_cache"])
-        assert freed["kv_cache"] == final
-        allocator.wake_up(["kv_cache"])
-        assert int(backing[:final].max()) == 0  # discarded and zero-filled
+    freed = allocator.sleep(["kv_cache"])
+    assert freed["kv_cache"] == final
+    allocator.wake_up(["kv_cache"])
+    assert int(backing[:final].max()) == 0  # discarded and zero-filled
 
     tail = backing[final - g:final]
     del backing

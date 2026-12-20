@@ -217,6 +217,8 @@ class ForwardMetadataPlan:
         self,
         backend: Optional["QKVAttentionBackend"],
         input_data: "InputData",
+        *,
+        for_decode_graph: bool = False,
     ) -> Any:
         """Build and retain backend metadata for the current forward."""
         if not self.device_buffers_ready:
@@ -225,6 +227,8 @@ class ForwardMetadataPlan:
             )
         if backend is None:
             self.attention_metadata = None
+        elif for_decode_graph:
+            self.attention_metadata = backend.prepare_decode_graph_metadata(input_data, self)
         else:
             self.attention_metadata = backend.prepare_metadata(input_data, self)
         return self.attention_metadata

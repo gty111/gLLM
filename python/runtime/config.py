@@ -51,7 +51,7 @@ class EngineConfig:
     gpu_memory_util: Optional[float] = None
     enable_prefix_caching: bool = True
     page_size: int = 16
-    attention_backend: str = "flashinfer"
+    attention_backend: Optional[str] = None
     vision_attention_backend: str = "auto"
     mla_decode_backend: str = "fa4"
     mamba_ssm_cache_dtype: str = "auto"
@@ -96,6 +96,10 @@ class EngineConfig:
     speculative_num_draft_tokens: Optional[int] = None
 
     def __post_init__(self):
+        if self.attention_backend is None:
+            import torch
+
+            self.attention_backend = "auto" if torch.version.hip is not None else "flashinfer"
         # Internal consistency lives here, next to the fields, so entrypoints
         # only forward values and never re-validate them.
         for name in ("pp_size", "tp_size", "dp_size", "nnodes"):

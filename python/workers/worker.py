@@ -209,6 +209,7 @@ class Worker(TorchProfilerMixin):
         # construction path).
         from gllm.distributed.parallel_state import init_dp_ep, set_dp_info
 
+        torch.cuda.set_device(self.local_rank)
         self.dp_rank = getattr(self, "dp_rank", 0)
         self.dp_size = getattr(self, "dp_size", 1)
         if self.dp_size > 1:
@@ -250,7 +251,6 @@ class Worker(TorchProfilerMixin):
                     self.assigned_layers,
                 )
         self.rank = get_rank()
-        torch.cuda.set_device(f"cuda:{self.local_rank}")
 
         self.comm.init()
 

@@ -124,6 +124,8 @@ class CudaGraphMixin:
             )
         except Exception:  # noqa: BLE001
             warmup_per_bucket = False
+        backend = self.qkv_attention_backend
+        warmup_per_bucket |= backend is not None and backend.requires_decode_graph_warmup
         # In DP+EP every group captures each bucket with a uniform global batch
         # (``dp_size * size``): publish ``[size] * dp_size`` so the MoE layer's
         # gather/all-reduce is baked at the right static shape (SGLang MAX_LEN).
@@ -143,7 +145,7 @@ class CudaGraphMixin:
                             torch.zeros((3, size), device="cpu")
                         )
                     _set_dp_counts(size)
-                    self.forward()
+                    self.forward(for_decode_graph=True)
                 torch.cuda.synchronize()
 
             capture_ctx = car.capture() if car is not None else _nullcontext()
@@ -161,7 +163,7 @@ class CudaGraphMixin:
                         with torch.cuda.graph(
                             cuda_graph=g, pool=memory_pool, stream=stream
                         ):
-                            self.forward()
+                            self.forward(for_decode_graph=True)
                         self.size_to_graph[size] = g
                 # MTP: the drafter's graphs, then the full verify forward per
                 # bucket -- the order a speculative step replays them in, on

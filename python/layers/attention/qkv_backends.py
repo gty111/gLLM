@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 # Shared validation list: ``gllm.runtime.model_runner`` syntax-checks the
 # configured name against this, ``create_qkv_attention_backend`` re-checks
 # the resolved one, and ``gllm.layers.attention.mla`` validates against it.
-QKV_ATTENTION_BACKENDS = ("fa4", "flashinfer", "fa3", "sdpa")
+QKV_ATTENTION_BACKENDS = ("fa4", "flashinfer", "fa3", "sdpa", "aiter")
 
 # Resolved absorbed-MLA decode backend names, also validated by
 # ``gllm.layers.attention.mla``.
@@ -59,6 +59,8 @@ class QKVAttentionBackend(ABC):
     """Interface shared by paged explicit-QKV attention implementations."""
 
     name: str
+    supports_decode_graph = True
+    requires_decode_graph_warmup = False
 
     def __init__(self, model_max_length: int, max_running_seqs: int):
         self.model_max_length = model_max_length
@@ -76,6 +78,14 @@ class QKVAttentionBackend(ABC):
         graphs, so graph replay refreshes metadata from the current static input
         buffers without any scheduler/backend coupling.
         """
+
+    def prepare_decode_graph_metadata(
+        self,
+        input_data: "InputData",
+        plan: "ForwardMetadataPlan",
+    ) -> PagedAttentionMetadata:
+        """Prepare metadata for a decode graph's warmup or capture forward."""
+        return self.prepare_metadata(input_data, plan)
 
     @abstractmethod
     def forward(
@@ -105,6 +115,7 @@ class SDPAAttentionBackend(QKVAttentionBackend):
     """Eager reference backend for paged attention on ROCm."""
 
     name = "sdpa"
+    supports_decode_graph = False
 
     def prepare_metadata(self, input_data, plan):
         return SDPAPagedAttentionMetadata(
@@ -140,6 +151,85 @@ class SDPAAttentionBackend(QKVAttentionBackend):
                 enable_gqa=q.shape[1] != k.shape[1],
             )
             out[start:end].copy_(value.squeeze(0).transpose(0, 1))
+        return out
+
+
+@dataclass
+class AiterPagedAttentionMetadata(PagedAttentionMetadata):
+    max_seq_len: int
+
+
+class AiterAttentionBackend(QKVAttentionBackend):
+    """AITER unified attention over the arena's unshuffled K/V pages."""
+
+    name = "aiter"
+    requires_decode_graph_warmup = True
+
+    def __init__(self, model_max_length: int, max_running_seqs: int):
+        super().__init__(model_max_length, max_running_seqs)
+        try:
+            from aiter.ops.triton.attention.unified_attention import unified_attention
+        except (ImportError, OSError) as exc:
+            raise RuntimeError(
+                "The aiter attention backend requires a compatible AMD AITER installation"
+            ) from exc
+        self._unified_attention = unified_attention
+
+    def smoke_test(self, page_size, *, dtype, num_heads, num_kv_heads, head_dim):
+        # Exercise a mixed batch across a page boundary with the model's
+        # actual head geometry before selecting AITER automatically.
+        q = torch.zeros((3, num_heads, head_dim), dtype=dtype, device="cuda")
+        k = torch.zeros((4, page_size, num_kv_heads, head_dim), dtype=dtype, device=q.device)
+        v = torch.ones_like(k)
+        metadata = AiterPagedAttentionMetadata(
+            block_table=torch.tensor([[2, 0], [3, 1]], dtype=torch.int32, device=q.device),
+            seq_lens=torch.full((2,), page_size + 1, dtype=torch.int32, device=q.device),
+            query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32, device=q.device),
+            max_query_len=2,
+            batch_size=2,
+            max_seq_len=page_size + 1,
+        )
+        output = self.forward(q, k, v, metadata, head_dim ** -0.5)
+        torch.testing.assert_close(output, torch.ones_like(q))
+
+    def prepare_metadata(self, input_data, plan):
+        return AiterPagedAttentionMetadata(
+            block_table=input_data.get_block_table(),
+            seq_lens=input_data.get_seq_lens(),
+            query_start_loc=input_data.get_query_start_loc(),
+            max_query_len=plan.max_query_len,
+            batch_size=plan.batch_size,
+            max_seq_len=input_data.max_seq_len,
+        )
+
+    def prepare_decode_graph_metadata(self, input_data, plan):
+        metadata = self.prepare_metadata(input_data, plan)
+        # AITER sizes its split-KV launch on the host. Replay must cover
+        # every live context while reading the actual lengths on the device.
+        metadata.max_seq_len = self.model_max_length
+        return metadata
+
+    def forward(self, q, k_cache, v_cache, metadata, softmax_scale, out=None):
+        if out is None:
+            out = torch.empty_like(q)
+        self._unified_attention(
+            q=q,
+            k=k_cache,
+            v=v_cache,
+            out=out,
+            cu_seqlens_q=metadata.query_start_loc,
+            max_seqlen_q=metadata.max_query_len,
+            seqused_k=metadata.seq_lens,
+            max_seqlen_k=metadata.max_seq_len,
+            softmax_scale=softmax_scale,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=metadata.block_table,
+            softcap=0.0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+        )
         return out
 
 
@@ -609,6 +699,7 @@ def create_qkv_attention_backend(
         "flashinfer": FlashInferAttentionBackend,
         "fa3": FA3AttentionBackend,
         "sdpa": SDPAAttentionBackend,
+        "aiter": AiterAttentionBackend,
     }[resolved]
     backend = backend_cls(model_max_length, max_running_seqs)
     # Construction is also used by startup probing and may be followed by a

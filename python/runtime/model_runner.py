@@ -33,6 +33,7 @@ from gllm.distributed.parallel_state import (
     send_pp_data_async,
     send_pp_tokens_to_previous_stages,
 )
+from gllm.layers.attention.base import AttentionLayerBase
 from gllm.layers.attention.qkv_backends import (
     MLA_DECODE_BACKENDS,
     QKV_ATTENTION_BACKENDS,
@@ -410,34 +411,64 @@ class ModelRunner(
         logger.info(f"Model max length: {model_max_length}")
         return model_max_length
 
+    def _probe_aiter_attention(self):
+        if self.page_size % 16 != 0:
+            raise ValueError("AITER attention requires a page size divisible by 16")
+        dtype = self.model_loader.dtype
+        if dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("AITER attention requires FP16 or BF16 activations and KV cache")
+        config = self.model_loader.config
+        geometry = AttentionLayerBase(
+            config.num_attention_heads,
+            getattr(config, "num_key_value_heads", None) or config.num_attention_heads,
+            config.hidden_size,
+            getattr(config, "head_dim", None),
+        )
+        backend = create_qkv_attention_backend(
+            "aiter", self.model_max_length, self.max_running_seqs,
+        )
+        backend.smoke_test(
+            self.page_size, dtype=dtype, num_heads=geometry.num_heads,
+            num_kv_heads=geometry.num_kv_heads, head_dim=geometry.head_dim,
+        )
+        return backend
+
     def verify_config(self) -> None:
         """Resolve hardware-dependent backend preferences once per worker."""
         requested = self.attention_backend
         if torch.version.hip is not None:
-            if requested not in ("auto", "flashinfer", "sdpa"):
-                raise ValueError("ROCm paged attention requires --attention-backend sdpa or auto")
-            if not self.disable_cuda_graph or self.config.sleep_mode:
-                raise ValueError("ROCm requires --disable-cuda-graph and --no-sleep-mode")
-            if any(size != 1 for size in (self.config.tp_size, self.config.pp_size, self.config.dp_size)):
-                raise ValueError("ROCm SDPA currently requires a single GPU")
+            if requested not in ("auto", "flashinfer", "sdpa", "aiter"):
+                raise ValueError("ROCm paged attention requires --attention-backend aiter, sdpa, or auto")
+            if self.config.nnodes != 1:
+                raise ValueError("ROCm attention currently requires a single node")
             if (
                 self.use_mm or self.use_mla or self.model_loader.use_hybrid_state
                 or self.speculative_num_draft_tokens or self.dspark_enabled
                 or self.model_loader.quantization_config is not None
                 or self.kv_cache_dtype != "auto" or self.config.disagg_config is not None
             ):
-                raise ValueError("ROCm SDPA requires non-speculative dense text inference without quantization")
-            self.attention_backend = "sdpa"
-            self._validated_qkv_attention_backend = create_qkv_attention_backend(
-                self.attention_backend, self.model_max_length, self.max_running_seqs,
-            )
+                raise ValueError("ROCm attention requires non-speculative dense text inference without quantization")
+            backend = None
+            if requested in ("auto", "aiter"):
+                try:
+                    backend = self._probe_aiter_attention()
+                except Exception as exc:  # startup probe boundary
+                    if requested == "aiter":
+                        raise
+                    logger.warning("AITER attention unavailable (%s), falling back to SDPA", exc)
+            if backend is None:
+                backend = create_qkv_attention_backend(
+                    "sdpa", self.model_max_length, self.max_running_seqs,
+                )
+            self._validated_qkv_attention_backend = backend
+            self.attention_backend = backend.name
             self.model_loader.config.attention_backend = self.attention_backend
             self.model_loader.config.page_size = self.page_size
             propagate_serving_config(self.model_loader.config)
-            logger.info("Verified attention backend: sdpa (ROCm)")
+            logger.info("Verified attention backend: %s (ROCm, requested %s)", self.attention_backend, requested)
             return
-        if requested == "sdpa":
-            raise ValueError("--attention-backend sdpa is currently supported only on ROCm")
+        if requested in ("aiter", "sdpa"):
+            raise ValueError(f"--attention-backend {requested} is currently supported only on ROCm")
         capability = torch.cuda.get_device_capability()
 
         # Instantiate candidates and launch the FlashInfer/FA3 kernels.
@@ -695,12 +726,19 @@ class ModelRunner(
         # adapters get the common graph path by default, and an adapter can
         # remove the opt-out once capture *and real-data replay* are verified.
         # ``--disable-cuda-graph`` remains the user-facing global override.
+        backend = self._validated_qkv_attention_backend
+        attention_supports_decode_graph = backend is None or backend.supports_decode_graph
+        if not self.disable_cuda_graph and not attention_supports_decode_graph:
+            logger.info(
+                "Attention backend %s uses eager decode", backend.name,
+            )
         self._full_cuda_graph_on = bool(
-            self.speculative_backend.capabilities.cuda_graph
+            attention_supports_decode_graph
+            and self.speculative_backend.capabilities.cuda_graph
             and not self.disable_cuda_graph
             and getattr(self.model, "supports_full_cuda_graph", True)
         )
-        if not self.disable_cuda_graph and not self._full_cuda_graph_on:
+        if not self.disable_cuda_graph and attention_supports_decode_graph and not self._full_cuda_graph_on:
             logger.warning(
                 "%s does not yet support decode FULL CUDA graph replay; "
                 "FULL graphs are disabled (piecewise graphs remain available).",
@@ -1226,8 +1264,8 @@ class ModelRunner(
             torch.cuda.synchronize()
 
     @torch.inference_mode()
-    def forward(self):
-        self._prepare_attention_metadata(self.input_data)
+    def forward(self, *, for_decode_graph: bool = False):
+        self._prepare_attention_metadata(self.input_data, for_decode_graph=for_decode_graph)
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         if is_first_pp_rank() and self.use_mm:
             # See ``_fixup_vl_decode_embeddings`` for why this is required
@@ -1259,7 +1297,9 @@ class ModelRunner(
             assert isinstance(output, torch.Tensor)
             self.output_hidden_states[:num_cal_tokens] = output
 
-    def _prepare_attention_metadata(self, input_data: InputData) -> None:
+    def _prepare_attention_metadata(
+        self, input_data: InputData, *, for_decode_graph: bool = False
+    ) -> None:
         """Prepare backend metadata through the current forward-level plan."""
         backend = self.qkv_attention_backend
         sparse_backend = getattr(self.model, "sparse_attention_backend", None)
@@ -1270,7 +1310,7 @@ class ModelRunner(
             if backend is not None:
                 if plan is None:
                     raise RuntimeError("model forward has no ForwardMetadataPlan")
-                plan.prepare_attention(backend, input_data)
+                plan.prepare_attention(backend, input_data, for_decode_graph=for_decode_graph)
             if sparse_backend is not None and plan is not None:
                 # Sparse layers fall back to unshared per-layer work when a
                 # forward has no plan or its device inputs are still deferred.
