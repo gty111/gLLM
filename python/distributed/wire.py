@@ -204,7 +204,8 @@ def media_arena():
 
 def decode_tensor(t, arena=None):
     """A decoded tensor ``(name, dtype, shape, batched, data, offset)``; an
-    offset is into ``arena`` (default: the front end's media arena)."""
+    offset is into ``arena`` (default: the front end's media arena), or keys
+    a dict of the arena's bytes a TP peer received (:func:`arena_ranges`)."""
     import math
 
     import torch
@@ -218,6 +219,8 @@ def decode_tensor(t, arena=None):
         count = math.prod(shape)
         if count == 0:
             return torch.empty(shape, dtype=dtype)
+        if isinstance(arena, dict):
+            return torch.frombuffer(arena[offset], dtype=dtype, count=count).reshape(shape)
         # A view of shared memory; its owner keeps it until the reader is done.
         return torch.frombuffer(arena if arena is not None else media_arena(), dtype=dtype, count=count, offset=offset).reshape(shape)
     if not data:
@@ -234,7 +237,26 @@ MODEL_INPUTS = frozenset({
 })
 
 
-def _preprocessed(items) -> Dict[str, Any]:
+def arena_ranges(requests) -> List[Tuple[int, int]]:
+    """The ``(offset, nbytes)`` media-arena ranges that decoded requests'
+    tensors view, for TP peers that cannot map the arena."""
+    import math
+
+    import torch
+
+    ranges = set()
+    for req in requests:
+        tensors = list(getattr(req, "media_tensors", None) or ())
+        for item in getattr(req, "media", None) or ():
+            tensors.extend(item[2] or ())
+        for _, dtype_name, shape, _, _, offset in tensors:
+            if offset is not None:
+                itemsize = getattr(torch, _TORCH_DTYPES[dtype_name]).itemsize
+                ranges.add((offset, math.prod(shape) * itemsize))
+    return sorted(ranges)
+
+
+def _preprocessed(items, arena=None) -> Dict[str, Any]:
     """Merge per-item processor outputs into one batch, in prompt order."""
     import torch
 
@@ -246,7 +268,7 @@ def _preprocessed(items) -> Dict[str, Any]:
         for t in tensors:
             if t[0] not in MODEL_INPUTS:
                 continue
-            parts.setdefault(t[0], []).append(decode_tensor(t))
+            parts.setdefault(t[0], []).append(decode_tensor(t, arena))
             batched[t[0]] = t[3]
     return {
         name: torch.stack(ts) if batched[name] else torch.cat(ts, dim=0)
@@ -254,7 +276,7 @@ def _preprocessed(items) -> Dict[str, Any]:
     }
 
 
-def _prepare(req) -> None:
+def _prepare(req, arena=None) -> None:
     """Give a decoded request its output constraint and media inputs."""
     spec = req.structured
     if spec is not None:
@@ -280,10 +302,10 @@ def _prepare(req) -> None:
         tensors = req.media_tensors
         if tensors:
             mm_contents["preprocessed"] = {
-                t[0]: decode_tensor(t) for t in tensors if t[0] in MODEL_INPUTS
+                t[0]: decode_tensor(t, arena) for t in tensors if t[0] in MODEL_INPUTS
             }
         elif any(item[2] for item in media):
-            mm_contents["preprocessed"] = _preprocessed(media)
+            mm_contents["preprocessed"] = _preprocessed(media, arena)
         else:
             for modality, ref, _, _ in media:
                 mm_contents[modality].append(ref)
@@ -321,14 +343,15 @@ def decode_raw(data):
     return msgspec.msgpack.decode(data)
 
 
-def decode_input(data):
-    """Decode into the :class:`IPCPackage` the driver worker consumes."""
+def decode_input(data, arena=None):
+    """Decode into the :class:`IPCPackage` the driver worker consumes.
+    ``arena`` resolves media-arena offsets (see :func:`decode_tensor`)."""
     from gllm.distributed.comm import IPCPackage
 
     # Read in place: bytes, a zmq frame or a memoryview.
     requests, aborts, control, log = _decode_input(data)
     for req in requests:
-        _prepare(req)
+        _prepare(req, arena)
     pkg = IPCPackage(requests)
     pkg.abort_ids = aborts
     pkg.log = log
