@@ -38,6 +38,7 @@ stages receive each step's tokens and scatter them by request.
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 from math import lcm
 from typing import Dict, List, Optional
 
@@ -58,6 +59,7 @@ from gllm.distributed.parallel_state import (
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.input_data import InputData
+from gllm.runtime.sequence import resolve_output_len
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.scheduling.distributed import (
     SchedulePayload,
@@ -291,7 +293,6 @@ class CoreWorker(Worker):
         """Admit decoded front-end requests (``WireRequest`` records)."""
         mr = self.model_runner
         for req in reqs:
-            self._waiting[req.seq_id] = req
             # Content-derived ids for the prefix cache, so prompts that differ
             # only in their images never share pages.
             mr._mm_precompute_hash(req)
@@ -302,6 +303,82 @@ class CoreWorker(Worker):
                 media=self._media_items(req),
                 **self._media_layout(req),
             )
+            self._waiting[req.seq_id] = req
+
+    # ---- dedicated single-request offline prefill/decode ----------------
+
+    def _pd_cache(self):
+        mr = self.model_runner
+        mm = mr.memory_manager
+        if (self._dp or self._pipelined or get_world_size() != 1 or mr.mtp_enabled or mr.enable_prefix_caching
+                or mr.use_mm or self._state_segment is not None or mm.use_mla
+                or mm.segment.index_head_dim or getattr(mr, "dspark_enabled", False)):
+            raise ValueError("PD handoff requires a dedicated plain GQA worker")
+        return mm.segment, (str(mr.model_path), mm.dtype)
+
+    def run_pd_prefill(self, manager, seq: Optional[WireRequest] = None) -> Optional[bool]:
+        """P: run a fresh prompt, or retry a definitive refusal with seq=None.
+
+        Return None on local termination, False on rejection and True on ACK.
+        An unknown outcome raises and leaves the dedicated core pinned.
+        """
+        from gllm.transfer.pd_connector import pack_prompt_kv
+
+        pack = partial(pack_prompt_kv, *self._pd_cache())
+        if seq is not None:
+            if (seq.temperature != 0 or seq.repetition_penalty != 1 or seq.has_media
+                    or seq.mm_contents or seq.mm_items or seq.logprobs_enabled or seq.prompt_logprobs_enabled
+                    or seq.structured is not None or seq.structured_output is not None):
+                raise ValueError("PD requires greedy text without logprobs or constraints")
+            resolve_output_len(len(seq), seq.output_len, self.model_runner.model_max_length)
+            manager.check_available()
+            self.core.add_pd_prefill(seq.seq_id, seq.token_ids, seq.finish_tokens,
+                                     seq.output_len, seq.ignore_eos)
+            self._waiting[seq.seq_id] = seq
+            # Reuse launch, collect and publication without polling the online frontend.
+            while self.core.pd_ready() is None:
+                self.core.tick(self)
+                self._publish()
+                if self.core.idle():
+                    manager.finish_on_source()
+                    return None
+        ticket = self.core.pd_ready()
+        if ticket is None:
+            raise RuntimeError("no retryable prefill")
+        committed = manager.transfer(self.core, ticket, pack)
+        self._publish()  # drain the released P slot only after ACK
+        return committed
+
+    def run_pd_decode(self, manager) -> Optional[bool]:
+        """True means D committed the handoff. Check output packages for generation errors.
+
+        ACK precedes publication. A failure after commit must not trigger replay.
+        """
+        from gllm.distributed.wire import Request, encode_raw
+        from gllm.transfer.pd_connector import unpack_prompt_kv
+
+        unpack = partial(unpack_prompt_kv, *self._pd_cache())
+
+        def register(seq_id, prompt):
+            limit = self.model_runner.model_max_length
+            resolve_output_len(prompt.prompt_len, prompt.output_len, limit)
+            # Rust stages y1 as the first decode input. The runner record
+            # describes the original prompt, just as in ordinary admission.
+            request = Request(
+                seq_id=seq_id, token_ids=prompt.history[:-1], finish_tokens=prompt.finish_tokens,
+                output_len=prompt.output_len, requested_output_len=prompt.output_len,
+                model_max_length=limit, ignore_eos=prompt.ignore_eos, temperature=0.0,
+                top_p=1.0, top_k=1, repetition_penalty=1.0,
+            )
+            self._waiting[seq_id] = WireRequest(encode_raw(request))
+
+        committed = manager.receive(self.core, unpack, register=register)
+        if committed:
+            self._publish()  # publish y1 once, before any decode step
+            while not self.core.idle():
+                self.core.tick(self)
+                self._publish()
+        return committed
 
     @staticmethod
     def _media_items(seq) -> list:

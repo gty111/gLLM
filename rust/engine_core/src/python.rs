@@ -5,6 +5,7 @@ use crate::mm_rows::{MediaLayout, MmRowsConfig};
 use crate::request::Extras;
 use crate::plan::{BatchPlan, Collected, LogprobRow, PromptLogprob};
 use crate::sched::{Core, Runner};
+use crate::sched::handoff::{CopyFailure, ImportOutcome, PdPrompt};
 use crate::EngineError;
 use crate::python_wire::WireRequest;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -116,6 +117,15 @@ fn logprob_rows(v: &Bound<'_, PyAny>) -> PyResult<Vec<Option<LogprobRow>>> {
 fn err(e: EngineError) -> PyErr {
     PyRuntimeError::new_err(e.0)
 }
+
+impl From<EngineError> for PyErr {
+    fn from(e: EngineError) -> Self {
+        err(e)
+    }
+}
+
+pyo3::create_exception!(gllm._engine_core, HandoffRejected, PyRuntimeError);
+pyo3::create_exception!(gllm._engine_core, HandoffUnknown, PyRuntimeError);
 
 #[pyclass(module = "gllm._engine_core", unsendable)]
 pub struct EngineCore {
@@ -355,6 +365,48 @@ impl EngineCore {
             .map_err(err)
     }
 
+    /// Admit a plain greedy prompt for synchronous handoff.
+    #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos=false))]
+    fn add_pd_prefill(
+        &mut self, seq_id: u64, tokens: Vec<i32>, finish_tokens: Vec<i32>,
+        output_len: usize, ignore_eos: bool,
+    ) -> PyResult<()> {
+        self.core.add_pd_prefill(seq_id, tokens, finish_tokens, output_len, ignore_eos).map_err(err)
+    }
+
+    /// The ready (seq_id, source step) ticket, scoped to this core.
+    fn pd_ready(&self) -> Option<(u64, u64)> {
+        self.core.pd_ready()
+    }
+
+    /// Pin P until a matching definitive reply. Pages are local to P.
+    fn pd_export(&mut self, ticket: (u64, u64), attempt: u128) -> PyResult<(Vec<u32>, PdPrompt)> {
+        self.core.pd_export(ticket, attempt).map_err(err)
+    }
+
+    fn pd_resolve(&mut self, ticket: (u64, u64), attempt: u128, committed: bool) -> PyResult<()> {
+        self.core.pd_resolve(ticket, attempt, committed).map_err(err)
+    }
+
+    /// A synchronous receive must return None or raise after all writes stop.
+    /// Raise HandoffUnknown if completion cannot be established.
+    fn pd_import(&mut self, seq_id: u64, prompt: PdPrompt, receive: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let capacity = self.core.kv.num_pages;
+        let outcome = self.core.pd_import(seq_id, prompt, |pages, n, size| {
+            match receive.call1((pages.to_vec(), n, size, capacity)) {
+                Ok(value) if value.is_none() => Ok(()),
+                Ok(_) => Err(CopyFailure::Unknown(HandoffUnknown::new_err("synchronous KV copy must return None"))),
+                Err(e) if e.is_instance_of::<HandoffUnknown>(receive.py()) => Err(CopyFailure::Unknown(e)),
+                Err(e) => Err(CopyFailure::Stopped(e)),
+            }
+        })?;
+        match outcome {
+            ImportOutcome::Rejected(reason) => Err(HandoffRejected::new_err(reason.0)),
+            ImportOutcome::NoSpace => Ok(false),
+            ImportOutcome::Committed => Ok(true),
+        }
+    }
+
     /// Bound a request's prefill at `limit` tokens; `None` lifts the bound.
     #[pyo3(signature = (seq_id, limit))]
     fn set_prefill_limit(&mut self, seq_id: u64, limit: Option<usize>) {
@@ -375,7 +427,7 @@ impl EngineCore {
     /// prompts; `remote` ones are filled by an encoder outside the plans.
     #[pyo3(signature = (span, rows, remote=false))]
     fn register_mm(&mut self, span: usize, rows: usize, remote: bool) -> PyResult<()> {
-        self.core.kv.register_mm(span, rows, remote).map_err(err)
+        self.core.register_mm(span, rows, remote).map_err(err)
     }
 
     /// Claim media item `idx` (content `key`, `count` slots) of request
@@ -526,6 +578,8 @@ fn encode_output<'py>(
 #[pymodule]
 fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EngineCore>()?;
+    m.add("HandoffRejected", m.py().get_type::<HandoffRejected>())?;
+    m.add("HandoffUnknown", m.py().get_type::<HandoffUnknown>())?;
     m.add_class::<crate::python_arena::ArenaCore>()?;
     m.add_class::<crate::python_follower::Followers>()?;
     m.add_class::<crate::python_follower::FollowerSeq>()?;

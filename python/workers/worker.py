@@ -13,7 +13,7 @@ import logging
 import os
 import sys
 import traceback
-from typing import List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Union
 
 import torch
 import torch.distributed as dist
@@ -36,9 +36,11 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.input_data import InputData
-from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
+
+if TYPE_CHECKING:
+    from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 
 
 # Sleep mode, requested by the front end.
@@ -143,7 +145,7 @@ class Worker(TorchProfilerMixin):
     def __init__(
         self,
         config: EngineConfig,
-        model_runner: Union[ModelRunner, OverlapModelRunner],
+        model_runner: Union["ModelRunner", "OverlapModelRunner"],
         local_rank,
         pp_rank,
         tp_rank,

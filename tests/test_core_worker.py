@@ -23,7 +23,7 @@ import torch
 pytest.importorskip("gllm._engine_core")
 
 from engine_core_sim import (  # noqa: E402
-    EOS, PAGE_SIZE, S0, draft, fold, fold_all, model, oracle, repeat_workload, workload,
+    EOS, PAGE_SIZE, S0, Spec, draft, fold, fold_all, model, oracle, repeat_workload, workload,
 )
 
 from gllm.distributed.comm import IPCPackage  # noqa: E402
@@ -594,9 +594,9 @@ def _pipeline(monkeypatch, pages, hybrid):
     return pipe
 
 
-def _worker(pages, hybrid=False, spec_k=0):
+def _worker(pages, hybrid=False, spec_k=0, *, runner=None):
     w = CoreWorker.__new__(CoreWorker)
-    w.model_runner = _Runner(pages, hybrid, spec_k)
+    w.model_runner = runner if runner is not None else _Runner(pages, hybrid, spec_k)
     w.schedule_method = "chunked_prefill"
     w.disagg_config = None
     w.rank = 0
@@ -752,3 +752,277 @@ def test_pipelined_step_takes_prompt_logprobs_from_the_sidecar():
     rows, shipped = worker._collect_sidecar(entry)
     assert rows == [(-0.1, [3], [-0.1]), None]
     assert worker._prompt_logprobs(entry, shipped) == [(0, data)]
+
+
+class _TensorKV:
+    """Back the replay runner's dictionary operations with actual arena rows."""
+
+    def __init__(self, segment):
+        self.banks = segment.k_cache + segment.v_cache
+        for bank in self.banks:
+            bank.fill_(-1)
+
+    def __setitem__(self, index, token):
+        for i, bank in enumerate(self.banks):
+            bank[index].fill_(token + i)
+
+    def __getitem__(self, index):
+        token = int(self.banks[0][index][0, 0])
+        assert token >= 0
+        for i, bank in enumerate(self.banks):
+            assert torch.all(bank[index] == token + i)
+        return token
+
+
+def _pd_worker(pages, *, model_path="checkpoint", dummy=0):
+    from gllm.runtime.cache_arena import CacheArena
+    from gllm.runtime.memory_manager import MemoryManager, Segment
+
+    runner = _Runner(pages)
+    runner.enable_prefix_caching = False
+    runner.model_path = model_path
+    runner.dummy = dummy
+    mm = runner.memory_manager
+    mm.dummy_page = dummy
+    mm.dtype, mm.use_mla = torch.float32, False
+    layout = MemoryManager(
+        0.9, num_layers=2, dtype=mm.dtype, page_size=PAGE_SIZE,
+        kv_head_num=2, kv_head_dim=8, vocab_size=mm.vocab_size,
+    )._kv_cache_layout()
+    mm.cache_arena = CacheArena(torch.empty(pages * layout.entry_bytes, dtype=torch.uint8),
+                                physical_page_bytes=layout.entry_bytes)
+    mm.segment = Segment(2, PAGE_SIZE, 2, 8, False, mm.cache_arena.register_cache(layout))
+    runner.kv = _TensorKV(mm.segment)
+    return _worker(pages, runner=runner)
+
+
+def _pd_outputs(worker):
+    tokens, finished = [], []
+    for pkg in worker.sent:
+        assert not pkg.request_errors
+        for row in pkg.next_tokens:
+            tokens.extend(row if isinstance(row, list) else [row])
+        finished.extend(pkg.free_ids)
+    return tokens, finished
+
+
+def _pd_drained(worker):
+    worker.core.check()
+    assert worker.core.idle() and not worker.core.num_live_requests()
+    assert not worker._waiting and not worker._by_req and not worker._launched
+    assert worker.core.num_free_pages() == worker._num_kv_pages - 1
+
+
+def _pd_worker_child(endpoint, prompt, mode):
+    # spawn starts a fresh interpreter, without the parent pytest fixtures.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(core_worker, "InputData", _InputData)
+        patch.setattr(core_worker, "PlanStaging", _CpuStaging)
+        patch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+        path = "other" if mode == "mismatch" else "checkpoint"
+        worker = _pd_worker(3 if mode in ("short", "stall") else 5, model_path=path, dummy=2)
+        if mode == "context":
+            worker.model_runner.model_max_length = len(prompt)
+        if mode == "unknown":
+            from gllm.disagg.pd_manager import HandoffUnknown
+            from gllm.transfer import pd_connector
+
+            def failed_fence(device):
+                raise HandoffUnknown("injected fence failure")
+
+            patch.setattr(pd_connector, "_synchronize", failed_fence)
+            with pytest.raises(HandoffUnknown):
+                worker.run_pd_decode(endpoint)
+            assert not worker.sent and not worker._waiting
+            assert not worker.core.idle() and worker.core.num_free_pages() == 1
+            worker.core.check()
+            return
+        if mode == "emit_failure":
+            def fail_emit(_):
+                raise OSError("output sink failed")
+
+            worker.comm.send_output_bytes = fail_emit
+            with pytest.raises(OSError, match="output sink failed"):
+                worker.run_pd_decode(endpoint)
+            assert not worker.sent and not worker.model_runner.forwards
+            return
+        accepted = worker.run_pd_decode(endpoint)
+        _pd_drained(worker)
+        if mode == "stall":
+            # The first write fits. The next page does not, even after preemption.
+            assert accepted is True and worker.core.num_preempted() == 1
+            assert len(worker.sent) == 3
+            assert [pkg.next_tokens for pkg in worker.sent[:2]] == [[t] for t in oracle(prompt, 2)]
+            last = worker.sent[-1]
+            assert last.free_ids == [7] and "Insufficient cache" in last.request_errors[7]
+            return
+        if mode == "commit":
+            assert accepted is True
+            assert _pd_outputs(worker) == (oracle(prompt, 3), [7])
+            assert worker.model_runner.freed == [7]
+            record = worker.model_runner.input_data.seqs[0]
+            assert isinstance(record, core_worker.WireRequest)
+            assert record.token_ids == prompt and record.top_k == 1
+            assert worker.model_runner._pages(worker.model_runner.input_data.seqs[0])[0] == 0
+        else:
+            assert accepted is (None if mode == "terminal" else False)
+            assert not worker.sent and not worker.model_runner.forwards
+            if mode == "mismatch":
+                assert "incompatible model" in str(endpoint.copy_error)
+            if mode == "context":
+                assert "context window" in str(endpoint.copy_error)
+
+
+def _pd_worker_attempt(worker, seq, prompt, mode):
+    from pd_process import decode_peer
+
+    with decode_peer(_pd_worker_child, prompt, mode) as source:
+        return worker.run_pd_prefill(source, seq)
+
+
+@pytest.mark.core
+def test_pd_handoff_worker_rejected_admission_preserves_source(monkeypatch):
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    worker = _pd_worker(4)
+    prompt = list(range(11, 43))
+    seq, = _wire([GenerationSequence(7, prompt, [EOS], 3, temperature=0)])
+    assert not _pd_worker_attempt(worker, seq, prompt, "short")
+    ticket = worker.core.pd_ready()
+    assert ticket is not None
+
+    for sid in (7, 8):
+        with pytest.raises(RuntimeError, match="dedicated core"):
+            worker.admit(_wire([GenerationSequence(sid, [33], [EOS], 1, temperature=0)]))
+        assert list(worker._waiting) == [7] and worker._waiting[7] is seq
+        assert worker.core.pd_ready() == ticket
+
+    worker.core.add_aborts([7])
+    worker.core.tick(worker)
+    worker._publish()
+    _pd_drained(worker)
+
+    worker.sent.clear()
+    _run(worker, [Spec(8, [33], 1, 0)])
+    assert _pd_outputs(worker) == (oracle([33], 1), [8])
+    _pd_drained(worker)
+
+
+@pytest.mark.core
+def test_pd_handoff_worker_retry_and_decode(monkeypatch):
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    worker = _pd_worker(4)
+    prompt = list(range(11, 43))
+    seq, = _wire([GenerationSequence(7, prompt, [EOS], 3, temperature=0)])
+    assert not _pd_worker_attempt(worker, seq, prompt, "short")
+    ticket = worker.core.pd_ready()
+    assert ticket is not None and worker.core.num_free_pages() == 1
+    assert not _pd_worker_attempt(worker, None, prompt, "mismatch")
+    assert not _pd_worker_attempt(worker, None, prompt, "context")
+    assert worker.core.pd_ready() == ticket and worker._waiting == {7: seq}
+    assert _pd_worker_attempt(worker, None, prompt, "commit")
+    assert not worker.sent and len(worker.model_runner.forwards) == 1
+    assert worker.model_runner.freed == [7] and seq._core_req is None
+    _pd_drained(worker)
+
+
+@pytest.mark.parametrize("budget", [1, 3])
+def test_pd_handoff_worker_terminal_on_source(monkeypatch, budget):
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    worker = _pd_worker(4)
+    prompt = [11, 12, 13]
+    first = oracle(prompt, 1)
+    seq, = _wire([GenerationSequence(7, prompt, first if budget > 1 else [], budget, temperature=0)])
+    assert _pd_worker_attempt(worker, seq, prompt, "terminal") is None
+    assert _pd_outputs(worker) == (first, [7])
+    _pd_drained(worker)
+
+
+@pytest.mark.parametrize("options", [
+    dict(temperature=0.5),
+    dict(temperature=0, logprobs_enabled=True),
+    dict(temperature=0, mm_contents={"image": ["a.png"]}),
+])
+def test_pd_handoff_worker_rejects_unsupported_requests(options):
+    worker = _pd_worker(4)
+    seq, = _wire([GenerationSequence(7, [1], [], 3, **options)])
+    with pytest.raises(ValueError, match="greedy"):
+        worker.run_pd_prefill(None, seq)
+    _pd_drained(worker)
+
+
+def test_pd_handoff_worker_closed_endpoint_preserves_idle_core():
+    from gllm.disagg.pd_manager import PDManager
+
+    worker = _pd_worker(4)
+    seq, = _wire([GenerationSequence(7, [11], [], 3, temperature=0)])
+    source, target = PDManager.pair()
+    with target.conn:
+        source.conn.close()
+        with pytest.raises(RuntimeError, match="fresh pipe"):
+            worker.run_pd_prefill(source, seq)
+    _pd_drained(worker)
+    assert not worker.model_runner.forwards
+
+
+def test_pd_handoff_worker_stall_after_commit(monkeypatch):
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    worker = _pd_worker(4)
+    prompt = list(range(11, 42))
+    seq, = _wire([GenerationSequence(7, prompt, [], 4, temperature=0, ignore_eos=True)])
+    assert _pd_worker_attempt(worker, seq, prompt, "stall") is True
+    _pd_drained(worker)
+    assert not worker.sent and worker.core.pd_ready() is None
+
+
+def test_pd_handoff_worker_terminal_notification_failure(monkeypatch):
+    from gllm.disagg.pd_manager import PDManager
+
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    worker = _pd_worker(4)
+    seq, = _wire([GenerationSequence(7, [11], [], 1, temperature=0)])
+    source, target = PDManager.pair()
+    target.conn.close()
+    with pytest.raises(BrokenPipeError):
+        worker.run_pd_prefill(source, seq)
+    assert _pd_outputs(worker) == (oracle([11], 1), [7])
+    _pd_drained(worker)
+    assert worker.core.pd_ready() is None
+
+
+def test_pd_handoff_worker_ack_precedes_emit(monkeypatch):
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    worker = _pd_worker(4)
+    prompt = [11, 12]
+    seq, = _wire([GenerationSequence(7, prompt, [], 3, temperature=0)])
+    assert _pd_worker_attempt(worker, seq, prompt, "emit_failure") is True
+    _pd_drained(worker)
+    assert not worker.sent and worker.core.pd_ready() is None
+    with pytest.raises(RuntimeError, match="no retryable"):
+        worker.run_pd_prefill(None)
+
+
+def test_pd_handoff_worker_uncertain_copy_is_not_retryable(monkeypatch):
+    from gllm.disagg.pd_manager import HandoffUnknown
+
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    worker = _pd_worker(4)
+    prompt = list(range(11, 44))
+    seq, = _wire([GenerationSequence(7, prompt, [EOS], 3, temperature=0)])
+    with pytest.raises(HandoffUnknown):
+        _pd_worker_attempt(worker, seq, prompt, "unknown")
+    assert worker.core.pd_ready() is None and worker.core.num_free_pages() == 0
+    assert not worker.sent and not worker.model_runner.freed
+    with pytest.raises(RuntimeError, match="no retryable"):
+        worker.run_pd_prefill(None)
+
+
+@pytest.mark.parametrize("invalid", [{"tp_size": 2}, {"enable_prefix_caching": True},
+                                     {"speculative_backend": "mtp"}])
+def test_pd_handoff_worker_offline_config_guard(invalid):
+    from gllm.disagg.pd_manager import build_pd_worker
+    from gllm.runtime.config import EngineConfig
+
+    options = dict(enable_prefix_caching=False, speculative_backend="none")
+    options.update(invalid)
+    with pytest.raises(ValueError, match="offline PD"):
+        build_pd_worker(EngineConfig("checkpoint", **options), lambda data: None)

@@ -218,6 +218,10 @@ impl KvCache {
         Ok(())
     }
 
+    pub(crate) fn has_media_cache(&self) -> bool {
+        self.mm.is_some()
+    }
+
     /// Encoded media rows a slot holds (1 without media slots).
     pub fn mm_rows_per_slot(&self) -> usize {
         self.mm.as_ref().map_or(1, |m| m.rows_per_slot)
@@ -646,6 +650,15 @@ impl KvCache {
             }
         }
         Ok(Some(slots))
+    }
+
+    /// Reserve the prompt and the first decode write in one allocation.
+    /// A page-aligned prompt needs one extra, initially unwritten, page.
+    pub(crate) fn reserve_handoff(&mut self, prompt_len: usize) -> Result<Option<Vec<u32>>> {
+        let count = (prompt_len + 1).div_ceil(self.page_size);
+        Ok(self.alloc(self.group, count)?.map(|pages| {
+            pages.into_iter().map(|page| page as u32).collect()
+        }))
     }
 
     /// Claim one page. With a prefix cache the page's previous tenant is

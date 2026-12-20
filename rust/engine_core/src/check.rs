@@ -1,6 +1,6 @@
 //! Structural invariants of the core, for tests that drive it step by step.
 
-use super::Core;
+use super::{Core, PdPhase};
 use crate::{bail, Result};
 use std::collections::BTreeSet;
 
@@ -46,6 +46,21 @@ impl Core {
                 if !queued.insert(r) {
                     bail!("request {} is queued twice", req.seq_id);
                 }
+            }
+        }
+
+        if let Some((r, phase)) = self.pd {
+            if held != 1 || self.reqs.get(r as usize).is_none_or(Option::is_none) {
+                bail!("handoff lost its dedicated request slot");
+            }
+            let req = self.rq(r);
+            if let PdPhase::Ready { .. } = phase
+                && (req.retired || queued.contains(&r) || !self.running.is_empty()
+                    || self.num_launched() != 0 || req.pending != 0
+                    || req.computed != req.raw_prompt_len || req.tokens.len() != req.computed + 1
+                    || req.page_table.len() != req.computed.div_ceil(self.cfg.page_size))
+            {
+                bail!("invalid ready handoff for request {}", req.seq_id);
             }
         }
 

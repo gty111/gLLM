@@ -14,6 +14,9 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 #[path = "check.rs"]
 mod check;
+#[path = "handoff.rs"]
+pub mod handoff;
+use handoff::PdPhase;
 
 /// One row of a scheduled step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +105,7 @@ concurrent cache owners; reduce input/output length or increase cache capacity."
 
 pub struct Core {
     cfg: Config,
+    pd: Option<(u32, PdPhase)>,
     pub kv: KvCache,
     reqs: Vec<Option<Request>>,
     free_slots: Vec<u32>,
@@ -201,6 +205,7 @@ impl Core {
             new_token_ratio: cfg.init_new_token_ratio,
             min_reserve_pages: cfg.pp_size.max(1),
             cfg,
+            pd: None,
             kv,
             reqs: Vec::new(),
             free_slots: Vec::new(),
@@ -262,6 +267,9 @@ impl Core {
         ignore_eos: bool,
         extras: Extras,
     ) -> Result<()> {
+        if self.pd.is_some() {
+            bail!("a handoff requires a dedicated core");
+        }
         if self.by_seq.contains_key(&seq_id) {
             bail!("request {seq_id} is already admitted");
         }
@@ -287,6 +295,14 @@ impl Core {
         }
         let mut req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
         self.kv.attach_media(&mut req)?;
+        let r = self.insert_request(req);
+        self.prefill.push_back(r);
+        Ok(())
+    }
+
+    /// Register a request without deciding which queue may run it.
+    fn insert_request(&mut self, req: Request) -> u32 {
+        let seq_id = req.seq_id;
         let r = match self.free_slots.pop() {
             Some(r) => {
                 self.reqs[r as usize] = Some(req);
@@ -298,8 +314,14 @@ impl Core {
             }
         };
         self.by_seq.insert(seq_id, r);
-        self.prefill.push_back(r);
-        Ok(())
+        r
+    }
+
+    pub fn register_mm(&mut self, span: usize, rows: usize, remote: bool) -> Result<()> {
+        if self.pd.is_some() {
+            bail!("cannot register a media cache during handoff");
+        }
+        self.kv.register_mm(span, rows, remote)
     }
 
     /// Describe each step's multimodal prefill rows in its plan.
@@ -368,7 +390,8 @@ impl Core {
     /// Nothing to schedule, launched or still to report: a rejection is
     /// reported by the next tick.
     pub fn idle(&self) -> bool {
-        self.running.is_empty()
+        self.pd.is_none()
+            && self.running.is_empty()
             && self.num_launched() == 0
             && self.prefill.is_empty()
             && self.decode.is_empty()
@@ -420,6 +443,9 @@ impl Core {
             self.release_mm(r)?;
             let req = self.reqs[r as usize].take().unwrap();
             self.by_seq.remove(&req.seq_id);
+            if self.pd.is_some_and(|(slot, _)| slot == r) {
+                self.pd = None;
+            }
             self.free_slots.push(r);
             if req.penalty_row > 0 {
                 self.free_penalty_rows.push(req.penalty_row);
@@ -574,6 +600,18 @@ impl Core {
             let prompt = if computed_prompt { req.take_prompt() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
+            if self.pd == Some((d.req, PdPhase::Prefill)) {
+                // An abort can drain this launch before the queue sweep.
+                // No first token has been published, even at EOS or budget 1.
+                if self.abort_ids.remove(&d.seq_id) {
+                    self.retire(d.req, &mut out, Release::NextLaunch)?;
+                    continue;
+                }
+                if !eos && !at_max {
+                    self.pd = Some((d.req, PdPhase::Ready { step: launched.step, attempt: None }));
+                    continue;
+                }
+            }
             if computed_prompt {
                 out.push_row(d.seq_id, vec![tok], extras);
                 out.push_prompt_cache(d.seq_id, cache);
@@ -793,6 +831,13 @@ impl Core {
         for (id, _) in &out.errors {
             out.free_ids.push(*id);
             self.abort_ids.remove(id);
+        }
+        // A ready export is live but deliberately in neither queue.
+        if let Some((r, PdPhase::Ready { attempt: None, .. })) = self.pd {
+            let id = self.rq(r).seq_id;
+            if self.abort_ids.remove(&id) {
+                self.retire(r, &mut out, Release::Now)?;
+            }
         }
         self.sweep_aborts(false, &mut out)?;
         self.sweep_aborts(true, &mut out)?;
@@ -1442,9 +1487,16 @@ impl Core {
                 // absent while a launched step's tokens are pending.
                 plan.anchor.push(if verifying { req.tokens.get(ctx).copied().unwrap_or(0) } else { 0 });
             }
-            let device = verifying || ctx >= req.prompt_len;
-            if device {
+            let decode = verifying || ctx >= req.prompt_len;
+            // A newly imported request has no local last_token yet. Stage
+            // its first sample literally, still counting the row as decode.
+            let imported = req.launches == 0 && self.pd == Some((r, PdPhase::Decode));
+            let device = decode && !imported;
+            if decode {
                 plan.num_decode += 1;
+                if imported {
+                    plan.tokens.push(req.tokens[ctx]);
+                }
             } else {
                 plan.tokens.extend_from_slice(&req.tokens[ctx..ctx + qlen]);
                 let end = ctx + qlen;
@@ -1457,7 +1509,7 @@ impl Core {
                     capture.push((i, req.page_table[end / page_size - 1], end));
                 }
             }
-            if !device && req.media.iter().any(|u| u.item.is_some()) {
+            if !decode && req.media.iter().any(|u| u.item.is_some()) {
                 let req = self.reqs[r as usize].take().unwrap();
                 let (encode, read) = self.kv.media_for_row(&req);
                 let finishes = ctx + qlen >= req.prompt_len;
@@ -1591,7 +1643,9 @@ impl Core {
             req.pending += 1;
             let launches = req.launches;
             deferred.push(Deferred { idx, req: row.req, seq_id: row.seq_id, pos, width: 1, launches });
-            if req.generated() >= req.output_len {
+            // Stop before build() can prefetch a decode on the source,
+            // even if collection of the first sample lags this launch.
+            if req.generated() >= req.output_len || self.pd == Some((row.req, PdPhase::Prefill)) {
                 continue;
             }
             if pp > 1 {

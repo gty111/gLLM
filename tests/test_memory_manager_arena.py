@@ -12,15 +12,170 @@ from gllm.runtime.memory_manager import (
     SSMCacheConfig,
     Segment,
 )
+from gllm.transfer import pd_connector
 from staged_steps import return_blocks, return_pages, take_blocks, take_pages
 
 
-def _arena_for(layout, slots=12):
+def _arena_for(layout, slots=12, *, padding=0, device="cpu"):
+    stride = layout.entry_bytes + padding
     arena = CacheArena(
-        torch.empty(slots * layout.entry_bytes, dtype=torch.uint8),
-        physical_page_bytes=layout.entry_bytes,
+        torch.empty(slots * stride, dtype=torch.uint8, device=device),
+        physical_page_bytes=stride,
     )
     return arena, arena.register_cache(layout)
+
+
+def _pd_segment(slots=6, *, padding=0, device="cpu", **overrides):
+    config = dict(num_layers=2, dtype=torch.bfloat16, page_size=4,
+                  kv_head_num=2, kv_head_dim=8, vocab_size=32)
+    config.update(overrides)
+    manager = MemoryManager(0.9, **config)
+    _, cache = _arena_for(manager._kv_cache_layout(), slots=slots, padding=padding, device=device)
+    return Segment(
+        manager.num_layers, manager.page_size, manager.kv_head_num, manager.kv_head_dim,
+        manager.use_mla, cache, index_head_dim=manager.index_head_dim,
+    )
+
+
+@pytest.mark.parametrize("length", [1, 4, 5, 8])
+def test_pd_handoff_host_snapshot_preserves_tail_and_padding(length):
+    src, dst = _pd_segment(), _pd_segment(padding=64)
+    model = ("checkpoint", torch.bfloat16)
+    count = -(-length // 4)
+    source, target = [4, 0][:count], [1, 3][:count]
+    for i, bank in enumerate(src.k_cache + src.v_cache):
+        bank.copy_(torch.arange(bank.numel()).view_as(bank) + i * 500)
+    dst.id_allocator.arena.backing.fill_(37)
+    expected = _pd_segment(padding=64)
+    expected.id_allocator.arena.backing.fill_(37)
+    for original, reference in zip(src.k_cache + src.v_cache, expected.k_cache + expected.v_cache):
+        for pos in range(length):
+            page, row = divmod(pos, 4)
+            reference[target[page], row].copy_(original[source[page], row])
+    packet = pd_connector.pack_prompt_kv(src, model, source, length, 4)
+    assert len(packet.data) == 2 * 2 * length * 2 * 8 * 2
+    src.id_allocator.arena.backing.zero_()  # the snapshot must not alias P
+    pd_connector.unpack_prompt_kv(dst, model, packet, target, length, 4, 6)
+    assert torch.equal(dst.id_allocator.arena.backing, expected.id_allocator.arena.backing)
+
+
+@pytest.mark.parametrize("change", ["model", "dtype", "heads", "length", "size", "grid",
+                                     "truncated", "duplicate", "out_of_bounds"])
+def test_pd_handoff_host_mismatch_never_writes(change):
+    model = ("checkpoint", torch.bfloat16)
+    packet = pd_connector.pack_prompt_kv(_pd_segment(), model, [4, 0], 5, 4)
+    options = {"dtype": dict(dtype=torch.float16), "heads": dict(kv_head_num=1, kv_head_dim=16)}
+    dst = _pd_segment(**options.get(change, {}))
+    dst.id_allocator.arena.backing.fill_(73)
+    if change == "truncated":
+        packet.data.pop()
+    with pytest.raises(ValueError):
+        pd_connector.unpack_prompt_kv(
+            dst, ("other", model[1]) if change == "model" else model, packet,
+            {"duplicate": [2, 2], "out_of_bounds": [1, 6]}.get(change, [1, 3]),
+            6 if change == "length" else 5, 8 if change == "size" else 4,
+            7 if change == "grid" else 6,
+        )
+    assert torch.all(dst.id_allocator.arena.backing == 73)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires one CUDA device")
+def test_pd_handoff_cuda_host_snapshot_across_streams():
+    src, dst = _pd_segment(device="cuda"), _pd_segment(device="cuda", padding=64)
+    model = ("checkpoint", torch.bfloat16)
+    producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(producer):
+        for i, bank in enumerate(src.k_cache + src.v_cache):
+            bank.fill_(i + 5)
+        for bank in dst.k_cache + dst.v_cache:
+            bank.fill_(-1)
+    packet = pd_connector.pack_prompt_kv(src, model, [4, 0], 5, 4)
+    pd_connector.unpack_prompt_kv(dst, model, packet, [1, 3], 5, 4, 6)
+    with torch.cuda.stream(consumer):
+        for i, bank in enumerate(dst.k_cache + dst.v_cache):
+            assert torch.all(bank[1] == i + 5) and torch.all(bank[3, 0] == i + 5)
+            assert torch.all(bank[3, 1:] == -1) and torch.all(bank[0] == -1)
+
+
+def test_pd_handoff_core_owns_the_copy_and_first_write():
+    """Two real core allocators own the page IDs; the arenas only hold bytes."""
+    from gllm._engine_core import EngineCore
+    from gllm.runtime.core_plan import Plan
+
+    def core(reserved):
+        return EngineCore(
+            page_size=4, num_pages=6, reserved_pages=reserved, table_rows=2,
+            prefix_cache=False, maxp=8, maxd=1, max_num_batched_tokens=8,
+            minp=1, iterp=1, init_new_token_ratio=0.1, min_new_token_ratio=0.1,
+            schedule_method="chunked_prefill", collect_lag=0,
+        )
+
+    class Runner:
+        def launch(self, data):
+            self.plan = Plan(data)
+
+        def collect(self, step):
+            assert step == self.plan.step
+            return [0]  # A real token ID, distinct from a negative placeholder.
+
+    src, dst = _pd_segment(), _pd_segment(padding=64)
+    p, d = core([1, 3, 4, 5]), core([0, 2, 4])
+    prompt = list(range(11, 19))
+    p.add_pd_prefill(7, prompt, [], 2)
+    runner = Runner()
+    p.tick(runner)
+    ticket = p.pd_ready()
+    assert runner.plan.table_writes[2].tolist() == [0, 2]
+    assert ticket is not None and not p.take_outputs()
+    generator = torch.Generator().manual_seed(42)
+    for bank in src.k_cache + src.v_cache:
+        bank.normal_(generator=generator)
+    before = src.id_allocator.arena.backing.clone()
+    dst.id_allocator.arena.backing.fill_(37)
+    model = ("checkpoint", torch.bfloat16)
+    pages, prompt_data = p.pd_export(ticket, 1)
+    packet = pd_connector.pack_prompt_kv(src, model, pages, len(prompt), 4)
+
+    def restore(target, n, size, capacity):
+        # The extra page reserved for the first decode is not part of the transfer.
+        assert (target, n, size) == ([1, 3], 8, 4)
+        pd_connector.unpack_prompt_kv(dst, model, packet, target, n, size, capacity)
+
+    def interrupt(*args):
+        restore(*args)
+        raise OSError("copy interrupted")
+
+    with pytest.raises(OSError, match="copy interrupted"):
+        d.pd_import(7, prompt_data, interrupt)
+    p.pd_resolve(ticket, 1, False)
+    p.check()
+    d.check()
+    assert p.pd_ready() == ticket and p.num_free_pages() == 0
+    assert d.idle() and d.num_free_pages() == 3 and d.request_state(7) is None
+    assert not d.take_outputs() and not p.take_outputs()
+    assert torch.equal(src.id_allocator.arena.backing, before)
+
+    pages, prompt_data = p.pd_export(ticket, 2)
+    assert d.pd_import(7, prompt_data, restore)
+    p.pd_resolve(ticket, 2, True)
+    assert d.request_state(7) == (prompt + [0], 0, 8, [1, 3, 5])
+    assert d.take_outputs() == [([7], [[0]], [], [])]
+    assert p.num_free_pages() == 2 and d.num_free_pages() == 0
+    assert not p.take_outputs()
+    # No second allocation against the Python side of either arena.
+    assert src.get_num_free_pages() == dst.get_num_free_pages() == 6
+    for a, b in zip(src.k_cache + src.v_cache, dst.k_cache + dst.v_cache):
+        assert torch.equal(a[[0, 2]], b[[1, 3]])
+    assert torch.all(dst.id_allocator.arena.backing.view(6, -1)[[0, 2, 4, 5]] == 37)
+
+    d.tick(runner)
+    assert runner.plan.num_decode == 1 and runner.plan.ids.tolist() == [0]
+    assert runner.plan.table_writes[2].tolist() == [1, 3, 5]
+    assert d.take_outputs() == [([7], [[0]], [7], [])]
+    d.drain_all(runner)
+    d.check()
+    p.check()
+    assert p.idle() and d.idle() and d.num_free_pages() == 3
 
 
 def test_ssm_reset_blocks_zeroes_only_the_given_blocks():
