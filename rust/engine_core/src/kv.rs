@@ -800,6 +800,9 @@ impl KvCache {
             self.num_hit_pages -= 1;
         }
         let prefix = self.prefix.as_mut().unwrap();
+        // Remember the branch point even if we must replay all these pages.
+        // A later sibling can then restore the state recorded during replay.
+        req.shared_prefix_end = req.computed;
         while req.computed > 0 {
             let page = req.page_table[req.computed / self.page_size - 1] as usize;
             if let Some(src) = prefix.valid_snapshot(page)? {
@@ -830,6 +833,14 @@ impl KvCache {
             prefix.register(req.page_table[idx] as usize, hash, req.canary(), false)?;
         }
         Ok(())
+    }
+
+    /// Check a prefix snapshot without changing its eviction order.
+    pub fn has_valid_snapshot(&self, page: u32) -> Result<bool> {
+        let Some(prefix) = &self.prefix else {
+            return Ok(false);
+        };
+        Ok(prefix.has_valid_snapshot(page as usize)?)
     }
 
     /// Snapshot block for the state after the first `n_tokens` tokens, held

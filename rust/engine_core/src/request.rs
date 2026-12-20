@@ -96,6 +96,9 @@ pub struct Request {
     pub computed: usize,
     /// Query tokens of the step this request was last scheduled into.
     pub to_compute: usize,
+    /// End of matched KV pages before falling back to a recurrent snapshot.
+    /// Only a prefill split hint, never a count of computed tokens.
+    pub shared_prefix_end: usize,
     pub page_table: Vec<u32>,
     /// Bumped whenever the page table restarts.
     pub epoch: u64,
@@ -206,6 +209,7 @@ impl Request {
             ignore_eos,
             computed: 0,
             to_compute: 0,
+            shared_prefix_end: 0,
             page_table: Vec::new(),
             epoch: 0,
             hashes: Vec::new(),
@@ -282,6 +286,7 @@ impl Request {
         self.to_compute = 0;
         self.prompt_len = self.len();
         self.page_table.clear();
+        self.shared_prefix_end = 0;
         self.spec_pending = false;
         self.pending_boundary = None;
     }

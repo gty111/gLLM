@@ -263,6 +263,9 @@ impl PrefixCore {
         }
         Ok(())
     }
+    pub fn has_valid_snapshot(&self, p: usize) -> Result<bool> {
+        Ok(self.page(p)?.valid)
+    }
     pub fn valid_snapshot(&mut self, p: usize) -> Result<Option<usize>> {
         if !self.page(p)?.valid {
             return Ok(None);
