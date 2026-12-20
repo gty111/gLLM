@@ -979,6 +979,7 @@ impl Core {
                 || self.prefill.iter().any(|&r| self.owns_cache(r)));
         let mut num_tokens = 0usize;
         let page_size = self.cfg.page_size;
+        let mut shared_captures = BTreeSet::new();
         while attempts > 0 && !self.prefill.is_empty() && budget > 0 && batch.len() < max_seqs {
             attempts -= 1;
             let r = self.prefill.pop_front().unwrap();
@@ -1045,13 +1046,16 @@ impl Core {
                 // One snapshot per row. If the usual checkpoint lies in the
                 // private suffix, stop once at the last shared grid point.
                 // The next row can still export the deeper checkpoint.
-                // Another request may have published the shared snapshot
-                // while this request was replaying its earlier chunks.
                 let shared = req.shared_prefix_end / stride * stride;
-                if shared < aligned
+                let shared_page = (shared < aligned
                     && shared.saturating_sub(ctx) >= MIN_SHARED_REPLAY
-                    && self.cfg.state.as_ref().is_some_and(|s| s.shared_prefix_snapshots)
-                    && !self.kv.has_valid_snapshot(req.page_table[shared / page_size - 1])?
+                    && self.cfg.state.as_ref().is_some_and(|s| s.shared_prefix_snapshots))
+                    .then(|| req.page_table[shared / page_size - 1]);
+                // Skip the extra split if a previous batch published the
+                // snapshot, or an earlier row in this batch plans to save it.
+                if let Some(page) = shared_page
+                    && !self.kv.has_valid_snapshot(page)?
+                    && shared_captures.insert(page)
                 {
                     to_compute = shared - ctx;
                 } else if !end.is_multiple_of(stride) && aligned > ctx && !can_export {

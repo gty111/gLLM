@@ -337,6 +337,29 @@ def test_shared_checkpoint_skips_split_after_sibling_publishes():
     _check_oracle(trace, specs)
 
 
+@pytest.mark.parametrize("alignment,first_chunk", [(0, 1792), (8, 1800)])
+def test_shared_checkpoint_splits_only_one_sibling_in_batch(alignment, first_chunk):
+    prefix = [91] * 1776
+    specs = [
+        Spec(i, prefix + [suffix] * 24, 4, tick)
+        for i, (suffix, tick) in enumerate([(7, 0), (8, 30), (9, 30), (10, 60), (9, 80)], 1)
+    ]
+    driver = RustDriver(
+        pages=2000, prefix=True, method="chunked_prefill", state=16,
+        snapshot_alignment=alignment, maxp=4096, shared_prefix_snapshots=True,
+    )
+    free = driver.num_free_pages()
+    trace = run(driver, specs)
+    assert not trace.errors
+    first_sibling_batch = next(rows for rows, _ in trace.plans if rows[0][0] == 2)
+    assert [row[:3] for row in first_sibling_batch] == [(2, 0, 1536), (3, 0, first_chunk)]
+    assert first_sibling_batch[0][-1] >= 0
+    rows = [row for group, _ in trace.plans for row in group]
+    assert [next(row[1] for row in rows if row[0] == i) for i in (4, 5)] == [1536, 1792]
+    _check_oracle(trace, specs)
+    assert driver.num_free_pages() == free
+
+
 def test_prefix_checkpoint_has_one_writer_per_batch():
     prefix = [91] * 1536
     specs = [
