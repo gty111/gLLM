@@ -76,6 +76,22 @@ def test_prefetched_verify_fills_prefill_at_launch():
     assert driver.num_free_pages() == free
 
 
+def test_core_counts_draft_acceptance():
+    """The core counts each collected verify row's accepted drafts, and a
+    read starts the next window."""
+    k = 3
+    requests = [Spec(i, list(range(10 * i, 10 * i + 6)), 40, 0) for i in range(1, 5)]
+    driver = RustDriver(pages=500, prefix=False, method="chunked_prefill", spec_k=k)
+    driver.policy.speculate = lambda seq_ids: bool(seq_ids)
+    trace = run(driver, requests)
+    _check_oracle(trace, requests)
+    drafts, accepted, per_pos = driver.core.take_spec_accept()
+    assert drafts > 0 and 0 < accepted < drafts * k
+    assert len(per_pos) == k and sum(per_pos) == accepted
+    assert drafts >= per_pos[0] and all(a >= b for a, b in zip(per_pos, per_pos[1:]))
+    assert driver.core.take_spec_accept() == (0, 0, [])
+
+
 def _blocks_as_sets(plan):
     """A recorded plan with each row's state blocks as a set: the core
     moves a verify's committed block first, which the recorded scheduler

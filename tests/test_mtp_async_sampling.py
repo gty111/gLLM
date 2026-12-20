@@ -90,7 +90,6 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
     runner._mtp_rng = None
     runner._mtp_step = 0
     runner._mtp_draft_graph = True
-    runner._record_mtp_metrics = lambda *args: None
     runner.sampler = Sampler()
     drafts = torch.ones(n, k, device="cuda", dtype=torch.int64)
     q = torch.zeros(n, k, vocab, device="cuda")

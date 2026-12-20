@@ -477,6 +477,28 @@ class CoreWorker(Worker):
             line += " spec_steps: %d spec_exits: %d exit_wait_ms: %.1f" % (
                 launched, leaves, waited / 1000.0)
         logger.info(line)
+        if self.model_runner.mtp_enabled:
+            self._log_spec_accept()
+
+    def _log_spec_accept(self) -> None:
+        """Draft acceptance of the verify rows collected since the last log.
+
+        Draft acceptance rate = accepted / (drafts * k); mean acceptance
+        length = 1 + accepted / drafts (the 1 is the target's bonus token);
+        per-position rate i = share of drafts accepting past position i.
+        """
+        drafts, accepted, per_pos = self.core.take_spec_accept()
+        if drafts:
+            k = self.model_runner.speculative_num_draft_tokens
+            logger.info(
+                "MTP metrics: Mean acceptance length: %.2f, Accepted: %d tokens, "
+                "Drafted: %d tokens, Per-position acceptance rate: %s, "
+                "Draft acceptance rate: %.1f%%",
+                1.0 + accepted / drafts, accepted, drafts * k,
+                ", ".join(f"{n / drafts:.3f}" for n in per_pos),
+                100.0 * accepted / (drafts * k),
+            )
+        self.model_runner.log_mtp_tie_overflow()
 
     # ---- runner protocol (called by EngineCore.tick) ---------------------
 

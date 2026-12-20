@@ -18,6 +18,7 @@ explicit in the worker so the synchronization boundary is easy to audit.
 from dataclasses import dataclass, field
 from typing import List, Sequence as SequenceType, Tuple
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -120,20 +121,18 @@ class MtpAsyncCompletion:
         self.owner._release(self.slot)
         return result
 
-    def collect_host(self) -> Tuple[List[int], Tuple[bytes, int, bytes]]:
-        """Each row's emitted count, and the emitted tokens as the engine
-        core reads them: ``(grid, width, extra)``, the int64 bytes of the
-        rows ``[count, consumed input, tokens...]`` and of the one-token
-        extra rows. Then release the slot."""
+    def collect_host(self) -> Tuple[bytes, int, bytes]:
+        """The emitted tokens as the engine core reads them: ``(grid, width,
+        extra)``, the int64 bytes of the rows ``[count, consumed input,
+        tokens...]`` and of the one-token extra rows. Then release the slot."""
         self.event.synchronize()
         host = self.owner._host[self.slot][: self.batch_size]
-        valid = host[:, 0].tolist()
         extra = b""
         if self.extra_batch_size:
             extra = self.owner._extra_host[self.slot][: self.extra_batch_size].numpy().tobytes()
         tokens = (host.numpy().tobytes(), host.shape[1], extra)
         self.owner._release(self.slot)
-        return valid, tokens
+        return tokens
 
 
 class MtpAsyncBatchState:
@@ -269,10 +268,11 @@ class MtpAsyncBatchState:
         self.resume_num_accepted[:n].fill_(1)
 
     @torch.inference_mode()
-    def remap(self, rows: SequenceType[int]) -> bool:
+    def remap(self, rows: np.ndarray, seq_ids: np.ndarray, reqs: np.ndarray) -> bool:
         """Gather live state into the successor's order without
-        synchronizing: successor row ``i`` takes the live row ``rows[i]``,
-        which the engine core names.
+        synchronizing: successor row ``i`` takes the live row ``rows[i]``
+        and holds request ``seq_ids[i]`` in slot ``reqs[i]``, as the engine
+        core's plan names them.
 
         Returns ``True`` when a physical remap was enqueued and ``False`` for
         an already-identical cohort. This method must run on the same CUDA
@@ -282,14 +282,18 @@ class MtpAsyncBatchState:
         Busy completion slots are legal: their D2H source is the immutable
         per-slot completion record, not the live tensors rearranged here.
         """
-        rows = [int(r) for r in rows]
         n = len(rows)
-        if n == self.batch_size and rows == list(range(n)):
+        live = np.fromiter(self.seq_ids, np.int64, self.batch_size)
+        if (not n or rows.min() < 0 or rows.max() >= self.batch_size
+                or np.unique(rows).size != n
+                or not np.array_equal(live[rows], seq_ids)):
+            raise ValueError(
+                f"cannot remap MTP async rows {rows.tolist()} of {self.batch_size}: "
+                "the engine core's cohort names other requests")
+        if n == self.batch_size and np.array_equal(rows, np.arange(n)):
             return False
-        if not n or len(set(rows)) != n or not all(0 <= r < self.batch_size for r in rows):
-            raise ValueError(f"cannot remap MTP async rows {rows} of {self.batch_size}")
-        ids = tuple(self.seq_ids[r] for r in rows)
-        reqs = tuple(self.reqs[r] for r in rows)
+        ids = tuple(seq_ids.tolist())
+        reqs = tuple(reqs.tolist())
         # A successor remap may be submitted while the predecessor's index
         # H2D is still queued. Preserve the pinned source until that copy ends.
         slot = self._remap_host_next
