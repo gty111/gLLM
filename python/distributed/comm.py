@@ -62,7 +62,7 @@ class IPCPackage:
         # Per-token logprobs aligned with ``next_tokens`` (one entry per acted
         # seq). Each entry is ``(sampled_logprob, top_ids, top_vals)`` or
         # ``None`` when the seq did not request logprobs. Empty on the common
-        # (no-logprobs) path so it adds nothing to the pickled payload.
+        # (no-logprobs) path so it adds nothing to the encoded payload.
         self.logprobs = []
         # Prompt-token logprobs, keyed by seq_id, sent once when a seq finishes
         # prefill. Each value is a list

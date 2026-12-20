@@ -63,11 +63,10 @@ def _disagg_admit(seq, image_tokens):
     """Admit ``seq`` (skeleton ``[1, image, 2]``) as the coordinator does once
     its image's meta says ``image_tokens`` rows; the control plane
     (rust/frontend/src/encoder/coordinator.rs) expands the skeleton."""
-    from gllm.disagg.lm_manager import DisaggCoordinator
+    from gllm.disagg.lm_manager import admit_seq
     from gllm.multimodal.mixin import MmMixin
 
-    coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
-    mr = coordinator.mr = SimpleNamespace(uses_mrope=True, model=SimpleNamespace(
+    mr = SimpleNamespace(uses_mrope=True, model=SimpleNamespace(
         config=SimpleNamespace(
             image_token_id=126, video_token_id=127,
             vision_config=SimpleNamespace(spatial_merge_size=1)),
@@ -75,8 +74,8 @@ def _disagg_admit(seq, image_tokens):
     ))
     mr._mm_set_mrope = lambda *args: MmMixin._mm_set_mrope(mr, *args)
     expanded = [1] + [126] * image_tokens + [2]
-    return coordinator._admit(
-        seq, expanded, [(1, 1 + image_tokens)], ["image"], [[1, 2, 2]], [b"image"])
+    return admit_seq(
+        mr, seq, expanded, [(1, 1 + image_tokens)], ["image"], [[1, 2, 2]], [b"image"])
 
 
 @pytest.mark.parametrize("requested,expected", [(None, 2), (1, 1), (2, 2)])
@@ -176,6 +175,7 @@ def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
     """A request the coordinator refuses never reaches a scheduler, so its
     client is answered with an error (an expanded prompt over the context
     window is a bad request, as the server says up front)."""
+    from gllm.disagg import lm_manager
     from gllm.disagg.lm_manager import DisaggCoordinator
 
     failed = []
@@ -193,14 +193,17 @@ def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
         admit_failed=failed.append,
     )
 
-    def admit(seq, _):
+    def admit(mr, seq, _):
         if seq == "long":
             raise ValueError("Input length (9) leaves no output space")
         return seq, None
 
-    monkeypatch.setattr(coordinator, "_admit", admit)
+    monkeypatch.setattr(lm_manager, "admit_seq", admit)
+    coordinator.mr = None
     events = coordinator.poll()
     assert events.admits == [("ok", None)] and failed == [1]
+    # The other TP ranks admit seq 4 too and forget the requests TP0 dropped.
+    assert events.admitted == [(4, None)] and events.dropped == [1, 2]
     errors = coordinator.take_errors()
     assert errors[1] == ("invalid_request", "Input length (9) leaves no output space")
     assert errors[2] == ("invalid_request", "too large") and set(errors) == {1, 2}
@@ -211,19 +214,18 @@ def test_disagg_cache_ids_follow_each_items_span():
     """Placeholder ids for the prefix cache come from each item's own content
     hash, in prompt order, over all of its placeholder runs: a video before
     an image, and a video whose frame groups sit between timestamps."""
-    from gllm.disagg.lm_manager import DisaggCoordinator
+    from gllm.disagg.lm_manager import admit_seq
     from gllm.multimodal.mixin import _mm_pad_id_from_hash
 
     IMG, VID, TS = 126, 127, 7
-    coordinator = DisaggCoordinator.__new__(DisaggCoordinator)
-    coordinator.mr = SimpleNamespace(uses_mrope=False, model=SimpleNamespace(
+    mr = SimpleNamespace(uses_mrope=False, model=SimpleNamespace(
         get_mm_placeholder_token_ids=lambda: [IMG, VID]))
 
     def cache_ids(video_hash):
         expanded = [1, TS, VID, VID, TS, VID, VID, 2, IMG, IMG, 3]
         seq = received([1, VID, 2, IMG, 3])
-        coordinator._admit(seq, expanded, [(1, 7), (8, 10)], ["video", "image"],
-                           [[2, 2, 2], [1, 2, 2]], [video_hash, b"image"])
+        admit_seq(mr, seq, expanded, [(1, 7), (8, 10)], ["video", "image"],
+                  [[2, 2, 2], [1, 2, 2]], [video_hash, b"image"])
         return seq.hash_token_ids
 
     v, i = _mm_pad_id_from_hash(b"A-video"), _mm_pad_id_from_hash(b"image")
