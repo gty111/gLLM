@@ -1050,7 +1050,6 @@ impl Core {
                 let shared = req.shared_prefix_end / stride * stride;
                 if shared < aligned
                     && shared.saturating_sub(ctx) >= MIN_SHARED_REPLAY
-                    && self.cfg.state.as_ref().is_some_and(|s| s.shared_prefix_snapshots)
                     && !self.kv.has_valid_snapshot(req.page_table[shared / page_size - 1])?
                 {
                     to_compute = shared - ctx;

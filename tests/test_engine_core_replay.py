@@ -240,7 +240,6 @@ def test_hybrid_shared_prefix_checkpoint(alignment, pp, spec_k):
     driver = RustDriver(
         pages=1600, prefix=True, method="chunked_prefill", state=16,
         pp=pp, spec_k=spec_k, snapshot_alignment=alignment, maxp=2048,
-        shared_prefix_snapshots=True,
     )
     trace = run(driver, specs)
     assert not trace.errors
@@ -256,14 +255,14 @@ def test_hybrid_shared_prefix_checkpoint(alignment, pp, spec_k):
         assert any(row[:3] == (3, 1536, 264) for row in rows)
 
 
-@pytest.mark.parametrize("enabled,shared,expected", [
+@pytest.mark.parametrize("prefix_cache,shared,expected", [
     (True, 240, 0), (True, 256, 256), (False, 256, 0),
 ])
-def test_hybrid_shared_replay_threshold(enabled, shared, expected):
+def test_hybrid_shared_replay_threshold(prefix_cache, shared, expected):
     specs = [Spec(i, [91] * shared + [i] * (327 - shared), 4, i * 20)
              for i in (1, 2, 3)]
-    driver = RustDriver(pages=400, prefix=True, method="chunked_prefill",
-                        state=4, snapshot_alignment=8, maxp=512, shared_prefix_snapshots=enabled)
+    driver = RustDriver(pages=400, prefix=prefix_cache, method="chunked_prefill",
+                        state=4, snapshot_alignment=8, maxp=512)
     trace = run(driver, specs)
     assert not trace.errors
     _check_oracle(trace, specs)
@@ -282,7 +281,7 @@ def test_shared_checkpoint_after_partial_restore():
     ]
     driver = RustDriver(
         pages=400, prefix=True, method="chunked_prefill", state=4,
-        snapshot_alignment=8, maxp=512, shared_prefix_snapshots=True,
+        snapshot_alignment=8, maxp=512,
     )
     free = driver.num_free_pages()
     trace = run(driver, specs)
@@ -301,7 +300,7 @@ def test_shared_checkpoint_after_partial_restore():
 def test_shared_checkpoint_overlapping_siblings(method, pp, spec_k, pages, alignment):
     driver = RustDriver(
         pages=pages, prefix=True, method=method, state=4, pp=pp, spec_k=spec_k,
-        snapshot_alignment=alignment, shared_prefix_snapshots=True, maxp=512,
+        snapshot_alignment=alignment, maxp=512,
     )
     free = driver.num_free_pages()
     # Multiple siblings can discover the same junction while work is in flight.
@@ -323,7 +322,7 @@ def test_shared_checkpoint_skips_split_after_sibling_publishes():
     ]
     driver = RustDriver(
         pages=2000, prefix=True, method="chunked_prefill", state=16,
-        snapshot_alignment=8, maxp=2048, shared_prefix_snapshots=True,
+        snapshot_alignment=8, maxp=2048,
     )
     trace = run(driver, specs)
     assert not trace.errors

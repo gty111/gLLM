@@ -581,8 +581,7 @@ class RustDriver:
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
                  state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8,
-                 logprobs=(), mm_rows_per_slot=None, remote_media=False, host_buffers=None,
-                 shared_prefix_snapshots=False):
+                 logprobs=(), mm_rows_per_slot=None, remote_media=False, host_buffers=None):
         from gllm._engine_core import EngineCore
 
         hybrid = {}
@@ -595,7 +594,6 @@ class RustDriver:
                                spec_max_batch=spec_max_batch, collect_lag=collect_lag(pp),
                                pp_size=pp, table_rows=2 * maxd,
                                snapshot_alignment=snapshot_alignment,
-                               shared_prefix_snapshots=shared_prefix_snapshots,
                                **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp,
                                                 maxd=maxd))
         self.table_rows = 2 * maxd

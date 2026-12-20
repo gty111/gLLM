@@ -210,7 +210,6 @@ class _Runner:
             # A state block spans three arena pages, as in the replay tests.
             cache=lambda name: SimpleNamespace(slot_bytes=64 if name == "kv_cache" else 192),
         )
-        self.config = SimpleNamespace(ssm_shared_prefix_snapshots=False)
         self.ssm = _StateSegment() if hybrid else None
         self.memory_manager = SimpleNamespace(
             cache_arena=arena, num_pages=pages, page_size=PAGE_SIZE, dummy_page=self.dummy,

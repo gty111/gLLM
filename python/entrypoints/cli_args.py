@@ -168,15 +168,6 @@ def add_runtime_args(p: argparse.ArgumentParser) -> None:
         ),
     )
     p.add_argument(
-        "--ssm-shared-prefix-snapshots",
-        action="store_true",
-        help=(
-            "Experimental: checkpoint a shared prefix when a hybrid model must "
-            "replay at least 256 tokens before branching. Requires prefix caching. "
-            "May add a prefill step and change floating-point results."
-        ),
-    )
-    p.add_argument(
         "--ssm-snapshot-stride-tokens",
         type=int,
         default=256,
