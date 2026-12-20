@@ -1486,8 +1486,15 @@ impl Core {
         if self.kv.has_state() {
             plan.snapshot = vec![-1; rows.len()];
             plan.snapshot_end = vec![0; rows.len()];
+            // A shared prefix page has one snapshot slot. Give the first
+            // capturing row ownership so two GPU rows never write that slot.
+            let mut captured_pages = BTreeSet::new();
             for (i, page, end) in capture {
+                if captured_pages.contains(&page) {
+                    continue;
+                }
                 if let Some(block) = self.kv.reserve_snapshot(page, end)? {
+                    captured_pages.insert(page);
                     plan.snapshot[i] = block as i32;
                     plan.snapshot_end[i] = end as u32;
                     self.captures.push((page, block));
