@@ -45,7 +45,8 @@ struct Args {
     /// Host the LM connects back to: `auto` detects the egress IP toward the registry.
     #[arg(long, default_value = "auto")]
     advertise_host: String,
-    /// Per-replica content-hash -> embedding cache of the worker, in MB.
+    /// Finished embeddings the worker keeps in its staging buffer to send
+    /// repeated items again without encoding them, in MB.
     #[arg(long, default_value_t = 256.0)]
     mm_embed_cache_size: f64,
     /// Encode (and stream to the LM) a video in up to this many runs of

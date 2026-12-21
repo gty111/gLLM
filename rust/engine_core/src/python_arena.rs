@@ -106,3 +106,45 @@ impl ArenaCore {
         self.inner.claimed_slots()
     }
 }
+
+fn engine(e: crate::EngineError) -> PyErr {
+    PyRuntimeError::new_err(e.to_string())
+}
+
+/// The encoder's staging pages, finished items cached by content key
+/// ([`crate::media_slots::MediaStaging`]):
+/// `gllm._engine_core.MediaStaging`.
+#[pyclass(name = "MediaStaging", module = "gllm._engine_core")]
+pub struct MediaStaging {
+    inner: crate::media_slots::MediaStaging,
+}
+
+#[pymethods]
+impl MediaStaging {
+    #[new]
+    fn new(pages: usize) -> PyResult<Self> {
+        Ok(Self { inner: crate::media_slots::MediaStaging::new(pages).map_err(engine)? })
+    }
+    fn alloc(&mut self, count: usize) -> PyResult<Option<Vec<usize>>> {
+        self.inner.alloc(count).map_err(engine)
+    }
+    fn free(&mut self, pages: Vec<usize>) -> PyResult<()> {
+        self.inner.free(pages).map_err(engine)
+    }
+    fn lookup(&mut self, key: u64) -> Option<(u32, Vec<usize>)> {
+        self.inner.lookup(key)
+    }
+    fn hold(&mut self, id: u32) -> PyResult<()> {
+        self.inner.hold(id).map_err(engine)
+    }
+    fn release(&mut self, id: u32) -> PyResult<()> {
+        self.inner.release(id).map_err(engine)
+    }
+    fn cache(&mut self, key: u64, pages: Vec<usize>) -> PyResult<Option<u32>> {
+        self.inner.cache(key, pages).map_err(engine)
+    }
+    /// `(free, cached and unheld)` pages.
+    fn counts(&self) -> PyResult<(usize, usize)> {
+        self.inner.counts().map_err(engine)
+    }
+}

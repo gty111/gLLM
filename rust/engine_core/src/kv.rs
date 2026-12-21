@@ -1,11 +1,12 @@
 //! Paged KV and recurrent-state ownership on top of the shared cache arena.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use crate::config::{Config, StateKind};
 use crate::request::{MediaUse, Request};
 use crate::{bail, Result};
 use crate::arena::{ArenaCore, PrefixCore};
+use crate::media_slots::{MediaItem, MediaSlots, Settled};
 
 /// A recurrent-state command the runner applies, in order, before the
 /// forward of the plan that carries it.
@@ -33,25 +34,6 @@ struct StateGroups {
 /// Working block 0 is the padding target of graph-captured rows.
 const DUMMY_BLOCK: u32 = 0;
 
-/// An encoded media item: its rows fill `slots`.
-struct MediaItem {
-    key: u64,
-    slots: Vec<u32>,
-    /// Requests (and claims before admission) that hold it.
-    refs: u32,
-    /// An encoder outside the plans may still be writing it.
-    pinned: bool,
-    /// Claimed for local encoding; no plan has named it yet.
-    fresh: bool,
-    /// Found by its key. Items an outside encoder fills join the index
-    /// once it is done with them.
-    indexed: bool,
-    /// Unheld and evictable; `stamp` tells its entry in the idle queue from
-    /// stale ones.
-    idle: bool,
-    stamp: u32,
-}
-
 /// Encoded media rows, cached by content and shared by the prompts that
 /// show them. An unheld item stays until its slots are wanted.
 struct MediaCache {
@@ -60,13 +42,7 @@ struct MediaCache {
     rows_per_slot: usize,
     /// Items are filled by an encoder outside the plans, never locally.
     remote: bool,
-    items: Vec<Option<MediaItem>>,
-    free_ids: Vec<u32>,
-    index: HashMap<u64, u32>,
-    /// Unheld items, least recently released first.
-    idle: VecDeque<(u32, u32)>,
-    idle_slots: usize,
-    held: usize,
+    slots: MediaSlots,
     /// Items claimed for requests not yet admitted: `(item index, item)`.
     claims: HashMap<u64, Vec<(u32, u32)>>,
     /// Items an outside encoder may be writing, by request and item index.
@@ -182,7 +158,7 @@ impl KvCache {
             (Some(s), Some(p)) if s.snapshot.is_some() => p.reclaimable() * s.span,
             _ => 0,
         };
-        let idle_media = self.mm.as_ref().map_or(0, |m| m.idle_slots * m.span);
+        let idle_media = self.mm.as_ref().map_or(0, |m| m.slots.idle_slots * m.span);
         self.num_pages.min(self.free_slots(self.group) + (reclaimable + idle_media) / self.kv_span)
     }
 
@@ -205,12 +181,7 @@ impl KvCache {
             span,
             rows_per_slot: rows,
             remote,
-            items: Vec::new(),
-            free_ids: Vec::new(),
-            index: HashMap::new(),
-            idle: VecDeque::new(),
-            idle_slots: 0,
-            held: 0,
+            slots: MediaSlots::default(),
             claims: HashMap::new(),
             pins: HashMap::new(),
             wants: Vec::new(),
@@ -227,7 +198,7 @@ impl KvCache {
     /// encoder writes). Cached items no request holds are reclaimable and
     /// not counted.
     pub fn mm_busy(&self) -> usize {
-        self.mm.as_ref().map_or(0, |m| m.held - m.idle_slots)
+        self.mm.as_ref().map_or(0, |m| m.slots.held - m.slots.idle_slots)
     }
 
     /// `(seq_id, item index)` an outside encoder must fill again: a
@@ -244,98 +215,52 @@ impl KvCache {
     }
 
     fn item(&mut self, id: u32) -> &mut MediaItem {
-        self.mm.as_mut().unwrap().items[id as usize].as_mut().unwrap()
+        self.mm.as_mut().unwrap().slots.item(id)
     }
 
     fn new_item(&mut self, item: MediaItem) -> u32 {
-        let m = self.mm.as_mut().unwrap();
-        m.held += item.slots.len();
-        match m.free_ids.pop() {
-            Some(id) => {
-                m.items[id as usize] = Some(item);
-                id
-            }
-            None => {
-                m.items.push(Some(item));
-                (m.items.len() - 1) as u32
-            }
-        }
+        self.mm.as_mut().unwrap().slots.insert(item)
     }
 
     /// Return an item's slots to the arena; `written` ones are zeroed by the
     /// next plan, before anything else lands on their pages.
-    fn free_item(&mut self, id: u32, written: bool) -> Result<()> {
-        let m = self.mm.as_mut().unwrap();
-        let item = m.items[id as usize].take().unwrap();
-        m.free_ids.push(id);
-        m.held -= item.slots.len();
-        if item.idle {
-            m.idle_slots -= item.slots.len();
-        }
-        if item.indexed && m.index.get(&item.key) == Some(&id) {
-            m.index.remove(&item.key);
-        }
-        let group = m.group;
+    fn drop_slots(&mut self, slots: Vec<u32>, written: bool) -> Result<()> {
         if written {
-            self.mm_zero.extend_from_slice(&item.slots);
+            self.mm_zero.extend_from_slice(&slots);
         }
-        self.arena.free(group, item.slots.into_iter().map(|s| s as usize).collect())?;
+        let group = self.mm.as_ref().unwrap().group;
+        self.arena.free(group, slots.into_iter().map(|s| s as usize).collect())?;
         Ok(())
     }
 
-    /// An item nobody holds: unwritten ones go back, cached ones wait in the
-    /// idle queue, others (never indexed, or written partly) are dropped.
+    fn settled(&mut self, settled: Settled) -> Result<()> {
+        match settled {
+            Settled::Kept => Ok(()),
+            Settled::Dropped { slots, written } => self.drop_slots(slots, written),
+        }
+    }
+
     fn settle(&mut self, id: u32) -> Result<()> {
-        let item = self.item(id);
-        if item.refs > 0 || item.pinned {
-            return Ok(());
-        }
-        if item.fresh {
-            return self.free_item(id, false);
-        }
-        if !item.indexed {
-            return self.free_item(id, true);
-        }
-        item.idle = true;
-        item.stamp = item.stamp.wrapping_add(1);
-        let (stamp, n) = (item.stamp, item.slots.len());
-        let m = self.mm.as_mut().unwrap();
-        m.idle.push_back((id, stamp));
-        m.idle_slots += n;
-        Ok(())
+        let settled = self.mm.as_mut().unwrap().slots.settle(id);
+        self.settled(settled)
     }
 
     fn hold(&mut self, id: u32) {
-        let item = self.item(id);
-        item.refs += 1;
-        if item.idle {
-            item.idle = false;
-            let n = item.slots.len();
-            self.mm.as_mut().unwrap().idle_slots -= n;
-        }
+        self.mm.as_mut().unwrap().slots.hold(id);
     }
 
     fn unhold(&mut self, id: u32) -> Result<()> {
-        let item = self.item(id);
-        if item.refs == 0 {
-            bail!("media item {id} released more often than held");
-        }
-        item.refs -= 1;
-        self.settle(id)
+        let settled = self.mm.as_mut().unwrap().slots.unhold(id)?;
+        self.settled(settled)
     }
 
     /// Evict the least recently released unheld item.
     fn reclaim_media(&mut self) -> Result<bool> {
-        let Some(m) = self.mm.as_mut() else {
+        let Some(slots) = self.mm.as_mut().and_then(|m| m.slots.evict()) else {
             return Ok(false);
         };
-        while let Some((id, stamp)) = m.idle.pop_front() {
-            if m.items[id as usize].as_ref().is_some_and(|it| it.idle && it.stamp == stamp) {
-                self.free_item(id, true)?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.drop_slots(slots, true)?;
+        Ok(true)
     }
 
     fn alloc_slots(&mut self, count: usize) -> Result<Option<Vec<u32>>> {
@@ -362,7 +287,7 @@ impl KvCache {
             // The item an outside encoder is still filling for this request,
             // else the cached one.
             let m = self.mm.as_ref().unwrap();
-            let found = m.pins.get(&(req.seq_id, i as u32)).or_else(|| m.index.get(&key)).copied();
+            let found = m.pins.get(&(req.seq_id, i as u32)).or_else(|| m.slots.index.get(&key)).copied();
             if let Some(id) = found {
                 self.hold(id);
                 req.media[i].item = Some(id);
@@ -390,7 +315,7 @@ impl KvCache {
                 idle: false,
                 stamp: 0,
             });
-            self.mm.as_mut().unwrap().index.insert(key, id);
+            self.mm.as_mut().unwrap().slots.index.insert(key, id);
             req.media[i].item = Some(id);
             req.media[i].new = true;
         }
@@ -472,7 +397,7 @@ impl KvCache {
                 bail!("request {seq_id} media item {idx} is already being written");
             }
         }
-        let hit = self.media()?.index.get(&key).copied();
+        let hit = self.media()?.slots.index.get(&key).copied();
         let (id, claim) = match hit {
             Some(id) => {
                 self.hold(id);
@@ -524,7 +449,7 @@ impl KvCache {
         };
         for (idx, id) in claims {
             match req.media.get_mut(idx as usize) {
-                Some(u) if u.item.is_none() && u.key == self.mm.as_ref().unwrap().items[id as usize].as_ref().unwrap().key => {
+                Some(u) if u.item.is_none() && u.key == self.mm.as_ref().unwrap().slots.items[id as usize].as_ref().unwrap().key => {
                     u.item = Some(id);
                 }
                 _ => bail!("request {} has no media item {idx} for its claim", req.seq_id),
@@ -539,14 +464,11 @@ impl KvCache {
     pub fn unpin(&mut self, seq_id: u64, idx: u32, ok: bool) -> Result<()> {
         let m = self.media()?;
         if let Some(id) = m.pins.remove(&(seq_id, idx)) {
-            let key = {
-                let item = m.items[id as usize].as_mut().unwrap();
-                item.pinned = false;
-                item.key
-            };
-            if ok && !m.index.contains_key(&key) {
-                m.index.insert(key, id);
-                m.items[id as usize].as_mut().unwrap().indexed = true;
+            let item = m.slots.item(id);
+            item.pinned = false;
+            let key = item.key;
+            if ok && !m.slots.index.contains_key(&key) {
+                m.slots.index(id);
             }
             self.settle(id)?;
         }
@@ -603,7 +525,7 @@ impl KvCache {
     /// later hit would read zeroes. Requires that no request holds a page.
     /// Returns the number of slots dropped (prefix pages plus media slots).
     pub fn drop_cached_contents(&mut self) -> Result<usize> {
-        let media = self.mm.as_ref().map_or(0, |m| m.idle_slots);
+        let media = self.mm.as_ref().map_or(0, |m| m.slots.idle_slots);
         while self.reclaim_media()? {}
         if self.prefix.is_none() {
             return Ok(media);
@@ -898,19 +820,19 @@ impl KvCache {
             }
             return Ok(());
         };
-        let mut refs = vec![0u32; m.items.len()];
+        let mut refs = vec![0u32; m.slots.items.len()];
         let held_ids = media.iter().flat_map(|uses| uses.iter().filter_map(|u| u.item));
         let claimed = m.claims.values().flat_map(|c| c.iter().map(|&(_, id)| id));
         for id in held_ids.chain(claimed) {
             match refs.get_mut(id as usize) {
-                Some(n) if m.items[id as usize].is_some() => *n += 1,
+                Some(n) if m.slots.items[id as usize].is_some() => *n += 1,
                 _ => bail!("media item {id} is held but gone"),
             }
         }
         let live: std::collections::BTreeSet<usize> = self.arena.slots(m.group, "live")?.into_iter().collect();
         let mut slots = std::collections::BTreeSet::new();
         let (mut held, mut idle) = (0, 0);
-        for (id, item) in m.items.iter().enumerate() {
+        for (id, item) in m.slots.items.iter().enumerate() {
             let Some(item) = item else { continue };
             if item.refs != refs[id] {
                 bail!("media item {id} counts {} holders, has {}", item.refs, refs[id]);
@@ -918,7 +840,7 @@ impl KvCache {
             if item.idle != (item.refs == 0 && !item.pinned) {
                 bail!("media item {id} is idle {} with {} holders", item.idle, item.refs);
             }
-            if item.indexed != (m.index.get(&item.key) == Some(&(id as u32))) {
+            if item.indexed != (m.slots.index.get(&item.key) == Some(&(id as u32))) {
                 bail!("media item {id} disagrees with the index");
             }
             if item.pinned != m.pins.values().any(|&p| p as usize == id) {
@@ -934,8 +856,8 @@ impl KvCache {
                 idle += item.slots.len();
             }
         }
-        if slots.len() != live.len() || held != m.held || idle != m.idle_slots {
-            bail!("{} media slots live, {} in items, {} held, {}/{} idle", live.len(), slots.len(), m.held, idle, m.idle_slots);
+        if slots.len() != live.len() || held != m.slots.held || idle != m.slots.idle_slots {
+            bail!("{} media slots live, {} in items, {} held, {}/{} idle", live.len(), slots.len(), m.slots.held, idle, m.slots.idle_slots);
         }
         Ok(())
     }

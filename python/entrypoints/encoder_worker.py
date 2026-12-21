@@ -53,7 +53,6 @@ def main():
     runner = VisionEncoderRunner(
         model_path=args.model_path,
         load_format=args.load_format,
-        mm_embed_cache_mb=args.mm_embed_cache_size,
         attention_backend=args.vision_attention_backend,
     )
     runner.init()
@@ -71,6 +70,7 @@ def main():
         media_arena=arena,
         processor_config_hash=processor_config_hash(args.model_path),
         max_vis_tokens=args.max_vis_tokens,
+        cache_mb=args.mm_embed_cache_size,
         video_segments=args.video_segments,
         nixl_backend=args.nixl_backend,
     )
