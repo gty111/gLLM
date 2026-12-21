@@ -229,8 +229,8 @@ def test_tp_peer_rebuilds_disagg_admissions_from_the_wire(monkeypatch):
     # TP0 admits seq 7 as the control plane expanded it; 9 was dropped
     # before admission and 11 is still waiting for its encoder.
     # The control plane's table for the 2x2 image at token 1.
-    raw = ([1, 126, 126, 126, 126, 2], [(1, 5)], ["image"], [[1, 2, 2]], [b"img"],
-           ([1, 1, 2, 2, 0], -2))
+    raw = ([1, 126, 126, 126, 126, 2], [1, 7, 7, 7, 7, 2], 10, [(7, 4, 1, 5)],
+           ([1, 2, 3, 4], [0] * 4, [0, 1, 2, 3]), [(1, 5)], ([1, 1, 2, 2, 0], -2))
     tp0_seq = wire.decode_input(frame).schedule_lists[0]
     tp0_seq.mm_items = None
     tp0_seq, tp0_state = admit_seq(_disagg_runner([]), tp0_seq, *raw)

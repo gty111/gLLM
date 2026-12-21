@@ -41,6 +41,23 @@ class PromptMedia:
     row_of: np.ndarray
     encode: Optional[List[Optional[int]]] = None
 
+    @classmethod
+    def from_core(cls, num_tokens: int, items, placeholders) -> "PromptMedia":
+        """The layout the encoder-disaggregation control plane computed:
+        ``items`` as :meth:`core_items` and ``placeholders`` as
+        :meth:`core_placeholders` give them."""
+        pos, item_of, row_of = placeholders
+        mask = torch.zeros(num_tokens, dtype=torch.bool)
+        mask[torch.as_tensor(pos, dtype=torch.long)] = True
+        return cls(
+            keys=[int(k) for k, _, _, _ in items],
+            rows=[int(r) for _, r, _, _ in items],
+            spans=[(int(s), int(e)) for _, _, s, e in items],
+            mask=mask,
+            item_of=np.asarray(item_of, dtype=np.int64),
+            row_of=np.asarray(row_of, dtype=np.int64),
+        )
+
     def core_items(self) -> List[Tuple[int, int, int, int]]:
         """``(key, rows, start, end)`` per item, for the engine core."""
         return [(k, r, s, e) for k, r, (s, e) in zip(self.keys, self.rows, self.spans)]
@@ -127,12 +144,3 @@ def local_media(token_ids: torch.Tensor, mask: torch.Tensor, modality_ids: dict,
                 keys = by_item
             return _layout(mask, per_item, keys, list(range(len(items))))
     return _layout(mask, [positions], [media_key(prompt_digest)], [None])
-
-
-def remote_media(mask: torch.Tensor, spans: List[Tuple[int, int]],
-                 digests: List) -> PromptMedia:
-    """Layout of a prompt an outside encoder fills, item ``i`` spanning
-    ``spans[i]`` (prompt order)."""
-    m = mask.numpy()
-    per_item = [start + np.flatnonzero(m[start:end]) for start, end in spans]
-    return _layout(mask, per_item, [media_key(d) for d in digests], None)

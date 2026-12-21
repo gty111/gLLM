@@ -28,6 +28,7 @@ use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 
 use super::discovery::{self, Change};
 use super::wire::{Key, MmItemMeta};
+use crate::backend::media_id;
 use crate::mrope::{self, Mrope, MropeSpec};
 
 /// Encoder jobs dispatched but not finished (bounds the encoders' queues).
@@ -224,6 +225,12 @@ pub struct Budget {
 impl Budget {
     pub const UNLIMITED: Budget = Budget { max_len: u64::MAX, requested: None };
 
+    /// The output budget of a prompt of `len` tokens that fits: the
+    /// requested one, else the rest of the context window.
+    fn output_len(&self, len: u64) -> u64 {
+        self.requested.unwrap_or(self.max_len.saturating_sub(len))
+    }
+
     /// Why a prompt of `len` tokens does not fit, worded as the worker words it.
     fn overflow(&self, len: u64) -> Option<String> {
         let remaining = self.max_len.saturating_sub(len);
@@ -266,17 +273,25 @@ impl Seq {
     }
 }
 
-/// A request whose metas are all in: the expanded prompt, per item
-/// (prompt order) its placeholder span, modality, grid and content hash,
-/// and the prompt's rotary segment table when the model has one.
+/// A request whose metas are all in, as the engine core takes it: the
+/// expanded prompt and its prefix-cache key, the output budget, the media
+/// items and where each placeholder reads its row, and the rotary segment
+/// table when the model has one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Admit {
     pub seq_id: u64,
     pub token_ids: Vec<i64>,
+    /// The prompt with each item's placeholders replaced by an id derived
+    /// from its content, as the front end keys a prompt it staged.
+    pub hash_token_ids: Vec<i64>,
+    pub output_len: u64,
+    /// Per item (prompt order): `(content key, rows, first placeholder,
+    /// last placeholder + 1)`.
+    pub items: Vec<(u64, u64, usize, usize)>,
+    /// Each placeholder's prompt position, item and row in the item.
+    pub placeholders: (Vec<usize>, Vec<u32>, Vec<u64>),
+    /// Each item's whole expansion `[start, end)`, timestamps included.
     pub spans: Vec<(usize, usize)>,
-    pub modalities: Vec<String>,
-    pub grids: Vec<Vec<i64>>,
-    pub hashes: Vec<Vec<u8>>,
     pub mrope: Option<Mrope>,
 }
 
@@ -1155,18 +1170,43 @@ impl Coordinator {
 /// span covers its expansion, whose placeholders are its rows in order.
 fn expand(s: &Seq, cfg: &Settings) -> Result<Admit, String> {
     let (image, video) = (cfg.image_token_id, cfg.video_token_id);
-    let mut token_ids = Vec::with_capacity(s.skeleton.len());
-    let mut spans = Vec::with_capacity(s.items.len());
-    for &t in &s.skeleton {
-        if t == image || t == video {
-            let expansion = &s.items[spans.len()].meta.as_ref().expect("meta complete").token_ids;
-            spans.push((token_ids.len(), token_ids.len() + expansion.len()));
-            token_ids.extend_from_slice(expansion);
-        } else {
-            token_ids.push(t);
-        }
-    }
     let metas: Vec<&Meta> = s.items.iter().map(|it| it.meta.as_ref().expect("meta complete")).collect();
+    let mut token_ids = Vec::with_capacity(s.skeleton.len());
+    let mut hash_token_ids = Vec::with_capacity(s.skeleton.len());
+    let mut items = Vec::with_capacity(metas.len());
+    let mut spans = Vec::with_capacity(metas.len());
+    let (mut pos, mut item_of, mut row_of) = (Vec::new(), Vec::new(), Vec::new());
+    for &t in &s.skeleton {
+        if t != image && t != video {
+            token_ids.push(t);
+            hash_token_ids.push(t);
+            continue;
+        }
+        // The item's expansion; its placeholders are its rows in order
+        // (timestamps between a video's frame groups are text).
+        let idx = items.len();
+        let meta = metas[idx];
+        let id = i64::from(media_id(&meta.hash));
+        let first = pos.len();
+        let start = token_ids.len();
+        for &e in &meta.token_ids {
+            if e == image || e == video {
+                row_of.push((pos.len() - first) as u64);
+                pos.push(token_ids.len());
+                item_of.push(idx as u32);
+                hash_token_ids.push(id);
+            } else {
+                hash_token_ids.push(e);
+            }
+            token_ids.push(e);
+        }
+        let rows = pos.len() - first;
+        if rows == 0 {
+            return Err(format!("media item {idx} expands to no placeholder"));
+        }
+        items.push((media_key(&meta.hash), rows as u64, pos[first], pos[pos.len() - 1] + 1));
+        spans.push((start, token_ids.len()));
+    }
     let grids: Vec<Vec<i64>> = metas.iter().map(|m| m.grid.clone()).collect();
     let modalities: Vec<String> = s.items.iter().map(|it| it.modality.clone()).collect();
     let mrope = match &cfg.mrope {
@@ -1175,11 +1215,12 @@ fn expand(s: &Seq, cfg: &Settings) -> Result<Admit, String> {
     };
     Ok(Admit {
         seq_id: s.id,
+        output_len: s.budget.output_len(token_ids.len() as u64),
         token_ids,
+        hash_token_ids,
+        items,
+        placeholders: (pos, item_of, row_of),
         spans,
-        modalities,
-        grids,
-        hashes: metas.iter().map(|m| m.hash.clone()).collect(),
         mrope,
     })
 }
@@ -1443,6 +1484,8 @@ mod tests {
     use crate::encoder::wire::JobMessage;
 
     const IMG: i64 = 9;
+    /// The cache id of an item whose digest is all ones.
+    const PAD: i64 = (1 << 30) | 0x0101_0101;
 
     fn coord(overlap: bool, timeout: Duration) -> Coordinator {
         let cfg = Settings {
@@ -1568,10 +1611,11 @@ mod tests {
             vec![Admit {
                 seq_id: 1,
                 token_ids: vec![1, IMG, IMG, IMG, IMG, IMG, IMG, 2],
+                hash_token_ids: vec![1, PAD, PAD, PAD, PAD, PAD, PAD, 2],
+                output_len: u64::MAX - 8,
+                items: vec![(media_key(&[1; 32]), 6, 1, 7)],
+                placeholders: ((1..7).collect(), vec![0; 6], (0..6).collect()),
                 spans: vec![(1, 7)],
-                modalities: vec!["image".into()],
-                grids: vec![vec![1, 2, 2]],
-                hashes: vec![vec![1; 32]],
                 mrope: None,
             }]
         );
@@ -1822,7 +1866,17 @@ mod tests {
         let [admit] = &ev.admits[..] else { panic!("one admission: {ev:?}") };
         assert_eq!(admit.token_ids, vec![1, 5, 7, 5, VID, VID, 6, 8, 5, VID, VID, 6, 2]);
         assert_eq!(admit.spans, vec![(2, 11)]);
-        assert_eq!(admit.grids, vec![vec![2, 2, 4]]);
+        // Timestamps and markers stay text in the cache key; the frame
+        // groups' placeholders are the item's rows in order.
+        assert_eq!(admit.hash_token_ids, vec![1, 5, 7, 5, PAD, PAD, 6, 8, 5, PAD, PAD, 6, 2]);
+        assert_eq!(admit.placeholders, (vec![4, 5, 9, 10], vec![0; 4], vec![0, 1, 2, 3]));
+        assert_eq!(admit.items, vec![(media_key(&[1; 32]), 4, 4, 11)]);
+    }
+
+    #[test]
+    fn output_budget_is_the_request_or_the_rest_of_the_window() {
+        assert_eq!(Budget { max_len: 10, requested: Some(3) }.output_len(6), 3);
+        assert_eq!(Budget { max_len: 10, requested: None }.output_len(6), 4);
     }
 
     #[test]
@@ -1938,8 +1992,18 @@ pub mod python {
     use super::*;
 
     type RegionTuple = (String, u64, u64, i64);
-    type AdmitTuple =
-        (u64, Vec<i64>, Vec<(usize, usize)>, Vec<String>, Vec<Vec<i64>>, Vec<Py<PyBytes>>, Option<(Vec<i64>, i64)>);
+    /// `(seq_id, token_ids, hash_token_ids, output_len, items,
+    /// placeholders, spans, mrope)`; see [`Admit`].
+    type AdmitTuple = (
+        u64,
+        Vec<i64>,
+        Vec<i64>,
+        u64,
+        Vec<(u64, u64, usize, usize)>,
+        (Vec<usize>, Vec<u32>, Vec<u64>),
+        Vec<(usize, usize)>,
+        Option<(Vec<i64>, i64)>,
+    );
     type EventTuple = (
         Vec<AdmitTuple>,
         Vec<(u64, u32, u64, usize)>,
@@ -2130,7 +2194,6 @@ pub mod python {
         /// unpins, aborts, dropped)`.
         fn poll(
             &mut self,
-            py: Python<'_>,
             media_slots: usize,
             notifs: Vec<Vec<u8>>,
             opened: Vec<(u64, u32, u64)>,
@@ -2143,8 +2206,8 @@ pub mod python {
                 .admits
                 .into_iter()
                 .map(|a| {
-                    let hashes = a.hashes.iter().map(|h| PyBytes::new(py, h).unbind()).collect();
-                    (a.seq_id, a.token_ids, a.spans, a.modalities, a.grids, hashes, a.mrope.map(|m| (m.table, m.delta)))
+                    let mrope = a.mrope.map(|m| (m.table, m.delta));
+                    (a.seq_id, a.token_ids, a.hash_token_ids, a.output_len, a.items, a.placeholders, a.spans, mrope)
                 })
                 .collect();
             let dropped = ev.dropped.into_iter().map(|(id, why)| (id, why.code.to_owned(), why.message)).collect();

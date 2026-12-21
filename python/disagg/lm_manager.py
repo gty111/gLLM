@@ -43,9 +43,8 @@ from logger import logger
 
 from gllm.disagg.runner_mixin import DisaggSeqState
 from gllm.distributed.wire import mrope_table
-from gllm.multimodal.media import remote_media
+from gllm.multimodal.media import PromptMedia
 from gllm.runtime.model_runner import ModelRunner
-from gllm.runtime.sequence import resolve_output_len
 from gllm.transfer.nixl_transfer import NixlEndpoint, RemoteRegion
 
 
@@ -89,9 +88,9 @@ class DisaggEvents:
     # Pre-admission give-ups never reach a scheduler, so they are not listed
     # here.
     aborts: List[int] = field(default_factory=list)
-    # The control plane's admissions ``(seq_id, expanded, spans, modalities,
-    # grids, hashes, mrope)`` behind ``admits``: what the other TP ranks rebuild
-    # their own records from.
+    # The control plane's admissions ``(seq_id, token_ids, hash_token_ids,
+    # output_len, items, placeholders, spans, mrope)`` behind ``admits``:
+    # what the other TP ranks rebuild their own records from.
     admitted: List[tuple] = field(default_factory=list)
     # seq_ids dropped before admission (refused, failed): the other TP ranks
     # forget the records they hold for them.
@@ -215,34 +214,23 @@ class DisaggReceiver:
         }
 
 
-@torch.inference_mode()
-def admit_seq(mr: ModelRunner, seq, expanded, spans, modalities, grids, hashes, mrope):
-    """The expanded seq (one placeholder per visual row, item ``i`` over
-    ``spans[i]``) and its gate state, as the monolith would build them.
-    ``mrope``: the prompt's rotary segment table (flat) and offset, from the
-    control plane, for a model with multimodal rotary positions.
+def admit_seq(mr: ModelRunner, seq, token_ids, hash_token_ids, output_len, items,
+              placeholders, spans, mrope):
+    """The request record and gate state for an admission the control plane
+    (``DisaggControl``) built: the expanded prompt and its prefix-cache key,
+    the output budget, the media items with each placeholder's row, each
+    item's expansion ``spans`` and the rotary segment table (flat) and
+    offset for a model with multimodal rotary positions.
 
-    Every PP0 TP rank builds its own from the same control-plane admission,
-    so the records stay identical across the column."""
-    spans = [tuple(span) for span in spans]
-    # The frontend only knew the skeleton length. Re-resolve omitted
-    # budgets, and reject explicit budgets that no longer fit.
-    seq.output_len = resolve_output_len(
-        len(expanded), seq.requested_output_len, seq.model_max_length
-    )
-
-    input_ids_cpu = torch.tensor(expanded, device="cpu")
-    placeholder = torch.tensor(mr.model.get_mm_placeholder_token_ids(), device="cpu")
-    is_multimodal_cpu = torch.isin(input_ids_cpu, placeholder)
-    seq.hash_token_ids = ModelRunner._splice_mm_item_ids(
-        expanded, is_multimodal_cpu, spans, hashes)
-    seq.token_ids = expanded
-    # VL placeholder expansion redefines the *original* prompt, so reset
-    # both the raw length and the dynamic prefill boundary together.
-    seq.raw_prompt_len = len(expanded)
-    seq.prompt_len = len(expanded)
-    # The core caches each item's rows by content.
-    seq._media = remote_media(is_multimodal_cpu, spans, hashes)
+    Every PP0 TP rank builds its own from the same admission, so the records
+    stay identical across the column."""
+    seq.token_ids = list(token_ids)
+    seq.hash_token_ids = list(hash_token_ids)
+    seq.output_len = int(output_len)
+    # The expansion redefines the prompt: its raw length and the prefill
+    # boundary move together.
+    seq.raw_prompt_len = seq.prompt_len = len(seq.token_ids)
+    seq._media = PromptMedia.from_core(len(seq.token_ids), items, placeholders)
     # The core receives the offset at admission.
     if mr.uses_mrope:
         if mrope is None:
@@ -251,11 +239,11 @@ def admit_seq(mr: ModelRunner, seq, expanded, spans, modalities, grids, hashes, 
         seq.mrope_delta = int(mrope[1])
     state = DisaggSeqState(
         num_items=len(spans),
-        item_span=list(spans),
+        item_span=[tuple(span) for span in spans],
         item_ready=[False] * len(spans),
         item_rows=[0] * len(spans),
-        is_multimodal_cpu=is_multimodal_cpu,
-        prompt_len=len(expanded),
+        is_multimodal_cpu=seq._media.mask,
+        prompt_len=len(seq.token_ids),
     )
     return seq, state
 

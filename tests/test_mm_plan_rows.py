@@ -8,11 +8,11 @@ import numpy as np
 import pytest
 import torch
 
-from gllm.multimodal.media import remote_media
 from gllm.runtime.core_plan import Plan
 from gllm.runtime.input_data import StagedRows
 from gllm.runtime.sequence import GenerationSequence
 from mm_reference import assert_media_rows_equal, media_rows, mrope_segments
+from mm_slots import remote_media
 
 IMG, VID = 126, 127
 PAGE = 4

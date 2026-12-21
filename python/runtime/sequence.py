@@ -1,26 +1,6 @@
 from typing import List, Optional
 
 
-def resolve_output_len(prompt_len: int, output_len: Optional[int], model_max_length: int) -> int:
-    """Resolve an omitted generation budget without exceeding the context window."""
-    remaining = model_max_length - prompt_len
-    if remaining <= 0:
-        raise ValueError(
-            f"Input length ({prompt_len}) leaves no output space in the "
-            f"model's context window ({model_max_length})."
-        )
-    if output_len is None:
-        return remaining
-    if output_len <= 0:
-        raise ValueError("Output length must be positive.")
-    if output_len > remaining:
-        raise ValueError(
-            f"Requested {prompt_len} input + {output_len} output tokens exceeds "
-            f"the model's context window ({model_max_length})."
-        )
-    return output_len
-
-
 class GenerationSequence:
     def __init__(
         self,

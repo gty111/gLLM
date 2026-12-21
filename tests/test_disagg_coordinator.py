@@ -22,7 +22,7 @@ from gllm.disagg import protocol
 from gllm.distributed import wire
 from gllm.distributed.comm import IPCPackage
 from gllm.disagg.lm_manager import DisaggCoordinator
-from gllm.runtime.sequence import GenerationSequence, resolve_output_len
+from gllm.runtime.sequence import GenerationSequence
 from gllm.transfer.nixl_transfer import RemoteRegion
 
 IMAGE, VIDEO = 126, 127
@@ -160,7 +160,7 @@ def lm(monkeypatch):
 
 def _seq(seq_id, tokens, items):
     """The request as the driver decodes it from the front end."""
-    seq = GenerationSequence(seq_id, list(tokens), [99], resolve_output_len(len(tokens), None, 64))
+    seq = GenerationSequence(seq_id, list(tokens), [99], 64 - len(tokens))
     seq.requested_output_len, seq.model_max_length = None, 64
     seq.mm_items = items
     return wire.decode_input(wire.encode_input(IPCPackage([seq]))).schedule_lists[0]
@@ -205,10 +205,12 @@ def test_image_request_from_job_to_admission(lm):
     [(admitted, state)] = events.admits
     assert admitted is seq and seq.token_ids == [1] + [IMAGE] * 6 + [2]
     assert state.item_span == [(1, 7)]
-    # The TP peers' admission: the item's grid, and no rotary table for a
-    # model without multimodal rotary positions.
-    [(seq_id, _, _, modalities, grids, _, rotary)] = events.admitted
-    assert (seq_id, modalities, grids, rotary) == (5, ["image"], [[1, 2, 3]], None)
+    # The TP peers' admission, as the control plane built it: six rows of
+    # one item, no rotary table for a model without multimodal positions.
+    [(seq_id, _, _, _, items, placeholders, _, rotary)] = events.admitted
+    assert (seq_id, [i[1:] for i in items], rotary) == (5, [(6, 1, 7)], None)
+    assert placeholders[0] == list(range(1, 7))
+    assert seq._media.core_items() == [tuple(i) for i in items]
     assert events.emb_ready == [(5, 0, 0, 6, True)]
     assert lm.poll_until(lambda e: e.unpins).unpins == [(5, 0, True)]
 
