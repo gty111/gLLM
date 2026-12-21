@@ -69,7 +69,6 @@ from gllm.speculative.backend import select_speculative_backend
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
 from gllm.speculative.staging import MtpStagingBuffers
 from gllm.speculative.relay import DraftSeeds
-from gllm.tokenizers.mixin import TokenizerMixin
 
 # Upper bound on the float32 logprob matrix materialized per LM-head call when
 # computing prompt logprobs (rows x vocab x 4 bytes).
@@ -103,7 +102,7 @@ def apply_mm_processor_pixels(
 
 
 class ModelRunner(
-    MtpMixin, MmMixin, DisaggMixin, TokenizerMixin, CudaGraphMixin,
+    MtpMixin, MmMixin, DisaggMixin, CudaGraphMixin,
 ):
     def __init__(self, config: EngineConfig):
         self.config = config
@@ -146,19 +145,6 @@ class ModelRunner(
         self.tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast] = (
             AutoTokenizer.from_pretrained(self.model_path, trust_remote_code=True)
         )
-        # DeepSeek-V3.2 ships no usable chat_template; it bundles the official
-        # message encoder at ``<model_path>/encoding/encoding_dsv32.py``. Flag it
-        # so ``encode`` renders the reference DSML prompt (thinking gating, tool
-        # calls) instead of a hand-written Jinja template. We only store a bool
-        # (the loaded encoder is a module object and is NOT picklable -- the
-        # runner is pickled to spawn TP workers); the encoder itself is
-        # lazy-loaded per process inside ``encode`` via a module-level cache.
-        architecture = getattr(self.model_loader, "architecture", None)
-        self._deepseek_encoder_variant = {
-            "DeepseekV32ForCausalLM": "dsv32",
-            "DeepseekV4ForCausalLM": "dsv4",
-        }.get(architecture)
-        self._use_dsv32_encoder = self._deepseek_encoder_variant == "dsv32"
         self.maxp = config.maxp
         self.maxd = config.maxd
         self.minp = config.minp
