@@ -4,7 +4,7 @@ import torch
 from gllm.disagg.runner_mixin import DisaggSeqState
 from gllm.multimodal.media import local_media
 from gllm.runtime.sequence import GenerationSequence
-from mm_reference import span_positions
+from mm_reference import mrope_segments, span_positions
 from mm_slots import media_of, place
 from staged_rows import staged
 
@@ -69,7 +69,8 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
     text.computed_token_num = 2
     text.to_compute_token_num = 2
     media = GenerationSequence(3, [30, 126, 126, 33], [], output_len=8, mm_contents={'image': ['unused'], 'video': []})
-    runner._mm_set_mrope(media, torch.tensor([[1, 1, 2]]), None)
+    media.mrope_table, media.mrope_delta = mrope_segments(
+        media.token_ids, [[1, 1, 2]], [], image_token_id=126, video_token_id=127, spatial_merge_size=1)
     media.computed_token_num = 1
     media.to_compute_token_num = 2
     image_embeddings = weight[30:34].clone()
@@ -170,13 +171,12 @@ def test_disaggregated_items_read_from_their_slots(make_mm_runner):
     # Item 0 in slot 2, item 1 in slot 0 (slots need not be in order).
     place(runner, seq, features, [[2], [0]])
     state = DisaggSeqState(
-        num_items=2, item_span=[(2, 4), (6, 8)], item_modality=['image', 'video'],
-        item_ready=[True, False],
-        image_grid_thw=None, video_grid_thw=None, input_ids_cpu=torch.tensor(tokens),
+        num_items=2, item_span=[(2, 4), (6, 8)], item_ready=[True, False],
         is_multimodal_cpu=mask, prompt_len=len(tokens), item_rows=[2, 0],
     )
     runner.disagg_register(seq.seq_id, state)
-    runner._mm_set_mrope(seq, torch.tensor([[1, 1, 2]]), torch.tensor([[1, 1, 2]]))
+    seq.mrope_table, seq.mrope_delta = mrope_segments(
+        tokens, [[1, 1, 2]], [[1, 1, 2]], image_token_id=126, video_token_id=127, spatial_merge_size=1)
     expected = weight[torch.tensor(tokens).masked_fill(mask, 0)].clone()
     expected[mask] = features
     for start, end in [(0, 3), (3, 6), (6, 9)]:

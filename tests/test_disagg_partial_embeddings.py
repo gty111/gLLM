@@ -43,11 +43,7 @@ def _state():
     return DisaggSeqState(
         num_items=2,
         item_span=[(3, 7), (9, 19)],
-        item_modality=["image", "video"],
         item_ready=[False, False],
-        image_grid_thw=None,
-        video_grid_thw=None,
-        input_ids_cpu=torch.arange(20),
         is_multimodal_cpu=mask,
         prompt_len=20,
         item_rows=[0, 0],

@@ -28,6 +28,7 @@ use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 
 use super::discovery::{self, Change};
 use super::wire::{Key, MmItemMeta};
+use crate::mrope::{self, Mrope, MropeSpec};
 
 /// Encoder jobs dispatched but not finished (bounds the encoders' queues).
 const MAX_INFLIGHT_ITEMS: usize = 32;
@@ -68,6 +69,9 @@ pub struct Settings {
     pub overlap: bool,
     pub redispatch_timeout: Duration,
     pub max_attempts: u32,
+    /// The model's multimodal rotary positions, when it has them: each
+    /// admitted prompt carries its segment table.
+    pub mrope: Option<MropeSpec>,
 }
 
 /// Pages for `num_tokens` rows.
@@ -262,8 +266,9 @@ impl Seq {
     }
 }
 
-/// A request whose metas are all in: the expanded prompt, and per item
-/// (prompt order) its placeholder span, modality, grid and content hash.
+/// A request whose metas are all in: the expanded prompt, per item
+/// (prompt order) its placeholder span, modality, grid and content hash,
+/// and the prompt's rotary segment table when the model has one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Admit {
     pub seq_id: u64,
@@ -272,6 +277,7 @@ pub struct Admit {
     pub modalities: Vec<String>,
     pub grids: Vec<Vec<i64>>,
     pub hashes: Vec<Vec<u8>>,
+    pub mrope: Option<Mrope>,
 }
 
 /// One poll's decisions; every TP rank applies them in this order (see the
@@ -1097,6 +1103,7 @@ impl Coordinator {
         self.send_targets(opened);
 
         let mut freed = false;
+        let mut refused = Vec::new();
         for (seq_id, h) in self.pending.clone() {
             let s = self.seqs.get_mut(&h).expect("pending request");
             let ready = s.meta_complete()
@@ -1112,7 +1119,13 @@ impl Coordinator {
                     s.items.len(),
                     self.cfg.overlap
                 );
-                events.admits.push(expand(s, self.cfg.image_token_id, self.cfg.video_token_id));
+                match expand(s, &self.cfg) {
+                    Ok(admit) => events.admits.push(admit),
+                    Err(message) => {
+                        refused.push((h, Refusal::internal(format!("multimodal admission failed: {message}"))));
+                        continue;
+                    }
+                }
                 s.admitted = true;
                 s.admitted_at = Some(Instant::now());
             }
@@ -1126,6 +1139,10 @@ impl Coordinator {
                 }
             }
         }
+        for (h, why) in refused {
+            self.abort_pending(h, Some((&mut events, why)));
+            freed = true;
+        }
         if !events.admits.is_empty() || freed {
             // Finished items may make room for queued requests.
             self.try_dispatch();
@@ -1136,7 +1153,8 @@ impl Coordinator {
 
 /// Expand each placeholder of the skeleton as its encoder did; an item's
 /// span covers its expansion, whose placeholders are its rows in order.
-fn expand(s: &Seq, image: i64, video: i64) -> Admit {
+fn expand(s: &Seq, cfg: &Settings) -> Result<Admit, String> {
+    let (image, video) = (cfg.image_token_id, cfg.video_token_id);
     let mut token_ids = Vec::with_capacity(s.skeleton.len());
     let mut spans = Vec::with_capacity(s.items.len());
     for &t in &s.skeleton {
@@ -1149,14 +1167,32 @@ fn expand(s: &Seq, image: i64, video: i64) -> Admit {
         }
     }
     let metas: Vec<&Meta> = s.items.iter().map(|it| it.meta.as_ref().expect("meta complete")).collect();
-    Admit {
+    let grids: Vec<Vec<i64>> = metas.iter().map(|m| m.grid.clone()).collect();
+    let modalities: Vec<String> = s.items.iter().map(|it| it.modality.clone()).collect();
+    let mrope = match &cfg.mrope {
+        None => None,
+        Some(spec) => Some(prompt_mrope(&token_ids, &modalities, &grids, spec)?),
+    };
+    Ok(Admit {
         seq_id: s.id,
         token_ids,
         spans,
-        modalities: s.items.iter().map(|it| it.modality.clone()).collect(),
-        grids: metas.iter().map(|m| m.grid.clone()).collect(),
+        modalities,
+        grids,
         hashes: metas.iter().map(|m| m.hash.clone()).collect(),
+        mrope,
+    })
+}
+
+/// The expanded prompt's rotary segment table, from its items' grids.
+fn prompt_mrope(tokens: &[i64], modalities: &[String], grids: &[Vec<i64>], spec: &MropeSpec) -> Result<Mrope, String> {
+    let tokens: Vec<u32> = tokens.iter().map(|&t| u32::try_from(t).map_err(|_| format!("token id {t} out of range"))).collect::<Result<_, _>>()?;
+    let (mut images, mut videos) = (Vec::new(), Vec::new());
+    for (modality, grid) in modalities.iter().zip(grids) {
+        let thw: [i64; 3] = grid.as_slice().try_into().map_err(|_| format!("{modality} grid {grid:?} is not [t, h, w]"))?;
+        if modality == "video" { videos.push(thw) } else { images.push(thw) }
     }
+    mrope::segments(&tokens, &images, &videos, spec)
 }
 
 /// Milliseconds from the request's submission to each stage of its items,
@@ -1420,6 +1456,7 @@ mod tests {
             overlap,
             redispatch_timeout: timeout,
             max_attempts: 2,
+            mrope: None,
         };
         let ranks = Ranks {
             agent_names: vec!["lm-tp0".into()],
@@ -1474,6 +1511,46 @@ mod tests {
         gates[0]
     }
 
+    fn with_mrope(mut c: Coordinator) -> Coordinator {
+        c.cfg.mrope = Some(MropeSpec {
+            image_token_id: IMG as u32,
+            video_token_id: 10,
+            spatial_merge_size: 1,
+            tokens_per_second: 1.0,
+            per_frame_video: false,
+        });
+        c
+    }
+
+    #[test]
+    fn admission_carries_the_rotary_table() {
+        let mut c = with_mrope(coord(true, Duration::from_secs(20)));
+        let gate = claimed(&mut c, 4);
+        let ev = poll(&mut c, vec![], &[], &[gate]);
+        // `[1, IMG x 4, 2]` with one 2x2 image at token 1: the text after it
+        // resumes at position 3, two below its index.
+        let want = mrope::segments(&[1, 9, 9, 9, 9, 2], &[[1, 2, 2]], &[], c.cfg.mrope.as_ref().unwrap()).unwrap();
+        assert_eq!(want, Mrope { table: vec![1, 1, 2, 2, 0], delta: -2 });
+        assert_eq!(ev.admits.len(), 1);
+        assert_eq!(ev.admits[0].mrope, Some(want));
+    }
+
+    #[test]
+    fn a_bad_grid_refuses_the_request() {
+        let mut c = with_mrope(coord(true, Duration::from_secs(20)));
+        c.submit(1, vec![1, IMG, 2], vec![("image".into(), "data:x".into())], Budget::UNLIMITED);
+        poll(&mut c, vec![], &[], &[]);
+        sent(&mut c);
+        let mut m = meta(1, 0, 4);
+        m.grid_thw = vec![2, 2];
+        let ev = poll(&mut c, vec![m], &[], &[]);
+        let gates = c.on_pages(&ev.allocs, vec![Some((false, vec![0]))]);
+        let ev = poll(&mut c, vec![], &[], &gates);
+        assert!(ev.admits.is_empty());
+        assert!(matches!(&ev.dropped[..], [(1, why)] if why.code == "internal_error" && why.message.contains("not [t, h, w]")));
+        assert!(c.pending.is_empty());
+    }
+
     #[test]
     fn item_flows_from_job_to_admission() {
         let mut c = coord(false, Duration::from_secs(20));
@@ -1495,6 +1572,7 @@ mod tests {
                 modalities: vec!["image".into()],
                 grids: vec![vec![1, 2, 2]],
                 hashes: vec![vec![1; 32]],
+                mrope: None,
             }]
         );
         assert_eq!(ev.emb_ready, vec![(1, 0, 0, 6, true)]);
@@ -1860,7 +1938,8 @@ pub mod python {
     use super::*;
 
     type RegionTuple = (String, u64, u64, i64);
-    type AdmitTuple = (u64, Vec<i64>, Vec<(usize, usize)>, Vec<String>, Vec<Vec<i64>>, Vec<Py<PyBytes>>);
+    type AdmitTuple =
+        (u64, Vec<i64>, Vec<(usize, usize)>, Vec<String>, Vec<Vec<i64>>, Vec<Py<PyBytes>>, Option<(Vec<i64>, i64)>);
     type EventTuple = (
         Vec<AdmitTuple>,
         Vec<(u64, u32, u64, usize)>,
@@ -1910,11 +1989,14 @@ pub mod python {
 
     #[pymethods]
     impl DisaggControl {
+        /// `mrope`: `(spatial_merge_size, tokens_per_second,
+        /// per_frame_video)` for a model with multimodal rotary positions;
+        /// each admission then carries the prompt's segment table and offset.
         #[new]
         #[pyo3(signature = (
             *, lm_id, discovery_endpoint, advertise_host, meta_bind, processor_config_hash, feat_dim,
             agent_names, metas, regions, image_token_id, video_token_id, max_mm_pages, rows_per_page,
-            page_stride, overlap, redispatch_timeout_s, max_attempts, log_level = "info",
+            page_stride, overlap, redispatch_timeout_s, max_attempts, mrope = None, log_level = "info",
         ))]
         #[allow(clippy::too_many_arguments)]
         fn new(
@@ -1935,6 +2017,7 @@ pub mod python {
             overlap: bool,
             redispatch_timeout_s: f64,
             max_attempts: u32,
+            mrope: Option<(i64, f64, bool)>,
             log_level: &str,
         ) -> PyResult<Self> {
             if let Ok(filter) = tracing_subscriber::EnvFilter::try_new(log_level) {
@@ -1962,6 +2045,19 @@ pub mod python {
                 overlap,
                 redispatch_timeout: Duration::from_secs_f64(redispatch_timeout_s),
                 max_attempts,
+                mrope: match mrope {
+                    None => None,
+                    Some((spatial_merge_size, tokens_per_second, per_frame_video)) => {
+                        let id = |t: i64| u32::try_from(t).map_err(|_| PyRuntimeError::new_err(format!("token id {t} out of range")));
+                        Some(MropeSpec {
+                            image_token_id: id(image_token_id)?,
+                            video_token_id: id(video_token_id)?,
+                            spatial_merge_size,
+                            tokens_per_second,
+                            per_frame_video,
+                        })
+                    }
+                },
             };
             let coord = Coordinator::new(cfg, ranks, net.meta_addr.clone());
             Ok(Self { coord, net, feat_dim, processor_config_hash, changes: Vec::new(), metas: Vec::new() })
@@ -2048,7 +2144,7 @@ pub mod python {
                 .into_iter()
                 .map(|a| {
                     let hashes = a.hashes.iter().map(|h| PyBytes::new(py, h).unbind()).collect();
-                    (a.seq_id, a.token_ids, a.spans, a.modalities, a.grids, hashes)
+                    (a.seq_id, a.token_ids, a.spans, a.modalities, a.grids, hashes, a.mrope.map(|m| (m.table, m.delta)))
                 })
                 .collect();
             let dropped = ev.dropped.into_iter().map(|(id, why)| (id, why.code.to_owned(), why.message)).collect();

@@ -64,7 +64,7 @@ def _disagg_admit(seq, image_tokens):
     its image's meta says ``image_tokens`` rows; the control plane
     (rust/frontend/src/encoder/coordinator.rs) expands the skeleton."""
     from gllm.disagg.lm_manager import admit_seq
-    from gllm.multimodal.mixin import MmMixin
+    from mm_reference import mrope_segments
 
     mr = SimpleNamespace(uses_mrope=True, model=SimpleNamespace(
         config=SimpleNamespace(
@@ -72,10 +72,12 @@ def _disagg_admit(seq, image_tokens):
             vision_config=SimpleNamespace(spatial_merge_size=1)),
         get_mm_placeholder_token_ids=lambda: [126, 127],
     ))
-    mr._mm_set_mrope = lambda *args: MmMixin._mm_set_mrope(mr, *args)
     expanded = [1] + [126] * image_tokens + [2]
+    table, delta = mrope_segments(expanded, [[1, 2, 2]], [], image_token_id=126,
+                                  video_token_id=127, spatial_merge_size=1)
     return admit_seq(
-        mr, seq, expanded, [(1, 1 + image_tokens)], ["image"], [[1, 2, 2]], [b"image"])
+        mr, seq, expanded, [(1, 1 + image_tokens)], ["image"], [[1, 2, 2]], [b"image"],
+        (table.ravel().tolist(), delta))
 
 
 @pytest.mark.parametrize("requested,expected", [(None, 2), (1, 1), (2, 2)])
@@ -225,7 +227,7 @@ def test_disagg_cache_ids_follow_each_items_span():
         expanded = [1, TS, VID, VID, TS, VID, VID, 2, IMG, IMG, 3]
         seq = received([1, VID, 2, IMG, 3])
         admit_seq(mr, seq, expanded, [(1, 7), (8, 10)], ["video", "image"],
-                  [[2, 2, 2], [1, 2, 2]], [video_hash, b"image"])
+                  [[2, 2, 2], [1, 2, 2]], [video_hash, b"image"], None)
         return seq.hash_token_ids
 
     v, i = _mm_pad_id_from_hash(b"A-video"), _mm_pad_id_from_hash(b"image")

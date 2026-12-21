@@ -42,6 +42,7 @@ import torch
 from logger import logger
 
 from gllm.disagg.runner_mixin import DisaggSeqState
+from gllm.distributed.wire import mrope_table
 from gllm.multimodal.media import remote_media
 from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.sequence import resolve_output_len
@@ -89,7 +90,7 @@ class DisaggEvents:
     # here.
     aborts: List[int] = field(default_factory=list)
     # The control plane's admissions ``(seq_id, expanded, spans, modalities,
-    # grids, hashes)`` behind ``admits``: what the other TP ranks rebuild
+    # grids, hashes, mrope)`` behind ``admits``: what the other TP ranks rebuild
     # their own records from.
     admitted: List[tuple] = field(default_factory=list)
     # seq_ids dropped before admission (refused, failed): the other TP ranks
@@ -215,9 +216,11 @@ class DisaggReceiver:
 
 
 @torch.inference_mode()
-def admit_seq(mr: ModelRunner, seq, expanded, spans, modalities, grids, hashes):
+def admit_seq(mr: ModelRunner, seq, expanded, spans, modalities, grids, hashes, mrope):
     """The expanded seq (one placeholder per visual row, item ``i`` over
     ``spans[i]``) and its gate state, as the monolith would build them.
+    ``mrope``: the prompt's rotary segment table (flat) and offset, from the
+    control plane, for a model with multimodal rotary positions.
 
     Every PP0 TP rank builds its own from the same control-plane admission,
     so the records stay identical across the column."""
@@ -228,17 +231,6 @@ def admit_seq(mr: ModelRunner, seq, expanded, spans, modalities, grids, hashes):
         len(expanded), seq.requested_output_len, seq.model_max_length
     )
 
-    # Grids (CPU long tensors) for m-rope, in image-then-video order
-    # (== embed_multimodal order).
-    def _group(kind, values):
-        return [v for v, m in zip(values, modalities) if m == kind]
-
-    def _grid_tensor(kind) -> Optional[torch.Tensor]:
-        rows = _group(kind, grids)
-        return torch.tensor(rows, dtype=torch.long, device="cpu") if rows else None
-
-    image_grid_thw = _grid_tensor("image")
-    video_grid_thw = _grid_tensor("video")
     input_ids_cpu = torch.tensor(expanded, device="cpu")
     placeholder = torch.tensor(mr.model.get_mm_placeholder_token_ids(), device="cpu")
     is_multimodal_cpu = torch.isin(input_ids_cpu, placeholder)
@@ -251,19 +243,17 @@ def admit_seq(mr: ModelRunner, seq, expanded, spans, modalities, grids, hashes):
     seq.prompt_len = len(expanded)
     # The core caches each item's rows by content.
     seq._media = remote_media(is_multimodal_cpu, spans, hashes)
-    # The rotary segment table, now that every grid is known; the core
-    # receives its offset at admission.
+    # The core receives the offset at admission.
     if mr.uses_mrope:
-        mr._mm_set_mrope(seq, image_grid_thw, video_grid_thw)
+        if mrope is None:
+            raise RuntimeError("the control plane sent no rotary table for an M-RoPE model")
+        seq.mrope_table = mrope_table(mrope[0])
+        seq.mrope_delta = int(mrope[1])
     state = DisaggSeqState(
         num_items=len(spans),
         item_span=list(spans),
-        item_modality=list(modalities),
         item_ready=[False] * len(spans),
         item_rows=[0] * len(spans),
-        image_grid_thw=image_grid_thw,
-        video_grid_thw=video_grid_thw,
-        input_ids_cpu=input_ids_cpu,
         is_multimodal_cpu=is_multimodal_cpu,
         prompt_len=len(expanded),
     )
@@ -373,6 +363,7 @@ class DisaggCoordinator:
             overlap=self.overlap,
             redispatch_timeout_s=self.redispatch_timeout_s,
             max_attempts=self.max_redispatch_attempts,
+            mrope=self.mr.mm_mrope_spec(),
             log_level="debug" if logger.isEnabledFor(logging.DEBUG) else "info",
             **self._ranks(self.rank_handshakes),
         )

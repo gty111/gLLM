@@ -35,11 +35,7 @@ class DisaggSeqState:
 
     num_items: int
     item_span: List[Tuple[int, int]]  # ordered: (start, end) in tokens
-    item_modality: List[str]
     item_ready: List[bool]
-    image_grid_thw: Optional[torch.Tensor]
-    video_grid_thw: Optional[torch.Tensor]
-    input_ids_cpu: torch.Tensor  # full expanded prompt ids (cpu)
     is_multimodal_cpu: torch.Tensor  # full mask (cpu)
     prompt_len: int
     # Rows ``[0, item_rows[i])`` of item ``i`` have landed (streamed items

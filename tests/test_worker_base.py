@@ -202,8 +202,6 @@ def test_tp_fan_out_sends_arena_media_to_peers_on_other_nodes(monkeypatch):
 
 
 def _disagg_runner(registered):
-    from gllm.multimodal.mixin import MmMixin
-
     mr = SimpleNamespace(
         uses_mrope=True,
         model=SimpleNamespace(
@@ -212,7 +210,6 @@ def _disagg_runner(registered):
             get_mm_placeholder_token_ids=lambda: [126, 127]),
         disagg_register=lambda seq_id, state: registered.append((seq_id, state)),
     )
-    mr._mm_set_mrope = lambda *args: MmMixin._mm_set_mrope(mr, *args)
     return mr
 
 
@@ -231,7 +228,9 @@ def test_tp_peer_rebuilds_disagg_admissions_from_the_wire(monkeypatch):
     frame = _disagg_frame(7, 9, 11)
     # TP0 admits seq 7 as the control plane expanded it; 9 was dropped
     # before admission and 11 is still waiting for its encoder.
-    raw = ([1, 126, 126, 126, 126, 2], [(1, 5)], ["image"], [[1, 2, 2]], [b"img"])
+    # The control plane's table for the 2x2 image at token 1.
+    raw = ([1, 126, 126, 126, 126, 2], [(1, 5)], ["image"], [[1, 2, 2]], [b"img"],
+           ([1, 1, 2, 2, 0], -2))
     tp0_seq = wire.decode_input(frame).schedule_lists[0]
     tp0_seq.mm_items = None
     tp0_seq, tp0_state = admit_seq(_disagg_runner([]), tp0_seq, *raw)
@@ -280,7 +279,6 @@ def test_tp_peer_rebuilds_disagg_admissions_from_the_wire(monkeypatch):
     assert seq_id == 7
     assert state.item_span == tp0_state.item_span == [(1, 5)]
     assert torch_equal(state.is_multimodal_cpu, tp0_state.is_multimodal_cpu)
-    assert torch_equal(state.image_grid_thw, tp0_state.image_grid_thw)
 
 
 def torch_equal(a, b):

@@ -12,11 +12,8 @@ from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
-from transformers.image_utils import load_images
-from transformers.video_utils import load_video
 
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
-from gllm.multimodal import mrope
 from gllm.disagg.paging import PagedRows
 from gllm.multimodal.batching import pack_media_items, split_media_items
 from gllm.multimodal.media import local_media
@@ -299,21 +296,16 @@ class MmMixin:
             ctx["mrope_positions"] = rows.positions
         return ctx
 
-    def _mm_set_mrope(self, seq, image_grid_thw, video_grid_thw) -> None:
-        """Give ``seq`` its prompt's rotary segment table and offset."""
-        config = self.model.config
-        vision = config.vision_config
-
-        def grids(thw):
-            return [] if thw is None else [list(map(int, g)) for g in thw.tolist()]
-
-        seq.mrope_table, seq.mrope_delta = mrope.segments(
-            seq.token_ids, grids(image_grid_thw), grids(video_grid_thw),
-            image_token_id=config.image_token_id, video_token_id=config.video_token_id,
-            spatial_merge_size=vision.spatial_merge_size,
-            tokens_per_second=(getattr(vision, "tokens_per_second", None) or 1.0),
-            per_frame_video=getattr(self.model, "mrope_per_frame_video", False),
-        )
+    def mm_mrope_spec(self) -> Optional[Tuple[int, float, bool]]:
+        """``(spatial_merge_size, tokens_per_second, per_frame_video)`` the
+        Rust side computes each prompt's rotary segment table from, or
+        ``None`` when the model has no multimodal rotary positions."""
+        if not self.uses_mrope:
+            return None
+        vision = self.model.config.vision_config
+        return (int(vision.spatial_merge_size),
+                float(getattr(vision, "tokens_per_second", None) or 1.0),
+                bool(getattr(self.model, "mrope_per_frame_video", False)))
 
     def _mm_placeholder_ids(self) -> torch.Tensor:
         """The model's media placeholder ids, on the device."""
@@ -334,98 +326,15 @@ class MmMixin:
     def _mm_run_processor(
         self, seq: GenerationSequence
     ) -> Tuple[Dict, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Run image/video processors for ``seq.mm_contents``.
-
-        Returns ``(mm_input, image_grid_thw, video_grid_thw)``. The
-        grid tensors are forced to CPU because ``get_input_positions``
-        (and our content hashing) does per-element Python indexing on
-        them; leaving CUDA tensors there would trigger a D2H sync per
-        element and serialize the prepare-input stage against the
-        previous batch's forward.
-        """
-        mm_input: Dict = {}
-        image_grid_thw: Optional[torch.Tensor] = None
-        video_grid_thw: Optional[torch.Tensor] = None
+        """The prompt's processor outputs ``(mm_input, image_grid_thw,
+        video_grid_thw)``: the front end (or the encoder service's front
+        end) ran the image/video processors and expanded the placeholders;
+        the worker never decodes raw media itself."""
         preprocessed = (seq.mm_contents or {}).get("preprocessed")
-        if preprocessed is not None:
-            # A gateway already ran the image/video processors (and expanded
-            # the prompt's placeholders); its tensors stand in for theirs.
-            mm_input = dict(preprocessed)
-            image_grid_thw = mm_input.get("image_grid_thw")
-            video_grid_thw = mm_input.get("video_grid_thw")
-            return mm_input, image_grid_thw, video_grid_thw
-        if seq.mm_contents is not None and self.is_kimi_mm:
-            return self._mm_run_processor_kimi(seq)
-        if seq.mm_contents is not None:
-            if len(seq.mm_contents["image"]) != 0:
-                images = load_images(seq.mm_contents["image"])
-                images_input = self.image_processor(images=images)
-                mm_input.update(images_input)
-                image_grid_thw = images_input["image_grid_thw"]
-            if len(seq.mm_contents["video"]) != 0:
-                videos = []
-                video_metadata = []
-                for video_content in seq.mm_contents["video"]:
-                    video_data, metadata = load_video(video_content)
-                    videos.append(video_data)
-                    video_metadata.append(metadata)
-                videos_input = self.video_processor(
-                    videos=videos,
-                    video_metadata=video_metadata,
-                )
-                mm_input.update(videos_input)
-                video_grid_thw = videos_input["video_grid_thw"]
-        if isinstance(image_grid_thw, torch.Tensor):
-            image_grid_thw = image_grid_thw.cpu()
-        if isinstance(video_grid_thw, torch.Tensor):
-            video_grid_thw = video_grid_thw.cpu()
-        return mm_input, image_grid_thw, video_grid_thw
-
-    def _mm_run_processor_kimi(
-        self, seq: GenerationSequence
-    ) -> Tuple[Dict, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Kimi-K2.5 image + video preprocessing.
-
-        ``KimiK25VisionProcessor.preprocess`` takes a list of media dicts
-        (``{"type":"image",...}`` or ``{"type":"video_chunk",...}``) and returns
-        ``pixel_values`` (patchified, ``[sum(t*h*w), 3, ps, ps]``) plus
-        ``grid_thws`` (``[num_items, 3]``; video chunks have ``t>1``). We build
-        one combined media list in embed order -- all images first, then every
-        video's temporal chunks -- matching the prompt's placeholder order and ``embed_multimodal``'s iteration. ``grid_thws`` is
-        surfaced as ``image_grid_thw`` so the generic content-hashing path
-        (``prod(dim=-1)`` + ``split``) covers every item, while ``grid_thws``
-        stays in ``mm_input`` for ``embed_multimodal``.
-        """
-        from PIL import Image as _PILImage
-        from transformers.image_utils import load_image as _hf_load_image
-
-        from gllm.models.kimi_k25_vision import split_video_chunks
-
-        medias = []
-        for img_ref in seq.mm_contents["image"]:
-            pil = (
-                img_ref
-                if isinstance(img_ref, _PILImage.Image)
-                else _hf_load_image(img_ref)
-            )
-            medias.append({"type": "image", "image": pil})
-        cfg = self.processor.media_processor.media_proc_cfg
-        for vid_ref in seq.mm_contents["video"]:
-            for chunk in split_video_chunks(vid_ref, cfg):
-                medias.append(chunk)
-
-        mm_input: Dict = {}
-        image_grid_thw: Optional[torch.Tensor] = None
-        if medias:
-            preprocessed = self.processor.media_processor.preprocess(
-                medias, return_tensors="pt"
-            )
-            mm_input["pixel_values"] = preprocessed["pixel_values"]
-            mm_input["grid_thws"] = preprocessed["grid_thws"]
-            image_grid_thw = preprocessed["grid_thws"]
-        if isinstance(image_grid_thw, torch.Tensor):
-            image_grid_thw = image_grid_thw.cpu()
-        return mm_input, image_grid_thw, None
+        if preprocessed is None:
+            raise RuntimeError(f"seq {seq.seq_id}: media must arrive preprocessed by the front end")
+        mm_input = dict(preprocessed)
+        return mm_input, mm_input.get("image_grid_thw"), mm_input.get("video_grid_thw")
 
     def _mm_build_is_multimodal_cpu(
         self, seq: GenerationSequence, start: int = 0, end: Optional[int] = None
@@ -473,7 +382,7 @@ class MmMixin:
             seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu)
 
         if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
-            self._mm_set_mrope(seq, image_grid_thw, video_grid_thw)
+            raise RuntimeError(f"seq {seq.seq_id}: the front end sent no rotary table")
         seq._mm_precomputed = {
             "mm_input": mm_input,
             "image_grid_thw": image_grid_thw,

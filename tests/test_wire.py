@@ -39,7 +39,6 @@ def _roundtrip_input(pkg):
     {"structured_output": StructuredOutput(
         '{"type": "object"}', think_start=5, think_end=6, thinking=True,
         allow_think_start=True, prefix_tail=(9, 10), tag='{"type": "structural_tag"}')},
-    {"mm_contents": {"image": ["a.png", "data:image/png;base64,AA=="], "video": ["v.mp4"]}},
     {"mm_items": [("image", "a.png"), ("video", "v.mp4")]},
 ])
 def test_request_roundtrip_keeps_every_field(kw):
@@ -162,9 +161,9 @@ def test_core_encodes_outputs_as_the_worker_did(logprobs, prompt):
     assert data == wire.encode_output(pkg)
 
 
-def test_unencodable_media_are_refused():
-    with pytest.raises(TypeError):
-        wire.encode_input(IPCPackage([_seq(mm_contents={"image": [object()], "video": []})]))
+def test_media_are_not_encoded_from_python():
+    with pytest.raises(NotImplementedError):
+        wire.encode_input(IPCPackage([_seq(mm_contents={"image": ["a.png"], "video": []})]))
 
 
 def test_messages_are_plain_msgpack_arrays():
@@ -230,8 +229,10 @@ def test_front_end_media_keys_skip_the_worker_hash():
     hashes = [bytes([1] * 32), bytes([2] * 32)]
     items = [wire.MediaItem("image", hash=h) for h in hashes]
     keyed = [1, 1 << 30 | 5, 1 << 30 | 5, 2, 1 << 30 | 6]
+    grids = torch.tensor([[1, 2, 4], [1, 2, 2]])
+    tensors = [wire.Tensor("image_grid_thw", "int64", [2, 3], False, grids.numpy().tobytes())]
     req = wire.Request(3, [1, 9, 9, 2, 9], [9], 8, 8, 4096, False, 0.0, 1.0, 0, 1.0,
-                       media=items, hash_token_ids=keyed)
+                       media=items, media_tensors=tensors, hash_token_ids=keyed)
     seq = wire.decode_input(msgspec.msgpack.encode(wire.Input([req]))).schedule_lists[0]
     assert seq.mm_item_hashes == hashes and seq.hash_token_ids == keyed
 
@@ -282,3 +283,12 @@ def test_stage_logprobs_keep_their_tuples():
     assert got.rows == rows and got.prompt == prompt
     assert isinstance(got.rows[0], tuple) and isinstance(got.prompt[7][1], tuple)
     assert wire.decode_stage_logprobs(wire.encode_raw(wire.StageLogprobs())).rows is None
+
+
+def test_raw_media_references_are_refused():
+    """Media reach the worker preprocessed: a frame naming raw references
+    is an error, not a request the worker decodes itself."""
+    req = wire.Request(3, [1, 9, 2], [9], 8, 8, 4096, False, 0.0, 1.0, 0, 1.0,
+                       media=[wire.MediaItem("image", "a.png")])
+    with pytest.raises(ValueError, match="preprocessed"):
+        wire.decode_input(msgspec.msgpack.encode(wire.Input([req])))

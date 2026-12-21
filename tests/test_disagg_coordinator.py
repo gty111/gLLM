@@ -121,7 +121,7 @@ def lm(monkeypatch):
     nixl = _Nixl()
     recv = SimpleNamespace(nixl=nixl, num_pages=64, feat_dim=8, rows_per_page=4, page_stride=4096)
     mr = SimpleNamespace(
-        uses_mrope=False, forward_stream=None,
+        uses_mrope=False, forward_stream=None, mm_mrope_spec=lambda: None,
         model=SimpleNamespace(
             config=SimpleNamespace(image_token_id=IMAGE, video_token_id=VIDEO),
             get_mm_placeholder_token_ids=lambda: [IMAGE, VIDEO]),
@@ -204,7 +204,11 @@ def test_image_request_from_job_to_admission(lm):
     events = lm.poll_until(lambda e: e.admits)
     [(admitted, state)] = events.admits
     assert admitted is seq and seq.token_ids == [1] + [IMAGE] * 6 + [2]
-    assert state.item_span == [(1, 7)] and state.image_grid_thw.tolist() == [[1, 2, 3]]
+    assert state.item_span == [(1, 7)]
+    # The TP peers' admission: the item's grid, and no rotary table for a
+    # model without multimodal rotary positions.
+    [(seq_id, _, _, modalities, grids, _, rotary)] = events.admitted
+    assert (seq_id, modalities, grids, rotary) == (5, ["image"], [[1, 2, 3]], None)
     assert events.emb_ready == [(5, 0, 0, 6, True)]
     assert lm.poll_until(lambda e: e.unpins).unpins == [(5, 0, True)]
 

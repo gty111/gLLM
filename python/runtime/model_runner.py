@@ -260,19 +260,12 @@ class ModelRunner(
             _text_cfg.mtp_enabled = resolved_mtp_enabled
         propagate_serving_config(self.model_loader.config)
 
-        # Kimi-K2.5 ships a bespoke processor (``KimiK25Processor``) whose API
-        # and outputs diverge from the Qwen-VL ``AutoProcessor`` contract:
-        # output keys are ``pixel_values``/``grid_thws`` (not
-        # ``image_grid_thw``), no separate ``image_processor``/
-        # ``video_processor`` split, and the chat template emits a single
-        # ``<|media_pad|>`` per image that must be expanded downstream.
-        if self.use_mm and self.is_kimi_mm:
-            self.processor = AutoProcessor.from_pretrained(
-                self.model_path, trust_remote_code=True, use_fast=True
-            )
-            self.image_processor = None
-            self.video_processor = None
-        elif self.use_mm:
+        # Media arrive preprocessed by the front end; the worker keeps the
+        # image processor only to build the encoder's profiling input.
+        # Kimi-K2.5's bespoke processor has no image processor of that shape.
+        self.image_processor = None
+        self.video_processor = None
+        if self.use_mm and not self.is_kimi_mm:
             self.processor = AutoProcessor.from_pretrained(
                 self.model_path,
                 use_fast=True,

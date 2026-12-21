@@ -10,6 +10,16 @@ from gllm.runtime.core_plan import (MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, 
                                      MM_WAITING, MmRows)
 
 
+def mrope_segments(tokens, images, videos, **spec):
+    """``(table, delta)``: the prompt's rotary segment table, ``[items,
+    5]``, and offset, as the Rust front end computes them."""
+    from gllm._offline_tokenizer import mrope_segments as native
+
+    table, delta = native(list(tokens), [list(map(int, g)) for g in images],
+                          [list(map(int, g)) for g in videos], **spec)
+    return np.array(table, dtype=np.int64).reshape(-1, 5), delta
+
+
 def span_positions(table: np.ndarray, start: int, end: int, *,
                    tokens_per_second: float = 1.0) -> np.ndarray:
     """``[3, end - start]`` rotary positions of tokens ``[start, end)`` from

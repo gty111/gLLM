@@ -56,9 +56,8 @@ def test_shifted_visual_waits_for_a_disaggregated_lookahead_row(make_mm_runner):
     seq = image_seq()
     mask, _ = install_visual(runner, seq)
     runner.disagg_register(seq.seq_id, DisaggSeqState(
-        num_items=2, item_span=[(1, 4), (5, 7)], item_modality=['image', 'video'],
-        item_ready=[True, False], image_grid_thw=None, video_grid_thw=None,
-        input_ids_cpu=torch.tensor(seq.token_ids), is_multimodal_cpu=mask,
+        num_items=2, item_span=[(1, 4), (5, 7)], item_ready=[True, False],
+        is_multimodal_cpu=mask,
         prompt_len=len(seq.token_ids), item_rows=[3, 0]))
     seq.computed_token_num, seq.to_compute_token_num = 3, 2
     runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
