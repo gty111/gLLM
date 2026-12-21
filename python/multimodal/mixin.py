@@ -7,7 +7,6 @@ original meaning.
 """
 
 import hashlib
-from collections import OrderedDict
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
@@ -16,6 +15,7 @@ import torch
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
 from gllm.disagg.paging import PagedRows
 from gllm.multimodal.batching import pack_media_items, split_media_items
+from gllm.multimodal.common import media_row_width
 from gllm.multimodal.media import local_media
 from gllm.runtime.core_plan import MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, MM_STRAY, MM_WAITING
 from gllm.runtime.sequence import GenerationSequence
@@ -59,64 +59,6 @@ def _hash_tensor_bytes(*tensors: torch.Tensor) -> bytes:
     return h.digest()
 
 
-class MultiModalEmbeddingCache:
-    """LRU cache over ``model.embed_multimodal(**mm_input)`` outputs.
-
-    Key is the prompt-level digest of all of a sequence's multimodal items
-    (concatenation of per-item sha256s, computed once in
-    :meth:`_mm_prepare_cpu`). Value is the per-item embedding tuple that
-    ``embed_multimodal`` returns — i.e. the same shape the model expects to
-    splice back into the input embeddings.
-
-    Eviction is byte-aware so a single huge ViT output can't squat on the
-    pool indefinitely; once the running total exceeds ``max_bytes`` we evict
-    LRU until back under the cap.
-    """
-
-    def __init__(self, max_entries: int = 64, max_mb: float = 256.0):
-        self._cache: "OrderedDict[bytes, tuple]" = OrderedDict()
-        self.max_entries = max_entries
-        self.max_bytes = int(max_mb * 1024 * 1024)
-        self._cur_bytes = 0
-
-    @staticmethod
-    def _size_of(value) -> int:
-        if value is None:
-            return 0
-        total = 0
-        for t in value:
-            if isinstance(t, torch.Tensor):
-                total += t.element_size() * t.numel()
-        return total
-
-    def get(self, key: Optional[bytes]):
-        if key is None:
-            return None
-        v = self._cache.get(key)
-        if v is None:
-            return None
-        self._cache.move_to_end(key)
-        return v
-
-    def put(self, key: Optional[bytes], value) -> None:
-        if key is None or value is None:
-            return
-        sz = self._size_of(value)
-        if sz > self.max_bytes:
-            # Don't even try to cache something that wouldn't fit; the
-            # eviction loop would just thrash.
-            return
-        if key in self._cache:
-            self._cur_bytes -= self._size_of(self._cache[key])
-            self._cache.move_to_end(key)
-        self._cache[key] = value
-        self._cur_bytes += sz
-        # Evict by entry count first, then by byte budget.
-        while len(self._cache) > self.max_entries or self._cur_bytes > self.max_bytes:
-            _, evicted = self._cache.popitem(last=False)
-            self._cur_bytes -= self._size_of(evicted)
-
-
 class MtpVisual(NamedTuple):
     """The media rows of a step's MTP input (each prefill row's tokens one
     on): their batch positions and rows (``None`` without any), for a step
@@ -151,13 +93,8 @@ class MmMixin:
     # ---- media rows in arena slots ------------------------------------------
 
     def mm_row_width(self) -> int:
-        """Width of one encoded media row: the vision output, with any
-        deepstack levels concatenated."""
-        vision = getattr(self.model.config, "vision_config", None)
-        out = getattr(vision, "out_hidden_size", None)
-        if out is None:
-            return int(self.hidden_size)
-        return int(out * (1 + len(getattr(vision, "deepstack_visual_indexes", None) or [])))
+        """Width of one encoded media row (see :func:`media_row_width`)."""
+        return media_row_width(self.model.config, self.hidden_size)
 
     @torch.inference_mode()
     def mm_profile_encoder(self) -> Optional[int]:

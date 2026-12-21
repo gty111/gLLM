@@ -1,10 +1,5 @@
-"""Shared multimodal helpers for encoder disaggregation.
-
-The front end of an LM node renders a *skeleton* prompt with one placeholder
-per media item (no image IO); the LM PP0 expands each placeholder into
-``N_vis_i`` ``<|image_pad|>`` tokens once the encoder reports ``num_tokens_i``.
-Expanding the skeleton this way reproduces the monolith's prompt exactly.
-"""
+"""Multimodal helpers shared by the model worker and the disaggregated
+encoder, so both sides agree on what an encoded item looks like."""
 
 from __future__ import annotations
 
@@ -47,3 +42,17 @@ def processor_config_hash(model_path: str) -> str:
         # processes pointed at the same checkpoint still agree.
         h.update(os.path.abspath(model_path).encode())
     return h.hexdigest()
+
+
+def media_row_width(config, hidden_size=None) -> int:
+    """Width of one encoded media row, as the model worker stores it and
+    the encoder writes it: the vision output with any deepstack levels
+    concatenated, or ``hidden_size`` for a vision tower without its own
+    output width."""
+    vision = getattr(config, "vision_config", None)
+    out = getattr(vision, "out_hidden_size", None)
+    if out is None:
+        if hidden_size is None:
+            raise ValueError("the vision config has no out_hidden_size")
+        return int(hidden_size)
+    return int(out * (1 + len(getattr(vision, "deepstack_visual_indexes", None) or [])))

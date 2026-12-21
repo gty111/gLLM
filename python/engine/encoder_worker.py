@@ -41,6 +41,7 @@ from gllm._offline_tokenizer import nixl_write_pieces
 from gllm.disagg import protocol
 from gllm.disagg.paging import num_pages, rows_per_page
 from gllm.disagg.protocol import emb_fail_notif, emb_notif, emb_partial_notif
+from gllm.multimodal.common import media_row_width
 from gllm.distributed.wire import MODEL_INPUTS, decode_tensor
 from gllm.engine.encoder_pipeline import (
     EncoderPipeline,
@@ -78,10 +79,7 @@ class EncoderWorker:
         self.video_segments = video_segments
         self.nixl_backend = nixl_backend
 
-        vc = runner.model_loader.config.vision_config
-        self.feat_dim = int(
-            vc.out_hidden_size * (1 + len(getattr(vc, "deepstack_visual_indexes", [])))
-        )
+        self.feat_dim = media_row_width(runner.model_loader.config)
 
         self.cmd_sock: Optional[zmq.Socket] = None  # PULL: commands in
         self.evt_sock: Optional[zmq.Socket] = None  # PUSH: events out
