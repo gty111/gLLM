@@ -21,44 +21,6 @@ from gllm.runtime.core_plan import MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, M
 from gllm.runtime.sequence import GenerationSequence
 
 
-# High-id offset for the synthetic ``pad_id``s spliced into the prefix-cache
-# key. The flag bit ``1 << 30`` keeps these well above any real vocab id (the
-# largest model in this repo, Qwen3.5, tops out around 250k) and below the
-# default ``int64`` tokenizer ceiling. The low 30 bits carry 30 bits of the
-# multimodal content hash so two distinct images produce different pad ids
-# with overwhelming probability.
-_MM_PAD_ID_BASE = 1 << 30
-_MM_PAD_ID_MASK = _MM_PAD_ID_BASE - 1
-
-
-def _mm_pad_id_from_hash(mm_hash: bytes) -> int:
-    return _MM_PAD_ID_BASE | (int.from_bytes(mm_hash[:4], "big") & _MM_PAD_ID_MASK)
-
-
-def _hash_tensor_bytes(*tensors: torch.Tensor) -> bytes:
-    """Stable digest over the concatenated raw bytes of one or more tensors.
-
-    Vision-tower inputs (pixel_values, grid_thw, timestamps, ...) are CPU-
-    side when this runs (forced by ``_mm_prepare_cpu``), so we can lift the
-    underlying storage directly without an extra D2H copy.
-    """
-    h = hashlib.sha256()
-    for t in tensors:
-        if t is None:
-            h.update(b"\x00")
-            continue
-        if t.device.type != "cpu":
-            t = t.detach().cpu()
-        t = t.contiguous()
-        # Mix dtype + shape so two tensors with identical bytes but
-        # different reinterpretations can't collide.
-        h.update(str(t.dtype).encode())
-        h.update(repr(tuple(t.shape)).encode())
-        # Raw bytes via a uint8 view: numpy has no bfloat16.
-        h.update(memoryview(t.reshape(-1).view(torch.uint8).numpy()))
-    return h.digest()
-
-
 class MtpVisual(NamedTuple):
     """The media rows of a step's MTP input (each prefill row's tokens one
     on): their batch positions and rows (``None`` without any), for a step
@@ -296,9 +258,11 @@ class MmMixin:
         placeholder ids every image-bearing prompt would share pages over
         its image span (wrong-image answers).
 
+        The front end sends each item's content digest and the prompt with
+        those keys spliced over the placeholders (``seq.hash_token_ids``);
+        a request without them is refused.
+
         Side effects:
-            * ``seq.hash_token_ids`` is populated when the prompt has
-              at least one mm item, ``None`` otherwise.
             * ``seq._mm_precomputed`` keeps the processor outputs and the
               placeholder mask, to encode the prompt's items whenever the
               core names them (again after a recompute).
@@ -313,10 +277,13 @@ class MmMixin:
         if getattr(seq, "_mm_precomputed", None) is not None:
             return  # already built (e.g. preemption + re-schedule).
 
+        # The front end keys each item by content (prompt order) and
+        # splices those keys into ``hash_token_ids``.
+        item_hashes = getattr(seq, "mm_item_hashes", None)
+        if not item_hashes or seq.hash_token_ids is None:
+            raise RuntimeError(f"seq {seq.seq_id}: the front end sent no media keys")
         mm_input, image_grid_thw, video_grid_thw = self._mm_run_processor(seq)
         input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(seq)
-        mm_bundle_key, item_hashes, prompt_order = self._mm_item_hashes(
-            seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu)
 
         if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
             raise RuntimeError(f"seq {seq.seq_id}: the front end sent no rotary table")
@@ -326,11 +293,11 @@ class MmMixin:
             "video_grid_thw": video_grid_thw,
             "input_ids_cpu": input_ids_cpu,
             "is_multimodal_cpu": is_multimodal_cpu,
-            "mm_bundle_key": mm_bundle_key,
+            "mm_bundle_key": hashlib.sha256(b"".join(item_hashes)).digest(),
         }
-        self._mm_layout(seq, item_hashes, prompt_order)
+        self._mm_layout(seq, item_hashes)
 
-    def _mm_layout(self, seq, item_hashes, prompt_order: bool) -> None:
+    def _mm_layout(self, seq, item_hashes) -> None:
         """Split the prompt's media into items the core caches by content:
         one per image or video when the model describes its encoder inputs
         per item, else the whole prompt's media as one."""
@@ -351,124 +318,8 @@ class MmMixin:
         seq._media = local_media(
             pre["input_ids_cpu"], pre["is_multimodal_cpu"], modality_ids,
             [(part.modality, part.cost) for part in parts] if parts else None,
-            item_hashes or [], bundle, prompt_order=prompt_order)
+            item_hashes or [], bundle)
         seq._mm_parts = parts if seq._media is not None and seq._media.encode != [None] else None
-
-    def _mm_item_hashes(
-        self, seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu,
-    ) -> Tuple[Optional[bytes], List[bytes], bool]:
-        """Set ``seq.hash_token_ids``; return the prompt's media key, each
-        item's digest, and whether those are in prompt order (else in the
-        model's embedding order).
-
-        The front end sends each item's digest (prompt order) and the
-        spliced prompt; a request without them hashes its processor outputs
-        here."""
-        item_hashes = getattr(seq, "mm_item_hashes", None)
-        if item_hashes:
-            if seq.hash_token_ids is None:
-                seq.hash_token_ids = self._splice_mm_pad_ids(
-                    seq.token_ids, is_multimodal_cpu, item_hashes)
-            return hashlib.sha256(b"".join(item_hashes)).digest(), list(item_hashes), True
-        mm_bundle_key, item_hashes = self._build_mm_content_hashes(
-            mm_input, image_grid_thw, video_grid_thw
-        )
-        seq.hash_token_ids = (
-            self._splice_mm_pad_ids(seq.token_ids, is_multimodal_cpu, item_hashes)
-            if item_hashes else None
-        )
-        return mm_bundle_key, item_hashes, False
-
-    @staticmethod
-    def _build_mm_content_hashes(
-        mm_input: Dict,
-        image_grid_thw: Optional[torch.Tensor],
-        video_grid_thw: Optional[torch.Tensor],
-    ) -> Tuple[Optional[bytes], List[bytes]]:
-        """Hash each MM item's content, return (prompt-level key, per-item).
-
-        Per-item hash mixes pixel bytes + grid shape so two crops of the
-        same image with different processor settings still differ. The
-        prompt-level key is the concatenation of all per-item digests in
-        the order they appear in ``mm_input`` (image items, then video
-        items, mirroring :meth:`embed_multimodal`'s iteration). ``None`` is
-        returned when there's nothing multimodal in the prompt — that
-        signals downstream that the seq is text-only and falls back to the
-        cheap ``token_ids`` cache key.
-        """
-        item_hashes: List[bytes] = []
-
-        pixel_values = mm_input.get("pixel_values")
-        if pixel_values is not None and image_grid_thw is not None:
-            sizes = image_grid_thw.prod(dim=-1).tolist()
-            if isinstance(pixel_values, torch.Tensor):
-                chunks = pixel_values.split(sizes, dim=0)
-            else:
-                chunks = pixel_values
-            for chunk, thw in zip(chunks, image_grid_thw):
-                item_hashes.append(_hash_tensor_bytes(chunk, thw))
-
-        pixel_values_videos = mm_input.get("pixel_values_videos")
-        if pixel_values_videos is not None and video_grid_thw is not None:
-            sizes = video_grid_thw.prod(dim=-1).tolist()
-            if isinstance(pixel_values_videos, torch.Tensor):
-                chunks = pixel_values_videos.split(sizes, dim=0)
-            else:
-                chunks = pixel_values_videos
-            for chunk, thw in zip(chunks, video_grid_thw):
-                item_hashes.append(_hash_tensor_bytes(chunk, thw))
-
-        if not item_hashes:
-            return None, []
-        bundle = hashlib.sha256()
-        for h in item_hashes:
-            bundle.update(h)
-        return bundle.digest(), item_hashes
-
-    @staticmethod
-    def _splice_mm_pad_ids(
-        token_ids: List[int],
-        is_multimodal_cpu: torch.Tensor,
-        item_hashes: List[bytes],
-    ) -> List[int]:
-        """Return a copy of ``token_ids`` with placeholder spans rewritten.
-
-        Each contiguous run of multimodal placeholders is replaced by a
-        single ``pad_id`` derived from the next item's content hash, so the
-        engine core's prefix-cache key naturally diverges between prompts
-        whose only difference is the image content. Mirrors
-        sglang's ``pad_input_tokens`` trick adapted to gllm's flat-page
-        cache layout.
-        """
-        mask = (
-            is_multimodal_cpu.tolist()
-            if isinstance(is_multimodal_cpu, torch.Tensor)
-            else list(is_multimodal_cpu)
-        )
-        out = list(token_ids)
-        n = len(out)
-        i = 0
-        item_idx = 0
-        while i < n:
-            if not mask[i]:
-                i += 1
-                continue
-            j = i
-            while j < n and mask[j]:
-                j += 1
-            # ``item_hashes`` exhaustion would mean the processor produced
-            # fewer MM items than there are placeholder spans, which
-            # indicates a tokenizer/processor mismatch. We leave excess
-            # spans untouched (falls back to the raw token id), which is
-            # the safe-but-conservative behavior — at worst it widens the
-            # cache hit set, never causing a false hit.
-            if item_idx < len(item_hashes):
-                pad_id = _mm_pad_id_from_hash(item_hashes[item_idx])
-                for k in range(i, j):
-                    out[k] = pad_id
-                item_idx += 1
-            i = j
-        return out
 
     def _mm_run_encodes(self, encodes) -> None:
         """Encode the media items the plan named into their slots, packing

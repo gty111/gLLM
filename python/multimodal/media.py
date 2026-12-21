@@ -99,14 +99,14 @@ def _layout(mask: torch.Tensor, positions_items: List[np.ndarray], keys: List[in
 
 def local_media(token_ids: torch.Tensor, mask: torch.Tensor, modality_ids: dict,
                 items: Optional[List[Tuple[str, int]]], digests: List[bytes],
-                prompt_digest: bytes, *, prompt_order: bool = False) -> Optional[PromptMedia]:
+                prompt_digest: bytes) -> Optional[PromptMedia]:
     """Layout of a prompt a local encoder fills.
 
     ``items`` are the media inputs in the model's embedding order as
     ``(modality, cost)``; ``modality_ids`` maps a modality to its
     placeholder id. Within a modality, items take the placeholders in order,
-    in proportion to their cost. ``digests`` are the items' content digests,
-    in ``items`` order or, with ``prompt_order``, in prompt order. Without a
+    in proportion to their cost. ``digests`` are the items' content digests
+    in prompt order. Without a
     per-item split (or when the costs do not divide the placeholders) the
     prompt's media are a single item keyed by ``prompt_digest``.
     """
@@ -136,11 +136,9 @@ def local_media(token_ids: torch.Tensor, mask: torch.Tensor, modality_ids: dict,
         if ok and all(p is not None and p.size for p in per_item) and \
                 sum(p.size for p in per_item) == positions.size:
             keys = [media_key(d) for d in digests]
-            if prompt_order:
-                order = sorted(range(len(items)), key=lambda i: int(per_item[i][0]))
-                by_item = [0] * len(items)
-                for k, i in enumerate(order):
-                    by_item[i] = keys[k]
-                keys = by_item
-            return _layout(mask, per_item, keys, list(range(len(items))))
+            order = sorted(range(len(items)), key=lambda i: int(per_item[i][0]))
+            by_item = [0] * len(items)
+            for k, i in enumerate(order):
+                by_item[i] = keys[k]
+            return _layout(mask, per_item, by_item, list(range(len(items))))
     return _layout(mask, [positions], [media_key(prompt_digest)], [None])
