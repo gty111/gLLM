@@ -168,8 +168,6 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
 def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     monkeypatch, backend, temperature, top_k,
 ):
-    from gllm.runtime.input_data import InputData
-
     runner, seqs, hidden = _runner(monkeypatch, sparse=False)
     runner.memory_manager.dtype = torch.bfloat16
     runner.memory_manager.build_repetition_penalty_mask = lambda seqs, ids, rows, penalties: None
@@ -213,7 +211,6 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     monkeypatch, temperature, top_k,
 ):
     from gllm.layers import sampler as sampler_module
-    from gllm.runtime.input_data import InputData
 
     runner, seqs, hidden = _runner(monkeypatch, sparse=top_k == 20)
     vocab = 129  # Larger than the erroneous 65-slot route.
