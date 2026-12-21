@@ -383,11 +383,6 @@ class InputData:
         """Leading rows whose prompt is computed (decode or verify rows)."""
         return max(self.num_decodes, self.num_mtp_verify_rows)
 
-    def row_span(self, i: int):
-        """Row ``i``'s ``(start, end)`` token positions."""
-        start = int(self.row_ctx_cpu[i])
-        return start, start + int(self.row_qlen_cpu[i])
-
     def _materialize_staged(self, seqs, step, device, plan) -> None:
         n = len(seqs)
         meta = step.meta
@@ -772,7 +767,6 @@ class InputData:
         "prefill_max_query_len",
         "prefill_query_start_loc_cpu",
         "chunk_starts_cpu",
-        "chunk_seq_lens_cpu",
         "cu_seq_lens_cpu",
         "chunk_seq_tot",
         "chunk_max_seq_lens",
@@ -964,8 +958,7 @@ class InputData:
                 p = self.num_prefills
                 tables = torch.frombuffer(tables, dtype=torch.int32).pin_memory()
                 self.chunk_starts_cpu = tables[:c * p].view(c, p)
-                self.chunk_seq_lens_cpu = tables[c * p:2 * c * p].view(c, p)
-                self.cu_seq_lens_cpu = tables[2 * c * p:].view(c, p + 1)
+                self.cu_seq_lens_cpu = tables[c * p:].view(c, p + 1)
 
     def pad_for_cuda_graph(self, padded_size: int):
         """Pad input buffers to padded_size using dummy values.

@@ -294,10 +294,6 @@ class SleepAllocator:
     def is_sleeping(self, tag: Optional[str] = None) -> bool:
         return bool(self._sleeping) if tag is None else tag in self._sleeping
 
-    @property
-    def sleeping_tags(self) -> Tuple[str, ...]:
-        return tuple(sorted(self._sleeping))
-
     def tag_bytes(self, tag: str) -> int:
         """Physical bytes ``tag`` holds while awake."""
         return sum(

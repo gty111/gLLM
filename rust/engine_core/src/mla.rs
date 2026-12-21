@@ -8,8 +8,6 @@ pub struct ContextChunks {
     pub num_chunks: usize,
     /// Each chunk's first context token, the same for every row.
     pub starts: Vec<i32>,
-    /// Each row's context tokens in the chunk.
-    pub lens: Vec<i32>,
     /// `[chunks, rows + 1]`: each chunk's row offsets.
     pub offsets: Vec<i32>,
     /// Per chunk, the tokens of all rows and the most of one row.
@@ -38,7 +36,6 @@ pub fn context_chunks(ctx: &[i64], workspace: i64, page_size: i64) -> Result<Opt
     let mut out = ContextChunks {
         num_chunks: chunks,
         starts: Vec::with_capacity(chunks * rows),
-        lens: Vec::with_capacity(chunks * rows),
         offsets: Vec::with_capacity(chunks * (rows + 1)),
         totals: Vec::with_capacity(chunks),
         maxima: Vec::with_capacity(chunks),
@@ -50,7 +47,6 @@ pub fn context_chunks(ctx: &[i64], workspace: i64, page_size: i64) -> Result<Opt
         for &x in ctx {
             let len = (x.min(start + size) - start).max(0);
             out.starts.push(start as i32);
-            out.lens.push(len as i32);
             total += len;
             most = most.max(len);
             out.offsets.push(total as i32);
@@ -71,7 +67,6 @@ mod tests {
         let c = context_chunks(&[40, 0, 20], 40, 16).unwrap().unwrap();
         assert_eq!(c.num_chunks, 3);
         assert_eq!(c.starts, [0, 0, 0, 16, 16, 16, 32, 32, 32]);
-        assert_eq!(c.lens, [16, 0, 16, 16, 0, 4, 8, 0, 0]);
         assert_eq!(c.offsets, [0, 16, 16, 32, 0, 16, 16, 20, 0, 8, 8, 8]);
         assert_eq!(c.totals, [32, 20, 8]);
         assert_eq!(c.maxima, [16, 16, 8]);

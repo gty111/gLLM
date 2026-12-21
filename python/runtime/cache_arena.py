@@ -413,16 +413,6 @@ class ArenaSlotAllocator:
         if self.arena.allocator.retain_many(self.cache_type, ids) is None:
             raise RuntimeError(f"cannot retain occupied {self.cache_type} arena slots")
 
-    def free_many(self, ids: Iterable[int]) -> None:
-        """Return a cohort in one allocator transaction.
-
-        Sequence teardown commonly releases a contiguous KV page table.  The
-        arena allocator can coalesce those physical extents before updating
-        every registered cache-type grid, which is lost when callers invoke
-        ``free`` once per page.
-        """
-        self.arena.allocator.free(self.cache_type, ids)
-
     def is_free(self, id: int) -> bool:
         return self.arena.allocator.is_free(self.cache_type, id)
 

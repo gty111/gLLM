@@ -181,7 +181,7 @@ def test_mla_context_chunks_match_the_torch_reference():
         lens = (torch.min(ctx.unsqueeze(0), starts + size) - starts).clamp(min=0)
         cu = torch.zeros(num_chunks, len(ctx) + 1, dtype=torch.int32)
         torch.cumsum(lens, dim=1, out=cu[:, 1:], dtype=torch.int32)
-        return (num_chunks, starts.tolist(), lens.tolist(), cu.tolist(),
+        return (num_chunks, starts.tolist(), cu.tolist(),
                 lens.sum(dim=1).tolist(), lens.max(dim=1).values.tolist())
 
     rng = random.Random(0)
@@ -194,6 +194,6 @@ def test_mla_context_chunks_match_the_torch_reference():
         c, tables, totals, maxima = mla_context_chunks(ctx, 1 << 17, page)
         p = len(ctx)
         t = np.frombuffer(tables, dtype=np.int32)
-        got = (c, t[:c * p].reshape(c, p).tolist(), t[c * p:2 * c * p].reshape(c, p).tolist(),
-               t[2 * c * p:].reshape(c, p + 1).tolist(), totals, maxima)
+        got = (c, t[:c * p].reshape(c, p).tolist(),
+               t[c * p:].reshape(c, p + 1).tolist(), totals, maxima)
         assert got == reference(ctx, 1 << 17, page)

@@ -81,8 +81,6 @@ class MultiModalEmbeddingCache:
         self.max_entries = max_entries
         self.max_bytes = int(max_mb * 1024 * 1024)
         self._cur_bytes = 0
-        self.hits = 0
-        self.misses = 0
 
     @staticmethod
     def _size_of(value) -> int:
@@ -99,9 +97,7 @@ class MultiModalEmbeddingCache:
             return None
         v = self._cache.get(key)
         if v is None:
-            self.misses += 1
             return None
-        self.hits += 1
         self._cache.move_to_end(key)
         return v
 

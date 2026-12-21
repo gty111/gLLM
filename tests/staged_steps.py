@@ -124,7 +124,8 @@ def take_pages(manager, n: int) -> list:
 
 def return_pages(manager, pages) -> None:
     segment = getattr(manager, "segment", manager)
-    segment.id_allocator.free_many(int(p) for p in pages)
+    for p in pages:
+        segment.id_allocator.free(int(p))
 
 
 def take_blocks(segment, n: int, *, snapshot: bool = False) -> list:
@@ -138,7 +139,8 @@ def take_blocks(segment, n: int, *, snapshot: bool = False) -> list:
 
 def return_blocks(segment, blocks, *, snapshot: bool = False) -> None:
     kind = segment.snapshot_arena_type if snapshot else segment.arena_type
-    blocks = [b for b in blocks if b is not None and b != segment.dummy_working_slot]
+    # Slot 0 is the padding sentinel and never handed back.
+    blocks = [b for b in blocks if b is not None and b != 0]
     if blocks:
         segment.reset_blocks(blocks)
         segment.cache_arena.allocator.free(kind, blocks)
