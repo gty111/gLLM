@@ -81,7 +81,7 @@ def test_stale_draft_seed_is_never_a_relay_hit():
     plan = SimpleNamespace(meta=rows, view=lambda name: np.array([seq._core_req]))
     runner._mtp_staged = lambda nd: (plan, None)
     with pytest.raises(RuntimeError, match="draft seeds"):
-        runner._mtp_step_inputs([seq], async_publish=False)
+        runner._mtp_step_inputs([seq])
 
 
 def test_verify_graph_reserves_the_full_qsa_prefix_window():

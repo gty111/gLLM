@@ -388,7 +388,7 @@ class CacheArena:
 
 
 class ArenaSlotAllocator:
-    """``IDAllocator``-compatible facade for one registered cache type."""
+    """Slot allocator of one registered cache type."""
 
     def __init__(self, arena: CacheArena, cache_type: str):
         self.arena = arena
@@ -425,9 +425,6 @@ class ArenaSlotAllocator:
 
     def is_free(self, id: int) -> bool:
         return self.arena.allocator.is_free(self.cache_type, id)
-
-    def get_num_used_ids(self):
-        return self.arena.allocator.num_used_physical_pages
 
     def get_num_free_ids(self):
         return self.arena.allocator.num_available_slots(self.cache_type)

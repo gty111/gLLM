@@ -150,7 +150,6 @@ class Qwen38DSparkConfig:
         )
 
 
-
 def _spread_target_layers(num_target_layers: int, num_draft_layers: int) -> list[int]:
     """Evenly spaced target taps, matching SpecForge's own default.
 
@@ -203,10 +202,6 @@ class Qwen38DSparkMarkovHead(nn.Module):
         self.markov_rank = markov_rank
         self.markov_w1 = VocabParallelEmbedding(vocab_size, markov_rank)
         self.markov_w2 = ParallelLMHead(vocab_size, markov_rank)
-
-    def step_bias(self, prev_token_ids: torch.Tensor) -> torch.Tensor:
-        """``[B]`` token ids -> ``[B, vocab]`` additive logit bias."""
-        return self.markov_w2(self.markov_w1(prev_token_ids))
 
 
 class Qwen38DSparkConfidenceHead(nn.Module):

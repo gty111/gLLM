@@ -395,8 +395,7 @@ class MmMixin:
         ``pixel_values`` (patchified, ``[sum(t*h*w), 3, ps, ps]``) plus
         ``grid_thws`` (``[num_items, 3]``; video chunks have ``t>1``). We build
         one combined media list in embed order -- all images first, then every
-        video's temporal chunks -- matching ``build_kimi_input_ids``'s
-        placeholder order and ``embed_multimodal``'s iteration. ``grid_thws`` is
+        video's temporal chunks -- matching the prompt's placeholder order and ``embed_multimodal``'s iteration. ``grid_thws`` is
         surfaced as ``image_grid_thw`` so the generic content-hashing path
         (``prod(dim=-1)`` + ``split``) covers every item, while ``grid_thws``
         stays in ``mm_input`` for ``embed_multimodal``.

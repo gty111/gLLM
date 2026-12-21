@@ -13,11 +13,6 @@ def _send_tensors(output):
     return (output,)
 
 
-def send_pp_data(output, dst):
-    for tensor in _send_tensors(output):
-        dist.isend(tensor, dst)
-
-
 def send_pp_data_async(output, dst):
     """Enqueue PP activations and order output-buffer reuse on this stream."""
     works = [dist.isend(tensor, dst) for tensor in _send_tensors(output)]
@@ -42,8 +37,7 @@ def recv_pp_data_async(
 ):
     """Enqueue a pipeline activation receive on the current CUDA stream.
 
-    Unlike :func:`recv_pp_data`, this does not make the worker thread wait for
-    the upstream stage.  NCCL establishes the dependency on the current stream,
+    This does not make the worker thread wait for the upstream stage.  NCCL establishes the dependency on the current stream,
     so the model forward enqueued immediately afterwards consumes the received
     activation in-order.
     """
@@ -54,11 +48,6 @@ def recv_pp_data_async(
     for work in works:
         work.wait()
     return works
-
-
-def get_first_pp_rank():
-    """Global rank of this ``(dp, tp)`` column's first pipeline stage."""
-    return get_rank() - get_pp_rank() * _pp_stage_size()
 
 
 def get_last_pp_stage_rank():
@@ -118,11 +107,6 @@ def warmup_pp_communicators():
     torch.cuda.synchronize()
 
 
-def recv_pp_data(src, num_tokens, recv_hidden_states, recv_residual, has_residual):
-    for buffer in _recv_buffers(num_tokens, recv_hidden_states, recv_residual, has_residual):
-        dist.recv(buffer, src)
-
-
 def send_obj_list(obj_list, dst):
     dist.send_object_list(obj_list, dst=dst)
 
@@ -175,14 +159,6 @@ _TP_GROUP = None
 # uses this dedicated group for one broadcast instead of ``pp_size-1`` P2P
 # sends.
 _PP_GROUP = None
-# Dedicated TP communicator for the per-iter IPC broadcast (rank 0 ->
-# PP=0 TP peers). It covers the same ranks as ``_TP_GROUP`` but is a
-# *separate* NCCL communicator so its kernels don't queue behind the
-# forward path's all_reduces. Empirically, sharing a communicator
-# pushed each broadcast to ~6 ms (the .item() readback waited for the
-# previous iter's per-layer ARs to drain on the same NCCL stream); on
-# a dedicated group the same broadcast finishes in ~10-20 us.
-_IPC_TP_GROUP = None
 # DP process group: the ranks that share this replica's ``tp_rank`` across all
 # DP groups (``{d*tp_size + tp_rank : d in range(dp_size)}``). Used by the MoE
 # to all-gather tokens across the DP dimension. ``None`` outside DP.
@@ -213,10 +189,6 @@ def get_tp_rank():
 
 def get_ep_rank():
     return _EP_RANK
-
-
-def get_dp_rank():
-    return _DP_RANK
 
 
 def get_dp_size():
@@ -298,7 +270,7 @@ def init_dp_ep(
     """
     global _DP_RANK, _DP_SIZE, _DP_GROUP, _EP_RANK, _EP_SIZE, _EP_GROUP, _USE_EP
     global _RANK, _WORLD_SIZE, _TP_SIZE, _PP_SIZE, _TP_RANK, _PP_RANK, _LOCAL_RANK
-    global _TP_GROUP, _IPC_TP_GROUP, _PP_GROUP, _ASSIGNED_LAYERS
+    global _TP_GROUP, _PP_GROUP, _ASSIGNED_LAYERS
 
     stage_size = dp_size * tp_size
     world_size = pp_size * stage_size
@@ -336,8 +308,7 @@ def init_dp_ep(
     def _stage_base(pp):
         return pp * stage_size
 
-    # TP subgroups (attention / embedding / lm-head + a separate IPC
-    # communicator for the input broadcast; see ``_IPC_TP_GROUP``).
+    # TP subgroups (attention / embedding / lm-head).
     tp_groups = [
         [_stage_base(pp) + d * tp_size + t for t in range(tp_size)]
         for pp in range(pp_size)
@@ -347,10 +318,6 @@ def init_dp_ep(
         g = dist.new_group(ranks)
         if global_rank in ranks:
             _TP_GROUP = g
-    for ranks in tp_groups:
-        g = dist.new_group(ranks)
-        if global_rank in ranks:
-            _IPC_TP_GROUP = g
 
     # DP subgroups (MoE token all-gather across the DP dimension, per stage).
     dp_groups = [
@@ -533,10 +500,6 @@ def get_ep_size():
     return _EP_SIZE
 
 
-def get_assigned_layers():
-    return _ASSIGNED_LAYERS
-
-
 def get_tp_group():
     return _TP_GROUP
 
@@ -545,32 +508,17 @@ def get_pp_group():
     return _PP_GROUP
 
 
-def get_ipc_tp_group():
-    """Process group used by :meth:`zmqComm.send_input_to_tp`.
-
-    Same ranks as :func:`get_tp_group` but a different NCCL
-    communicator -- see ``_IPC_TP_GROUP`` for why this matters.
-    """
-    return _IPC_TP_GROUP
-
-
 def init_tp_group():
-    global _TP_GROUP, _IPC_TP_GROUP, _PP_GROUP
+    global _TP_GROUP, _PP_GROUP
     tp_groups = [
         list(range(_pp_rank * get_tp_size(), (_pp_rank + 1) * get_tp_size()))
         for _pp_rank in range(get_pp_size())
     ]
-    # Two passes so that ``dist.new_group`` is called the same number of
-    # times on every rank (it is collective). Order matters: forward AR
-    # uses _TP_GROUP, IPC broadcast uses _IPC_TP_GROUP.
+    # ``dist.new_group`` is collective: every rank creates every group.
     for tp_ranks in tp_groups:
         tp_group = dist.new_group(tp_ranks)
         if _RANK in tp_ranks:
             _TP_GROUP = tp_group
-    for tp_ranks in tp_groups:
-        ipc_group = dist.new_group(tp_ranks)
-        if _RANK in tp_ranks:
-            _IPC_TP_GROUP = ipc_group
     pp_groups = [
         [pp_rank * get_tp_size() + tp_rank for pp_rank in range(get_pp_size())]
         for tp_rank in range(get_tp_size())
@@ -592,7 +540,7 @@ def init_dist(
     master_port,
     assigned_layers,
 ):
-    global _RANK, _PP_RANK, _TP_RANK, _PP_SIZE, _TP_SIZE, _WORLD_SIZE, _ASSIGNED_LAYERS, _LOCAL_RANK, _TP_GROUP
+    global _RANK, _PP_RANK, _TP_RANK, _PP_SIZE, _TP_SIZE, _WORLD_SIZE, _ASSIGNED_LAYERS, _LOCAL_RANK
     global _EP_SIZE, _EP_RANK, _USE_EP
     _RANK = pp_rank * tp_size + tp_rank
     _PP_RANK = pp_rank

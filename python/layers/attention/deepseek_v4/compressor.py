@@ -362,7 +362,6 @@ class DeepseekV4Compressor(torch.nn.Module):
             requires_grad=False,
         )
 
-
     def project(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         hidden_fp32 = hidden_states.float()
         return self.wkv(hidden_fp32), self.wgate(hidden_fp32)
@@ -390,25 +389,6 @@ class DeepseekV4Compressor(torch.nn.Module):
             return rotate_and_quantize(value)
         fp8_fake_quantize_inplace(value[..., : -self.rope_dim], group_size=64)
         return value
-
-    def prefill_batch(
-        self,
-        hidden_states: torch.Tensor,
-        frequencies: torch.Tensor,
-        lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, CompressorState, torch.Tensor]:
-        """Compress a padded variable-length prefill batch in one pass."""
-        kv, score = self.project(hidden_states)
-        compressed, state, counts = compress_prefill_batch(
-            kv, score, self.ape, self.compress_ratio, lengths
-        )
-        expected = hidden_states.shape[1] // self.compress_ratio
-        if frequencies.shape[0] != expected:
-            raise ValueError(
-                f"compressor prefill needs {expected} RoPE rows, got "
-                f"{frequencies.shape[0]}"
-            )
-        return self._finalize(compressed, frequencies), state, counts
 
     def prefill_continue_batch(
         self,

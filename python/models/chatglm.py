@@ -1,4 +1,3 @@
-from copy import deepcopy
 
 import torch
 from torch import nn
@@ -293,29 +292,3 @@ class ChatGLMForCausalLM(StandardCausalLMMixin, nn.Module):
                 else k
             ),
         )
-
-    def process_response(self, output, history):
-        content = ""
-        history = deepcopy(history)
-        for response in output.split("<|assistant|>"):
-            if "\n" in response:
-                metadata, content = response.split("\n", maxsplit=1)
-            else:
-                metadata, content = "", response
-            if not metadata.strip():
-                content = content.strip()
-                history.append(
-                    {"role": "assistant", "metadata": metadata, "content": content}
-                )
-                content = content.replace("[[训练时间]]", "2023年")
-            else:
-                history.append(
-                    {"role": "assistant", "metadata": metadata, "content": content}
-                )
-                if history[0]["role"] == "system" and "tools" in history[0]:
-                    content = "\n".join(content.split("\n")[1:-1])
-                    parameters = eval(content)
-                    content = {"name": metadata.strip(), "parameters": parameters}
-                else:
-                    content = {"name": metadata.strip(), "content": content}
-        return content, history

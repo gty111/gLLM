@@ -42,10 +42,6 @@ class NativeCacheType:
     def cached_priority(self):
         return self.allocator._core.priorities(self.index)
 
-    @property
-    def free_heap(self):
-        return self.allocator._core.heap(self.index)
-
 
 class NativeCacheArenaAllocator:
     backend = "rust"
@@ -84,17 +80,6 @@ class NativeCacheArenaAllocator:
     def set_evictor(self, name, callback):
         self.cache_type(name).evictor = callback
 
-    def set_reclaimer(self, name, callback, reclaimable_count=None):
-        group = self.cache_type(name)
-        group.reclaimer = callback
-        group.reclaimable_count = reclaimable_count
-
-    @staticmethod
-    def _extent(group, slot):
-        if not 0 <= slot < group.num_slots:
-            raise IndexError(f"{group.name} slot {slot} outside [0, {group.num_slots})")
-        return slot * group.pages_per_slot, (slot + 1) * group.pages_per_slot
-
     @staticmethod
     def _slots(slots):
         return slots if isinstance(slots, (list, tuple)) else list(slots)
@@ -107,9 +92,6 @@ class NativeCacheArenaAllocator:
 
     def _update_candidates(self, start, end, delta):
         """Compatibility observation hook; Rust has already updated the grids."""
-
-    def _update_cached_priorities(self, start, end):
-        """Compatibility observation hook; priorities are updated in Rust."""
 
     def _emit_changes(self, delta):
         # Preserve diagnostic hooks without crossing Python once per page.
@@ -199,10 +181,6 @@ class NativeCacheArenaAllocator:
     @property
     def num_used_physical_pages(self):
         return self._core.status()[0]
-
-    @property
-    def num_non_reclaimable_physical_pages(self):
-        return self.num_used_physical_pages - sum(self._reclaimable_pages(g) for g in self._groups)
 
     @property
     def _owners(self):

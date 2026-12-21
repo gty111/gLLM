@@ -92,13 +92,6 @@ class DeepseekV4KVCacheConfig:
     def num_c128_layers(self) -> int:
         return len(self._c128_layers)
 
-    def compressed_bank(self, layer_id: int) -> tuple[str, int] | None:
-        if layer_id in self._c4_layers:
-            return "dsv4_c4", self._c4_layers[layer_id]
-        if layer_id in self._c128_layers:
-            return "dsv4_c128", self._c128_layers[layer_id]
-        return None
-
     @staticmethod
     def compressed_rows_per_page(page_size: int, ratio: int) -> int:
         return max(1, (int(page_size) + int(ratio) - 1) // int(ratio))
@@ -803,7 +796,6 @@ class Segment:
             device=self.dsv4_device,
         )
 
-
     def store_dsv4_compressed(
         self,
         layer_id: int,
@@ -1469,9 +1461,6 @@ class MemoryManager:
             ),
             prefer_high=True,
         )
-
-    def get_sizeof_KV_per_page(self):  # Bytes
-        return self._kv_cache_layout().entry_bytes
 
     def store_index_k(
         self,
