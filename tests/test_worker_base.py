@@ -201,16 +201,8 @@ def test_tp_fan_out_sends_arena_media_to_peers_on_other_nodes(monkeypatch):
     assert got["image_grid_thw"].tolist() == [[1, 1, 2]]
 
 
-def _disagg_runner(registered):
-    mr = SimpleNamespace(
-        uses_mrope=True,
-        model=SimpleNamespace(
-            config=SimpleNamespace(image_token_id=126, video_token_id=127,
-                                   vision_config=SimpleNamespace(spatial_merge_size=1)),
-            get_mm_placeholder_token_ids=lambda: [126, 127]),
-        disagg_register=lambda seq_id, state: registered.append((seq_id, state)),
-    )
-    return mr
+def _disagg_runner():
+    return SimpleNamespace(uses_mrope=True)
 
 
 def _disagg_frame(*seq_ids):
@@ -233,8 +225,8 @@ def test_tp_peer_rebuilds_disagg_admissions_from_the_wire(monkeypatch):
            ([1, 2, 3, 4], [0] * 4, [0, 1, 2, 3]), [(1, 5)], ([1, 1, 2, 2, 0], -2))
     tp0_seq = wire.decode_input(frame).schedule_lists[0]
     tp0_seq.mm_items = None
-    tp0_seq, tp0_state = admit_seq(_disagg_runner([]), tp0_seq, *raw)
-    events = DisaggEvents(admits=[(tp0_seq, tp0_state)], admitted=[(7, *raw)],
+    tp0_seq = admit_seq(_disagg_runner(), tp0_seq, *raw)
+    events = DisaggEvents(admits=[tp0_seq], admitted=[(7, *raw)],
                           emb_ready=[(7, 0, 0, 4, True)], dropped=[9])
     driver = IPCPackage([])
     driver.log = None
@@ -244,21 +236,13 @@ def test_tp_peer_rebuilds_disagg_admissions_from_the_wire(monkeypatch):
         [_Frame(p) for p in _pack_tp_input(driver, [], [])],
     ])
 
-    seen = []
-
-    class Peer(Worker):
-        # As the engine-core worker does: read the events after the base.
-        def _apply_disagg_events(self, events):
-            Worker._apply_disagg_events(self, events)
-            seen.extend(seq.seq_id for seq, _ in events.admits)
-
     monkeypatch.setattr(worker_mod, "get_tp_size", lambda: 2)
     monkeypatch.setattr(worker_mod, "get_tp_rank", lambda: 1)
-    registered, admitted = [], []
-    peer = Peer.__new__(Peer)
+    landed, admitted = [], []
+    peer = Worker.__new__(Worker)
     peer.rank, peer._is_disagg_lm, peer._disagg_coord = 1, True, None
-    peer.model_runner = _disagg_runner(registered)
-    peer.model_runner.disagg_mark_ready = lambda *args: None
+    peer.model_runner = _disagg_runner()
+    peer._disagg_landed = landed.extend
     peer.scheduler = SimpleNamespace(add_new_requests=admitted.extend)
     peer.comm = SimpleNamespace(recv_input_from_tp=lambda: next(fan_outs))
     peer._polls_frontend = lambda: False
@@ -269,19 +253,13 @@ def test_tp_peer_rebuilds_disagg_admissions_from_the_wire(monkeypatch):
     assert sorted(peer._disagg_pending) == [7, 9, 11] and admitted == []
     peer.recv_ipc_package()  # TP0's events
     (seq,) = admitted
-    assert seen == [7]
     assert sorted(peer._disagg_pending) == [11]
     for name in ("seq_id", "token_ids", "hash_token_ids", "raw_prompt_len",
                  "prompt_len", "output_len", "mrope_delta", "mm_items", "mm_contents"):
         assert getattr(seq, name) == getattr(tp0_seq, name), name
     assert seq.mrope_table.tolist() == tp0_seq.mrope_table.tolist()
-    ((seq_id, state),) = registered
-    assert seq_id == 7
-    assert state.item_span == tp0_state.item_span == [(1, 5)]
-    assert torch_equal(state.is_multimodal_cpu, tp0_state.is_multimodal_cpu)
+    assert seq._remote_spans == tp0_seq._remote_spans == [(1, 5)]
+    assert seq._media.core_items() == tp0_seq._media.core_items() == [(7, 4, 1, 5)]
+    # The peer's core hears which rows landed, as TP0's does.
+    assert landed == [(7, 0, 0, 4, True)]
 
-
-def torch_equal(a, b):
-    import torch
-
-    return torch.equal(a, b)

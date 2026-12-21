@@ -61,8 +61,7 @@ def _disagg_admit(seq, image_tokens, output_len):
 
 def test_disagg_admission_takes_the_control_planes_record():
     seq = received([1, 126, 2], None, context=8)
-    admitted, state = _disagg_admit(seq, 4, 2)
-    assert admitted is seq
+    assert _disagg_admit(seq, 4, 2) is seq
     assert seq.token_ids == [1, 126, 126, 126, 126, 2]
     assert seq.hash_token_ids == [1] + [1 << 30 | 5] * 4 + [2]
     assert seq.raw_prompt_len == seq.prompt_len == 6 and seq.output_len == 2
@@ -70,8 +69,8 @@ def test_disagg_admission_takes_the_control_planes_record():
     assert seq.mrope_table.tolist() == [[1, 1, 2, 2, 0]] and seq.mrope_delta == -2
     assert seq._media.core_items() == [(5, 4, 1, 5)]
     assert seq._media.core_placeholders() == ([1, 2, 3, 4], [0] * 4, [0, 1, 2, 3])
-    assert state.item_span == [(1, 5)] and state.prompt_len == 6
-    assert state.is_multimodal_cpu.tolist() == [False, True, True, True, True, False]
+    # The engine core gates prefill on the image's rows from the encoder.
+    assert seq._remote_spans == [(1, 5)]
 
 
 @pytest.mark.parametrize("device", ["cpu"])
@@ -160,7 +159,7 @@ def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
     coordinator.recv = SimpleNamespace(nixl=SimpleNamespace(poll_notifs=lambda: {}))
     coordinator.ctl = SimpleNamespace(
         # seq 3 was aborted by its client: it is no longer in ``_seqs``.
-        poll=lambda *args: ([(1, None), (4, None)], [], [], [], [], [],
+        poll=lambda *args: ([(1, None), (4, None)], [], [], [], [],
                             [(2, "invalid_request", "too large"), (3, "internal_error", "gone")]),
         admit_failed=failed.append,
     )
@@ -168,12 +167,12 @@ def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
     def admit(mr, seq, _):
         if seq == "long":
             raise ValueError("Input length (9) leaves no output space")
-        return seq, None
+        return seq
 
     monkeypatch.setattr(lm_manager, "admit_seq", admit)
     coordinator.mr = None
     events = coordinator.poll()
-    assert events.admits == [("ok", None)] and failed == [1]
+    assert events.admits == ["ok"] and failed == [1]
     # The other TP ranks admit seq 4 too and forget the requests TP0 dropped.
     assert events.admitted == [(4, None)] and events.dropped == [1, 2]
     errors = coordinator.take_errors()

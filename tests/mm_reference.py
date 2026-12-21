@@ -160,7 +160,7 @@ def runner_media_rows(runner, seqs, rows, num_decodes: int):
     """:func:`media_rows` as the engine core describes them for ``runner``
     (a stub multimodal runner whose plan reads are ``runner.plan_reads``)."""
     cfg = runner.mm_rows_config()
-    ready = {sid: runner._disagg_ready_len(st) for sid, st in runner.disagg_embeds.items()}
+    ready = dict(getattr(runner, "prefill_limits", {}))
     return media_rows(seqs, rows, num_decodes, placeholders=cfg[0], mrope=cfg[1],
                       tokens_per_second=cfg[2], mtp=cfg[3],
                       reads=getattr(runner, "plan_reads", {}),

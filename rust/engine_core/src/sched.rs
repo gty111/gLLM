@@ -342,6 +342,16 @@ impl Core {
         self.mm_rows = Some(cfg);
     }
 
+    /// Rows `[0, rows)` of media item `idx` of request `seq_id` landed
+    /// from an outside encoder (`done`: all of them); its prefill may go up
+    /// to the first row still missing. Unknown requests are ignored: the
+    /// request may have finished.
+    pub fn media_landed(&mut self, seq_id: u64, idx: usize, rows: usize, done: bool) {
+        if let Some(&r) = self.by_seq.get(&seq_id) {
+            self.rq_mut(r).note_arrival(idx, rows, done);
+        }
+    }
+
     /// Bound how far a request's prefill may advance, or lift the bound.
     /// Unknown requests are ignored: the request may have finished.
     pub fn set_prefill_limit(&mut self, seq_id: u64, limit: Option<usize>) {

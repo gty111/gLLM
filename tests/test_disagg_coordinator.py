@@ -202,9 +202,9 @@ def test_image_request_from_job_to_admission(lm):
 
     lm.nixl.notifs = [b"emb:5:0"]
     events = lm.poll_until(lambda e: e.admits)
-    [(admitted, state)] = events.admits
+    [admitted] = events.admits
     assert admitted is seq and seq.token_ids == [1] + [IMAGE] * 6 + [2]
-    assert state.item_span == [(1, 7)]
+    assert seq._remote_spans == [(1, 7)]
     # The TP peers' admission, as the control plane built it: six rows of
     # one item, no rotary table for a model without multimodal positions.
     [(seq_id, _, _, _, items, placeholders, _, rotary)] = events.admitted

@@ -28,7 +28,8 @@ def _make_mm_runner(uses_mrope, tuple_output):
     runner.uses_mrope = uses_mrope
     runner.hidden_size = 4
     runner.input_hidden_states = torch.empty((32, 4))
-    runner._init_disagg_state()
+    # Prefill bound per sequence while an encoder's rows are on the way.
+    runner.prefill_limits = {}
     # Media rows live in arena slots of 2 rows (``mm_slots.place`` fills them).
     runner._mm_pool = torch.zeros((16, 2, 8))
     runner._mm_rows_per_slot = 2

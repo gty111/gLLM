@@ -304,8 +304,6 @@ pub struct Events {
     /// `(seq_id, item_idx, content key, pages)`: claim media slots, in order;
     /// once one fails the rest fail too. A cached item needs no write.
     pub allocs: Vec<(u64, u32, u64, usize)>,
-    /// An admitted request's item is encoded again; its rows land anew.
-    pub refetch: Vec<Key>,
     /// `(seq_id, item_idx, row_start, row_end, final)`: rows landed.
     pub emb_ready: Vec<(u64, u32, u64, u64, bool)>,
     /// `(seq_id, item_idx, complete)`: no encoder writes the item's pages
@@ -356,7 +354,6 @@ pub struct Coordinator {
     /// Admitted with every row in, until they leave the core: a recompute
     /// may need an item encoded again.
     done: IndexMap<u64, Handle>,
-    refetched: Vec<Key>,
     orphans: VecDeque<MmItemMeta>,
     /// Requests an item's meta rules out (too large, malformed, or failed
     /// for good by its encoder).
@@ -380,7 +377,6 @@ impl Coordinator {
             requested: HashMap::new(),
             writing: IndexSet::new(),
             done: IndexMap::new(),
-            refetched: Vec::new(),
             orphans: VecDeque::new(),
             rejected: Vec::new(),
             outbox: Vec::new(),
@@ -870,7 +866,6 @@ impl Coordinator {
             }
             self.send_job(h, idx as usize, None);
             self.page_q.push((h, idx));
-            self.refetched.push((seq_id, idx));
             debug!("[lm-disagg {}] refetch seq={seq_id} item={idx}", self.lm());
         }
     }
@@ -1113,7 +1108,6 @@ impl Coordinator {
             }
         }
         self.unpin_settled(&mut events);
-        events.refetch = std::mem::take(&mut self.refetched);
         self.request_pages(media_slots, &mut events);
         self.send_targets(opened);
 
@@ -1717,7 +1711,6 @@ mod tests {
         assert_eq!(msgs[0], ("enc0".into(), JobMessage::Cancel((1, 0))));
         assert!(matches!(&msgs[1], (_, JobMessage::Job(j)) if j.key() == (1, 0)));
         let ev = poll(&mut c, vec![], &[], &[]);
-        assert_eq!(ev.refetch, vec![(1, 0)]);
         assert_eq!(ev.allocs.len(), 1);
         let gate = c.on_pages(&ev.allocs, vec![Some((false, vec![7]))])[0];
         poll(&mut c, vec![], &[], &[gate]);
@@ -2007,7 +2000,6 @@ pub mod python {
     type EventTuple = (
         Vec<AdmitTuple>,
         Vec<(u64, u32, u64, usize)>,
-        Vec<Key>,
         Vec<(u64, u32, u64, u64, bool)>,
         Vec<(u64, u32, bool)>,
         Vec<u64>,
@@ -2190,8 +2182,9 @@ pub mod python {
             self.coord.submit(seq_id, token_ids, items, Budget { max_len, requested: requested_output });
         }
 
-        /// One control-plane step: `(admits, allocs, refetch, emb_ready,
-        /// unpins, aborts, dropped)`.
+        /// One control-plane step: `(admits, allocs, emb_ready, unpins,
+        /// aborts, dropped)`. An item encoded again is claimed again (in
+        /// `allocs`); the engine core then waits for its rows anew.
         fn poll(
             &mut self,
             media_slots: usize,
@@ -2211,7 +2204,7 @@ pub mod python {
                 })
                 .collect();
             let dropped = ev.dropped.into_iter().map(|(id, why)| (id, why.code.to_owned(), why.message)).collect();
-            (admits, ev.allocs, ev.refetch, ev.emb_ready, ev.unpins, ev.aborts, dropped)
+            (admits, ev.allocs, ev.emb_ready, ev.unpins, ev.aborts, dropped)
         }
 
         /// The cores claimed `requests` (`results`: `(cached, pages)` or

@@ -1,7 +1,6 @@
 import pytest
 import torch
 
-from gllm.disagg.runner_mixin import DisaggSeqState
 from gllm.multimodal.media import local_media
 from gllm.runtime.sequence import GenerationSequence
 from mm_reference import mrope_segments, span_positions
@@ -170,25 +169,18 @@ def test_disaggregated_items_read_from_their_slots(make_mm_runner):
     media_of(seq, [(2, 4), (6, 8)])
     # Item 0 in slot 2, item 1 in slot 0 (slots need not be in order).
     place(runner, seq, features, [[2], [0]])
-    state = DisaggSeqState(
-        num_items=2, item_span=[(2, 4), (6, 8)], item_ready=[True, False],
-        is_multimodal_cpu=mask, prompt_len=len(tokens), item_rows=[2, 0],
-    )
-    runner.disagg_register(seq.seq_id, state)
+    # The engine core bounds prefill at item 1 until its rows land.
+    runner.prefill_limits[seq.seq_id] = 6
     seq.mrope_table, seq.mrope_delta = mrope_segments(
         tokens, [[1, 1, 2]], [[1, 1, 2]], image_token_id=126, video_token_id=127, spatial_merge_size=1)
     expected = weight[torch.tensor(tokens).masked_fill(mask, 0)].clone()
     expected[mask] = features
     for start, end in [(0, 3), (3, 6), (6, 9)]:
-        assert runner.disagg_prefill_limit(seq) >= end or start == 6
         if start == 6:
-            runner.disagg_mark_ready(seq.seq_id, 1, 2, True)
+            del runner.prefill_limits[seq.seq_id]
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
         output, positions = runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
         torch.testing.assert_close(output, expected[start:end])
         torch.testing.assert_close(positions, torch.from_numpy(span_positions(seq.mrope_table, start, end)))
     assert [len(x) for x in calls] == [3, 3, 3]
-    # Encoded again: its rows land anew before a prefill may read them.
-    runner.disagg_refetch(seq.seq_id, 0)
-    assert runner.disagg_prefill_limit(seq) == 2

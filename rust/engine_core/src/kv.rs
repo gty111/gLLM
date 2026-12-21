@@ -454,13 +454,15 @@ impl KvCache {
         idx: u32,
         key: u64,
         count: usize,
-        req: Option<&mut Request>,
+        mut req: Option<&mut Request>,
     ) -> Result<Option<MediaClaim>> {
-        if let Some(req) = &req {
+        if let Some(req) = req.as_deref_mut() {
             match req.media.get(idx as usize) {
                 // Found again since it was wanted: nothing to write.
                 Some(u) if u.key == key && u.item.is_some() => {
                     let slots = self.item(u.item.unwrap()).slots.clone();
+                    let rows = u.rows;
+                    req.note_arrival(idx as usize, rows, true);
                     return Ok(Some((true, slots, Vec::new(), Vec::new())));
                 }
                 Some(u) if u.key == key => {}
@@ -506,6 +508,9 @@ impl KvCache {
             Some(req) => {
                 req.media[idx as usize].item = Some(id);
                 req.media[idx as usize].wanted = false;
+                // Filled again: prefill waits for the rows, unless cached.
+                let (cached, rows) = (claim.0, req.media[idx as usize].rows);
+                req.note_arrival(idx as usize, if cached { rows } else { 0 }, cached);
             }
             None => self.mm.as_mut().unwrap().claims.entry(seq_id).or_default().push((idx, id)),
         }

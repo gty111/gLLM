@@ -412,33 +412,28 @@ class Worker(TorchProfilerMixin):
         """Apply one iteration's fanned-out disagg events on this column.
 
         Runs identically on every PP0 TP rank (TP0 applies the objects it
-        built; peers theirs, rebuilt from the wire form). ``ADMIT``
-        registers the gate state + adds the expanded seq to this column's
-        scheduler; ``ALLOC`` / ``UNPIN`` claim and release media slots in
-        *this rank's* engine core; ``EMB_READY`` advances readiness (the rows
-        are read in place later).
+        built; peers theirs, rebuilt from the wire form). ``ADMIT`` adds the
+        expanded seq to this column's scheduler; ``ALLOC`` / ``UNPIN`` claim
+        and release media slots in *this rank's* engine core; ``EMB_READY``
+        tells the core which rows landed, which bounds the seq's prefill
+        (the rows are read in place later).
         Keeping all of them on the same fanned-out stream guarantees every
         column mutates its scheduler / model runner / arena in lockstep.
         """
         if not events:
             return
-        mr = self.model_runner
         if events.allocs:
             pages = self._disagg_claim(events.allocs)
             if self._disagg_coord is not None:
                 self._disagg_coord.on_pages(events.allocs, pages)
-        for seq, state in events.admits:
-            mr.disagg_register(seq.seq_id, state)
-            self.scheduler.add_new_requests([seq])
-        for seq_id, idx in events.refetch:
-            mr.disagg_refetch(seq_id, idx)
-        for seq_id, idx, _lo, hi, final in events.emb_ready:
-            mr.disagg_mark_ready(seq_id, idx, hi, final)
+        if events.admits:
+            self.scheduler.add_new_requests(events.admits)
+        self._disagg_landed(events.emb_ready)
         if events.aborts:
             # An admitted seq whose encode failed unrecoverably (coordinator
             # watchdog gave up). Drop it from every column's scheduler in this
             # same iteration; the core's abort -> ``model_runner.free``
-            # reclaims its page / SSM slot + disagg state on each rank.
+            # reclaims its page / SSM slot on each rank.
             self.scheduler.add_abort_ids(events.aborts)
         # After the admits, which hand the requests their claimed slots.
         self._disagg_unpin(events.unpins)
