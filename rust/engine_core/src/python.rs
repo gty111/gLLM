@@ -499,6 +499,13 @@ impl EngineCore {
         self.core.spec_stats
     }
 
+    /// `(drafts, accepted draft tokens, per-position accept counts)` of the
+    /// verify rows collected since the last call.
+    fn take_spec_accept(&mut self) -> (u64, u64, Vec<u64>) {
+        let a = std::mem::take(&mut self.core.spec_accept);
+        (a.drafts, a.accepted, a.per_pos)
+    }
+
     #[getter]
     fn cache_stats(&self) -> (usize, usize) {
         (self.core.kv.num_allocated_pages, self.core.kv.num_hit_pages)

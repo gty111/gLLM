@@ -265,86 +265,30 @@ class MtpMixin:
             raise RuntimeError("MTP async state is not installed")
         # The engine core names each row's row in the predecessor's state.
         plan = self._mtp_staged_step[0]
-        remapped = state.remap(plan.view("prev_row")[:nd].tolist())
-        if state.seq_ids != tuple(plan.view("seq")[:nd].tolist()):
-            raise RuntimeError("the engine core's MTP cohort rows name other requests")
-        return remapped
+        return state.remap(
+            plan.view("prev_row")[:nd], plan.view("seq")[:nd], plan.view("req")[:nd])
 
-    def _record_mtp_metrics(self, nd: int, k: int, n_accepted: list) -> None:
-        """Accumulate MTP acceptance stats and periodically log them (TP0 only).
+    def log_mtp_tie_overflow(self) -> None:
+        """Report the sparse top-k tie overflows since the last call.
 
-        Metric definitions (so the numbers are comparable to common
-        spec-decode reporting):
-
-        * **draft acceptance rate** = accepted_draft_tokens / drafted_tokens.
-          ``drafted_tokens = num_drafts * k`` (k proposals per draft/step).
-        * **mean acceptance length** = 1 + accepted/num_drafts (the ``1`` is the
-          target's bonus token, always emitted; so a value of
-          ``k+1`` means every draft accepted).
-        * **per-position acceptance rate**[i] = fraction of drafts whose accepted
-          length reached position ``i`` (i in ``0..k-1``), i.e.
-          ``count(n_accepted > i) / num_drafts`` -- the standard per-position
-          histogram.
-
-        ``num_drafts`` counts one draft *per sequence per step* (nd per call).
-        Logging is time-based on a 1s window to match gLLM's scheduler status
-        log period (``scheduler.py`` ``time.time() - log_time > 1``), and only on
-        TP rank 0 to avoid N duplicate lines. Reset the window after each log.
+        A proposal window-edge count is conservative: it can fire even when
+        the whole vocabulary fits. q records the distribution actually
+        sampled; target p is computed independently over the full vocabulary.
+        Greedy MTP never reads the CUDA counter, which would synchronize the
+        producer stream.
         """
-        import time as _time
-
-        if not hasattr(self, "_mtp_m_drafts"):
-            self._mtp_m_drafts = 0  # number of (seq,step) drafts
-            self._mtp_m_accepted = 0  # total accepted draft tokens
-            self._mtp_m_pos = [0] * k  # per-position accept counts
-            self._mtp_m_t0 = _time.time()
-        self._mtp_m_drafts += nd
-        for na in n_accepted:
-            self._mtp_m_accepted += na
-            for i in range(na):
-                self._mtp_m_pos[i] += 1
-
-        if get_tp_rank() != 0:
+        if not self._mtp_sampling_seen:
             return
-        now = _time.time()
-        if now - self._mtp_m_t0 < 1.0:
-            return
-        drafts = self._mtp_m_drafts
-        acc = self._mtp_m_accepted
-        drafted_tokens = drafts * k
-        rate = 100.0 * acc / drafted_tokens if drafted_tokens else 0.0
-        mean_len = 1.0 + acc / drafts if drafts else 1.0
-        per_pos = ", ".join(
-            f"{(self._mtp_m_pos[i] / drafts if drafts else 0.0):.3f}" for i in range(k)
-        )
-        logger.info(
-            "MTP metrics: Mean acceptance length: %.2f, Accepted: %d tokens, "
-            "Drafted: %d tokens, Per-position acceptance rate: %s, "
-            "Draft acceptance rate: %.1f%%",
-            mean_len,
-            acc,
-            drafted_tokens,
-            per_pos,
-            rate,
-        )
-        # A proposal window-edge count is conservative: it can fire even
-        # when the whole vocabulary fits. q records the distribution actually
-        # sampled; target p is computed independently over the full vocabulary.
-        if self._mtp_sampling_seen:
-            n_of = int(self._mtp_tie_overflow)
-            if n_of:
-                logger.warning(
-                    "MTP sparse top-k tie overflow on %d rows (margin=%d); "
-                    "consider raising ModelRunner._SPARSE_TIE_MARGIN",
-                    n_of,
-                    self._SPARSE_TIE_MARGIN,
-                )
-                self._mtp_tie_overflow.zero_()
         self._mtp_sampling_seen = False
-        self._mtp_m_drafts = 0
-        self._mtp_m_accepted = 0
-        self._mtp_m_pos = [0] * k
-        self._mtp_m_t0 = now
+        n_of = int(self._mtp_tie_overflow)
+        if n_of:
+            logger.warning(
+                "MTP sparse top-k tie overflow on %d rows (margin=%d); "
+                "consider raising ModelRunner._SPARSE_TIE_MARGIN",
+                n_of,
+                self._SPARSE_TIE_MARGIN,
+            )
+            self._mtp_tie_overflow.zero_()
 
     # MTP rejection sampling (lossless speculative decoding under sampling)
     def _mtp_rng_step(self, device):
@@ -822,7 +766,7 @@ class MtpMixin:
 
         Ties beyond ``k_pad`` would silently drop tokens the dense kernel keeps,
         so the (sync-free) overflow counter is accumulated on-device and reported
-        by ``_record_mtp_metrics``.
+        by ``log_mtp_tie_overflow``.
 
         ``topk`` runs on the raw logits and only the selected ``[n, k_pad]`` slice
         is widened to fp32: ``topk`` costs the same for any ``k_pad`` in this range
@@ -1549,7 +1493,6 @@ class MtpMixin:
         # longer a reliable count here -- use ``nd`` directly. This batch is pure
         # decode/verify (no real non-decode seqs), so there is no tail to fill.
         results = [None] * nd
-        n_accepted = [0] * nd  # accepted DRAFT tokens per seq (excludes x1)
 
         if _use_rej:
             # --- 3b. Rejection-sampling accept (distribution-lossless). ---
@@ -1731,13 +1674,11 @@ class MtpMixin:
         drafts_cpu = packed_cpu[2:].t().tolist() if drafts_gpu is not None else None
         for i, s in enumerate(decode_seqs):
             na = na_cpu[i]
-            n_accepted[i] = na
             accepted = drafts_cpu[i][:na] if na else []
             results[i] = accepted + [bonus_cpu2[i]]
 
         if self._mtp_penalties is not None:
             self._mtp_penalties.commit(penalty_candidates, na_gpu)
-        self._record_mtp_metrics(nd, kk, n_accepted)
         if structured_active:
             # Grammar history holds consumed tokens; the bonus stays pending
             # like any freshly sampled, not yet consumed token.
@@ -1829,7 +1770,7 @@ class MtpMixin:
         """
         if self.sampler._structured is not None:
             self.sampler._structured.finish_speculative(seqs, completion)
-        valid, committed = completion.collect_host()
+        committed = completion.collect_host()
         if tuple(seq_ids) != completion.seq_ids:
             raise RuntimeError("MTP async completion no longer matches its cohort")
         state = completion.owner
@@ -1859,7 +1800,6 @@ class MtpMixin:
             # at this drain. Invalidate the state so a later async run starts
             # from the core's order (resume column 0).
             state.reset()
-        self._record_mtp_metrics(len(seqs), self.speculative_num_draft_tokens, [v - 1 for v in valid])
         return committed
 
 
