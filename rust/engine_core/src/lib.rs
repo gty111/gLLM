@@ -8,6 +8,7 @@
 pub mod arena;
 pub mod config;
 pub mod kv;
+pub mod media_slots;
 pub mod mla;
 pub mod mm_rows;
 pub mod plan;

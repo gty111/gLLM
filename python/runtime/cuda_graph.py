@@ -221,27 +221,24 @@ class CudaGraphMixin:
             for bucket in iterator:
                 seq_id = -(1_000_000 + bucket)
                 seq = GenerationSequence(seq_id, [1] * bucket, [], output_len=1)
-                try:
-                    # Dynamic Attention/SSM boundaries are not executed while
-                    # capturing, so graph-resident regions only need a correctly
-                    # shaped activation. Skip token embedding, multimodal prep,
-                    # and backend metadata construction for the synthetic row.
-                    self.input_data.stage_and_set_input([seq], ([0], [[1] * bucket]))
-                    capture_hidden = self.input_hidden_states[:bucket]
-                    capture_hidden.zero_()
-                    runner.capture_bucket(
-                        self.input_data,
-                        capture_hidden,
+                # Dynamic Attention/SSM boundaries are not executed while
+                # capturing, so graph-resident regions only need a correctly
+                # shaped activation. Skip token embedding, multimodal prep,
+                # and backend metadata construction for the synthetic row.
+                self.input_data.stage_and_set_input([seq], ([0], [[1] * bucket]))
+                capture_hidden = self.input_hidden_states[:bucket]
+                capture_hidden.zero_()
+                runner.capture_bucket(
+                    self.input_data,
+                    capture_hidden,
+                )
+                if follower is None and drafter is not None:
+                    follower = drafter.follow_piecewise(runner) or False
+                if follower:
+                    # The draft head's KV refresh, replayed right after.
+                    follower.capture_bucket(
+                        self.input_data, runner.static_output[:bucket]
                     )
-                    if follower is None and drafter is not None:
-                        follower = drafter.follow_piecewise(runner) or False
-                    if follower:
-                        # The draft head's KV refresh, replayed right after.
-                        follower.capture_bucket(
-                            self.input_data, runner.static_output[:bucket]
-                        )
-                finally:
-                    self._disagg_free(seq_id)
 
         if stream is not None:
             stream.synchronize()

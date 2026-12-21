@@ -54,9 +54,17 @@ class MediaItem(msgspec.Struct, array_like=True):
 
 class Mrope(msgspec.Struct, array_like=True):
     """A prompt's multimodal rotary segment table (``[items, 5]`` flattened
-    row-major, see ``multimodal/mrope.py``) and offset."""
+    row-major: each media item's first token, merged ``t``, ``h``, ``w``
+    and whether it is a video; computed by the Rust front end) and offset."""
     table: List[int]
     delta: int
+
+
+def mrope_table(flat):
+    """The ``[items, 5]`` rotary segment table of its flattened rows."""
+    import numpy as np
+
+    return np.array(flat, dtype=np.int64).reshape(-1, 5)
 
 
 class Request(msgspec.Struct, array_like=True):
@@ -191,21 +199,9 @@ _stage_logprobs_decoder = msgspec.msgpack.Decoder(StageLogprobs)
 # ---------------------------------------------------------------------------
 # Front end -> worker
 # ---------------------------------------------------------------------------
-def _media_items(mm_contents) -> Optional[List[MediaItem]]:
-    if mm_contents is None:
-        return None
-    if mm_contents.get("preprocessed") is not None:
-        raise NotImplementedError("preprocessed media need the media arena")
-    items = []
-    for modality in ("image", "video"):
-        for ref in mm_contents.get(modality, ()):
-            if not isinstance(ref, str):
-                raise TypeError(f"{modality} inputs must be URLs or paths, got {type(ref).__name__}")
-            items.append(MediaItem(modality, ref))
-    return items
-
-
 def request_from_seq(seq: GenerationSequence) -> Request:
+    if seq.mm_contents is not None:
+        raise NotImplementedError("media reach the worker preprocessed, from the Rust front end")
     so = seq.structured_output
     structured = None
     if so is not None:
@@ -229,7 +225,6 @@ def request_from_seq(seq: GenerationSequence) -> Request:
         logprobs=seq.num_top_logprobs if seq.logprobs_enabled else None,
         prompt_logprobs=seq.num_prompt_logprobs if seq.prompt_logprobs_enabled else None,
         structured=structured,
-        media=_media_items(seq.mm_contents),
         disagg_items=(
             [MediaItem(modality, ref) for modality, ref in mm_items] if mm_items else None
         ),
@@ -359,9 +354,7 @@ def _prepare(req, arena=None) -> None:
         req.structured_output = structured_output(spec)
     mrope = req.mrope
     if mrope is not None:
-        import numpy as np
-
-        req.mrope_table = np.array(mrope[0], dtype=np.int64).reshape(-1, 5)
+        req.mrope_table = mrope_table(mrope[0])
         req.mrope_delta = mrope[1]
     if not req.has_media:
         return
@@ -376,8 +369,7 @@ def _prepare(req, arena=None) -> None:
         elif any(item[2] for item in media):
             mm_contents["preprocessed"] = _preprocessed(media, arena)
         else:
-            for modality, ref, _, _ in media:
-                mm_contents[modality].append(ref)
+            raise ValueError(f"seq {req.seq_id}: media must arrive preprocessed")
         req.mm_contents = mm_contents
         hashes = [item[3] for item in media]
         if all(hashes):

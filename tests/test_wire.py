@@ -39,7 +39,6 @@ def _roundtrip_input(pkg):
     {"structured_output": StructuredOutput(
         '{"type": "object"}', think_start=5, think_end=6, thinking=True,
         allow_think_start=True, prefix_tail=(9, 10), tag='{"type": "structural_tag"}')},
-    {"mm_contents": {"image": ["a.png", "data:image/png;base64,AA=="], "video": ["v.mp4"]}},
     {"mm_items": [("image", "a.png"), ("video", "v.mp4")]},
 ])
 def test_request_roundtrip_keeps_every_field(kw):
@@ -162,9 +161,9 @@ def test_core_encodes_outputs_as_the_worker_did(logprobs, prompt):
     assert data == wire.encode_output(pkg)
 
 
-def test_unencodable_media_are_refused():
-    with pytest.raises(TypeError):
-        wire.encode_input(IPCPackage([_seq(mm_contents={"image": [object()], "video": []})]))
+def test_media_are_not_encoded_from_python():
+    with pytest.raises(NotImplementedError):
+        wire.encode_input(IPCPackage([_seq(mm_contents={"image": ["a.png"], "video": []})]))
 
 
 def test_messages_are_plain_msgpack_arrays():
@@ -219,10 +218,10 @@ def test_arena_tensors_are_views_of_shared_memory(tmp_path, monkeypatch):
     assert pre["image_grid_thw"].tolist() == [[1, 2, 3]]
 
 
-def test_front_end_media_keys_skip_the_worker_hash():
-    import hashlib
+def test_media_arrive_keyed_by_the_front_end():
     from types import SimpleNamespace
 
+    import pytest
     import torch
 
     from gllm.multimodal.mixin import MmMixin
@@ -230,27 +229,18 @@ def test_front_end_media_keys_skip_the_worker_hash():
     hashes = [bytes([1] * 32), bytes([2] * 32)]
     items = [wire.MediaItem("image", hash=h) for h in hashes]
     keyed = [1, 1 << 30 | 5, 1 << 30 | 5, 2, 1 << 30 | 6]
+    grids = torch.tensor([[1, 2, 4], [1, 2, 2]])
+    tensors = [wire.Tensor("image_grid_thw", "int64", [2, 3], False, grids.numpy().tobytes())]
     req = wire.Request(3, [1, 9, 9, 2, 9], [9], 8, 8, 4096, False, 0.0, 1.0, 0, 1.0,
-                       media=items, hash_token_ids=keyed)
+                       media=items, media_tensors=tensors, hash_token_ids=keyed)
     seq = wire.decode_input(msgspec.msgpack.encode(wire.Input([req]))).schedule_lists[0]
     assert seq.mm_item_hashes == hashes and seq.hash_token_ids == keyed
 
-    def no_worker_hash(*_):
-        raise AssertionError("the worker hashed media the front end keyed")
-
-    runner = SimpleNamespace(_build_mm_content_hashes=no_worker_hash,
-                             _splice_mm_pad_ids=MmMixin._splice_mm_pad_ids)
-    mask = torch.tensor([False, True, True, False, True])
-    key, digests, prompt_order = MmMixin._mm_item_hashes(runner, seq, None, None, None, mask)
-    assert key == hashlib.sha256(b"".join(hashes)).digest()
-    assert digests == list(hashes) and prompt_order
-    assert seq.hash_token_ids == keyed
-    # Without the spliced prompt the worker splices the front end's digests.
+    # The worker never hashes media itself: unkeyed media are refused.
+    runner = SimpleNamespace(use_mm=True)
     seq.hash_token_ids = None
-    MmMixin._mm_item_hashes(runner, seq, None, None, None, mask)
-    spliced = seq.hash_token_ids
-    assert spliced[0] == 1 and spliced[3] == 2
-    assert spliced[1] == spliced[2] != spliced[4]
+    with pytest.raises(RuntimeError, match="no media keys"):
+        MmMixin._mm_precompute_hash(runner, seq)
 
 
 def test_stage_payload_roundtrip():
@@ -282,3 +272,12 @@ def test_stage_logprobs_keep_their_tuples():
     assert got.rows == rows and got.prompt == prompt
     assert isinstance(got.rows[0], tuple) and isinstance(got.prompt[7][1], tuple)
     assert wire.decode_stage_logprobs(wire.encode_raw(wire.StageLogprobs())).rows is None
+
+
+def test_raw_media_references_are_refused():
+    """Media reach the worker preprocessed: a frame naming raw references
+    is an error, not a request the worker decodes itself."""
+    req = wire.Request(3, [1, 9, 2], [9], 8, 8, 4096, False, 0.0, 1.0, 0, 1.0,
+                       media=[wire.MediaItem("image", "a.png")])
+    with pytest.raises(ValueError, match="preprocessed"):
+        wire.decode_input(msgspec.msgpack.encode(wire.Input([req])))

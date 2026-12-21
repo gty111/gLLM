@@ -40,12 +40,9 @@ from gllm.layers.attention.qkv_backends import (
     create_qkv_attention_backend,
     find_qkv_attention_layers,
 )
-from gllm.disagg.runner_mixin import DisaggMixin
 from gllm.layers.fused_allreduce_norm import prepare_fused_allreduce_norm
 from gllm.layers.sampler import Sampler
 from gllm.multimodal.mixin import MmMixin
-# Re-exported from its historical location for callers and tests.
-from gllm.disagg.runner_mixin import DisaggSeqState as DisaggSeqState  # noqa: F401
 from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
 from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
@@ -102,7 +99,7 @@ def apply_mm_processor_pixels(
 
 
 class ModelRunner(
-    MtpMixin, MmMixin, DisaggMixin, CudaGraphMixin,
+    MtpMixin, MmMixin, CudaGraphMixin,
 ):
     def __init__(self, config: EngineConfig):
         self.config = config
@@ -260,19 +257,12 @@ class ModelRunner(
             _text_cfg.mtp_enabled = resolved_mtp_enabled
         propagate_serving_config(self.model_loader.config)
 
-        # Kimi-K2.5 ships a bespoke processor (``KimiK25Processor``) whose API
-        # and outputs diverge from the Qwen-VL ``AutoProcessor`` contract:
-        # output keys are ``pixel_values``/``grid_thws`` (not
-        # ``image_grid_thw``), no separate ``image_processor``/
-        # ``video_processor`` split, and the chat template emits a single
-        # ``<|media_pad|>`` per image that must be expanded downstream.
-        if self.use_mm and self.is_kimi_mm:
-            self.processor = AutoProcessor.from_pretrained(
-                self.model_path, trust_remote_code=True, use_fast=True
-            )
-            self.image_processor = None
-            self.video_processor = None
-        elif self.use_mm:
+        # Media arrive preprocessed by the front end; the worker keeps the
+        # image processor only to build the encoder's profiling input.
+        # Kimi-K2.5's bespoke processor has no image processor of that shape.
+        self.image_processor = None
+        self.video_processor = None
+        if self.use_mm and not self.is_kimi_mm:
             self.processor = AutoProcessor.from_pretrained(
                 self.model_path,
                 use_fast=True,
@@ -299,7 +289,6 @@ class ModelRunner(
         # ``(seq_id, mrope delta)`` learned since the worker last handed them
         # to the engine core, which stages each request's delta in its rows.
 
-        self._init_disagg_state()
 
 
         # cuda graph
@@ -1346,8 +1335,7 @@ class ModelRunner(
         blocks belong to the engine core.
 
         Drops the prompt logprobs and draft seed of the request's slot
-        ``req`` (when it held one) and, for VL on the first PP rank, its
-        encoder-disaggregation state.
+        ``req`` (when it held one).
         """
         if req is not None:
             self.sampler.release(req)
@@ -1355,8 +1343,6 @@ class ModelRunner(
             self._prompt_logprobs_ready.pop(req, None)
             if self.mtp_enabled:
                 self._mtp_seeds.release(req)
-        if self.use_mm and is_first_pp_rank():
-            self._disagg_free(seq_id)
 
 
 class OverlapModelRunner(ModelRunner):

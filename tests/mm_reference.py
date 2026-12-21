@@ -10,6 +10,16 @@ from gllm.runtime.core_plan import (MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, 
                                      MM_WAITING, MmRows)
 
 
+def mrope_segments(tokens, images, videos, **spec):
+    """``(table, delta)``: the prompt's rotary segment table, ``[items,
+    5]``, and offset, as the Rust front end computes them."""
+    from gllm._offline_tokenizer import mrope_segments as native
+
+    table, delta = native(list(tokens), [list(map(int, g)) for g in images],
+                          [list(map(int, g)) for g in videos], **spec)
+    return np.array(table, dtype=np.int64).reshape(-1, 5), delta
+
+
 def span_positions(table: np.ndarray, start: int, end: int, *,
                    tokens_per_second: float = 1.0) -> np.ndarray:
     """``[3, end - start]`` rotary positions of tokens ``[start, end)`` from
@@ -150,7 +160,7 @@ def runner_media_rows(runner, seqs, rows, num_decodes: int):
     """:func:`media_rows` as the engine core describes them for ``runner``
     (a stub multimodal runner whose plan reads are ``runner.plan_reads``)."""
     cfg = runner.mm_rows_config()
-    ready = {sid: runner._disagg_ready_len(st) for sid, st in runner.disagg_embeds.items()}
+    ready = dict(getattr(runner, "prefill_limits", {}))
     return media_rows(seqs, rows, num_decodes, placeholders=cfg[0], mrope=cfg[1],
                       tokens_per_second=cfg[2], mtp=cfg[3],
                       reads=getattr(runner, "plan_reads", {}),

@@ -10,14 +10,15 @@ from gllm.distributed.comm import IPCPackage
 from gllm.distributed.wire import decode_input, encode_input
 from gllm.layers import sampler as sampler_module
 from gllm.runtime.input_data import InputData
-from gllm.runtime.sequence import GenerationSequence, resolve_output_len
+from gllm.runtime.sequence import GenerationSequence
 from staged_steps import sample_rows
 
 pytestmark = pytest.mark.core
 
 
 def make_seq(tokens, requested=None, context=262144):
-    seq = GenerationSequence(1, list(tokens), [99], resolve_output_len(len(tokens), requested, context))
+    output_len = requested if requested is not None else context - len(tokens)
+    seq = GenerationSequence(1, list(tokens), [99], output_len)
     seq.requested_output_len = requested
     seq.model_max_length = context
     return seq
@@ -26,25 +27,6 @@ def make_seq(tokens, requested=None, context=262144):
 def received(tokens, requested=None, context=262144):
     """A request as the worker receives it from the front end."""
     return decode_input(encode_input(IPCPackage([make_seq(tokens, requested, context)]))).schedule_lists[0]
-
-
-@pytest.mark.parametrize("prompt_len,requested,expected", [
-    (180000, None, 82144),
-    (262143, None, 1),
-    (180000, 16384, 16384),
-    (180000, 82144, 82144),
-])
-def test_budget_fills_the_context(prompt_len, requested, expected):
-    assert resolve_output_len(prompt_len, requested, 262144) == expected
-
-
-@pytest.mark.parametrize("prompt_len,requested", [
-    (262144, None), (262145, None), (262144, 1),
-    (180000, 82145), (1, 0), (1, -1),
-])
-def test_invalid_budget_is_rejected(prompt_len, requested):
-    with pytest.raises(ValueError):
-        resolve_output_len(prompt_len, requested, 262144)
 
 
 def test_default_budget_survives_cache_progress_and_preemption():
@@ -59,47 +41,36 @@ def test_default_budget_survives_cache_progress_and_preemption():
     assert seq.output_len == 4
 
 
-def _disagg_admit(seq, image_tokens):
-    """Admit ``seq`` (skeleton ``[1, image, 2]``) as the coordinator does once
-    its image's meta says ``image_tokens`` rows; the control plane
-    (rust/frontend/src/encoder/coordinator.rs) expands the skeleton."""
+def _disagg_admit(seq, image_tokens, output_len):
+    """Admit ``seq`` (skeleton ``[1, image, 2]``) as the control plane
+    (rust/frontend/src/encoder/coordinator.rs) hands it over once its image's
+    meta says ``image_tokens`` rows."""
     from gllm.disagg.lm_manager import admit_seq
-    from gllm.multimodal.mixin import MmMixin
+    from mm_reference import mrope_segments
 
-    mr = SimpleNamespace(uses_mrope=True, model=SimpleNamespace(
-        config=SimpleNamespace(
-            image_token_id=126, video_token_id=127,
-            vision_config=SimpleNamespace(spatial_merge_size=1)),
-        get_mm_placeholder_token_ids=lambda: [126, 127],
-    ))
-    mr._mm_set_mrope = lambda *args: MmMixin._mm_set_mrope(mr, *args)
+    mr = SimpleNamespace(uses_mrope=True)
     expanded = [1] + [126] * image_tokens + [2]
+    keyed = [1] + [1 << 30 | 5] * image_tokens + [2]
+    table, delta = mrope_segments(expanded, [[1, 2, 2]], [], image_token_id=126,
+                                  video_token_id=127, spatial_merge_size=1)
+    placeholders = (list(range(1, 1 + image_tokens)), [0] * image_tokens, list(range(image_tokens)))
     return admit_seq(
-        mr, seq, expanded, [(1, 1 + image_tokens)], ["image"], [[1, 2, 2]], [b"image"])
+        mr, seq, expanded, keyed, output_len, [(5, image_tokens, 1, 1 + image_tokens)],
+        placeholders, [(1, 1 + image_tokens)], (table.ravel().tolist(), delta))
 
 
-@pytest.mark.parametrize("requested,expected", [(None, 2), (1, 1), (2, 2)])
-def test_disagg_budget_uses_expanded_image_prompt(monkeypatch, requested, expected):
-    from gllm.runtime.model_runner import ModelRunner
-
-    seq = received([1, 126, 2], requested, context=8)
-    monkeypatch.setattr(ModelRunner, "_splice_mm_item_ids", lambda *args: args[0])
-    admitted, state = _disagg_admit(seq, 4)
-    assert admitted is seq
+def test_disagg_admission_takes_the_control_planes_record():
+    seq = received([1, 126, 2], None, context=8)
+    assert _disagg_admit(seq, 4, 2) is seq
     assert seq.token_ids == [1, 126, 126, 126, 126, 2]
-    assert seq.raw_prompt_len == 6
-    assert seq.output_len == expected
+    assert seq.hash_token_ids == [1] + [1 << 30 | 5] * 4 + [2]
+    assert seq.raw_prompt_len == seq.prompt_len == 6 and seq.output_len == 2
     # The image is a 2x2 grid at offset 1; text after it resumes at 3.
     assert seq.mrope_table.tolist() == [[1, 1, 2, 2, 0]] and seq.mrope_delta == -2
-    assert state.item_span == [(1, 5)] and state.prompt_len == 6
-
-
-@pytest.mark.parametrize("requested,image_tokens", [(None, 6), (None, 7), (3, 4)])
-def test_disagg_rejects_budget_that_no_longer_fits(requested, image_tokens):
-    seq = received([1, 126, 2], requested, context=8)
-    with pytest.raises(ValueError):
-        _disagg_admit(seq, image_tokens)
-    assert seq.token_ids == [1, 126, 2]
+    assert seq._media.core_items() == [(5, 4, 1, 5)]
+    assert seq._media.core_placeholders() == ([1, 2, 3, 4], [0] * 4, [0, 1, 2, 3])
+    # The engine core gates prefill on the image's rows from the encoder.
+    assert seq._remote_spans == [(1, 5)]
 
 
 @pytest.mark.parametrize("device", ["cpu"])
@@ -188,7 +159,7 @@ def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
     coordinator.recv = SimpleNamespace(nixl=SimpleNamespace(poll_notifs=lambda: {}))
     coordinator.ctl = SimpleNamespace(
         # seq 3 was aborted by its client: it is no longer in ``_seqs``.
-        poll=lambda *args: ([(1, None), (4, None)], [], [], [], [], [],
+        poll=lambda *args: ([(1, None), (4, None)], [], [], [], [],
                             [(2, "invalid_request", "too large"), (3, "internal_error", "gone")]),
         admit_failed=failed.append,
     )
@@ -196,40 +167,15 @@ def test_disagg_requests_dropped_before_admission_are_answered(monkeypatch):
     def admit(mr, seq, _):
         if seq == "long":
             raise ValueError("Input length (9) leaves no output space")
-        return seq, None
+        return seq
 
     monkeypatch.setattr(lm_manager, "admit_seq", admit)
     coordinator.mr = None
     events = coordinator.poll()
-    assert events.admits == [("ok", None)] and failed == [1]
+    assert events.admits == ["ok"] and failed == [1]
     # The other TP ranks admit seq 4 too and forget the requests TP0 dropped.
     assert events.admitted == [(4, None)] and events.dropped == [1, 2]
     errors = coordinator.take_errors()
     assert errors[1] == ("invalid_request", "Input length (9) leaves no output space")
     assert errors[2] == ("invalid_request", "too large") and set(errors) == {1, 2}
     assert coordinator.take_errors() == {}
-
-
-def test_disagg_cache_ids_follow_each_items_span():
-    """Placeholder ids for the prefix cache come from each item's own content
-    hash, in prompt order, over all of its placeholder runs: a video before
-    an image, and a video whose frame groups sit between timestamps."""
-    from gllm.disagg.lm_manager import admit_seq
-    from gllm.multimodal.mixin import _mm_pad_id_from_hash
-
-    IMG, VID, TS = 126, 127, 7
-    mr = SimpleNamespace(uses_mrope=False, model=SimpleNamespace(
-        get_mm_placeholder_token_ids=lambda: [IMG, VID]))
-
-    def cache_ids(video_hash):
-        expanded = [1, TS, VID, VID, TS, VID, VID, 2, IMG, IMG, 3]
-        seq = received([1, VID, 2, IMG, 3])
-        admit_seq(mr, seq, expanded, [(1, 7), (8, 10)], ["video", "image"],
-                  [[2, 2, 2], [1, 2, 2]], [video_hash, b"image"])
-        return seq.hash_token_ids
-
-    v, i = _mm_pad_id_from_hash(b"A-video"), _mm_pad_id_from_hash(b"image")
-    assert cache_ids(b"A-video") == [1, TS, v, v, TS, v, v, 2, i, i, 3]
-    # Another video next to the same image shares no video page.
-    other = cache_ids(b"B-video")
-    assert other[2] != v and other[5] != v and other[8:10] == [i, i]

@@ -481,7 +481,7 @@ class Qwen3LLMForCausalLM(Qwen3ForCausalLM):
 
 class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
     # Prompts put a timestamp before each temporal frame group of a video, so
-    # each group takes its own rotary positions (see ``multimodal/mrope.py``).
+    # each group takes its own rotary positions (see the front end's ``mrope.rs``).
     mrope_per_frame_video = True
 
 

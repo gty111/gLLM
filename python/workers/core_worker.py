@@ -267,20 +267,11 @@ class CoreWorker(Worker):
         for seq_id, idx, ok in unpins:
             self.core.unpin(seq_id, idx, ok)
 
-    def _apply_disagg_events(self, events) -> None:
-        Worker._apply_disagg_events(self, events)
-        if not events:
-            return
-        # A request whose embeddings are still arriving prefills only up to
-        # its first missing one.
-        mr = self.model_runner
-        seq_ids = [seq.seq_id for seq, _ in events.admits]
-        seq_ids += [seq_id for seq_id, *_ in events.emb_ready]
-        seq_ids += [seq_id for seq_id, _ in events.refetch]
-        for seq_id in dict.fromkeys(seq_ids):
-            seq = self._waiting.get(seq_id)
-            if seq is not None:
-                self.core.set_prefill_limit(seq_id, mr.disagg_prefill_limit(seq))
+    def _disagg_landed(self, emb_ready) -> None:
+        """Rows an outside encoder wrote: a request whose rows are still
+        arriving prefills only up to its first missing one."""
+        for seq_id, idx, _lo, hi, final in emb_ready:
+            self.core.media_landed(seq_id, idx, hi, final)
 
     # ---- frontend -------------------------------------------------------
 
@@ -317,6 +308,8 @@ class CoreWorker(Worker):
         return {
             "placeholders": media.core_placeholders(),
             "segments": [] if table is None else np.asarray(table, dtype=np.int64).ravel().tolist(),
+            # Items an outside encoder fills: prefill waits for their rows.
+            "remote_spans": getattr(seq, "_remote_spans", None) or [],
         }
 
     def _ready_for_memory_cmd(self) -> bool:

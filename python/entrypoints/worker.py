@@ -150,16 +150,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def _mrope_spec(model_runner):
-    if not getattr(model_runner, "uses_mrope", False):
+    spec = model_runner.mm_mrope_spec()
+    if spec is None:
         return None
     config = model_runner.model.config
-    vision = config.vision_config
+    spatial_merge_size, tokens_per_second, per_frame_video = spec
     return {
         "image_token_id": int(config.image_token_id),
         "video_token_id": int(config.video_token_id),
-        "spatial_merge_size": int(vision.spatial_merge_size),
-        "tokens_per_second": float(getattr(vision, "tokens_per_second", None) or 1.0),
-        "per_frame_video": bool(getattr(model_runner.model, "mrope_per_frame_video", False)),
+        "spatial_merge_size": spatial_merge_size,
+        "tokens_per_second": tokens_per_second,
+        "per_frame_video": per_frame_video,
     }
 
 

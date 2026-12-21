@@ -1,4 +1,5 @@
-"""Rotary segment tables reproduce the full-prompt Qwen-VL positions."""
+"""The front end's rotary segment tables reproduce the full-prompt Qwen-VL
+positions."""
 import random
 from types import SimpleNamespace
 
@@ -6,8 +7,7 @@ import numpy as np
 import pytest
 
 from gllm.layers.rotary_embedding import MRotaryEmbedding
-from gllm.multimodal import mrope
-from mm_reference import span_positions
+from mm_reference import mrope_segments, span_positions
 
 IMG, VID = 151655, 151656
 
@@ -39,7 +39,7 @@ def test_segments_match_full_prompt_positions(tps):
         tokens, images, videos = _prompt(rng)
         ref, delta = MRotaryEmbedding.get_input_positions(
             tokens, config, images or None, videos or None, None)
-        table, got_delta = mrope.segments(
+        table, got_delta = mrope_segments(
             tokens, images, videos, image_token_id=IMG, video_token_id=VID,
             spatial_merge_size=2, tokens_per_second=tps)
         assert got_delta == delta
@@ -92,7 +92,7 @@ def test_timestamped_video_frames_match_qwen3_vl_positions():
         ref, ref_delta = Qwen3VLModel.get_rope_index(
             owner, torch.tensor([tokens]), torch.tensor([kinds]),
             torch.tensor(images) if images else None, torch.tensor(videos) if videos else None)
-        table, delta = mrope.segments(tokens, images, videos, image_token_id=IMG, video_token_id=VID,
+        table, delta = mrope_segments(tokens, images, videos, image_token_id=IMG, video_token_id=VID,
                                       spatial_merge_size=2, per_frame_video=True)
         assert delta == int(ref_delta)
         assert np.array_equal(span_positions(table, 0, len(tokens)), ref[:, 0].numpy())
@@ -100,22 +100,8 @@ def test_timestamped_video_frames_match_qwen3_vl_positions():
 
 def test_missing_placeholder_is_an_error():
     with pytest.raises(ValueError):
-        mrope.segments([1, 2], [[1, 2, 2]], [], image_token_id=IMG, video_token_id=VID,
+        mrope_segments([1, 2], [[1, 2, 2]], [], image_token_id=IMG, video_token_id=VID,
                        spatial_merge_size=2)
-
-
-def test_front_end_table_matches_the_worker():
-    """The Rust front end computes the same table and offset the worker would."""
-    native = pytest.importorskip("gllm._offline_tokenizer")
-    for tps in (1.0, 2.0, 0.5):
-        rng = random.Random(100 + int(tps * 10))
-        for _ in range(200):
-            tokens, images, videos = _prompt(rng)
-            kw = dict(image_token_id=IMG, video_token_id=VID, spatial_merge_size=2,
-                      tokens_per_second=tps, per_frame_video=rng.random() < .5)
-            table, delta = mrope.segments(tokens, images, videos, **kw)
-            got_table, got_delta = native.mrope_segments(tokens, images, videos, **kw)
-            assert got_table == table.reshape(-1).tolist() and got_delta == delta
 
 
 def test_request_carries_the_front_end_table():
