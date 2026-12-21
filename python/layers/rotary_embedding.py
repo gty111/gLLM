@@ -1,7 +1,6 @@
 import math
 from typing import Dict, List, Optional, Union
 
-import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -125,19 +124,6 @@ def pack_vision_qkv(
             num_warps=4, enable_fp_fusion=False,
         )
     return q_out, k_out, v_out
-
-
-def _rotate_neox(x: torch.Tensor) -> torch.Tensor:
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-def _rotate_gptj(x: torch.Tensor) -> torch.Tensor:
-    x1 = x[..., ::2]
-    x2 = x[..., 1::2]
-    x = torch.stack((-x2, x1), dim=-1)
-    return x.flatten(-2)
 
 
 class RotaryEmbedding(nn.Module):
@@ -287,10 +273,6 @@ class LinearScalingRotaryEmbedding(RotaryEmbedding):
         assert len(self.scaling_factors) == len(offsets)
         return torch.cat(cache_list, dim=0)
 
-    @property
-    def scaling_factor_to_offset(self) -> Dict[float, int]:
-        return self._scaling_factor_to_offset
-
 
 class Llama3RotaryEmbedding(RotaryEmbedding):
 
@@ -339,15 +321,6 @@ class Llama3RotaryEmbedding(RotaryEmbedding):
 
 
 # Inverse dim formula to find dim based on number of rotations
-def _yarn_find_correction_dim(
-    num_rotations: int,
-    dim: int,
-    base: float = 10000,
-    max_position_embeddings: int = 2048,
-) -> float:
-    return (dim * math.log(max_position_embeddings / (num_rotations * 2 * math.pi))) / (
-        2 * math.log(base)
-    )
 
 
 # Inverse dim formula to find dim based on number of rotations
@@ -978,34 +951,3 @@ class MRotaryEmbedding(RotaryEmbedding):
         llm_positions = llm_positions[:, context_len:seq_len]
 
         return llm_positions, mrope_position_delta
-
-    @staticmethod
-    def get_next_input_positions(
-        mrope_position_delta: int,
-        context_len: int,
-        seq_len: int,
-    ) -> list[list[int]]:
-        return [
-            list(
-                range(
-                    context_len + mrope_position_delta, seq_len + mrope_position_delta
-                )
-            )
-            for _ in range(3)
-        ]
-
-    @staticmethod
-    def get_next_input_positions_tensor(
-        out: np.ndarray,
-        out_offset: int,
-        mrope_position_delta: int,
-        context_len: int,
-        num_new_tokens: int,
-    ):
-
-        values = np.arange(
-            mrope_position_delta + context_len,
-            mrope_position_delta + context_len + num_new_tokens,
-            dtype=out.dtype,
-        )
-        out[:, out_offset : out_offset + num_new_tokens] = values

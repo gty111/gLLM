@@ -305,8 +305,7 @@ class _Runner:
     def step_once_mtp_async(self):
         return self._verify(self.mtp_decode, [])
 
-    def step_once_mtp_mixed(self, decode, prefill, *, async_publish=False):
-        assert async_publish
+    def step_once_mtp_mixed(self, decode, prefill):
         return self._verify(list(decode), list(prefill))
 
     def _verify(self, decode, prefill):

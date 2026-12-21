@@ -176,7 +176,6 @@ class MixedGraphLayout:
                 offset = (offset + 1) & ~1
             self._offsets[name] = (offset, size)
             offset += size
-        self._size = offset
         self.buffer = torch.zeros(offset, dtype=torch.int32, device=device)
         self._hosts = [
             torch.zeros(offset, dtype=torch.int32, pin_memory=True)

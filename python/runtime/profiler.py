@@ -6,7 +6,6 @@ import time
 import torch
 from logger import logger
 
-from gllm.distributed.parallel_state import get_world_size
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -124,23 +123,3 @@ class TorchProfilerMixin:
             self._start_profiler(profile_session_dir=profile_session_dir)
         elif cmd_code == 2:
             self._stop_profiler()
-
-    def sync_control_cmd(self, control_cmd):
-        cmd_to_send = 0
-        profile_session_dir = None
-        if self.rank == 0 and control_cmd is not None:
-            if control_cmd == "start_profile":
-                cmd_to_send = 1
-                start_ts = int(time.time())
-                profile_session_dir = os.path.join(
-                    self.profile_output_dir,
-                    f"trace_session_{start_ts}",
-                )
-            elif control_cmd == "stop_profile":
-                cmd_to_send = 2
-
-        if cmd_to_send != 0:
-            if get_world_size() > 1:
-                # Broadcast command over existing schedule sockets to avoid dist sync stalls.
-                self.comm.broadcast_control_cmd(cmd_to_send, profile_session_dir)
-            self._apply_control_cmd(cmd_to_send, profile_session_dir)

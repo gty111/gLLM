@@ -318,8 +318,7 @@ class MtpGpuPrep:
         )
         if self.uses_mrope:
             # Decode-side mrope positions are the plain position plus the
-            # prefill-time delta, identical on all three rows (see
-            # ``MRotaryEmbedding.get_next_input_positions``).
+            # prefill-time delta, identical on all three rows.
             ntok = rows * qlen
             mp = (
                 input_data.positions[:ntok].view(rows, qlen)

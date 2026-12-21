@@ -92,26 +92,9 @@ class DeepseekV4KVCacheConfig:
     def num_c128_layers(self) -> int:
         return len(self._c128_layers)
 
-    def compressed_bank(self, layer_id: int) -> tuple[str, int] | None:
-        if layer_id in self._c4_layers:
-            return "dsv4_c4", self._c4_layers[layer_id]
-        if layer_id in self._c128_layers:
-            return "dsv4_c128", self._c128_layers[layer_id]
-        return None
-
     @staticmethod
     def compressed_rows_per_page(page_size: int, ratio: int) -> int:
         return max(1, (int(page_size) + int(ratio) - 1) // int(ratio))
-
-    @staticmethod
-    def compressed_page_position(
-        compressed_position: int, page_size: int, ratio: int
-    ) -> tuple[int, int]:
-        """Map compressed row ``c`` to its original-token page and bank row."""
-        end_position = (int(compressed_position) + 1) * int(ratio) - 1
-        page_index = end_position // int(page_size)
-        first_in_page = (page_index * int(page_size)) // int(ratio)
-        return page_index, int(compressed_position) - first_in_page
 
 
 @dataclass
@@ -317,7 +300,6 @@ class RecurrentStateSegment:
 
     cache_arena: "CacheArena"
     arena_type: str
-    dummy_working_slot: int = 0
 
     def _reset_block(self, block: int) -> None:
         raise NotImplementedError
@@ -335,7 +317,6 @@ class RecurrentStateSegment:
                 f"cache arena did not reserve {self.arena_type} frame 0: {dummy}"
             )
         self._reset_block(0)
-        self.dummy_working_slot = 0
 
 
 class DeepseekV4StateSegment(RecurrentStateSegment):
@@ -446,18 +427,6 @@ class DeepseekV4StateSegment(RecurrentStateSegment):
             offsets,
             head_dim=cfg.head_dim,
             rope_dim=cfg.qk_rope_head_dim,
-        )
-
-    def state_view(
-        self, block: int, layer_id: int, *, indexer: bool = False
-    ) -> "CompressorState":
-        """Return an in-place state view for one request and one compressor."""
-        from gllm.layers.attention.deepseek_v4.compressor import CompressorState
-
-        start, end, shape = self.cfg.state_layout(layer_id, indexer=indexer)
-        return CompressorState(
-            kv=self.kv[int(block), start:end].view(1, *shape),
-            score=self.score[int(block), start:end].view(1, *shape),
         )
 
     def gather_states(
@@ -730,9 +699,6 @@ class Segment:
                 c128 = cache.tensor("dsv4_c128")
                 for layer_id, bank_id in dsv4_kv_cache_config._c128_layers.items():
                     self.dsv4_compressed_cache[layer_id] = c128[:, bank_id]
-            # Layers with no compression have no paged bank at all, so the
-            # device comes from the arena rather than from bank zero.
-            self.dsv4_device = cache.arena.backing.device
             # Keep generic cache attributes well-defined for callers that
             # branch on model capability rather than probing attributes.
             self.kv_cache = self.dsv4_compressed_cache
@@ -754,8 +720,6 @@ class Segment:
             self.v_cache = [values[:, layer] for layer in range(num_layers)]
         else:
             latent = cache.tensor("mla")
-            if self.mla_cache_fp8:
-                self.mla_fp8_dim = latent.shape[-1]
             self.kv_cache = [latent[:, layer] for layer in range(num_layers)]
         # DeepSeek Sparse Attention: parallel indexer key cache (bf16, one
         # single-head index_head_dim vector per token per layer). Only
@@ -782,76 +746,6 @@ class Segment:
 
     def get_num_free_pages(self):
         return self.id_allocator.get_num_free_ids()
-
-    def _dsv4_flat_slots(
-        self, page_table, compressed_positions, *, ratio: int
-    ) -> torch.Tensor:
-        """Map logical compressed rows to flat ``page * rows_per_page + row``."""
-        if self.dsv4_kv_cache_config is None:
-            raise RuntimeError("DeepSeek-V4 paged cache is not configured")
-        cfg = self.dsv4_kv_cache_config
-        rows = cfg.compressed_rows_per_page(self.page_size, ratio)
-        slots = []
-        for position in compressed_positions:
-            page_index, row = cfg.compressed_page_position(
-                int(position), self.page_size, ratio
-            )
-            slots.append(int(page_table[page_index]) * rows + row)
-        return torch.as_tensor(
-            slots,
-            dtype=torch.long,
-            device=self.dsv4_device,
-        )
-
-
-    def store_dsv4_compressed(
-        self,
-        layer_id: int,
-        page_table,
-        compressed_positions,
-        values: torch.Tensor,
-        *,
-        indexer: bool = False,
-    ) -> None:
-        cfg = self.dsv4_kv_cache_config
-        ratio = cfg.compress_ratios[layer_id]
-        cache = (
-            self.dsv4_index_cache[layer_id]
-            if indexer
-            else self.dsv4_compressed_cache[layer_id]
-        )
-        if cache is None:
-            kind = "index" if indexer else "main"
-            raise ValueError(f"V4 layer {layer_id} has no {kind} compressed cache")
-        slots = self._dsv4_flat_slots(
-            page_table, compressed_positions, ratio=ratio
-        )
-        rows = cfg.compressed_rows_per_page(self.page_size, ratio)
-        cache[slots // rows, slots % rows] = values.reshape(-1, values.shape[-1])
-
-    def gather_dsv4_compressed(
-        self,
-        layer_id: int,
-        page_table,
-        compressed_positions,
-        *,
-        indexer: bool = False,
-    ) -> torch.Tensor:
-        cfg = self.dsv4_kv_cache_config
-        ratio = cfg.compress_ratios[layer_id]
-        cache = (
-            self.dsv4_index_cache[layer_id]
-            if indexer
-            else self.dsv4_compressed_cache[layer_id]
-        )
-        if cache is None:
-            kind = "index" if indexer else "main"
-            raise ValueError(f"V4 layer {layer_id} has no {kind} compressed cache")
-        slots = self._dsv4_flat_slots(
-            page_table, compressed_positions, ratio=ratio
-        )
-        rows = cfg.compressed_rows_per_page(self.page_size, ratio)
-        return cache[slots // rows, slots % rows]
 
 
 class MemoryManager:
@@ -1469,9 +1363,6 @@ class MemoryManager:
             ),
             prefer_high=True,
         )
-
-    def get_sizeof_KV_per_page(self):  # Bytes
-        return self._kv_cache_layout().entry_bytes
 
     def store_index_k(
         self,

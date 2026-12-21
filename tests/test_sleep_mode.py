@@ -79,13 +79,13 @@ def test_partial_tags_and_repeat_cycles(allocator):
     ref = w.clone()
     for _ in range(3):
         allocator.sleep(["kv_cache"])
-        assert allocator.sleeping_tags == ("kv_cache",)
+        assert allocator.is_sleeping("kv_cache") and not allocator.is_sleeping("weights")
         allocator.sleep(["weights"])
         allocator.wake_up(["weights"])
         torch.testing.assert_close(w, ref)
-        assert allocator.sleeping_tags == ("kv_cache",)
+        assert allocator.is_sleeping("kv_cache") and not allocator.is_sleeping("weights")
         allocator.wake_up(["kv_cache"])
-    assert allocator.sleeping_tags == ()
+    assert not allocator.is_sleeping()
 
 
 def test_close_and_trim_releases_free_segments():

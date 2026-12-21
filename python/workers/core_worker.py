@@ -337,9 +337,6 @@ class CoreWorker(Worker):
                 logger.info("Sleep mode: dropped %d cached prefix/media slots", dropped)
         return Worker._sleep_memory(self, allocator, tags)
 
-    def check_abort_seqs(self):
-        """Aborts are applied by the core inside ``tick``."""
-
     def run_pp0(self):
         if self._idle():
             # Nothing to run: block on the front end instead of spinning. The
@@ -649,7 +646,7 @@ class CoreWorker(Worker):
             if plan["chain"]:
                 mr.mtp_async_remap(num_decode)
             if prefill:
-                completion = mr.step_once_mtp_mixed(decode, prefill, async_publish=True)
+                completion = mr.step_once_mtp_mixed(decode, prefill)
             else:
                 mr.prepare_input_mtp(decode)
                 completion = mr.step_once_mtp_async()

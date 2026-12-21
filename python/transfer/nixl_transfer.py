@@ -67,22 +67,6 @@ class RemoteRegion:
     feat_dim: int = 0
     dtype: str = ""
 
-    def with_offset(self, offset_bytes: int, length_bytes: int) -> "RemoteRegion":
-        """Return a sub-region descriptor (used to target a single slot)."""
-        assert 0 <= offset_bytes
-        assert offset_bytes + length_bytes <= self.length, (
-            f"sub-region [{offset_bytes}, {offset_bytes + length_bytes}) "
-            f"exceeds region length {self.length}"
-        )
-        return RemoteRegion(
-            agent_name=self.agent_name,
-            base_addr=self.base_addr + offset_bytes,
-            length=length_bytes,
-            dev_id=self.dev_id,
-            feat_dim=self.feat_dim,
-            dtype=self.dtype,
-        )
-
 
 @dataclass
 class RegHandle:
@@ -161,9 +145,6 @@ class NixlEndpoint:
             peer_name = peer_name.decode()
         self._remote_agents[peer_name] = True
         return peer_name
-
-    def is_connected(self, peer_name: str) -> bool:
-        return peer_name in self._remote_agents
 
     def disconnect(self, peer_name: str) -> None:
         """Drop a remote agent (peer left / lease expired). Best-effort.

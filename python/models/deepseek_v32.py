@@ -22,7 +22,6 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from gllm.distributed.parallel_state import is_last_pp_rank
 from gllm.layers.attention.sparse.deepseek import DSA_BACKEND
@@ -39,24 +38,7 @@ from .deepseek_v2 import (
 from .mtp_utils import detached_head
 from .utils import extract_rope_config
 
-# Position-axis tile for the DSA decode indexer score (see
-# ``_select_topk_decode``). The indexer must score a decode query against its
-# full, statically-sized KV history for CUDA-graph safety; scoring all of it at
-# once materializes a [num_decode, max_L, dim] fp32 key gather that OOMs at large
-# decode buckets. Scoring in fixed-size position tiles caps the scratch at
-# [num_decode, tile, dim] while keeping the loop count static (graph-safe).
-_INDEX_SCORE_TILE = 512
-
-# Query-axis chunk for the prefill DSA indexer selection (see
-# ``_select_topk_prefill``). Prefill scores many query tokens at once; the
-# per-query key gather is ``[chunk, max_L, dim]``, so an unbounded query axis at
-# long context OOMs. Chunking the query axis caps peak scratch. Prefill runs
-# eagerly (never CUDA-graph captured), so a Python loop here is fine.
-_INDEX_QUERY_CHUNK = 512
-
 # DSA indexer scoring always uses the e4m3 deep_gemm FP8 MQA-logits kernels.
-# The fp32 selectors below remain as explicit correctness/reference helpers,
-# but are not selected by the serving path.
 
 
 class DeepseekV32Indexer(nn.Module):
@@ -188,23 +170,6 @@ class DeepseekV32Indexer(nn.Module):
         """
         return self.weights_proj(hidden_states).float() * (self.n_heads**-0.5)
 
-    @torch.no_grad()
-    def score(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        weights: torch.Tensor,
-    ) -> torch.Tensor:
-        """Indexer logits ``[num_q, num_k]`` = Σ_h w[·,h]·ReLU(softmax_scale·q·k).
-
-        ``q``: ``[num_q, n_heads, head_dim]``; ``k``: ``[num_k, head_dim]``;
-        ``weights``: ``[num_q, n_heads]``. Computed in fp32 to match the bf16
-        reference (which also accumulates the score in fp32).
-        """
-        scores = torch.matmul(q.float(), k.float().t()) * self.softmax_scale
-        scores = F.relu(scores)  # [num_q, n_heads, num_k]
-        return torch.einsum("qhk,qh->qk", scores, weights)
-
 
 class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
     """DeepSeek-V3 MLA attention + the DSA lightning indexer.
@@ -229,124 +194,15 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         super().__init__(layer_id, config)
         self.indexer = DeepseekV32Indexer(config, layer_id)
 
-    def _topk_slots(
-        self,
-        flat_index_cache: torch.Tensor,
-        block_table: torch.Tensor,
-        valid: torch.Tensor,
-        q_idx: torch.Tensor,
-        weights: torch.Tensor,
-        page_sz: int,
-    ) -> torch.Tensor:
-        """Shared indexer top-k: score every query row against its addressable
-        key history and return the top ``index_topk`` **physical KV slots**.
-
-        Used by both the decode and prefill selectors -- they differ only in the
-        ``valid`` mask (decode: ``p < seq_len``; prefill: per-query causal). All
-        shapes are static in ``max_L = block_table.shape[1] * page_sz`` for
-        CUDA-graph safety, and scoring is tiled over the position axis so the
-        peak key-gather scratch is ``[rows, tile, dim]`` rather than the full
-        ``[rows, max_L, dim]`` (which OOMs at large batches / long context).
-
-        Args:
-            flat_index_cache: ``[pages * page_sz, dim]`` flattened index-K cache.
-            block_table: ``[rows, max_blocks]`` per-row paged block table (row ==
-                one query; for prefill it is the query's sequence's row, expanded).
-            valid: ``[rows, max_L]`` bool; True where the query may attend.
-            q_idx: ``[rows, n_heads, head_dim]`` indexer queries.
-            weights: ``[rows, n_heads]`` per-head score weights (fp32).
-            page_sz: KV page size.
-
-        Returns:
-            ``[rows, index_topk]`` int32 physical slots, ``-1``-padded.
-        """
-        rows = q_idx.shape[0]
-        topk = self.indexer.index_topk
-        device = flat_index_cache.device
-        max_L = block_table.shape[1] * page_sz
-
-        # token position -> flat physical slot, batched over all rows:
-        #   slot[i, p] = block_table[i, p // page_sz] * page_sz + p % page_sz
-        pos = torch.arange(max_L, device=device)  # [max_L]
-        blocks = block_table[:, pos // page_sz]  # [rows, max_L]
-        slots = (blocks * page_sz + (pos % page_sz)).to(torch.int32)  # [rows, max_L]
-
-        # Score every (row, pos): logits[i,p] = Σ_h w[i,h]·ReLU(scale·q[i,h,:]·k[i,p,:]).
-        # Tile the position axis (see docstring): fixed tile + static (ceil) tile
-        # count keep every per-tile tensor's shape static (CUDA-graph safe) while
-        # capping scratch at [rows, tile, dim].
-        qf = q_idx.float()  # [rows, n_heads, head_dim]
-        scale = self.indexer.softmax_scale
-        logits = torch.full((rows, max_L), float("-inf"), device=device)
-        tile = _INDEX_SCORE_TILE
-        for start in range(0, max_L, tile):
-            end = min(start + tile, max_L)
-            slots_t = slots[:, start:end]  # [rows, t]
-            keys_t = flat_index_cache[slots_t.long()].float()  # [rows, t, dim]
-            sc = torch.einsum("ihd,ipd->ihp", qf, keys_t) * scale
-            sc = F.relu(sc)
-            sc = torch.einsum("ihp,ih->ip", sc, weights)  # [rows, t]
-            logits[:, start:end] = sc
-        logits = logits.masked_fill(~valid, float("-inf"))
-
-        # Top-k positions per row, mapped back to physical slots. ``k`` is fixed
-        # to ``topk`` (static) for CUDA-graph safety; rows with fewer valid keys
-        # select padding positions, masked to -1.
-        k = min(topk, max_L)
-        sel = logits.topk(k, dim=-1).indices  # [rows, k] positions in [0, max_L)
-        sel_slots = torch.gather(slots, 1, sel)  # [rows, k]
-        sel_valid = torch.gather(valid, 1, sel)
-        sel_slots = torch.where(sel_valid, sel_slots, sel_slots.new_full((), -1))
-
-        out = q_idx.new_full((rows, topk), -1, dtype=torch.int32)
-        out[:, :k] = sel_slots
-        return out
-
-    def _select_topk_decode(
-        self, input_data: InputData, q_idx: torch.Tensor, weights: torch.Tensor
-    ) -> Optional[torch.Tensor]:
-        """Per-decode-query top-k PHYSICAL KV slots ``[num_decode, index_topk]``.
-
-        Scores each decode query against the *entire* cached index-key history
-        of its sequence (gathered from the paged index cache via the per-seq
-        block table + sequence length), selects the top ``index_topk``, and
-        returns their **absolute physical cache slots** (int32, padded with -1).
-
-        Physical slots (not per-seq token positions) are what FlashMLA's sparse
-        decode kernel consumes as ``indices`` — it does not re-apply the
-        64-block ``block_table`` to sparse indices, so the page-table transform
-        (token position -> physical slot) is folded in here. ``causal`` is
-        implicit: a decode query attends to all ``seq_len`` cached keys, which
-        already end at the current token.
-        """
-        meta = input_data.metadata
-        if meta is None or meta.num_decodes == 0:
-            return None
-        seg = input_data.memory_manager.segment
-        index_cache = seg.index_k_cache[self.layer_id]  # [pages, page_sz, D]
-        pages, page_sz, dim = index_cache.shape
-        flat = index_cache.view(pages * page_sz, dim)
-
-        decode = meta.decode
-        block_table = decode.block_table  # [num_decode, max_blocks]
-        seq_lens = decode.seq_lens  # [num_decode] int32 (GPU)
-        device = flat.device
-        max_L = block_table.shape[1] * page_sz
-
-        # Decode: query attends to all cached positions < its seq length.
-        pos = torch.arange(max_L, device=device)
-        valid = pos.unsqueeze(0) < seq_lens.unsqueeze(1)  # [num_decode, max_L]
-        return self._topk_slots(flat, block_table, valid, q_idx, weights, page_sz)
-
     @torch.no_grad()
     def _select_topk_decode_fp8(
         self, input_data: InputData, q_idx: torch.Tensor, weights: torch.Tensor
     ) -> Optional[torch.Tensor]:
         """FP8 decode selector via ``deep_gemm.fp8_paged_mqa_logits``.
 
-        Same contract/output as :meth:`_select_topk_decode` (per-decode-query top
-        ``index_topk`` physical KV slots, -1 padded) but scores with the paged
-        FP8 MQA-logits kernel over the persistent FP8 index-K cache. Both the
+        Returns each decode query's top ``index_topk`` physical KV slots, -1
+        padded, scored with the paged FP8 MQA-logits kernel over the persistent
+        FP8 index-K cache. Both the
         metadata call and the kernel are CUDA-graph-capturable (verified), and
         all shapes are static in ``max_L``/``index_topk``, so this stays
         graph-safe on the captured decode path. ``fp8_paged_mqa_logits`` applies
@@ -411,97 +267,11 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         out[:, :k] = sel_slots
         return out
 
-    def _select_topk_prefill(
-        self, input_data: InputData, q_idx: torch.Tensor, weights: torch.Tensor
-    ) -> Optional[torch.Tensor]:
-        """Per-prefill-query top-k PHYSICAL KV slots ``[num_prefill_tokens, index_topk]``.
-
-        Like :meth:`_select_topk_decode`, but prefill has many query tokens per
-        sequence, each with its own **causal horizon**: the query at absolute
-        position ``abs_pos`` (= its seq's cached ``context_len`` + its intra-step
-        offset) may attend only to key positions ``[0, abs_pos]``. We build a
-        per-query ``valid`` mask encoding that, expand each prefill sequence's
-        block-table row across its query tokens, and reuse the shared
-        :meth:`_topk_slots` scorer.
-
-        For any query whose causal horizon ``abs_pos + 1 <= index_topk`` the
-        top-k selects *all* its valid keys, so the sparse result is exactly the
-        dense result there (the correctness oracle for prompts <= index_topk).
-        """
-        meta = input_data.metadata
-        if meta is None or meta.num_prefills == 0:
-            return None
-        prefill = meta.prefill
-        if prefill is None or prefill.seq_lens is None:
-            return None
-        seg = input_data.memory_manager.segment
-        index_cache = seg.index_k_cache[self.layer_id]  # [pages, page_sz, D]
-        pages, page_sz, dim = index_cache.shape
-        flat = index_cache.view(pages * page_sz, dim)
-
-        block_table = prefill.block_table  # [num_prefills, max_blocks]
-        qsl = prefill.query_start_loc  # [num_prefills + 1] int32 (GPU)
-        seq_lens = prefill.seq_lens  # [num_prefills] int32 (GPU)
-        context_lens = prefill.context_lens  # [num_prefills] int32 (GPU)
-        num_prefill_tokens = q_idx.shape[0]
-        device = flat.device
-
-        # Prefill runs EAGERLY (only decode buckets are CUDA-graph captured), so
-        # -- unlike the decode selector -- we do NOT need a static, full-width
-        # ``max_L``. Using the full block-table width here would allocate
-        # ``[num_prefill_tokens, max_blocks*page_sz]`` scratch (multiple GB at long
-        # context / large prefill batches, OOMing the profile run). Instead bound
-        # the scored history to the actual longest sequence in this batch and
-        # slice the block table to just those blocks. A ``.item()`` sync is fine
-        # off the graph path (the pre-static decode code did the same).
-        max_seq = int(seq_lens.max().item())
-        n_blocks = (max_seq + page_sz - 1) // page_sz
-        n_blocks = max(1, min(n_blocks, block_table.shape[1]))
-        block_table = block_table[:, :n_blocks]
-        max_L = n_blocks * page_sz
-
-        # Map each prefill query token -> its sequence index, its per-seq block
-        # table row, and its absolute position. ``query_start_loc`` is the
-        # cumulative query-token offset per prefill seq, so a bucketize of the
-        # flat token id into ``qsl`` gives its seq index.
-        tok = torch.arange(num_prefill_tokens, device=device)
-        # seq_of_tok[t] = index i such that qsl[i] <= t < qsl[i+1].
-        seq_of_tok = torch.bucketize(tok, qsl[1:], right=True)  # [num_prefill_tokens]
-        seq_of_tok = seq_of_tok.clamp_(max=block_table.shape[0] - 1)
-
-        # abs_pos[t] = context_len[seq] + (t - qsl[seq]).
-        intra = tok - qsl[seq_of_tok]
-        abs_pos = context_lens[seq_of_tok] + intra  # [num_prefill_tokens]
-        seq_len_of_tok = seq_lens[seq_of_tok]  # [num_prefill_tokens]
-
-        pos = torch.arange(max_L, device=device)  # [max_L]
-
-        # Chunk over the QUERY axis: the per-query key gather in ``_topk_slots``
-        # is ``[chunk, max_L, dim]``, which at long context * many prefill tokens
-        # (e.g. an 8k-token prefill) would be multiple GB. Bounding the query
-        # chunk keeps peak scratch at ``[_INDEX_QUERY_CHUNK, max_L, dim]``.
-        topk = self.indexer.index_topk
-        out = q_idx.new_full((num_prefill_tokens, topk), -1, dtype=torch.int32)
-        qchunk = _INDEX_QUERY_CHUNK
-        for s in range(0, num_prefill_tokens, qchunk):
-            e = min(s + qchunk, num_prefill_tokens)
-            rows = seq_of_tok[s:e]
-            per_tok_block_table = block_table[rows]  # [chunk, n_blocks]
-            # valid[t, p] = p <= abs_pos[t]  (causal; also < seq_len, implied
-            # since abs_pos < seq_len, but clamp defensively against padding).
-            valid = (pos.unsqueeze(0) <= abs_pos[s:e].unsqueeze(1)) & (
-                pos.unsqueeze(0) < seq_len_of_tok[s:e].unsqueeze(1)
-            )  # [chunk, max_L]
-            out[s:e] = self._topk_slots(
-                flat, per_tok_block_table, valid, q_idx[s:e], weights[s:e], page_sz
-            )
-        return out
-
     @torch.no_grad()
     def _select_topk_prefill_fp8(
         self, input_data: InputData, q_idx: torch.Tensor, weights: torch.Tensor
     ) -> Optional[torch.Tensor]:
-        """FP8 variant of :meth:`_select_topk_prefill` using ``fp8_mqa_logits``.
+        """FP8 prefill selector via ``deep_gemm.fp8_mqa_logits``.
 
         Per prefill sequence: gather its cached index-key history (physical
         slots), FP8-quantize both the indexer query and key, score with
@@ -509,8 +279,8 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         per-query causal bounds ``ks/ke``, top-k, and map back to physical slots.
         ``fp8_mqa_logits`` applies ReLU internally and folds the per-head
         ``weights`` (which carry ``q_scale * softmax_scale``), matching the exact
-        ``Σ_h w·ReLU(scale·q·k)`` score. Much faster than the fp32 einsum at long
-        context; the FP8 quantization error only perturbs the *selection*.
+        ``Σ_h w·ReLU(scale·q·k)`` score; the FP8 quantization error only perturbs
+        the *selection*.
 
         Gathering + quantizing K per forward (rather than a persistent FP8 index
         cache) keeps this change local to the model; a persistent FP8 index-K
@@ -777,7 +547,6 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
 
     # The runner prepares the DSA layers' shared per-forward layout.
     sparse_attention_backend = DSA_BACKEND
-
 
     def __init__(self, config):
         super().__init__(

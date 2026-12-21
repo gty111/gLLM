@@ -437,7 +437,7 @@ class Worker(TorchProfilerMixin):
         if events.aborts:
             # An admitted seq whose encode failed unrecoverably (coordinator
             # watchdog gave up). Drop it from every column's scheduler in this
-            # same iteration; ``check_abort_seqs`` -> ``model_runner.free``
+            # same iteration; the core's abort -> ``model_runner.free``
             # reclaims its page / SSM slot + disagg state on each rank.
             self.scheduler.add_abort_ids(events.aborts)
         # After the admits, which hand the requests their claimed slots.

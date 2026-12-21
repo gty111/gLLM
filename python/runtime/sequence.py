@@ -21,17 +21,6 @@ def resolve_output_len(prompt_len: int, output_len: Optional[int], model_max_len
     return output_len
 
 
-class RequestCapacityError(RuntimeError):
-    """A request cannot make progress with the available cache capacity.
-
-    ``code`` is the OpenAI-style error code reported to the client (HTTP 503).
-    """
-
-    def __init__(self, message: str = "", code: str = "cache_capacity_exceeded"):
-        super().__init__(message)
-        self.code = code
-
-
 class GenerationSequence:
     def __init__(
         self,
@@ -85,8 +74,7 @@ class GenerationSequence:
         # the (gated) log_softmax + top-k on for this seq; ``num_top_logprobs``
         # is how many alternative tokens to report alongside the sampled one
         # (0 => only the sampled token's logprob). The computed per-step values
-        # travel with the sampled tokens (runner ``_last_logprobs`` -> scheduler
-        # -> IPC package), so no per-seq scratch slot is needed.
+        # travel with the sampled tokens, so no per-seq scratch slot is needed.
         self.logprobs_enabled = logprobs_enabled
         self.num_top_logprobs = num_top_logprobs
         # Prompt-token logprobs (``prompt_logprobs``); the runner accumulates

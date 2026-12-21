@@ -18,7 +18,6 @@ def test_staged_partition_ignores_records_and_counts_verify_rows():
     )
     data.num_decode_rows = lambda: InputData.num_decode_rows(data)
     assert InputData.num_decode_rows(data) == 2
-    assert InputData.row_span(data, 2) == (30, 35)
 
 
 def test_prefill_positions_continue_past_the_prompt_grid():
