@@ -1,18 +1,12 @@
 import gc
 import time
 from contextlib import nullcontext as _nullcontext
-from typing import Dict, List, Optional, Tuple, Union
+from functools import cached_property
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 from logger import logger
-from transformers import (
-    AutoProcessor,
-    AutoTokenizer,
-    PreTrainedTokenizer,
-    PreTrainedTokenizerFast,
-)
-from transformers.tokenization_utils_base import VERY_LARGE_INTEGER
 
 from gllm.distributed.parallel_state import (
     get_last_pp_rank,
@@ -42,6 +36,7 @@ from gllm.layers.attention.qkv_backends import (
 )
 from gllm.layers.fused_allreduce_norm import prepare_fused_allreduce_norm
 from gllm.layers.sampler import Sampler
+from gllm.multimodal.common import image_pixel_limit
 from gllm.multimodal.mixin import MmMixin
 from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
 from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
@@ -70,32 +65,6 @@ from gllm.speculative.relay import DraftSeeds
 # Upper bound on the float32 logprob matrix materialized per LM-head call when
 # computing prompt logprobs (rows x vocab x 4 bytes).
 _PROMPT_LOGPROBS_STEP_BYTES = 256 << 20
-
-
-def apply_mm_processor_pixels(
-    image_processor,
-    video_processor,
-    *,
-    min_pixels: Optional[int] = None,
-    max_pixels: Optional[int] = None,
-) -> None:
-    """Apply mm processor min/max pixel bounds to the image/video processors.
-
-    Sets both the ``*_pixels`` attributes and the ``size`` edge entries the
-    HF processors actually consult.
-    """
-    if min_pixels is not None:
-        image_processor.min_pixels = min_pixels
-        video_processor.min_pixels = min_pixels
-        image_processor.size["shortest_edge"] = min_pixels
-        video_processor.size["shortest_edge"] = min_pixels
-        logger.info(f"Min pixels: {min_pixels}")
-    if max_pixels is not None:
-        image_processor.max_pixels = max_pixels
-        video_processor.max_pixels = max_pixels
-        image_processor.size["longest_edge"] = max_pixels
-        video_processor.size["longest_edge"] = max_pixels
-        logger.info(f"Max pixels: {max_pixels}")
 
 
 class ModelRunner(
@@ -139,9 +108,6 @@ class ModelRunner(
         # Recurrent-state (GDN/Mamba) prefix-cache granularity, in tokens.
         # Only meaningful for hybrid models with prefix caching on.
         self.ssm_snapshot_stride_tokens = config.ssm_snapshot_stride_tokens
-        self.tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast] = (
-            AutoTokenizer.from_pretrained(self.model_path, trust_remote_code=True)
-        )
         self.maxp = config.maxp
         self.maxd = config.maxd
         self.minp = config.minp
@@ -153,7 +119,7 @@ class ModelRunner(
         self.init_new_token_ratio = config.init_new_token_ratio
         self.min_new_token_ratio = config.min_new_token_ratio
         self.schedule_method = config.schedule_method
-        self.sampler = Sampler(self.tokenizer)
+        self.sampler = Sampler(lambda: self.tokenizer)
         # Prompt logprobs per request slot: lists still filling across
         # prefill chunks, and completed lists not yet claimed (by the first
         # stage's collect, or the PP output rank's sidecar). The plan asks
@@ -257,25 +223,12 @@ class ModelRunner(
             _text_cfg.mtp_enabled = resolved_mtp_enabled
         propagate_serving_config(self.model_loader.config)
 
-        # Media arrive preprocessed by the front end; the worker keeps the
-        # image processor only to build the encoder's profiling input.
-        # Kimi-K2.5's bespoke processor has no image processor of that shape.
-        self.image_processor = None
-        self.video_processor = None
+        # Media arrive preprocessed by the front end; the worker only needs the
+        # largest image one can hold, to profile the encoder. Kimi-K2.5's
+        # images are not bounded by pixels.
+        self.mm_max_pixels: Optional[int] = None
         if self.use_mm and not self.is_kimi_mm:
-            self.processor = AutoProcessor.from_pretrained(
-                self.model_path,
-                use_fast=True,
-                trust_remote_code=self.model_loader.remote_processor,
-            )
-            self.image_processor = self.processor.image_processor
-            self.video_processor = self.processor.video_processor
-            apply_mm_processor_pixels(
-                self.image_processor,
-                self.video_processor,
-                min_pixels=config.mm_processor_min_pixels,
-                max_pixels=config.mm_processor_max_pixels,
-            )
+            self.mm_max_pixels = config.mm_processor_max_pixels or image_pixel_limit(self.model_path)
 
         # lazy init
         self.model: torch.nn.Module = None
@@ -369,8 +322,18 @@ class ModelRunner(
             backend="dspark" if self.dspark_enabled else "mtp" if resolved_mtp_enabled else "none",
         )
 
+    @cached_property
+    def tokenizer(self):
+        """The front end tokenizes; only grammars, and a model length nobody
+        set, need the tokenizer here."""
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(self.model_path, trust_remote_code=True)
+
     def resolve_model_max_length(self, model_max_length):
         if model_max_length is None:
+            from transformers.tokenization_utils_base import VERY_LARGE_INTEGER
+
             if self.tokenizer.model_max_length != VERY_LARGE_INTEGER:
                 model_max_length = self.tokenizer.model_max_length
             if self.model_loader.generation_config.max_length != 20:
