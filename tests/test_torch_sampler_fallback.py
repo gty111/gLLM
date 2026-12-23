@@ -2,7 +2,12 @@ import pytest
 import torch
 
 from gllm.layers import sampler
-from mtp_reference import reference_accept, reference_target_probs, target_probs
+from mtp_reference import (
+    proposal_probs,
+    reference_accept,
+    reference_target_probs,
+    target_probs,
+)
 from staged_steps import sample_rows
 
 # The sampling semantics checks run on the host.
@@ -136,39 +141,25 @@ def test_speculative_target_retains_ties_beyond_proposal_window():
     torch.testing.assert_close(actual, torch.full((1, 129), 1 / 129))
 
 
-@pytest.mark.parametrize("sparse", [False, True])
-@pytest.mark.parametrize("order", [[0, 1], [1, 0]])
-def test_proposal_probabilities_follow_token_ids_and_request_order(sparse, order):
-    from gllm.speculative.mtp import MtpMixin, MtpQDist
+def test_proposal_probabilities_follow_token_ids_and_positions():
+    from gllm.speculative.sampling_kernels import ProposalDist
 
-    dense = torch.tensor([
-        [[.7, .3, 0., 0., 0.], [0., 0., .4, .6, 0.]],
-        [[0., 0., .8, 0., .2], [.1, .9, 0., 0., 0.]],
-    ])[order]
-    drafts = torch.tensor([[0, 3], [2, 1]])[order]
-    positions = torch.tensor([1, 0])[order]
-    drawn = dense.gather(2, drafts.unsqueeze(-1)).squeeze(-1)
-    vals, idx = dense.topk(2, dim=-1)
-    q = MtpQDist(dense=None if sparse else dense, vals=vals.flip(-1),
-                 idx=idx.flip(-1), drawn=drawn)
-    torch.testing.assert_close(MtpMixin._mtp_q_drawn(q, drafts), drawn)
-    torch.testing.assert_close(MtpMixin._mtp_q_row(q, positions, 5),
-                               dense[torch.arange(2), positions])
-
-
-def test_sparse_proposal_residual_recovers_target_mass_outside_support():
-    from gllm.speculative.mtp import MtpMixin, MtpQDist
-
-    p = torch.tensor([.2, .3, .5], dtype=torch.float64)
-    q = MtpQDist(vals=torch.tensor([[[.8, .2]]], dtype=p.dtype),
-                 idx=torch.tensor([[[0, 1]]]), drawn=torch.tensor([[.8]]))
-    q_row = MtpMixin._mtp_q_row(q, torch.tensor([0]), 3)[0]
-    residual = (p - q_row).clamp_min(0)
-    residual /= residual.sum()
-    torch.testing.assert_close(residual, torch.tensor([0., 1 / 6, 5 / 6], dtype=p.dtype))
-    # Enumerate the one-proposal output law, including rejection probability.
-    accepted = torch.minimum(p, q_row)
-    torch.testing.assert_close(accepted + (1 - accepted.sum()) * residual, p)
+    probs = torch.tensor([
+        [[.7, .3, 0., 0., 0.], [.1, 0., .4, .5, 0.]],
+        [[0., .1, .7, 0., .2], [.1, .9, 0., 0., 0.]],
+        [[1., 0., 0., 0., 0.], [0., 0., 0., 0., 1.]],
+    ])
+    cutoff = torch.tensor([[.3, .4], [.2, 0.], [1., 1.]])
+    dense = torch.where(probs >= cutoff[..., None], probs, 0.)
+    mass = dense.sum(-1)
+    q = ProposalDist(probs.transpose(0, 1), cutoff, mass)
+    dense = dense / mass[..., None]
+    torch.testing.assert_close(proposal_probs(q), dense)
+    # The second request's second draft is below its cutoff.
+    drafts = torch.tensor([[0, 0], [2, 1], [0, 4]])
+    torch.testing.assert_close(q.at(drafts), dense.gather(2, drafts[..., None]).squeeze(-1))
+    torch.testing.assert_close(q.rows(1, 3).at(drafts[1:]), q.at(drafts)[1:])
+    torch.testing.assert_close(q.rows(0, 3, 1).at(drafts[:, :1]), q.at(drafts)[:, :1])
 
 
 @pytest.mark.parametrize("context", ["solo", "sampled_peer", "greedy_peer"])
@@ -212,6 +203,7 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
 @pytest.mark.parametrize("width", [1, 3])
 def test_target_chunking_preserves_batch_temperature_gate(chunk_requests, width):
     from gllm.speculative.mtp import MtpMixin
+    from gllm.speculative.sampling_kernels import ProposalDist
 
     runner = MtpMixin()
     vocab = 4
@@ -221,17 +213,20 @@ def test_target_chunking_preserves_batch_temperature_gate(chunk_requests, width)
     logits = torch.tensor([[0., -1., -2., -3.]] * 3)
     temps = torch.tensor([[1.+5e-6], [1.], [.6]])
     ks, ps = torch.full((3,), 4), torch.ones(3)
-    expected = reference_target_probs(logits, temps, ks, ps, need_temperature=True)
     k = width - 1
-    empty_or_drafts = torch.zeros((3, k), dtype=torch.int64)
-    q = torch.ones((3, k))
-    accepted, row = runner._mtp_target_accept(
-        logits.repeat_interleave(width, dim=0), temps.repeat_interleave(width, dim=0),
-        ks.repeat_interleave(width), ps.repeat_interleave(width),
-        empty_or_drafts, q, torch.ones_like(q), need_temperature=True,
-    )
-    torch.testing.assert_close(row, expected, atol=0, rtol=0)
-    assert torch.equal(accepted, torch.zeros(3, dtype=torch.int64))
+    # Every draft is token 1, certain under q: p(1)/q(1) against the uniform
+    # just below and above shows which transform each request's p took.
+    p = reference_target_probs(logits, temps, ks, ps, need_temperature=True)[:, 1:2]
+    q = ProposalDist(torch.tensor([0., 1., 0., 0.]).expand(k, 3, vocab),
+                     torch.zeros(3, k), torch.ones(3, k))
+    for uniform, count in ((torch.nextafter(p, torch.zeros(())), k), (p, 0)):
+        accepted, _ = runner._mtp_target_accept(
+            logits.repeat_interleave(width, dim=0), temps.repeat_interleave(width, dim=0),
+            ks.repeat_interleave(width), ps.repeat_interleave(width),
+            torch.ones((3, k), dtype=torch.int64), q if k else None, uniform.expand(3, k),
+            need_temperature=True,
+        )
+        assert accepted.tolist() == [count] * 3
 
 
 @pytest.mark.parametrize("sampled_peer", [False, True])
@@ -300,8 +295,10 @@ def test_target_routing_reads_staged_parameters():
 
 
 @pytest.mark.parametrize("k,chunk_requests", [(0, 1), (1, 1), (3, 3)])
-def test_target_accept_residual_preserves_selected_global_ids(k, chunk_requests):
+def test_target_accept_draws_from_the_residual_in_every_chunk(k, chunk_requests):
     from gllm.speculative.mtp import MtpMixin
+    from gllm.speculative.sampling_kernels import ProposalDist
+
     runner = MtpMixin()
     n, width, vocab = 3, k+1, 4
     logits = torch.tensor([[2., 1., 0., -1.], [0.]*4, [0., -1., -2., -3.]])
@@ -309,26 +306,21 @@ def test_target_accept_residual_preserves_selected_global_ids(k, chunk_requests)
     temps = torch.ones(n*width, 1)
     ks, ps = torch.full((n*width,), 2), torch.ones(n*width)
     drafts = torch.zeros(n, k, dtype=torch.long)
-    q_d = torch.ones(n, k)
+    q = ProposalDist(torch.tensor([.8, .2, 0., 0.]).expand(k, n, vocab),
+                     torch.zeros(n, k), torch.ones(n, k)) if k else None
     uniforms = torch.full((n, k), .99)
     runner._TARGET_P_CHUNK_BYTES = runner._TARGET_P_BYTES_PER_ELEMENT * vocab * width * chunk_requests
-    expected_na, expected_p = reference_accept(logits, temps, ks, ps, drafts, q_d, uniforms)
-    accepted, p = runner._mtp_target_accept(
-        logits, temps, ks, ps, drafts, q_d, uniforms)
-    assert torch.equal(accepted, expected_na)
-    torch.testing.assert_close(p, expected_p, atol=0, rtol=0)
-    q = torch.tensor([[.8, .2, 0., 0.]]*n) if k else None
-    expected = runner._mtp_target_residual(expected_p, q, accepted == k)
-    actual = runner._mtp_target_residual(p, q, accepted == k)
-    assert torch.equal(actual > 0, expected > 0)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    expected_na, weights = reference_accept(logits, temps, ks, ps, drafts, q, uniforms)
+    for _ in range(20):
+        accepted, tokens = runner._mtp_target_accept(logits, temps, ks, ps, drafts, q, uniforms)
+        assert torch.equal(accepted, expected_na)
+        assert (weights.gather(1, tokens[:, None]) > 0).all()
 
 
 @pytest.mark.parametrize("dtype,direction", [
     (torch.float32, -1), (torch.bfloat16, 0), (torch.float32, 1),
 ])
 def test_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction):
-    from gllm.speculative.mtp import MtpMixin
     logits = torch.tensor([[0., -.5, -1., -5.], [1.21875, 1.2265625, -1000., -1000.]], dtype=dtype)
     temps = torch.tensor([[1.], [.6]], dtype=dtype)
     ps = logits[0].softmax(-1)[:1].repeat(2)
@@ -339,20 +331,3 @@ def test_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction):
     expected = reference_target_probs(logits, temps, ks, ps)
     assert torch.equal(actual > 0, expected > 0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    weights = MtpMixin._mtp_target_residual(actual, None, torch.ones(2, dtype=torch.bool))
-    assert torch.equal(weights, expected)
-
-
-def test_residual_threshold_keeps_original_vocab_reduction():
-    from gllm.speculative.mtp import MtpMixin
-    generator = torch.Generator().manual_seed(918)
-    for _ in range(12):
-        tail = torch.rand(19, generator=generator)
-        tail = tail / tail.sum() * 1e-12
-        raw = torch.cat((torch.ones(1), tail, torch.zeros(109)))
-        p = raw[torch.randperm(129, generator=generator)][None]
-        q = torch.where(p > .5, p, 0.)
-        expected = (p-q).clamp_min(0)
-        expected = torch.where(expected.sum(1, keepdim=True) > 1e-12, expected, p)
-        actual = MtpMixin._mtp_target_residual(p, q, torch.tensor([False]))
-        assert torch.equal(actual, expected)

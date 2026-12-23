@@ -58,7 +58,7 @@ from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.backend import select_speculative_backend
-from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
+from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
 from gllm.speculative.staging import MtpStagingBuffers
 from gllm.speculative.relay import DraftSeeds
 from gllm.structured_output import Grammars
@@ -889,14 +889,6 @@ class ModelRunner(
         self._mtp_can_sample = self.mtp_enabled
         self._mtp_rng = None  # lazily built on the compute device
         self._mtp_step = 0
-        # Device-side counter of sparse-top-k tie overflows (see
-        # ``_mtp_sparse_probs``); read + reported at the 1 Hz metrics log so the
-        # hot path never syncs on it.
-        self._mtp_tie_overflow = torch.zeros((), dtype=torch.int64, device="cuda")
-        # The overflow counter is relevant only to rejection sampling. Greedy
-        # MTP must never read this CUDA scalar from the periodic metrics path:
-        # ``int(cuda_tensor)`` synchronizes the whole producer stream.
-        self._mtp_sampling_seen = False
         # Persistent staging for the ragged prefill suffix of a mixed MTP
         # target. These replace per-forward ``torch.as_tensor(list,
         # device="cuda")`` calls, whose pageable H2D copies introduce a hidden

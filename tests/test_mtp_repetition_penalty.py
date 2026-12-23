@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 import torch
 
+from mtp_reference import proposal_probs
 from gllm.layers.repetition_penalty import apply_scaling_penalties
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.repetition_penalty import (
@@ -157,22 +157,25 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
         _prepare_attention_metadata=lambda inputs: None,
         _mtp_staged=lambda nd: (SimpleNamespace(meta=np.zeros((nd, 8), dtype=np.int64), state=None), None),
         _mtp_bcast_tp=lambda token: token,
-        _mtp_probs_from_logits=lambda logits, nd: logits.softmax(-1),
-        _q_dense=ModelRunner._q_dense,
+        memory_manager=SimpleNamespace(vocab_size=4),
+        _mtp_sample_params=lambda nd: (
+            torch.ones(nd, 1, device='cuda'), torch.full((nd,), 4, dtype=torch.int32, device='cuda'),
+            torch.ones(nd, device='cuda')),
     )
     # History [0, 1]: one cached token before the uncached x1 = 1.
     args = ([SimpleNamespace()], [1], [1], torch.zeros(1, 2, device='cuda'))
     if sampled:
-        drafts, q = MtpHeadDrafter(runner)._chain_eager(
+        result = MtpHeadDrafter(runner)._chain_eager(
             *args, k=3, nd=1, gen=torch.Generator(device='cuda').manual_seed(7),
         )
+        drafts, q = result.drafts, result.q
         mask = history.clone()
         for pos, token in enumerate([1] + drafts[0][:-1]):
             mask[0, token] = 2
             expected = source.clone()
             apply_scaling_penalties(expected, mask)
-            torch.testing.assert_close(q.dense[:, pos], expected.softmax(-1))
+            torch.testing.assert_close(proposal_probs(q)[:, pos], expected.softmax(-1))
     else:
-        drafts = MtpHeadDrafter(runner)._chain_eager(*args, k=3, nd=1)
+        drafts = MtpHeadDrafter(runner)._chain_eager(*args, k=3, nd=1).drafts
         assert drafts == [[2, 3, 0]]
     torch.testing.assert_close(history, torch.tensor([[2., 1., 1., 1.]], device='cuda'))

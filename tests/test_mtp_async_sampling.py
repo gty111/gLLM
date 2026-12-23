@@ -10,10 +10,22 @@ from gllm._engine_core import sampling_params
 from gllm.speculative import mtp as mtp_module
 from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter
-from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
+from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.relay import DraftSeeds
-from mtp_reference import reference_accept, reference_target_probs, target_probs
+from gllm.speculative.sampling_kernels import (
+    ProposalDist,
+    _cutoff_mass_torch,
+    cutoff_mass,
+    draw,
+    draw_seeds,
+)
+from mtp_reference import (
+    assert_drawn,
+    reference_accept,
+    reference_target_probs,
+    target_probs,
+)
 from staged_steps import sample_rows, staged_verify_step
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -44,6 +56,11 @@ def _assert_target_p(actual, expected):
     torch.testing.assert_close(actual, expected, atol=0, rtol=2.5e-7)
 
 
+def _proposal(q):
+    """``q`` ``[n, k, vocab]``, already normalized, as the drafters record it."""
+    return ProposalDist(q.transpose(0, 1), q.new_zeros(q.shape[:2]), q.new_ones(q.shape[:2]))
+
+
 class _StubDrafter:
     """Drafter whose ``propose`` stub stashes ``runner._drafts_gpu`` and
     returns ``(drafts, q)`` for sampled requests."""
@@ -53,18 +70,18 @@ class _StubDrafter:
 
     def draft_step(self, req):
         out = self.propose(req.seqs, req.ctx_lens, req.x1_tokens, req.hidden, req.k, req.nd,
-                           sampled=req.sampled, sparse=req.sparse)
+                           sampled=req.sampled)
         return DraftResult(drafts_gpu=self.runner._drafts_gpu,
                            q=out[1] if isinstance(out, tuple) else None)
 
 
-def _runner(monkeypatch, *, sparse, tp_override=False):
+def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     runner = MtpMixin()
     n, k, vocab, hidden = 3, 3, 8, 2
     seqs = [SimpleNamespace(
         seq_id=i, _core_req=i, token_ids=[4, 5], computed_token_num=1,
         to_compute_token_num=1, to_compute_tokens=[5], temperature=1.0,
-        top_k=2 if sparse else -1, top_p=1.0, repetition_penalty=1.05,
+        top_k=top_k, top_p=1.0, repetition_penalty=1.05,
     ) for i in range(n)]
     runner.input_data = SimpleNamespace(num_decodes=n, seqs=seqs)
     runner.model = SimpleNamespace(mtp=object())
@@ -83,7 +100,6 @@ def _runner(monkeypatch, *, sparse, tp_override=False):
     runner.speculative_num_draft_tokens = k
     runner.max_running_seqs = n
     runner._mtp_can_sample = True
-    runner._mtp_sampling_seen = False
     runner._mtp_async_state = None
     runner._mtp_prep_epoch = 0
     runner._mtp_seeds = DraftSeeds(n, "cuda", hidden, torch.float32)
@@ -102,10 +118,7 @@ def _runner(monkeypatch, *, sparse, tp_override=False):
 
     def draft(*args, **kwargs):
         runner._drafts_gpu = drafts
-        if sparse:
-            vals, idx = q.topk(2, dim=-1)
-            return None, MtpQDist(vals=vals, idx=idx, drawn=q[:, :, 1])
-        return None, MtpQDist(dense=q)
+        return None, _proposal(q)
 
     runner._drafter = _StubDrafter(runner, draft)
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden, None)
@@ -169,7 +182,7 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
 def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     monkeypatch, backend, temperature, top_k,
 ):
-    runner, seqs, hidden = _runner(monkeypatch, sparse=False)
+    runner, seqs, hidden = _runner(monkeypatch)
     runner.memory_manager.dtype = torch.bfloat16
     runner.memory_manager.build_repetition_penalty_mask = lambda seqs, ids, rows, penalties: None
     runner.capture_sizes = [3]
@@ -201,7 +214,6 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     valid, result = result.collect()
     assert valid == [4, 4, 4]
     assert result == [[1, 1, 1, 1]] * 3
-    assert not runner._mtp_sampling_seen
     torch.testing.assert_close(runner.penalty_commits[0][1],
                                torch.full((3,), 3, device="cuda", dtype=torch.int64))
 
@@ -213,7 +225,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
 ):
     from gllm.layers import sampler as sampler_module
 
-    runner, seqs, hidden = _runner(monkeypatch, sparse=top_k == 20)
+    runner, seqs, hidden = _runner(monkeypatch, top_k=top_k)
     vocab = 129  # Larger than the erroneous 65-slot route.
     runner.memory_manager.vocab_size = vocab
     runner.memory_manager.dtype = torch.bfloat16
@@ -242,14 +254,8 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     drafts = torch.ones((3, 3), device="cuda", dtype=torch.int64)
     dense_q = torch.zeros((3, 3, vocab), device="cuda")
     dense_q[:, :, 1] = 1.
-    if top_k == 20:
-        vals, idx = dense_q.topk(2, dim=-1)
-        q = MtpQDist(vals=vals, idx=idx, drawn=dense_q[:, :, 1])
-    else:
-        q = MtpQDist(dense=dense_q)
-    saved_q = {name: getattr(q, name).clone()
-               for name in ("dense", "vals", "idx", "drawn")
-               if getattr(q, name) is not None}
+    q = _proposal(dense_q)
+    saved_q = {name: getattr(q, name).clone() for name in ("probs", "cutoff", "mass")}
 
     def propose(*args, **kwargs):
         runner._drafts_gpu = drafts
@@ -264,7 +270,9 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
         torch.testing.assert_close(ks, data.top_k.repeat_interleave(4), atol=0, rtol=0)
         torch.testing.assert_close(ps, data.top_p.repeat_interleave(4), atol=0, rtol=0)
         result = accept(values, temps, ks, ps, *args, **kwargs)
-        _assert_target_p(result[1], expected)
+        routing = {name: kwargs[name] for name in ("need_temperature", "has_greedy")}
+        _assert_target_p(target_probs(values, temps, ks, ps, **routing),
+                         expected.repeat_interleave(4, 0))
         seen.append(result)
         return result
 
@@ -278,8 +286,8 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
 
 
 @cuda
-@pytest.mark.parametrize("sparse_q,dtype", [(False, torch.float32), (True, torch.bfloat16)])
-def test_target_acceptance_helpers_replay_changed_inputs(sparse_q, dtype):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_target_accept_replays_changed_inputs(monkeypatch, dtype):
     """Synthetic acceptance/probability graph; no target backbone or weights."""
     runner = MtpMixin()
     n, k, vocab = 4, 2, 129
@@ -293,21 +301,17 @@ def test_target_acceptance_helpers_replay_changed_inputs(sparse_q, dtype):
     ks = torch.full((n * (k + 1),), vocab, device="cuda")
     ps = torch.ones(n * (k + 1), device="cuda")
     drafts = torch.zeros(n, k, dtype=torch.int64, device="cuda")
-    u = torch.tensor([[.9, .1], [.1, .9], [.1, .1], [.1, .9]], device="cuda")
+    u = torch.tensor([[.5, .1], [.1, .5], [.1, .1], [.1, .9]], device="cuda")
     dense = torch.zeros(n, k, vocab, device="cuda")
     dense[..., 0], dense[..., 1] = .8, .2
-    vals = torch.tensor([.8, .2], device="cuda").expand(n, k, 2).clone()
-    idx = torch.tensor([0, 1], device="cuda").expand(n, k, 2).clone()
-    drawn = torch.full((n, k), .8, device="cuda")
-    q = MtpQDist(vals=vals, idx=idx, drawn=drawn) if sparse_q else MtpQDist(dense=dense)
+    q = _proposal(dense)
+
+    seeds = torch.arange(1, n + 1, device="cuda") * 0x123456789AB
 
     def run():
-        q_d = runner._mtp_q_drawn(q, drafts)
-        na, p_row = runner._mtp_target_accept(logits, temps, ks, ps, drafts, q_d, u)
-        q_row = runner._mtp_q_row(q, na.long().clamp(max=k - 1), vocab)
-        residual = torch.where((na < k).unsqueeze(1),
-                               (p_row - q_row).clamp_min(0), p_row)
-        return na, p_row, residual
+        return runner._mtp_target_accept(logits, temps, ks, ps, drafts, q, u)
+
+    monkeypatch.setattr(mtp_module, "draw_seeds", lambda *args: seeds)
 
     for _ in range(2):
         run()
@@ -315,67 +319,48 @@ def test_target_acceptance_helpers_replay_changed_inputs(sparse_q, dtype):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual = run()
-    first = None
-    last = None
+    counts = []
     for stage in range(3):
         if stage == 1:
             probabilities[..., 0], probabilities[..., 1], probabilities[..., -1] = .6, .1, .3
             logits.copy_(probabilities.log().to(dtype).reshape(-1, vocab))
         if stage == 2:
             dense[..., 0], dense[..., 1] = .5, .5
-            vals.fill_(.5)
-            drawn.fill_(.5)
-        expected = run()
         graph.replay()
         torch.cuda.synchronize()
-        for observed, reference in zip(actual, expected):
-            torch.testing.assert_close(observed, reference, atol=0., rtol=0.)
-        assert actual[2][:, -1].gt(0).all()  # Target mass outside q survives.
-        if first is None:
-            first = tuple(x.clone() for x in actual)
-        if stage == 1:
-            assert not torch.equal(actual[1], first[1])
-            last = actual[0].clone()
-        if stage == 2:
-            assert not torch.equal(actual[0], last)
+        accepted, weights = reference_accept(logits, temps, ks, ps, drafts, q, u)
+        assert torch.equal(actual[0], accepted)
+        assert weights[:, -1].gt(0).all()  # Target mass outside q survives.
+        assert_drawn(actual[1], weights, seeds)
+        counts.append(accepted.tolist())
+    assert counts == [[0, 1, 2, 1], [2, 2, 2, 1], [2, 2, 2, 2]]
 
 
 @cuda
-@pytest.mark.parametrize("sparse_q", [False, True])
-def test_one_proposal_first_output_matches_full_target_distribution(sparse_q):
+def test_one_proposal_first_output_matches_full_target_distribution():
     """Synthetic one-proposal output distribution through actual GPU helpers."""
     import math
 
     runner = MtpMixin()
     n, vocab = 65536, 3
-    torch.manual_seed(20261126 + int(sparse_q))
+    torch.manual_seed(20261126)
     p = torch.tensor([.2, .3, .5], device="cuda")
     q_row = torch.tensor([.8, .2, 0.], device="cuda").expand(n, vocab).contiguous()
-    drafts = torch.multinomial(q_row, 1)
-    q_d = q_row.gather(1, drafts)
-    if sparse_q:
-        q = MtpQDist(
-            vals=q_row[:, :2].unsqueeze(1),
-            idx=torch.tensor([0, 1], device="cuda").expand(n, 1, 2),
-            drawn=q_d)
-    else:
-        q = MtpQDist(dense=q_row.unsqueeze(1))
+    q = ProposalDist.zeros(n, 1, vocab, torch.float32, "cuda")
+    drafts = q.draw(0, q_row.log(), torch.ones(n, 1, device="cuda"),
+                    torch.full((n,), vocab, dtype=torch.int32, device="cuda"),
+                    torch.ones(n, device="cuda")).unsqueeze(1)
     logits = p.log().expand(n * 2, vocab).contiguous()
-    na, target = runner._mtp_target_accept(
+    na, bonus = runner._mtp_target_accept(
         logits, torch.ones(n * 2, 1, device="cuda"),
         torch.full((n * 2,), vocab, device="cuda"),
-        torch.ones(n * 2, device="cuda"), drafts,
-        runner._mtp_q_drawn(q, drafts), torch.rand(n, 1, device="cuda"))
-    selected_q = runner._mtp_q_row(q, torch.zeros(n, dtype=torch.long, device="cuda"), vocab)
-    residual = torch.where((na == 0).unsqueeze(1),
-                           (target - selected_q).clamp_min(0), target)
-    bonus = torch.multinomial(residual, 1).squeeze(1)
+        torch.ones(n * 2, device="cuda"), drafts, q, torch.rand(n, 1, device="cuda"))
     first = torch.where(na > 0, drafts[:, 0], bonus)
     counts = torch.bincount(first, minlength=vocab).cpu()
     expected = p.cpu().double()
     error = (counts.double() / n - expected).abs()
-    # Register both q representations, all three bins: family alpha 0.001.
-    log_factor = math.log(2 * 6 / .001)
+    # Three bins: family alpha 0.001.
+    log_factor = math.log(2 * 3 / .001)
     bound = (2 * expected * (1 - expected) * log_factor / n).sqrt() + 2 * log_factor / (3 * n)
     assert bool((error <= bound).all()), (counts.tolist(), error.tolist(), bound.tolist())
     assert counts[2] > 0  # This token cannot be proposed by q.
@@ -426,8 +411,8 @@ def test_target_temperature_gate_matches_real_ordinary_entry(
 
 
 @cuda
-@pytest.mark.parametrize("dtype,sparse_q", [(torch.float16, True), (torch.bfloat16, False)])
-def test_target_accept_replays_without_scalar_reads(dtype, sparse_q):
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_target_accept_replays_without_scalar_reads(monkeypatch, dtype):
     runner = MtpMixin()
     n, k, vocab = 3, 3, 129
     dev = "cuda"
@@ -439,20 +424,13 @@ def test_target_accept_replays_without_scalar_reads(dtype, sparse_q):
     drafts = torch.tensor([[0, 1, 2], [2, 1, 0], [1, 0, 3]], device=dev)
     q = torch.zeros(n, k, vocab, device=dev)
     q[:, :, :4] = .25
-    if sparse_q:
-        vals, idx = q.topk(4, dim=-1)
-        dist = MtpQDist(vals=vals, idx=idx, drawn=q.gather(2, drafts[:, :, None]).squeeze(-1))
-    else:
-        dist = MtpQDist(dense=q)
-    q_d = runner._mtp_q_drawn(dist, drafts)
+    dist = _proposal(q)
     u = torch.tensor([[.99, .1, .1], [.1, .99, .1], [.01, .01, .01]], device=dev)
+    seeds = torch.empty(n, dtype=torch.int64, device=dev)
     def execute():
-        na, p = runner._mtp_target_accept(
-            logits, temps, ks, ps, drafts, q_d, u)
-        q_row = runner._mtp_q_row(dist, na.clamp(max=k-1), vocab)
-        weights = runner._mtp_target_residual(p, q_row, na == k)
-        tokens = torch.multinomial(weights, 1).squeeze(1)
-        return na, weights, tokens
+        seeds.copy_(draw_seeds(n, dev))
+        return runner._mtp_target_accept(logits, temps, ks, ps, drafts, dist, u)
+    monkeypatch.setattr(mtp_module, "draw_seeds", lambda *args: seeds)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -479,9 +457,7 @@ def test_target_accept_replays_without_scalar_reads(dtype, sparse_q):
             logits[-(k+1):].fill_(-1000.)
             logits[-(k+1):, 0] = 1.21875
             logits[-(k+1):, 1] = 1.2265625
-        expected_na, expected_p = reference_accept(logits, temps, ks, ps, drafts, q_d, u)
-        q_row = runner._mtp_q_row(dist, expected_na.clamp(max=k-1), vocab)
-        expected = runner._mtp_target_residual(expected_p, q_row, expected_na == k)
+        expected_na, weights = reference_accept(logits, temps, ks, ps, drafts, dist, u)
         torch.cuda.synchronize()
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                                torch.profiler.ProfilerActivity.CUDA]) as prof:
@@ -490,11 +466,9 @@ def test_target_accept_replays_without_scalar_reads(dtype, sparse_q):
         scalar = [e.name for e in prof.events() if e.name in
                   ("aten::item", "aten::_local_scalar_dense", "aten::is_nonzero", "aten::sort")]
         assert not scalar, scalar
-        na, actual, tokens = captured
+        na, tokens = captured
         assert torch.equal(na, expected_na)
-        assert torch.equal(actual > 0, expected > 0)
-        torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-6)
-        assert actual.gather(1, tokens[:, None]).gt(0).all()
+        assert_drawn(tokens, weights, seeds)
     graph.reset()
 
 
@@ -518,14 +492,38 @@ def test_target_accept_matches_reference_over_a_real_vocabulary(limits, dtype):
     temps = torch.full((n * (k + 1), 1), .7, device="cuda")
     drafts = logits.view(n, k + 1, vocab)[:, :k].argmax(-1)
     # Proposals from under- to over-confident: some accepted, some rejected.
-    q_d = torch.linspace(.05, 1., n * k, device="cuda").view(n, k)
+    weight = torch.linspace(.05, 1., n * k, device="cuda").view(n, k)
+    dense = ((1 - weight) / vocab)[..., None].expand(n, k, vocab).contiguous()
+    dense.scatter_add_(2, drafts[..., None], weight[..., None])
+    q = _proposal(dense)
     u = torch.rand((n, k), device="cuda", generator=generator)
-    expected_na, expected = reference_accept(logits, temps, ks, ps, drafts, q_d, u)
-    na, actual = MtpMixin()._mtp_target_accept(logits, temps, ks, ps, drafts, q_d, u)
+    expected_na, weights = reference_accept(logits, temps, ks, ps, drafts, q, u)
+    na, tokens = MtpMixin()._mtp_target_accept(
+        logits, temps, ks, ps, drafts, q, u, generator=torch.Generator("cuda").manual_seed(9))
     assert torch.equal(na, expected_na)
     assert 0 < int(na.sum()) < n * k
+    assert_drawn(tokens, weights, draw_seeds(n, "cuda", torch.Generator("cuda").manual_seed(9)))
+    actual = target_probs(logits, temps, ks, ps)
+    expected = reference_target_probs(logits, temps, ks, ps)
     assert torch.equal(actual > 0, expected > 0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=2e-6)
+
+
+@cuda
+def test_vanished_residual_falls_back_to_the_target():
+    """p == q leaves no residual; a rejection there is rounding, and the token
+    comes from p."""
+    n, vocab = 64, 9000
+    probs = torch.zeros(2 * n, vocab, device="cuda")
+    probs[:, 5000:5004] = .25
+    q = _proposal(probs[:n, None].clone())
+    drafts = torch.full((n, 1), 5000, device="cuda")
+    na, tokens = MtpMixin()._mtp_target_accept(
+        probs.log(), torch.ones(2 * n, 1, device="cuda"),
+        torch.full((2 * n,), vocab, dtype=torch.int32, device="cuda"),
+        torch.ones(2 * n, device="cuda"), drafts, q, torch.ones(n, 1, device="cuda"))
+    assert not na.any()
+    assert set(tokens.tolist()) == {5000, 5001, 5002, 5003}
 
 
 @cuda
@@ -549,8 +547,6 @@ def test_unlimited_target_row_keeps_every_token_beside_limited_rows():
 def test_cutoff_and_mass_match_sorting(dtype, shape):
     """The cutoff is exact, however many values lie above it: on a peaked row
     a large top-k reaches probabilities many histogram passes down."""
-    from gllm.speculative.compact_target import _cutoff_mass_torch, cutoff_mass
-
     vocab = 40001
     limits = [(vocab, 1.), (-1, 0.), (1, 1.), (20, .95), (200, .3), (-1, .95), (-1, .9999),
               (3, .5), (5000, 1.), (39000, .99), (vocab - 1, 1.)]
@@ -571,3 +567,47 @@ def test_cutoff_and_mass_match_sorting(dtype, shape):
     assert torch.equal((probs >= cutoff[:, None]) & positive,
                        (probs >= expected_cutoff[:, None]) & positive)
     torch.testing.assert_close(mass, expected_mass, atol=0, rtol=2e-6)
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_draw_follows_the_kept_probabilities(dtype):
+    """Chi-square of 2^19 draws over a wide vocabulary with a long tail, and
+    never a token below the cutoff."""
+    rows, vocab, repeats = 4096, 5000, 128
+    weights = torch.arange(1, vocab + 1, device="cuda").float().pow(-1.)
+    weights = weights[torch.randperm(vocab, device="cuda",
+                                     generator=torch.Generator("cuda").manual_seed(1))]
+    probs = (weights / weights.sum()).to(dtype)
+    cutoff = probs.float().sort(descending=True).values[2000]
+    kept = torch.where(probs >= cutoff, probs.float(), 0.)
+    generator = torch.Generator("cuda").manual_seed(11)
+    batch = probs.expand(rows, vocab).contiguous()
+    counts = torch.zeros(vocab, device="cuda")
+    for _ in range(repeats):
+        tokens = draw(batch, cutoff.expand(rows).contiguous(), draw_seeds(rows, "cuda", generator))
+        counts += torch.bincount(tokens, minlength=vocab)
+    total = rows * repeats
+    expected = kept / kept.sum() * total
+    support = expected > 0
+    assert counts[~support].sum() == 0
+    chi2 = float(((counts - expected)[support] ** 2 / expected[support]).sum())
+    freedom = int(support.sum()) - 1
+    assert abs(chi2 - freedom) < 5 * (2 * freedom) ** .5
+
+
+@cuda
+def test_draw_uses_philox_noise_and_a_graph_replays_fresh_draws():
+    vocab, rows = 9000, 512
+    probs = torch.full((rows, vocab), 1 / vocab, device="cuda")
+    cutoff = torch.zeros(rows, device="cuda")
+    seeds = draw_seeds(rows, "cuda", torch.Generator("cuda").manual_seed(3))
+    assert_drawn(draw(probs, cutoff, seeds), probs, seeds)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        tokens = draw(probs, cutoff, draw_seeds(rows, "cuda"))
+    graph.replay()
+    first = tokens.clone()
+    graph.replay()
+    assert (tokens != first).float().mean() > .9

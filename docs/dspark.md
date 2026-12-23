@@ -44,8 +44,7 @@ gllm-frontend --model-path Qwen/Qwen3.8-27B -- \
   page table) are the `MtpGpuPrep` staging buffers, which a chained overlap
   step fills from the predecessor's device state, so drafting never touches
   the host. One CUDA graph is captured per verify bucket for greedy drafts
-  and one for sampled drafts with restricted `top_k` (sparse `q`); sampled
-  batches with unrestricted `top_k` draft eagerly.
+  and one for sampled drafts, whatever their sampling settings.
 
 The draft's K/V are extra layers of the target KV segment (the draft's
 8 x 128 heads have the target's 4 x 256 bytes per token per layer), sharing

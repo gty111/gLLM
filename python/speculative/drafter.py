@@ -20,6 +20,8 @@ from typing import Any, List, Optional
 
 import torch
 
+from gllm.speculative.sampling_kernels import ProposalDist
+
 
 @dataclass
 class DraftRequest:
@@ -38,7 +40,6 @@ class DraftRequest:
     k: int
     nd: int
     sampled: bool = False
-    sparse: bool = False
     # TP-synchronized generator of this step (sampled requests only).
     gen: Optional[torch.Generator] = None
 
@@ -50,7 +51,7 @@ class DraftResult:
 
     drafts_gpu: Optional[torch.Tensor] = None
     drafts: Optional[List[List[int]]] = None
-    q: Any = None
+    q: Optional[ProposalDist] = None
 
 
 class Drafter:
@@ -64,7 +65,7 @@ class Drafter:
         """Capture draft graphs; runs before the verify graphs are captured,
         the order a speculative step replays them in."""
 
-    def has_graph(self, n: int, *, sampled: bool, sparse: bool) -> bool:
+    def has_graph(self, n: int, *, sampled: bool) -> bool:
         """Whether ``n`` rows draft through a captured graph."""
         return False
 
