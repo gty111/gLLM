@@ -17,6 +17,7 @@ from gllm.speculative.sampling_kernels import (
     ProposalDist,
     _cutoff_mass_torch,
     cutoff_mass,
+    cutoff_mass_draw,
     draw,
     draw_seeds,
 )
@@ -567,6 +568,64 @@ def test_cutoff_and_mass_match_sorting(dtype, shape):
     assert torch.equal((probs >= cutoff[:, None]) & positive,
                        (probs >= expected_cutoff[:, None]) & positive)
     torch.testing.assert_close(mass, expected_mass, atol=0, rtol=2e-6)
+    drawn = cutoff_mass_draw(probs, ks, ps, draw_seeds(len(limits), "cuda", generator))
+    assert torch.equal(drawn[0], cutoff)
+    torch.testing.assert_close(drawn[1], mass, atol=0, rtol=2e-6)
+    chosen = probs.gather(1, drawn[2][:, None])[:, 0]
+    assert bool(((chosen >= cutoff) & (chosen > 0)).all())
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("top_k,top_p", [(-1, 1.), (-1, .9), (300, 1.), (2500, .97)])
+@pytest.mark.parametrize("shape", ["long tail", "two scales", "ties"])
+def test_joint_draw_follows_the_kept_probabilities(dtype, top_k, top_p, shape):
+    """Chi-square of 2^19 draws that invert the histogram. ``two scales`` puts
+    half the mass on one token and half many passes below it, so the cutoff
+    and the drawn value lie in different passes."""
+    rows, vocab, repeats = 4096, 5000, 128
+    generator = torch.Generator("cuda").manual_seed(11)
+    if shape == "long tail":
+        weights = torch.arange(1, vocab + 1, device="cuda").float().pow(-1.)
+    elif shape == "two scales":
+        weights = 1 + torch.rand(vocab, device="cuda", generator=generator)
+        weights[0] = weights[1:].sum()
+    else:
+        weights = 1. + torch.arange(vocab, device="cuda") % 3
+    weights = weights[torch.randperm(vocab, device="cuda", generator=generator)]
+    probs = (weights / weights.sum()).to(dtype)
+    batch = probs.expand(rows, vocab).contiguous()
+    ks = torch.full((rows,), top_k, dtype=torch.int32, device="cuda")
+    ps = torch.full((rows,), top_p, device="cuda")
+    counts = torch.zeros(vocab, device="cuda")
+    for _ in range(repeats):
+        tokens = cutoff_mass_draw(batch, ks, ps, draw_seeds(rows, "cuda", generator))[2]
+        counts += torch.bincount(tokens, minlength=vocab)
+    cutoff, mass = _cutoff_mass_torch(probs[None], ks[:1], ps[:1])
+    expected = torch.where(probs >= cutoff, probs.float(), 0.) / mass * rows * repeats
+    support = expected > 0
+    assert counts[~support].sum() == 0
+    chi2 = float(((counts - expected)[support] ** 2 / expected[support]).sum())
+    freedom = int(support.sum()) - 1
+    assert abs(chi2 - freedom) < 5 * (2 * freedom) ** .5
+
+
+@cuda
+def test_joint_draw_replays_fresh_draws_and_ends_on_empty_rows():
+    rows, vocab = 512, 9000
+    probs = torch.full((rows, vocab), 1 / vocab, device="cuda", dtype=torch.bfloat16)
+    ks = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
+    ps = torch.full((rows,), .5, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        tokens = cutoff_mass_draw(probs, ks, ps, draw_seeds(rows, "cuda"))[2]
+    graph.replay()
+    first = tokens.clone()
+    graph.replay()
+    assert (tokens != first).float().mean() > .9
+    for broken in (0., float("nan")):
+        probs.fill_(broken)
+        assert bool((cutoff_mass_draw(probs, ks, ps, draw_seeds(rows, "cuda"))[2] == 0).all())
 
 
 @cuda

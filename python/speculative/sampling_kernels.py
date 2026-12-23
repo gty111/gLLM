@@ -16,8 +16,14 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 _ROW_BLOCK = 4096
-# Distinct probabilities one pass over a row counts, and tokens per read.
+# Distinct probabilities one pass over a row counts, and tokens per read. A
+# bfloat16 has 128 values per octave, so 2048 bins reach down to 2**-16 and
+# 4096 to 2**-32, below which even a 400k vocabulary holds less than 1e-4 of
+# the mass. Fewer bins make a pass cheaper, which is what counts over the many
+# rows of an accept; a draft step has few rows and waits for its slowest one,
+# so its passes are made to suffice.
 _BINS = 2048
+_DRAW_BINS = 4096
 _HIST_BLOCK = 8192
 # Bit pattern of 1.0. A positive probability's pattern, read as an integer,
 # lies in [1, _ONE] and orders like its value.
@@ -101,6 +107,124 @@ def _uniform_bits(counter, key0, key1):
 
 
 @triton.jit
+def _uniform(bits):
+    """Uniforms in (0, 1). Exact near 0; the upper clamp keeps them below 1."""
+    return tl.minimum((bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10, 0.99999994)
+
+
+@triton.jit
+def _pick(block, index, at):
+    """``block[at]`` of a block indexed by ``index``."""
+    return tl.sum(tl.where(index == at, block, 0), 0)
+
+
+@triton.jit
+def _nth_equal(base, value, nth, VOCAB, BLOCK: tl.constexpr):
+    """The ``nth`` (from 1) token of a row whose bits equal ``value``."""
+    token = 0
+    start = 0
+    while (nth > 0) & (start < VOCAB):
+        offs = start + tl.arange(0, BLOCK)
+        x = tl.load(base + offs, offs < VOCAB, other=0).to(tl.int32)
+        equal = (x == value).to(tl.int32)
+        found = tl.sum(equal, 0)
+        if found >= nth:
+            hit = (tl.cumsum(equal, 0) == nth) & (equal == 1)
+            token = tl.min(tl.where(hit, offs, VOCAB), 0)
+        nth -= found
+        start += BLOCK
+    return token
+
+
+@triton.jit
+def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, cutoff, mass, tokens, VOCAB,
+                        ONE: tl.constexpr, BF16: tl.constexpr, BINS: tl.constexpr,
+                        BLOCK: tl.constexpr):
+    """:func:`_cutoff_kernel` and a token drawn from what each row keeps.
+
+    The draw inverts the running mass of the same histogram, which gives a
+    value, and then takes any of the tokens that share it: two random numbers
+    a row. The first pass nearly always settles both."""
+    row = tl.program_id(0).to(tl.int64)
+    base = bits + row * stride
+    k = tl.load(top_ks + row)
+    p = tl.load(top_ps + row).to(tl.float32)
+    limit_k = (k > 0) & (k < VOCAB)
+    limit_p = (p > 0) & (p < 1)
+    k = tl.where(limit_k, k, VOCAB + 1)
+    p = tl.where(limit_p, p, float("inf"))
+    seed = tl.load(seeds + row)
+    words = tl.arange(0, 2)
+    uniforms = _uniform(_uniform_bits(words, seed.to(tl.int32), (seed >> 32).to(tl.int32)))
+    u = _pick(uniforms, words, 0)
+
+    bins = tl.arange(0, BINS)
+    top = tl.full([], ONE, tl.int32)
+    state = 0  # 0: find the cutoff, 1: draw a value, 2: drawn
+    cut = 0.
+    kept = 0.
+    count = 0
+    above = 0.
+    value = 0
+    ties = 0
+    while state < 2:
+        hist = tl.zeros([BINS], tl.int32)
+        row_sum = tl.zeros([BLOCK], tl.float32)
+        for start in range(0, VOCAB, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            word = tl.load(base + offs, offs < VOCAB, other=0)
+            row_sum += _from_bits(word, BF16)
+            x = word.to(tl.int32)
+            here = (x > 0) & (x <= top) & (x > top - BINS)
+            hist += tl.histogram(tl.where(here, top - x, 0), BINS, mask=here)
+        values = _from_bits(tl.maximum(top - bins, 0), BF16)
+        totals = above + tl.cumsum(hist.to(tl.float32) * values, 0)
+        end = _pick(totals, bins, BINS - 1)
+        restart = 0
+        if state == 0:
+            if limit_k | limit_p:
+                counts = count + tl.cumsum(hist, 0)
+                last = tl.min(tl.where((counts >= k) | (totals >= p), bins, BINS), 0)
+                count += tl.sum(hist, 0)
+                if last < BINS:
+                    cut = _pick(values, bins, last)
+                    kept = _pick(totals, bins, last)
+                    state = 1
+                elif top <= BINS:
+                    kept = end
+                    state = 1
+            else:
+                kept = tl.sum(row_sum, 0)
+                state = 1
+            if (state == 1) & (u * kept < above):
+                restart = 1  # The drawn value lies in an earlier pass.
+        if restart == 1:
+            top = tl.full([], ONE, tl.int32)
+            above = 0.
+        else:
+            # The rarest value so far stands in where rounding puts the target
+            # past the end.
+            low = tl.max(tl.where(hist > 0, bins, -1), 0)
+            if low >= 0:
+                value = top - low
+                ties = _pick(hist, bins, low)
+            if state == 1:
+                hit = tl.min(tl.where((totals >= u * kept) & (hist > 0), bins, BINS), 0)
+                if hit < BINS:
+                    value = top - hit
+                    ties = _pick(hist, bins, hit)
+                    state = 2
+                elif top <= BINS:
+                    state = 2
+            top -= BINS
+            above = end
+    nth = tl.minimum((_pick(uniforms, words, 1) * ties.to(tl.float32)).to(tl.int32) + 1, ties)
+    tl.store(cutoff + row, cut)
+    tl.store(mass + row, kept)
+    tl.store(tokens + row, _nth_equal(base, value, nth, VOCAB, BLOCK).to(tl.int64))
+
+
+@triton.jit
 def _offer(best, weights, offs, seed, rank):
     """Enter one block's best candidate of a weighted draw into ``best``.
 
@@ -110,10 +234,8 @@ def _offer(best, weights, offs, seed, rank):
     ordered like that triple; no positive weight, no offer."""
     if tl.max(weights, 0) > 0:
         bits = _uniform_bits(offs, seed.to(tl.int32), (seed >> 32).to(tl.int32))
-        # The noise is exact near 0, where the winning draws lie; the upper
-        # clamp keeps it finite.
-        u = tl.minimum((bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10, 0.99999994)
-        score = tl.where(weights > 0, weights / -libdevice.log1p(-u), 0.)
+        # The winning draws have uniforms near 0, where they are exact.
+        score = tl.where(weights > 0, weights / -libdevice.log1p(-_uniform(bits)), 0.)
         top = tl.max(score, 0)
         token = tl.max(tl.where(score == top, offs, 0), 0)
         packed = (rank << 62) | (top.to(tl.int32, bitcast=True).to(tl.int64) << 31)
@@ -212,8 +334,25 @@ def cutoff_mass(probs, top_ks, top_ps):
     return cutoff, mass
 
 
+def cutoff_mass_draw(probs, top_ks, top_ps, seeds):
+    """:func:`cutoff_mass` and one token per row drawn from what it keeps."""
+    if not probs.is_cuda or probs.dtype not in _ONE:
+        cutoff, mass = _cutoff_mass_torch(probs, top_ks, top_ps)
+        return cutoff, mass, draw(probs, cutoff, seeds)
+    rows, vocab = probs.shape
+    cutoff = torch.empty(rows, dtype=torch.float32, device=probs.device)
+    mass = torch.empty_like(cutoff)
+    tokens = torch.empty_like(seeds)
+    _cutoff_draw_kernel[(rows,)](
+        probs.view(torch.int16), probs.stride(0), top_ks, top_ps, seeds, cutoff, mass, tokens,
+        vocab, ONE=_ONE[probs.dtype], BF16=probs.dtype == torch.bfloat16, BINS=_DRAW_BINS,
+        BLOCK=_HIST_BLOCK)
+    return cutoff, mass, tokens
+
+
 def _unit_stride(x: torch.Tensor) -> torch.Tensor:
     return x if x.stride(-1) == 1 else x.contiguous()
+
 
 def draw_seeds(rows, device, generator=None):
     """One seed per row. Without a ``generator`` they come from the device's
@@ -261,10 +400,11 @@ class ProposalDist:
         n = logits.shape[0]
         probs = self.probs[j, :n]
         torch.softmax(torch.div(logits, temps, out=torch.empty_like(probs)), -1, out=probs)
-        cutoff, mass = cutoff_mass(probs, top_ks, top_ps)
+        cutoff, mass, tokens = cutoff_mass_draw(
+            probs, top_ks, top_ps, draw_seeds(n, logits.device, generator))
         self.cutoff[:n, j].copy_(cutoff)
         self.mass[:n, j].copy_(mass)
-        return draw(probs, cutoff, draw_seeds(n, logits.device, generator))
+        return tokens
 
     def at(self, drafts):
         """q of each draft token ``[n, k]``."""
