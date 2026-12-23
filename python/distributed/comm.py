@@ -28,6 +28,12 @@ class IPCPackage:
         self.log = True
         self.schedule_lists = schedule_lists
         self.abort_ids = []  # seq_ids to abort
+        # The driver's decisions about output constraints, by seq_id: refused
+        # requests, requests of this package held back until their grammar is
+        # compiled, and requests held earlier whose grammar is now ready.
+        self.refused = []
+        self.held = []
+        self.ready = []
         self.control_cmd = None  # optional control command (e.g., start/stop profile)
         # ``control_cmd_code`` and ``control_data`` are populated by the
         # rank-0 worker before it broadcasts an :class:`IPCPackage` to its
@@ -79,6 +85,7 @@ class IPCPackage:
         return (
             len(self.schedule_lists) == 0
             and len(self.abort_ids) == 0
+            and not (self.refused or self.held or self.ready)
             and self.control_cmd_code == 0
         )
 

@@ -12,6 +12,7 @@ plans their column's first-stage rank sends them.
 import logging
 import os
 import sys
+import time
 import traceback
 from typing import List, Optional, Union
 
@@ -32,6 +33,7 @@ from gllm.distributed.parallel_state import (
     init_dist,
     is_dp_attn,
     is_first_pp_rank,
+    is_last_pp_rank,
     warmup_pp_communicators,
 )
 from gllm.runtime.config import EngineConfig
@@ -46,6 +48,11 @@ from gllm.runtime import sleep_mode
 MEMORY_SLEEP_CMD = 3
 MEMORY_WAKE_CMD = 4
 _MEMORY_CMDS = (MEMORY_SLEEP_CMD, MEMORY_WAKE_CMD)
+# Sent by a first-stage rank to its column's later stages: start compiling the
+# grammar ``(schema, tag, stop tokens)`` of a request that will follow.
+COMPILE_GRAMMAR_CMD = 5
+# How long a request may wait for its grammar before the log says so.
+_SLOW_GRAMMAR_SECONDS = 30.0
 _MEMORY_CMD_NAMES = {"sleep": MEMORY_SLEEP_CMD, "wake_up": MEMORY_WAKE_CMD}
 
 
@@ -72,13 +79,12 @@ def _merge_inputs(packages, translate=None) -> IPCPackage:
 _TP_EMPTY, _TP_FRAMES = b"", b"F"
 
 
-def _pack_tp_input(cum: Optional[IPCPackage], frames: List[bytes], refused: List[int],
-                   media=()) -> List[bytes]:
+def _pack_tp_input(cum: Optional[IPCPackage], frames: List[bytes], media=()) -> List[bytes]:
     """The driver's input for its TP peers, as message parts.
 
     The front end's msgpack frames go unchanged, after a small header of what
-    the driver decided: refused requests, rewritten output constraints, the
-    translated control command, the log flag and this iteration's
+    the driver decided: which requests it refused, holds back or lets go (see
+    :meth:`Worker._hold_for_grammars`), the translated control command, the log flag and this iteration's
     disaggregation events. Peers decode the frames themselves; media tensors
     in the front end's arena are views a peer on the same node maps too. A
     peer on another node cannot, so ``media`` lists the ``(offset, nbytes)``
@@ -86,14 +92,9 @@ def _pack_tp_input(cum: Optional[IPCPackage], frames: List[bytes], refused: List
     """
     if cum is None:
         return [_TP_EMPTY]
-    specs = [
-        [seq.seq_id, seq.structured_output.schema, seq.structured_output.tag]
-        for seq in cum.schedule_lists
-        if seq.structured_output is not None
-    ]
     data = cum.control_data
     events = cum.disagg_events.to_wire() if cum.disagg_events is not None else None
-    header = [refused, specs, cum.control_cmd_code,
+    header = [cum.refused, cum.held, cum.ready, cum.control_cmd_code,
               list(data) if isinstance(data, tuple) else data, cum.log, events,
               [offset for offset, _ in media]]
     parts = [_TP_FRAMES, wire.encode_raw(header), *frames]
@@ -110,7 +111,7 @@ def _unpack_tp_input(parts) -> Optional[IPCPackage]:
     kind = parts[0].bytes
     if kind == _TP_EMPTY:
         return None
-    refused, specs, code, data, log, events, offsets = wire.decode_raw(parts[1].buffer)
+    refused, held, ready, code, data, log, events, offsets = wire.decode_raw(parts[1].buffer)
     frames = parts[2:len(parts) - len(offsets)]
     # Writable copies, like the arena the front end's views come from.
     arena = {
@@ -118,18 +119,7 @@ def _unpack_tp_input(parts) -> Optional[IPCPackage]:
         for offset, part in zip(offsets, parts[len(parts) - len(offsets):])
     } if offsets else None
     cum = _merge_inputs([wire.decode_input(f.buffer, arena) for f in frames])
-    if refused:
-        drop = set(refused)
-        cum.schedule_lists = [s for s in cum.schedule_lists if s.seq_id not in drop]
-    if specs:
-        import dataclasses
-
-        by_id = {seq.seq_id: seq for seq in cum.schedule_lists}
-        for seq_id, schema, tag in specs:
-            seq = by_id[seq_id]
-            seq.structured_output = dataclasses.replace(
-                seq.structured_output, schema=schema, tag=tag
-            )
+    cum.refused, cum.held, cum.ready = refused, held, ready
     cum.control_cmd_code = code
     cum.control_data = tuple(data) if code in _MEMORY_CMDS else data
     cum.log = log
@@ -141,6 +131,9 @@ class Worker(TorchProfilerMixin):
     # Sleep/wake command received from the frontend, executed by
     # ``_maybe_run_memory_cmd`` once this column has no work in flight.
     _pending_memory_cmd = None
+    # Requests held back until their grammar is compiled, by seq_id. The same
+    # on every rank of the first stage.
+    _compiling = None
     # Path of the front end's media arena (set by ``gllm.engine.llm.build_worker``).
     media_arena = None
     # Encoder-disaggregation coordinator (PP0 TP0 of an LM node only).
@@ -300,6 +293,11 @@ class Worker(TorchProfilerMixin):
             wire.map_media_arena(self.media_arena)
 
         self.mp_alive[self.local_rank] = 1
+
+        if is_last_pp_rank() or self._polls_frontend():
+            # Only now: it holds the GIL about half of its 1-2 s, which would
+            # delay the start by as much as it overlapped.
+            self.model_runner.grammars.warm_up()
 
         logger.info(f"Initialization complete")
 
@@ -494,7 +492,6 @@ class Worker(TorchProfilerMixin):
         self._maybe_run_memory_cmd()
         cum: Optional[IPCPackage] = None
         frames: List[bytes] = []
-        refused: List[int] = []
         media = []
         if self._polls_frontend():
             while True:
@@ -508,12 +505,7 @@ class Worker(TorchProfilerMixin):
             if self.config.nnodes > 1 and get_tp_size() > 1:
                 # Peers on other nodes decode every frame, refused ones too.
                 media = wire.arena_ranges(cum.schedule_lists)
-            if cum.schedule_lists:
-                admitted = self._refuse_invalid_requests(cum.schedule_lists)
-                if len(admitted) != len(cum.schedule_lists):
-                    kept = {seq.seq_id for seq in admitted}
-                    refused = [s.seq_id for s in cum.schedule_lists if s.seq_id not in kept]
-                cum.schedule_lists = admitted
+            self._decide_grammars(cum)
 
         # TP0 control plane: drive the disagg coordinator (discovery / meta /
         # notif / dispatch / watchdog) once per iter and attach the resulting
@@ -543,13 +535,14 @@ class Worker(TorchProfilerMixin):
 
         if get_tp_size() > 1:
             if get_tp_rank() == 0:
-                self.comm.send_input_to_tp(_pack_tp_input(cum, frames, refused, media))
+                self.comm.send_input_to_tp(_pack_tp_input(cum, frames, media))
             else:
                 cum = _unpack_tp_input(self.comm.recv_input_from_tp())
 
         if cum is None:
             return
 
+        self._hold_for_grammars(cum)
         if cum.schedule_lists:
             self._admit_requests(cum.schedule_lists)
         if cum.disagg_events is not None:
@@ -587,31 +580,81 @@ class Worker(TorchProfilerMixin):
                     cum.control_cmd_code, cum.control_data
                 )
 
-    def _refuse_invalid_requests(self, seqs):
-        """Compile output constraints before admission (driver only).
+    def _decide_grammars(self, cum) -> None:
+        """Decide (driver only) which requests wait for their grammar.
 
-        A rejected request is answered at once with an error and never reaches
-        the scheduler, so a bad schema cannot fail inside the sampler.
+        A constraint can take seconds to compile. The request waits outside
+        the scheduler meanwhile, so the others keep running, and a bad schema
+        is answered with an error and cannot fail inside the sampler.
         """
-        from gllm.structured_output import validate_structured_output
-
-        admitted, errors = [], {}
-        for seq in seqs:
-            spec = getattr(seq, "structured_output", None)
-            if spec is not None:
-                runner = self.model_runner
-                try:
-                    seq.structured_output = validate_structured_output(
-                        spec, runner.tokenizer, runner.model_loader.vocab_size, seq.finish_tokens
-                    )
-                except ValueError as exc:
-                    errors[seq.seq_id] = str(exc)
-                    continue
-            admitted.append(seq)
+        errors = {}
+        for seq_id, (seq, since) in (self._compiling or {}).items():
+            grammar = self.model_runner.grammars.request(seq)
+            if grammar.done():
+                self._sort_grammar(seq_id, grammar, cum.ready, errors)
+            elif time.monotonic() - since > _SLOW_GRAMMAR_SECONDS:
+                logger.warning("Request %d still waits for its grammar to compile", seq_id)
+                self._compiling[seq_id] = (seq, time.monotonic())
+        for seq in cum.schedule_lists:
+            if getattr(seq, "structured_output", None) is None:
+                continue
+            grammar = self.model_runner.grammars.request(seq)
+            if grammar.done():
+                self._sort_grammar(seq.seq_id, grammar, [], errors)
+            else:
+                cum.held.append(seq.seq_id)
         if errors:
+            cum.refused.extend(errors)
             self._send_request_errors(
                 {seq_id: ("invalid_request", msg) for seq_id, msg in errors.items()})
-        return admitted
+
+    @staticmethod
+    def _sort_grammar(seq_id, grammar, ready, errors) -> None:
+        exc = grammar.exception()
+        if exc is None:
+            ready.append(seq_id)
+            return
+        if not isinstance(exc, ValueError):
+            logger.error("Compiling the grammar of request %d failed", seq_id, exc_info=exc)
+        errors[seq_id] = str(exc)
+
+    def _hold_for_grammars(self, cum) -> None:
+        """Apply the driver's decisions, alike on every first-stage rank.
+
+        ``cum.schedule_lists`` becomes the requests to admit now: those held
+        earlier whose grammar is ready, then the new ones not held back.
+        """
+        if self._compiling is None:
+            self._compiling = {}
+        compiling = self._compiling
+        admitted = [compiling.pop(seq_id)[0] for seq_id in cum.ready]
+        refused, held = set(cum.refused), set(cum.held)
+        for seq_id in refused:
+            compiling.pop(seq_id, None)
+        for seq in cum.schedule_lists:
+            if seq.seq_id in refused:
+                continue
+            constrained = getattr(seq, "structured_output", None) is not None
+            if constrained and is_last_pp_rank():
+                # This rank samples too: its own copy, started now.
+                self.model_runner.grammars.request(seq)
+            if seq.seq_id not in held:
+                admitted.append(seq)
+                continue
+            compiling[seq.seq_id] = (seq, time.monotonic())
+            if get_pp_size() > 1:
+                spec = seq.structured_output
+                self.comm.broadcast_control_cmd(
+                    COMPILE_GRAMMAR_CMD, [spec.schema, spec.tag, list(seq.finish_tokens)])
+        cum.schedule_lists = admitted
+        # The scheduler never saw a held request: answer its abort here.
+        dropped = [seq_id for seq_id in cum.abort_ids if compiling.pop(seq_id, None) is not None]
+        if dropped:
+            cum.abort_ids = [seq_id for seq_id in cum.abort_ids if seq_id not in dropped]
+            if self._polls_frontend():
+                pkg = IPCPackage([])
+                pkg.free_ids = dropped
+                self.comm.send_output(pkg)
 
     def _send_request_errors(self, errors) -> None:
         """Answer requests no scheduler will see: ``seq_id -> (code, message)``."""
@@ -629,8 +672,6 @@ class Worker(TorchProfilerMixin):
             return _MEMORY_CMD_NAMES.get(name, 0), tuple(tags)
         if control_cmd == "start_profile":
             import os
-            import time
-
             start_ts = int(time.time())
             profile_session_dir = os.path.join(
                 self.profile_output_dir,
@@ -735,8 +776,6 @@ class Worker(TorchProfilerMixin):
 
     def _run_memory_cmd(self, code: int, tags) -> dict:
         """Release (sleep) or restore (wake) this rank's tagged GPU memory."""
-        import time
-
         name = "sleep" if code == MEMORY_SLEEP_CMD else "wake_up"
         ack = {"cmd": name, "ok": True}
         if not sleep_mode.sleep_mode_enabled():

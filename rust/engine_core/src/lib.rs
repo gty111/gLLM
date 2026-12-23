@@ -15,6 +15,7 @@ pub mod plan;
 pub mod request;
 pub mod sampling;
 pub mod sched;
+pub mod weights;
 pub mod wire;
 pub mod wire_in;
 
@@ -26,6 +27,8 @@ mod python_arena;
 mod python_follower;
 #[cfg(feature = "python")]
 mod python_staging;
+#[cfg(feature = "python")]
+mod python_weights;
 #[cfg(feature = "python")]
 mod python_wire;
 

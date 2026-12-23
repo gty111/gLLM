@@ -4,6 +4,7 @@ pub mod http;
 pub mod launcher;
 pub mod mrope;
 pub mod offline;
+pub mod prefetch;
 pub mod render;
 pub mod server;
 pub mod sleep;

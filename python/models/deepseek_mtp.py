@@ -29,7 +29,7 @@ from gllm.layers.linear import ReplicatedLinear
 from gllm.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
 from .deepseek_v32 import DeepseekV32DecoderLayer
-from .mtp_utils import load_remapped_weights, maybe_expert_pool
+from .mtp_utils import load_remapped_weights
 
 
 class DeepseekMTP(nn.Module):
@@ -130,12 +130,11 @@ class DeepseekMTP(nn.Module):
         """
         rules = parent_lm.weight_rules()
         ctx = parent_lm._make_load_context(weights)
-        with maybe_expert_pool(ctx):
-            load_remapped_weights(
-                self,
-                rules,
-                ctx,
-                self._src_key,
-                dim0_prefixes=("shared_head.", "embed_tokens."),
-            )
+        load_remapped_weights(
+            self,
+            rules,
+            ctx,
+            self._src_key,
+            dim0_prefixes=("shared_head.", "embed_tokens."),
+        )
 

@@ -368,14 +368,10 @@ def _h_shared_w2(ctx: LoadContext, key: str, param: torch.Tensor) -> None:
 
 
 def _h_mxfp4_experts(ctx: LoadContext, key: str, param: torch.Tensor) -> None:
-    """One stacked routed-expert tensor, filled from per-expert checkpoint keys.
-
-    ``ctx.pool`` is the loader-wide expert thread pool, so a V4 layer's hundreds
-    of per-expert reads overlap instead of running one at a time.
-    """
+    """One stacked routed-expert tensor, filled from per-expert checkpoint keys."""
     prefix, field = key.rsplit(".", 1)
     ctx.extra["experts"][prefix].load_stacked_param(
-        field, param, ctx.weights, prefix, pool=ctx.pool
+        field, param, ctx.weights, prefix
     )
 
 

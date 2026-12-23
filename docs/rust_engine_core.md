@@ -353,6 +353,20 @@ The core schedules every model family the engine serves.
 - Prompt logprobs (such requests skip prefix hits).
 - Pipeline parallelism through the forwarded plan and per-step feedback events.
 
+## Checkpoint loading
+
+`weights.rs` reads safetensors shards for the loaders in `python/models`. It
+packs the tensors into windows of about 256 MB in file order, this rank's
+layers and experts apart from the rest, and fills a buffer with a window using
+parallel reads. `python/runtime/checkpoint.py` copies windows to the GPU
+through two pinned buffers and keeps recent ones, up to 4 GiB; a tensor lookup
+returns a view of one, so slicing and fusing run on the GPU. The windows live
+in a memory pool of their own, which goes back to the device after loading.
+
+The front end reads the shards into the page cache as soon as it starts the
+workers (`rust/frontend/src/prefetch.rs`), while they import their packages.
+It skips a checkpoint larger than 80% of the available memory.
+
 ## Running the core
 
 Every PP-0 TP rank runs `gllm.workers.core_worker.CoreWorker`. The worker is

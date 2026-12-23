@@ -219,8 +219,9 @@ by 13--16% at 1--32 rows and 5% at 64 rows, with bitwise-identical outputs.
 - Column-major FP8 activation scales use the sgl-kernel group quantizer when
   available.
 - FlashInfer kernel choices (TRT-LLM MoE, dense GEMMs) are tuned around the
-  startup profile forward. They are cached per model, device, FlashInfer
-  version and token budget under `~/.cache/gllm/flashinfer_autotune`.
+  startup profile forward. They are cached per model, token budget and
+  environment (device, FlashInfer and CUDA library versions) under
+  `~/.cache/gllm/flashinfer_autotune`.
 
 ### MTP staging lifetime
 

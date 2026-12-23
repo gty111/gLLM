@@ -1,8 +1,6 @@
 # Resolve weights loading for TP
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from typing import Callable, Optional
+from typing import Callable, Iterator, Tuple
 
 import torch
 
@@ -10,7 +8,6 @@ from gllm.distributed.parallel_state import (
     get_tp_rank,
     get_tp_size,
     is_use_ep,
-    resolve_ep_expert_idx,
 )
 
 
@@ -190,59 +187,18 @@ def has_tensor_in_dict(weights, k) -> bool:
 #     checkpoint, e.g. shape ``(E, H, 2I)`` for gate_up and ``(E, I, H)`` for
 #     down. Used by Qwen3-VL-MoE's ``gate_up_proj`` / ``down_proj``.
 #
-# For the per-expert layout the source tensors live in different mmap'd
-# offsets so loading the fused MoE weight inherently requires ``num_experts``
-# small CPU->GPU copies per layer. The Python+CUDA per-call overhead
-# (typically ~3-5 ms each) dominates load time when ``num_experts`` is large
-# (Qwen3-30B-A3B has 128 experts x 48 layers => >12k copies). PyTorch
-# releases the GIL during ``.copy_()``, so a small ThreadPool lets multiple
-# H2D transfers be in-flight on the PCIe bus simultaneously and cuts the
-# load-weights phase by ~25-30x on Qwen3-30B-A3B with TP=4.
-#
-# For the stacked layout, the EP-off + TP>1 path can collapse the per-expert
-# loop into ``O(1)`` bulk slice + permute + H2D copies, which is even faster
-# than threading because there is no per-call overhead at all. EP-on (each
-# rank owns a subset of experts) still needs a per-expert loop, so we thread
-# that path too.
-
-_MOE_LOAD_MAX_WORKERS = 8
+# The checkpoint's tensors are already on the device (see
+# ``gllm.runtime.checkpoint``), so per-expert copies are cheap device copies;
+# the stacked layouts still copy the whole parameter at once where they can.
 
 
-@contextmanager
-def moe_expert_load_pool(num_experts: int):
-    """Context-managed ThreadPool for parallelizing per-expert MoE H2D copies.
-
-    Usage::
-
-        with moe_expert_load_pool(num_experts) as pool:
-            for k, v in parameters.items():
-                ...
-                if k.find("w13_weight") != -1:
-                    load_fused_w13_per_expert(v.data, weights, ..., pool=pool)
-
-    Sized as ``min(_MOE_LOAD_MAX_WORKERS, num_experts)``. Empirically 8
-    threads is enough to saturate PCIe Gen4 with bf16 expert tensors; beyond
-    that the GIL contention starts to hurt.
-    """
-    pool = ThreadPoolExecutor(
-        max_workers=min(_MOE_LOAD_MAX_WORKERS, max(1, num_experts)),
-        thread_name_prefix="moe-load",
-    )
-    try:
-        yield pool
-    finally:
-        pool.shutdown(wait=True)
-
-
-def iter_experts(num_experts: int, body: Callable[[int], None],
-                 pool: Optional[ThreadPoolExecutor]):
-    """Run ``body(expert_idx)`` for every expert, optionally in parallel."""
-    if pool is None:
-        for i in range(num_experts):
-            body(i)
-    else:
-        # ``list(...)`` forces materialization so exceptions surface here.
-        list(pool.map(body, range(num_experts)))
+def owned_experts(expert_map, num_experts: int) -> Iterator[Tuple[int, int]]:
+    """``(global, local)`` index of every expert this rank holds."""
+    if expert_map is None:
+        return ((i, i) for i in range(num_experts))
+    if isinstance(expert_map, torch.Tensor):
+        expert_map = expert_map.tolist()  # once, not one device read per expert
+    return ((i, expert_map[i]) for i in range(num_experts) if expert_map[i] != -1)
 
 
 def load_fused_w13_per_expert(
@@ -252,7 +208,6 @@ def load_fused_w13_per_expert(
     key_for_up: Callable[[int], str],
     expert_map,
     num_experts: int,
-    pool: Optional[ThreadPoolExecutor] = None,
 ):
     """Load the fused ``w13_weight`` (gate ++ up) MoE parameter from a
     per-expert checkpoint.
@@ -265,9 +220,6 @@ def load_fused_w13_per_expert(
         key_for_up: ``expert_idx -> source key`` for the up projection.
         expert_map: EP expert map (``None`` when EP is disabled).
         num_experts: global expert count.
-        pool: optional pool from :func:`moe_expert_load_pool`. When provided
-            the per-expert copies run concurrently; otherwise they run
-            serially.
 
     The per-expert checkpoint keys are looked up via
     :func:`get_tensor_from_dict` so callers that own a top-level wrapper
@@ -277,18 +229,13 @@ def load_fused_w13_per_expert(
     """
     partition_tp = not is_use_ep()
 
-    def _one(expert_idx: int):
-        local_expert_idx = resolve_ep_expert_idx(expert_idx, expert_map)
-        if local_expert_idx == -1:
-            return
+    for expert_idx, local_expert_idx in owned_experts(expert_map, num_experts):
         copy_gate_up_proj(
             dst[local_expert_idx],
             get_tensor_from_dict(weights, key_for_gate(expert_idx)),
             get_tensor_from_dict(weights, key_for_up(expert_idx)),
             partition_tp,
         )
-
-    iter_experts(num_experts, _one, pool)
 
 
 def load_w2_per_expert(
@@ -297,7 +244,6 @@ def load_w2_per_expert(
     key_for_down: Callable[[int], str],
     expert_map,
     num_experts: int,
-    pool: Optional[ThreadPoolExecutor] = None,
 ):
     """Load the ``w2_weight`` (down) MoE parameter from a per-expert
     checkpoint.
@@ -307,17 +253,12 @@ def load_w2_per_expert(
     """
     partition_tp = not is_use_ep()
 
-    def _one(expert_idx: int):
-        local_expert_idx = resolve_ep_expert_idx(expert_idx, expert_map)
-        if local_expert_idx == -1:
-            return
+    for expert_idx, local_expert_idx in owned_experts(expert_map, num_experts):
         copy_single_proj_dim1(
             dst[local_expert_idx],
             get_tensor_from_dict(weights, key_for_down(expert_idx)),
             partition_tp,
         )
-
-    iter_experts(num_experts, _one, pool)
 
 
 def load_fused_w13_stacked(
@@ -325,7 +266,6 @@ def load_fused_w13_stacked(
     w13_weight,
     expert_map,
     num_experts: int,
-    pool: Optional[ThreadPoolExecutor] = None,
 ):
     """Load the fused ``w13_weight`` MoE parameter from a stacked checkpoint.
 
@@ -338,7 +278,7 @@ def load_fused_w13_stacked(
     because each ``w13_weight[e][:, slice]`` view is doubly non-contiguous
     after ``.permute(1, 0)``.
 
-    EP-on (or TP==1) slow path: per-expert loop, optionally threaded.
+    EP-on (or TP==1) slow path: per-expert loop.
     """
     if not is_use_ep() and get_tp_size() > 1:
         inter = w13_weight.shape[-1] // 2
@@ -358,16 +298,11 @@ def load_fused_w13_stacked(
         )
         return
 
-    def _one(expert_idx: int):
-        local_expert_idx = resolve_ep_expert_idx(expert_idx, expert_map)
-        if local_expert_idx == -1:
-            return
+    for expert_idx, local_expert_idx in owned_experts(expert_map, num_experts):
         # w13_weight[expert_idx]: (H, 2I) -> dst slot: (2 * I_p, H)
         # When EP is on every rank owns the full intermediate dim (I_p = I),
         # so we just need a permute, no further slicing.
         dst[local_expert_idx].copy_(w13_weight[expert_idx].permute(1, 0))
-
-    iter_experts(num_experts, _one, pool)
 
 
 def load_w2_stacked(
@@ -375,14 +310,12 @@ def load_w2_stacked(
     w2_weight,
     expert_map,
     num_experts: int,
-    pool: Optional[ThreadPoolExecutor] = None,
 ):
     """Load the ``w2_weight`` MoE parameter from a stacked checkpoint.
 
     Checkpoint layout: ``(E, I, H)``. Target layout:
     ``(local_E, H, I_p)``. EP-off + TP>1 is collapsed into one bulk slice +
-    permute + H2D copy. EP-on falls back to a per-expert loop (optionally
-    threaded via ``pool``).
+    permute + H2D copy. EP-on falls back to a per-expert loop.
     """
     if not is_use_ep() and get_tp_size() > 1:
         inter = w2_weight.shape[1]
@@ -395,13 +328,8 @@ def load_w2_stacked(
         )
         return
 
-    def _one(expert_idx: int):
-        local_expert_idx = resolve_ep_expert_idx(expert_idx, expert_map)
-        if local_expert_idx == -1:
-            return
+    for expert_idx, local_expert_idx in owned_experts(expert_map, num_experts):
         dst[local_expert_idx].copy_(w2_weight[expert_idx].permute(1, 0))
-
-    iter_experts(num_experts, _one, pool)
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +354,6 @@ def load_fused_w13_stacked_natural(
     w13_weight,
     expert_map,
     num_experts: int,
-    pool: Optional[ThreadPoolExecutor] = None,
 ):
     """Load fused ``w13_weight`` from a stacked ``(E, 2I, H)`` checkpoint.
 
@@ -449,14 +376,9 @@ def load_fused_w13_stacked_natural(
         )
         return
 
-    def _one(expert_idx: int):
-        local_expert_idx = resolve_ep_expert_idx(expert_idx, expert_map)
-        if local_expert_idx == -1:
-            return
+    for expert_idx, local_expert_idx in owned_experts(expert_map, num_experts):
         # EP-on (full intermediate per rank) or TP==1: copy the slot verbatim.
         dst[local_expert_idx].copy_(w13_weight[expert_idx])
-
-    iter_experts(num_experts, _one, pool)
 
 
 def load_w2_stacked_natural(
@@ -464,7 +386,6 @@ def load_w2_stacked_natural(
     w2_weight,
     expert_map,
     num_experts: int,
-    pool: Optional[ThreadPoolExecutor] = None,
 ):
     """Load ``w2_weight`` (down) from a stacked ``(E, H, I)`` checkpoint.
 
@@ -478,13 +399,8 @@ def load_w2_stacked_natural(
         dst.copy_(w2_weight[:, :, tp_rank * size_p : (tp_rank + 1) * size_p])
         return
 
-    def _one(expert_idx: int):
-        local_expert_idx = resolve_ep_expert_idx(expert_idx, expert_map)
-        if local_expert_idx == -1:
-            return
+    for expert_idx, local_expert_idx in owned_experts(expert_map, num_experts):
         dst[local_expert_idx].copy_(w2_weight[expert_idx])
-
-    iter_experts(num_experts, _one, pool)
 
 
 

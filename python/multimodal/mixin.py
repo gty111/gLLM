@@ -15,7 +15,7 @@ import torch
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
 from gllm.disagg.paging import PagedRows
 from gllm.multimodal.batching import pack_media_items, split_media_items
-from gllm.multimodal.common import media_row_width
+from gllm.multimodal.common import media_row_width, profile_images
 from gllm.multimodal.media import local_media
 from gllm.runtime.core_plan import MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, MM_STRAY, MM_WAITING
 from gllm.runtime.sequence import GenerationSequence
@@ -61,27 +61,20 @@ class MmMixin:
     @torch.inference_mode()
     def mm_profile_encoder(self) -> Optional[int]:
         """Run the largest encoder call a step can launch, for the cache
-        arena's runtime headroom: images at the processor's pixel bound, as
-        many as one call packs (``max_num_batched_tokens`` rows) or one when
-        a single image is larger. Returns the rows encoded; ``None`` when
-        there is no image processor to build the inputs."""
-        from PIL import Image
-
-        processor = self.image_processor
-        if processor is None:
+        arena's runtime headroom: images at the pixel bound, as many as one
+        call packs (``max_num_batched_tokens`` rows) or one when a single
+        image is larger. Returns the rows encoded; ``None`` for models whose
+        images have no pixel bound."""
+        if self.mm_max_pixels is None:
             return None
-        max_pixels = getattr(processor, "max_pixels", None) or (processor.size or {}).get("longest_edge")
-        if not max_pixels:
-            return None
-        side = int(max_pixels ** 0.5)
-        image = Image.new("RGB", (side, side), (127, 127, 127))
+        vision = self.model_loader.config.vision_config
+        one = profile_images(vision, self.mm_max_pixels, 1)
         describe = getattr(self.model, "multimodal_batch_layout", None)
         count = 1
         if describe is not None:
-            one = dict(processor(images=[image], return_tensors="pt"))
             rows = sum(sum(layout.costs) for layout in describe(one))
             count = max(1, self.max_num_batched_tokens // max(rows, 1))
-        mm_input = dict(processor(images=[image] * count, return_tensors="pt"))
+        mm_input = profile_images(vision, self.mm_max_pixels, count)
         out = self.model.embed_multimodal(**mm_input)
         torch.cuda.synchronize()
         return sum(int(e.shape[0]) for e in out or ())

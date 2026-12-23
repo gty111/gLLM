@@ -60,10 +60,12 @@ from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
-from gllm.workers.worker import Worker
+from gllm.workers.worker import COMPILE_GRAMMAR_CMD, Worker
 
 # How long an idle worker blocks waiting for input before it looks again.
 IDLE_WAIT_MS = 100
+# The same while a request waits for its grammar to compile.
+COMPILE_WAIT_MS = 1
 
 
 @dataclass
@@ -315,6 +317,7 @@ class CoreWorker(Worker):
     def _ready_for_memory_cmd(self) -> bool:
         ready = (
             self.core.idle() and not self._launched and self.core.num_live_requests() == 0
+            and not self._compiling
         )
         if ready:
             self._retire_dummies(0)
@@ -335,6 +338,9 @@ class CoreWorker(Worker):
             # Nothing to run: block on the front end instead of spinning. The
             # TP peers block in the fan-out receive meanwhile.
             self.comm.wait_for_input(IDLE_WAIT_MS)
+        elif self._compiling and not self._dp and self._polls_frontend() and self._no_steps():
+            # Only grammars under way: look again soon, without spinning.
+            self.comm.wait_for_input(COMPILE_WAIT_MS)
         self.recv_ipc_package()
         self._dp_joined = False
         self.core.tick(self)
@@ -362,9 +368,13 @@ class CoreWorker(Worker):
         return not self._dp or self._dp_world_idle
 
     def _nothing_to_run(self) -> bool:
+        return not self._compiling and self._no_steps()
+
+    def _no_steps(self) -> bool:
+        """Whether only the front end's input or a grammar can bring work."""
         return (
             self._disagg_coord is None
-            and self._pending_memory_cmd is None
+            and (self._pending_memory_cmd is None or bool(self._compiling))
             and not self._launched
             and self.core.idle()
             and self.core.num_live_requests() == 0
@@ -772,6 +782,10 @@ class CoreWorker(Worker):
         """Apply one payload; return the step it carries as ``(seqs, plan,
         payload)`` (``seqs`` is the input of a DP filler step), if any."""
         payload = self.comm.recv_schedule_payload()
+        while payload is not None and payload.control_cmd == COMPILE_GRAMMAR_CMD:
+            if is_last_pp_rank():
+                self.model_runner.grammars.compile(*payload.control_data)
+            payload = self.comm.recv_schedule_payload()
         if payload is None:
             return None
         if payload.control_cmd != 0:
@@ -811,6 +825,8 @@ class CoreWorker(Worker):
             spec = seq.structured
             if spec is not None and seq.structured_output is None:
                 seq.structured_output = wire.structured_output(spec)
+                if is_last_pp_rank():
+                    mr.grammars.request(seq)
             mr.sampler.bind(req, seq)
         return seqs
 

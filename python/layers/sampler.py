@@ -100,8 +100,9 @@ def _fused_top_k_top_p_sample(
 
 class Sampler:
 
-    def __init__(self, tokenizer=None):
-        self.tokenizer = tokenizer
+    def __init__(self, grammars=None):
+        # ``gllm.structured_output.Grammars``, for structured-output requests.
+        self._grammars = grammars
         self._structured = None
         # Which request slots of the engine core hold a structured-output
         # request, so a step finds its grammar rows without its records.
@@ -156,7 +157,7 @@ class Sampler:
         if self._structured is None:
             from gllm.structured_output import StructuredSampler
 
-            self._structured = StructuredSampler(self.tokenizer)
+            self._structured = StructuredSampler(self._grammars)
         seqs = input_data.seqs
         rows = input_data.staged_rows()
         first = input_data.sample_first_row or 0

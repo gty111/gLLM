@@ -134,7 +134,8 @@ def test_recv_ipc_package_non_poller_applies_the_drivers_fan_out(monkeypatch):
     frames = [_frame([_seq(7), _seq(8)], aborts=[11]), _frame(log=True)]
     driver = _merge_inputs([wire.decode_input(f) for f in frames])
     driver.control_cmd_code, driver.control_data = 2, None
-    parts = [_Frame(p) for p in _pack_tp_input(driver, frames, refused=[8])]
+    driver.refused = [8]
+    parts = [_Frame(p) for p in _pack_tp_input(driver, frames)]
     worker.comm = SimpleNamespace(recv_input_from_tp=lambda: parts)
     worker._polls_frontend = lambda: False
     worker.recv_ipc_package()
@@ -146,12 +147,11 @@ def test_recv_ipc_package_non_poller_applies_the_drivers_fan_out(monkeypatch):
 
 
 def test_tp_fan_out_of_an_empty_iteration_is_one_part():
-    assert _unpack_tp_input([_Frame(p) for p in _pack_tp_input(None, [], [])]) is None
+    assert _unpack_tp_input([_Frame(p) for p in _pack_tp_input(None, [])]) is None
 
 
 def test_recv_ipc_package_poller_aggregates_and_translates(monkeypatch):
     worker, admitted, aborted, applied, logs = _ipc_worker(monkeypatch)
-    worker._refuse_invalid_requests = lambda seqs: seqs
     incoming = iter([_frame([_seq(3)], control="stop_profile"), _frame(aborts=[5], log=True), None])
     worker.comm = SimpleNamespace(recv_input_frame=lambda: next(incoming))
     worker._polls_frontend = lambda: True
@@ -189,10 +189,10 @@ def test_tp_fan_out_sends_arena_media_to_peers_on_other_nodes(monkeypatch):
     assert media == [(256, 24)]
 
     # A peer on the same node maps the arena and reads the frames as sent.
-    same = _unpack_tp_input([_Frame(p) for p in _pack_tp_input(driver, frames, [])])
+    same = _unpack_tp_input([_Frame(p) for p in _pack_tp_input(driver, frames)])
     assert torch.equal(same.schedule_lists[0].mm_contents["preprocessed"]["pixel_values"], pixels)
 
-    parts = [_Frame(p) for p in _pack_tp_input(driver, frames, [], media)]
+    parts = [_Frame(p) for p in _pack_tp_input(driver, frames, media)]
     arena[256:256 + 24] = bytes(24)  # the bytes travel in the message
     monkeypatch.setattr(wire, "_arena", None)  # a peer on another node
     peer = _unpack_tp_input(parts)
@@ -232,8 +232,8 @@ def test_tp_peer_rebuilds_disagg_admissions_from_the_wire(monkeypatch):
     driver.log = None
     driver.disagg_events = events
     fan_outs = iter([
-        [_Frame(p) for p in _pack_tp_input(_merge_inputs([wire.decode_input(frame)]), [frame], [])],
-        [_Frame(p) for p in _pack_tp_input(driver, [], [])],
+        [_Frame(p) for p in _pack_tp_input(_merge_inputs([wire.decode_input(frame)]), [frame])],
+        [_Frame(p) for p in _pack_tp_input(driver, [])],
     ])
 
     monkeypatch.setattr(worker_mod, "get_tp_size", lambda: 2)
