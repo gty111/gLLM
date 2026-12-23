@@ -24,8 +24,7 @@ def test_safetensors_index_ignores_alternate_shard_set(tmp_path):
 
     loader = _loader()
     assert loader.load_safetensors(str(tmp_path))
-    assert torch.equal(loader.weights["weight"], torch.ones(4))
-    assert loader.weights._index["weight"][0] == str(chosen)
+    assert torch.equal(loader.weights["weight"].cpu(), torch.ones(4))
     loader.weights.close()
 
 

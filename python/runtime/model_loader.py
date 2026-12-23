@@ -2,19 +2,16 @@ import glob
 import json
 import logging
 import os
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Tuple
 
 import torch
 from huggingface_hub import snapshot_download
 from huggingface_hub.utils import disable_progress_bars
 from logger import logger
-from safetensors import safe_open
 from transformers import AutoConfig, GenerationConfig
 
 from gllm.models import MODEL_ARCH_REGISTRY
+from gllm.runtime.checkpoint import LazySafetensors, open_checkpoint
 from gllm.utils import get_lock
 
 
@@ -30,158 +27,6 @@ def quiet_hub_logging() -> None:
     for name in ("httpx", "httpcore", "huggingface_hub"):
         logging.getLogger(name).setLevel(logging.WARNING)
     disable_progress_bars()
-
-
-# Weight loading reads tensors in ``named_parameters()`` order, which bears no
-# relation to how they are laid out inside the shards, so every read is a
-# seek. On a cold page cache that made the same 156 GB checkpoint take 207 s
-# where a warm cache took 32 s -- a 6.5x spread decided purely by what the OS
-# happened to still hold. Streaming the shards sequentially first turns those
-# seeks into page-cache hits. The read runs in the background so it overlaps
-# with config parsing and model construction, and each rank takes a disjoint
-# slice so a TP group reads the checkpoint once between them, not once each.
-_PREFETCH_BLOCK_BYTES = 32 << 20
-_PREFETCH_THREADS = 4
-
-
-def _prefetch_shards(paths, rank: int = 0, world_size: int = 1) -> None:
-    """Warm the page cache for this rank's slice of the checkpoint."""
-    mine = sorted(set(paths))[rank::max(1, world_size)]
-    if not mine:
-        return
-
-    def read_one(path: str) -> None:
-        try:
-            with open(path, "rb") as f:
-                while f.read(_PREFETCH_BLOCK_BYTES):
-                    pass
-        except OSError as error:  # a missing/unreadable shard fails later, loudly
-            logger.warning("Checkpoint prefetch skipped %s: %s", path, error)
-
-    def run() -> None:
-        start = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=_PREFETCH_THREADS) as pool:
-            list(pool.map(read_one, mine))
-        logger.info(
-            "Prefetched %d checkpoint shards into the page cache in %.1fs",
-            len(mine),
-            time.perf_counter() - start,
-        )
-
-    threading.Thread(target=run, daemon=True, name="ckpt-prefetch").start()
-
-
-class _SafeOpenPool:
-    """Thread-safe cache of ``safe_open`` handles, one per (thread, file).
-
-    The MoE expert loader (:func:`moe_expert_load_pool`) fetches tensors
-    concurrently, and a single ``safe_open`` handle is not safe to call
-    ``get_tensor`` on from multiple threads. Handing each thread its own handle
-    per file keeps concurrent reads independent (safetensors releases the GIL
-    during the copy) while opening every file at most once per worker thread.
-    """
-
-    def __init__(self):
-        self._local = threading.local()
-
-    def get(self, path: str):
-        cache = getattr(self._local, "handles", None)
-        if cache is None:
-            cache = {}
-            self._local.handles = cache
-        f = cache.get(path)
-        if f is None:
-            f = safe_open(path, framework="pt", device="cpu")
-            cache[path] = f
-        return f
-
-    def close(self) -> None:
-        cache = getattr(self._local, "handles", None)
-        if cache:
-            cache.clear()
-
-
-class LazySafetensors:
-    """On-demand, dict-compatible view over a set of ``.safetensors`` shards.
-
-    Instead of materializing the whole checkpoint into a ``{key: tensor}`` dict
-    up front (which, without EP, means every TP rank holds the full model in
-    CPU memory before the GPU copy even starts), this builds only a
-    ``exposed_key -> (file, checkpoint_key)`` index from the shard *headers* and
-    reads each tensor lazily on first ``__getitem__``. The weight-loading path
-    only ever touches ``weights`` via ``weights[k]`` / ``k in weights`` /
-    iteration, so this is a drop-in replacement for the eager dict.
-
-    Peak CPU memory drops from the full checkpoint to roughly the handful of
-    tensors in flight; with EP the per-rank index is already pruned to the
-    experts this rank owns, so those shards are never even read.
-    """
-
-    def __init__(self, index: Dict[str, Tuple[str, str]], pool: _SafeOpenPool = None):
-        # index: exposed_key -> (shard_path, checkpoint_key).
-        self._index = index
-        self._pool = pool or _SafeOpenPool()
-
-    def __contains__(self, k: str) -> bool:
-        return k in self._index
-
-    def __iter__(self):
-        return iter(self._index)
-
-    def __len__(self) -> int:
-        return len(self._index)
-
-    def keys(self):
-        return self._index.keys()
-
-    def __getitem__(self, k: str) -> torch.Tensor:
-        try:
-            path, ckpt_key = self._index[k]
-        except KeyError:
-            raise KeyError(k)
-        return self._pool.get(path).get_tensor(ckpt_key)
-
-    def items(self):
-        # Lazy: materializes one tensor at a time as the caller iterates. Kept
-        # for dict-compatibility; hot paths must not iterate all values.
-        for k in self._index:
-            yield k, self[k]
-
-    def close(self) -> None:
-        self._pool.close()
-
-
-def _safetensors_index(path: str) -> Dict[str, Tuple[str, str]]:
-    """Read only the indexed shard set, or reject ambiguous unindexed keys."""
-    index_path = os.path.join(path, "model.safetensors.index.json")
-    if os.path.isfile(index_path):
-        with open(index_path, encoding="utf-8") as stream:
-            weight_map = json.load(stream).get("weight_map", {})
-        if not weight_map:
-            raise ValueError(f"Safetensors index {index_path} has no non-empty weight_map")
-        index = {}
-        for key, shard_name in weight_map.items():
-            shard_path = os.path.join(path, shard_name)
-            if not os.path.isfile(shard_path):
-                raise FileNotFoundError(
-                    f"Safetensors index maps {key!r} to missing shard {shard_path!r}"
-                )
-            index[key] = (shard_path, key)
-        return index
-
-    index = {}
-    for weight_path in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
-        with safe_open(weight_path, framework="pt", device="cpu") as stream:
-            for key in stream.keys():
-                if key in index:
-                    previous = index[key][0]
-                    raise ValueError(
-                        f"Duplicate tensor key {key!r} in unindexed safetensors files "
-                        f"{previous!r} and {weight_path!r}; add a "
-                        "model.safetensors.index.json to select the intended shard set"
-                    )
-                index[key] = (weight_path, key)
-    return index
 
 
 @torch.no_grad()
@@ -233,10 +78,9 @@ def load_dspark_draft(
     state = text.ssm_cache_config
     if state.dtype != torch.float32 or state.conv_state_dtype != torch.bfloat16:
         raise ValueError("DSpark requires FP32 temporal and BF16 conv state")
-    index = _safetensors_index(path)
-    if not index:
+    weights = open_checkpoint(path)
+    if weights is None:
         raise FileNotFoundError("DSpark directory contains no safetensors weights")
-    weights = LazySafetensors(index)
     previous_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
@@ -560,22 +404,24 @@ class ModelLoader:
         self.load_config()
         self.load_format = load_format
 
-    def _start_prefetch(self, shard_paths) -> None:
-        """Warm the page cache for the shards this rank will read."""
-        try:
-            from gllm.distributed.parallel_state import get_local_rank, get_tp_size
+    def _share(self) -> dict:
+        """This rank's decoder layers and experts, for packing its reads."""
+        from gllm.distributed.parallel_state import (
+            get_ep_rank, get_ep_size, get_pp_layers, get_pp_size, is_use_ep,
+        )
 
-            rank, world = get_local_rank(), get_tp_size()
-        except Exception:
-            rank, world = 0, 1
-        _prefetch_shards(list(shard_paths), rank=rank, world_size=world)
+        share = {}
+        if get_pp_size() > 1:
+            share["layers"] = get_pp_layers(get_attr_from_config(self.config, "num_hidden_layers"))
+        if is_use_ep():
+            share["experts"] = (get_ep_rank(), get_ep_size())
+        return share
 
     def load_safetensors(self, path):
-        index = _safetensors_index(path)
-        if not index:
+        weights = open_checkpoint(path, **self._share())
+        if weights is None:
             return False
-        self._start_prefetch(shard for shard, _ in index.values())
-        self.weights = LazySafetensors(index)
+        self.weights = weights
         if os.path.isfile(os.path.join(path, "model.safetensors.index.json")):
             if hasattr(self, "config"):
                 self.config.checkpoint_path = path
@@ -814,8 +660,7 @@ class ModelLoader:
 
         if self.load_format == "auto":
             model.load_weights(self.weights, mp_load_progress)
-            # Release lazily-opened safetensors handles / mmaps now that every
-            # parameter has been copied to the GPU.
+            # Every parameter has its values: drop the blocks they came from.
             if isinstance(self.weights, LazySafetensors):
                 self.weights.close()
 

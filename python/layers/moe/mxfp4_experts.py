@@ -19,7 +19,6 @@ from gllm.distributed.parallel_state import (
     tensor_model_parallel_all_reduce,
 )
 from gllm.layers.quantization.mxfp4 import deepgemm_mxfp4_expert
-from gllm.models.weight_utils import iter_experts
 from gllm.layers.quantization.mxfp4 import prepare_mxfp4_scale
 
 
@@ -307,8 +306,6 @@ class NativeMXFP4Experts(torch.nn.Module):
         param: torch.Tensor,
         weights,
         prefix: str,
-        *,
-        pool=None,
     ) -> None:
         """Fill one stacked routed-expert parameter from per-expert checkpoint
         tensors.
@@ -316,9 +313,7 @@ class NativeMXFP4Experts(torch.nn.Module):
         ``prefix`` is the checkpoint namespace immediately before the expert
         id, e.g. ``"layers.3.ffn.experts"``. Expert-parallel ranks own complete
         experts; ordinary tensor-parallel ranks own an aligned slice of every
-        expert's intermediate dimension.  ``pool`` is the loader-wide
-        :func:`moe_expert_load_pool`; the lazy safetensors index hands each
-        worker thread its own file handle, so the per-expert reads overlap.
+        expert's intermediate dimension.
         """
         if self._scales_prepared:
             raise RuntimeError("cannot load MXFP4 weights after scale packing")
@@ -352,7 +347,7 @@ class NativeMXFP4Experts(torch.nn.Module):
         else:
             window = (slice(start, end),)
 
-        def load_one(local_expert: int) -> None:
+        for local_expert in range(self.local_num_experts):
             base = f"{prefix}.{self.expert_offset + local_expert}"
             for index, name in enumerate(sources):
                 source = raw_bytes(weights[f"{base}.{name}.{suffix}"])[window]
@@ -362,8 +357,6 @@ class NativeMXFP4Experts(torch.nn.Module):
                     param[
                         local_expert, index * local_i : (index + 1) * local_i
                     ].copy_(source)
-
-        iter_experts(self.local_num_experts, load_one, pool)
 
 
     @torch.no_grad()

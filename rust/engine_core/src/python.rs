@@ -552,6 +552,7 @@ fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crate::python_staging::sampling_params, m)?)?;
     m.add_function(wrap_pyfunction!(encode_output, m)?)?;
     m.add_class::<WireRequest>()?;
+    m.add_class::<crate::python_weights::Checkpoint>()?;
     m.add_function(wrap_pyfunction!(crate::python_wire::decode_input, m)?)?;
     Ok(())
 }

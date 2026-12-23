@@ -112,6 +112,8 @@ impl Launcher {
             Some(port) => port,
             None => free_port(&topology.master_addr)?.to_string(),
         };
+        // Dropped, and so stopped, once the workers are ready or failed.
+        let _prefetch = crate::prefetch::start(&self.model_path, &self.engine_args);
         let mut children: Vec<Child> = Vec::with_capacity(topology.num_workers);
         let mut group = 0;
         for index in 0..topology.num_workers {

@@ -7,8 +7,7 @@ each open-coded the same two patterns:
   it in a ``finally`` (:func:`detached_head`);
 * filling the head's parameters through the *parent* model's rule table, with
   each local parameter name remapped to its checkpoint key by the head's own
-  ``_src_key`` (:func:`load_remapped_weights`), optionally under the shared
-  MoE expert-copy thread pool (:func:`maybe_expert_pool`).
+  ``_src_key`` (:func:`load_remapped_weights`).
 """
 
 import contextlib
@@ -16,7 +15,6 @@ import contextlib
 from .weight_utils import (
     copy_single_proj_dim0,
     get_tensor_from_dict,
-    moe_expert_load_pool,
 )
 
 
@@ -35,21 +33,6 @@ def detached_head(owner, attr: str):
         yield saved
     finally:
         setattr(owner, attr, saved)
-
-
-@contextlib.contextmanager
-def maybe_expert_pool(ctx):
-    """Open the shared MoE expert-copy thread pool when ``ctx`` is MoE.
-
-    Mirrors the tail of :func:`run_weight_loader`: per-expert H2D copies
-    overlap inside the pool; dense contexts (``num_experts is None``) skip it.
-    """
-    if ctx.num_experts is not None:
-        with moe_expert_load_pool(ctx.num_experts) as pool:
-            ctx.pool = pool
-            yield
-    else:
-        yield
 
 
 def load_remapped_weights(

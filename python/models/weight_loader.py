@@ -9,7 +9,7 @@ jammed into it, so the loaders were tightly coupled.
 This module replaces that with an ordered **rule table**: each model declares a
 list of :class:`WeightRule` ``(match, handler)`` pairs, and :func:`run_weight_loader`
 provides the shared dispatch engine (progress bar, PP layer-index remap,
-first-match dispatch, default copy, optional MoE thread pool, optional
+first-match dispatch, default copy, optional
 pre-passes). Subclasses compose ``parent_rules + own_rules`` instead of copying
 a loop.
 
@@ -49,7 +49,6 @@ from .weight_utils import (
     load_w2_per_expert,
     load_w2_stacked,
     load_w2_stacked_natural,
-    moe_expert_load_pool,
 )
 
 
@@ -63,7 +62,7 @@ class LoadContext:
     """Mutable per-load context threaded through every handler.
 
     Carries the checkpoint dict plus the metadata handlers need (attention head
-    geometry, MoE expert map / count / thread pool). ``extra`` holds
+    geometry, MoE expert map / count). ``extra`` holds
     model-specific bits (e.g. FP8 block size, GQA replication factor) so the
     handler signature stays uniform.
     """
@@ -74,7 +73,6 @@ class LoadContext:
     head_dim: int = 0
     expert_map: object = None
     num_experts: Optional[int] = None
-    pool: object = None
     extra: dict = field(default_factory=dict)
 
 
@@ -158,33 +156,23 @@ def run_weight_loader(
         def update() -> None:
             pbar.update(1)
 
-    def body() -> None:
-        filled: Set[str] = set()
-        for pre in pre_passes:
-            filled |= pre(model, parameters, ctx, update)
+    filled: Set[str] = set()
+    for pre in pre_passes:
+        filled |= pre(model, parameters, ctx, update)
 
-        for k, v in parameters.items():
-            if k in filled:
-                continue
-            rk = resolve_pp_layer_idx(k, pp_idx_offset, start_layer)
-            if src_key_fn is not None:
-                rk = src_key_fn(rk)
-            for rule in rules:
-                if rule.match(rk):
-                    rule.handler(ctx, rk, v.data)
-                    break
-            else:
-                v.data.copy_(get_tensor_from_dict(weights, rk))
-            update()
-
-    # MoE models open a shared thread pool for the whole loop so per-expert H2D
-    # copies overlap. Dense models (num_experts is None) skip it.
-    if ctx.num_experts is not None:
-        with moe_expert_load_pool(ctx.num_experts) as pool:
-            ctx.pool = pool
-            body()
-    else:
-        body()
+    for k, v in parameters.items():
+        if k in filled:
+            continue
+        rk = resolve_pp_layer_idx(k, pp_idx_offset, start_layer)
+        if src_key_fn is not None:
+            rk = src_key_fn(rk)
+        for rule in rules:
+            if rule.match(rk):
+                rule.handler(ctx, rk, v.data)
+                break
+        else:
+            v.data.copy_(get_tensor_from_dict(weights, rk))
+        update()
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +274,6 @@ def make_w13_loader(replace: str, gate_to: str, up_to: str) -> Handler:
             key_for_up=lambda i, k=k: k.replace(replace, f"{i}.{up_to}"),
             expert_map=ctx.expert_map,
             num_experts=ctx.num_experts,
-            pool=ctx.pool,
         )
 
     return h
@@ -300,7 +287,6 @@ def make_w2_loader(replace: str, down_to: str) -> Handler:
             key_for_down=lambda i, k=k: k.replace(replace, f"{i}.{down_to}"),
             expert_map=ctx.expert_map,
             num_experts=ctx.num_experts,
-            pool=ctx.pool,
         )
 
     return h
@@ -320,7 +306,6 @@ def make_w13_stacked_loader(replace: str, stacked_to: str) -> Handler:
             get_tensor_from_dict(ctx.weights, k.replace(replace, stacked_to)),
             expert_map=ctx.expert_map,
             num_experts=ctx.num_experts,
-            pool=ctx.pool,
         )
 
     return h
@@ -333,7 +318,6 @@ def make_w2_stacked_loader(replace: str, stacked_to: str) -> Handler:
             get_tensor_from_dict(ctx.weights, k.replace(replace, stacked_to)),
             expert_map=ctx.expert_map,
             num_experts=ctx.num_experts,
-            pool=ctx.pool,
         )
 
     return h
@@ -365,7 +349,6 @@ def h_w13_hybrid(ctx: LoadContext, k: str, p: torch.Tensor) -> None:
             get_tensor_from_dict(ctx.weights, stacked_key),
             expert_map=ctx.expert_map,
             num_experts=ctx.num_experts,
-            pool=ctx.pool,
         )
     else:
         load_fused_w13_per_expert(
@@ -375,7 +358,6 @@ def h_w13_hybrid(ctx: LoadContext, k: str, p: torch.Tensor) -> None:
             key_for_up=lambda i, base=base, s=suffix: f"{base}{i}.up_proj.{s}",
             expert_map=ctx.expert_map,
             num_experts=ctx.num_experts,
-            pool=ctx.pool,
         )
 
 
@@ -388,7 +370,6 @@ def h_w2_hybrid(ctx: LoadContext, k: str, p: torch.Tensor) -> None:
             get_tensor_from_dict(ctx.weights, stacked_key),
             expert_map=ctx.expert_map,
             num_experts=ctx.num_experts,
-            pool=ctx.pool,
         )
     else:
         load_w2_per_expert(
@@ -397,7 +378,6 @@ def h_w2_hybrid(ctx: LoadContext, k: str, p: torch.Tensor) -> None:
             key_for_down=lambda i, base=base, s=suffix: f"{base}{i}.down_proj.{s}",
             expert_map=ctx.expert_map,
             num_experts=ctx.num_experts,
-            pool=ctx.pool,
         )
 
 
@@ -558,7 +538,7 @@ def run_vision_loader(
 ) -> None:
     """Load a vision tower from a ``ctx.extra['prefix']``-namespaced checkpoint.
 
-    No PP layer remap, no MoE pool, no ``mp_load_progress`` accounting (matches
+    No PP layer remap, no ``mp_load_progress`` accounting (matches
     the old VL loaders, which only counted the language model). First-match
     dispatch; unmatched keys fall back to :func:`hv_default`.
     """
