@@ -177,6 +177,12 @@ graph-captured rows and is never handed out.
   page whose snapshot is valid, and a `Restore` copies that snapshot into the
   request's running block. A full hit gives back its last page rather than
   one token, because recomputing one token would apply its recurrence twice.
+- **Shared prefixes.** With prefix caching enabled, the scheduler remembers
+  how far the KV pages matched before recurrent-state fallback. When replay
+  crosses a shared grid point and a later private checkpoint, it can split
+  once to save both if this could save at least 256 tokens of replay and the
+  shared snapshot has not been published yet. Preemption discards the hint
+  with the page table.
 - **Ops.** Resets of newly claimed blocks and restores are recorded while a
   step is scheduled and run, in that order, before the next launched step's
   forward. A block deferred and freed in the same pass may still appear in
@@ -306,8 +312,10 @@ The core schedules for `pp_size` stages: at most
 `pp_size` steps scheduled ahead, decode requests rotating through `pp_size`
 cohorts, and a step collected `pp_size + 2` launches after it.
 
-Stage 0 forwards each plan to the same TP rank of every later stage as the
-existing `SchedulePayload`, so later stages keep their `FollowerSeq` mirror.
+Stage 0 forwards each plan to the same TP rank of every later stage in a
+msgpack `StagePayload` (`python/distributed/wire.py`), with a msgpack
+`Register` for each request the plan admits, so later stages keep their
+`FollowerSeq` mirror (decoded by the core's `Followers`).
 The payload's row inputs are the plan's (`-(req + 1)` for a device row), and
 it also carries the plan's `req` column, its state commands and its snapshot
 blocks: every stage runs the state commands on its own layers and writes the

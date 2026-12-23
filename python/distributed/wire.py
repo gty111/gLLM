@@ -54,9 +54,17 @@ class MediaItem(msgspec.Struct, array_like=True):
 
 class Mrope(msgspec.Struct, array_like=True):
     """A prompt's multimodal rotary segment table (``[items, 5]`` flattened
-    row-major, see ``multimodal/mrope.py``) and offset."""
+    row-major: each media item's first token, merged ``t``, ``h``, ``w``
+    and whether it is a video; computed by the Rust front end) and offset."""
     table: List[int]
     delta: int
+
+
+def mrope_table(flat):
+    """The ``[items, 5]`` rotary segment table of its flattened rows."""
+    import numpy as np
+
+    return np.array(flat, dtype=np.int64).reshape(-1, 5)
 
 
 class Request(msgspec.Struct, array_like=True):
@@ -121,28 +129,79 @@ class Output(msgspec.Struct, array_like=True):
     prompts: Dict[int, List[int]] = {}
 
 
+# ---------------------------------------------------------------------------
+# First pipeline stage -> later stages
+# ---------------------------------------------------------------------------
+class Register(msgspec.Struct, array_like=True):
+    """What a later stage keeps of a request the first stage admits, sent
+    once at admission (decoded by the engine core's ``Followers``). Media
+    are prepared on the first stage only."""
+    seq_id: int
+    prompt_token_ids: List[int]
+    prompt_len: int
+    finish_tokens: List[int]
+    ignore_eos: bool
+    output_len: int
+    temperature: float
+    top_p: float
+    top_k: int
+    repetition_penalty: float
+    raw_prompt_len: int
+    # Whether the stage seeds a repetition-penalty mask from the prompt.
+    keep_prompt: bool
+    # The output constraint as the first stage validated it.
+    structured: Optional[Structured] = None
+
+
+class StagePayload(msgspec.Struct, array_like=True):
+    """One message from a first-stage rank to the same TP rank of a later
+    stage: the engine core's encoded plan of one launched step and what the
+    plan does not carry."""
+    plan: Optional[bytes] = None
+    # msgpack ``Register``s of the requests the plan admits, in its order.
+    registers: bytes = b""
+    # Requests released since the last plan.
+    frees: List[int] = []
+    control_cmd: int = 0
+    control_data: Any = None
+    # DP+PP: the group-wide token counts and graph bucket the first stage
+    # agreed on, so later stages size their MoE collectives alike without
+    # another barrier. ``dp_dummy_size > 0`` marks an idle group's filler
+    # step of that many tokens, whose output is discarded.
+    dp_counts: Optional[List[int]] = None
+    dp_padded_size: Optional[int] = None
+    dp_dummy_size: int = 0
+
+    def is_empty(self) -> bool:
+        return (
+            self.plan is None
+            and not self.registers
+            and not self.frees
+            and self.control_cmd == 0
+            and self.dp_counts is None
+            and self.dp_dummy_size == 0
+        )
+
+
+class StageLogprobs(msgspec.Struct, array_like=True):
+    """The last stage's logprobs of one step, back to the first stage:
+    per row of the step, and completed prompt logprobs by request slot."""
+    rows: Optional[List[Optional[LogprobRow]]] = None
+    prompt: Dict[int, List[Optional[PromptLogprob]]] = {}
+
+
 _encoder = msgspec.msgpack.Encoder()
 _output_decoder = msgspec.msgpack.Decoder(Output)
+_stage_payload_decoder = msgspec.msgpack.Decoder(StagePayload)
+_stage_logprobs_decoder = msgspec.msgpack.Decoder(StageLogprobs)
 
 
 # ---------------------------------------------------------------------------
 # Front end -> worker
 # ---------------------------------------------------------------------------
-def _media_items(mm_contents) -> Optional[List[MediaItem]]:
-    if mm_contents is None:
-        return None
-    if mm_contents.get("preprocessed") is not None:
-        raise NotImplementedError("preprocessed media need the media arena")
-    items = []
-    for modality in ("image", "video"):
-        for ref in mm_contents.get(modality, ()):
-            if not isinstance(ref, str):
-                raise TypeError(f"{modality} inputs must be URLs or paths, got {type(ref).__name__}")
-            items.append(MediaItem(modality, ref))
-    return items
-
-
 def request_from_seq(seq: GenerationSequence) -> Request:
+    if seq.mm_contents is not None:
+        raise NotImplementedError("media reach the worker preprocessed, from the Rust front end")
     so = seq.structured_output
     structured = None
     if so is not None:
@@ -166,7 +225,6 @@ def request_from_seq(seq: GenerationSequence) -> Request:
         logprobs=seq.num_top_logprobs if seq.logprobs_enabled else None,
         prompt_logprobs=seq.num_prompt_logprobs if seq.prompt_logprobs_enabled else None,
         structured=structured,
-        media=_media_items(seq.mm_contents),
         disagg_items=(
             [MediaItem(modality, ref) for modality, ref in mm_items] if mm_items else None
         ),
@@ -204,7 +262,8 @@ def media_arena():
 
 def decode_tensor(t, arena=None):
     """A decoded tensor ``(name, dtype, shape, batched, data, offset)``; an
-    offset is into ``arena`` (default: the front end's media arena)."""
+    offset is into ``arena`` (default: the front end's media arena), or keys
+    a dict of the arena's bytes a TP peer received (:func:`arena_ranges`)."""
     import math
 
     import torch
@@ -218,6 +277,8 @@ def decode_tensor(t, arena=None):
         count = math.prod(shape)
         if count == 0:
             return torch.empty(shape, dtype=dtype)
+        if isinstance(arena, dict):
+            return torch.frombuffer(arena[offset], dtype=dtype, count=count).reshape(shape)
         # A view of shared memory; its owner keeps it until the reader is done.
         return torch.frombuffer(arena if arena is not None else media_arena(), dtype=dtype, count=count, offset=offset).reshape(shape)
     if not data:
@@ -234,7 +295,26 @@ MODEL_INPUTS = frozenset({
 })
 
 
-def _preprocessed(items) -> Dict[str, Any]:
+def arena_ranges(requests) -> List[Tuple[int, int]]:
+    """The ``(offset, nbytes)`` media-arena ranges that decoded requests'
+    tensors view, for TP peers that cannot map the arena."""
+    import math
+
+    import torch
+
+    ranges = set()
+    for req in requests:
+        tensors = list(getattr(req, "media_tensors", None) or ())
+        for item in getattr(req, "media", None) or ():
+            tensors.extend(item[2] or ())
+        for _, dtype_name, shape, _, _, offset in tensors:
+            if offset is not None:
+                itemsize = getattr(torch, _TORCH_DTYPES[dtype_name]).itemsize
+                ranges.add((offset, math.prod(shape) * itemsize))
+    return sorted(ranges)
+
+
+def _preprocessed(items, arena=None) -> Dict[str, Any]:
     """Merge per-item processor outputs into one batch, in prompt order."""
     import torch
 
@@ -246,7 +326,7 @@ def _preprocessed(items) -> Dict[str, Any]:
         for t in tensors:
             if t[0] not in MODEL_INPUTS:
                 continue
-            parts.setdefault(t[0], []).append(decode_tensor(t))
+            parts.setdefault(t[0], []).append(decode_tensor(t, arena))
             batched[t[0]] = t[3]
     return {
         name: torch.stack(ts) if batched[name] else torch.cat(ts, dim=0)
@@ -254,23 +334,27 @@ def _preprocessed(items) -> Dict[str, Any]:
     }
 
 
-def _prepare(req) -> None:
+def structured_output(spec):
+    """The output constraint of a raw ``structured`` tuple ``(schema, tag,
+    think_start, think_end, thinking, allow_think_start, prefix_tail)``."""
+    from gllm.structured_output import StructuredOutput
+
+    schema, tag, think_start, think_end, thinking, allow_think_start, tail = spec
+    return StructuredOutput(
+        schema, think_start=think_start, think_end=think_end,
+        thinking=thinking, allow_think_start=allow_think_start,
+        prefix_tail=tuple(tail), tag=tag,
+    )
+
+
+def _prepare(req, arena=None) -> None:
     """Give a decoded request its output constraint and media inputs."""
     spec = req.structured
     if spec is not None:
-        from gllm.structured_output import StructuredOutput
-
-        schema, tag, think_start, think_end, thinking, allow_think_start, tail = spec
-        req.structured_output = StructuredOutput(
-            schema, think_start=think_start, think_end=think_end,
-            thinking=thinking, allow_think_start=allow_think_start,
-            prefix_tail=tuple(tail), tag=tag,
-        )
+        req.structured_output = structured_output(spec)
     mrope = req.mrope
     if mrope is not None:
-        import numpy as np
-
-        req.mrope_table = np.array(mrope[0], dtype=np.int64).reshape(-1, 5)
+        req.mrope_table = mrope_table(mrope[0])
         req.mrope_delta = mrope[1]
     if not req.has_media:
         return
@@ -280,13 +364,12 @@ def _prepare(req) -> None:
         tensors = req.media_tensors
         if tensors:
             mm_contents["preprocessed"] = {
-                t[0]: decode_tensor(t) for t in tensors if t[0] in MODEL_INPUTS
+                t[0]: decode_tensor(t, arena) for t in tensors if t[0] in MODEL_INPUTS
             }
         elif any(item[2] for item in media):
-            mm_contents["preprocessed"] = _preprocessed(media)
+            mm_contents["preprocessed"] = _preprocessed(media, arena)
         else:
-            for modality, ref, _, _ in media:
-                mm_contents[modality].append(ref)
+            raise ValueError(f"seq {req.seq_id}: media must arrive preprocessed")
         req.mm_contents = mm_contents
         hashes = [item[3] for item in media]
         if all(hashes):
@@ -321,14 +404,15 @@ def decode_raw(data):
     return msgspec.msgpack.decode(data)
 
 
-def decode_input(data):
-    """Decode into the :class:`IPCPackage` the driver worker consumes."""
+def decode_input(data, arena=None):
+    """Decode into the :class:`IPCPackage` the driver worker consumes.
+    ``arena`` resolves media-arena offsets (see :func:`decode_tensor`)."""
     from gllm.distributed.comm import IPCPackage
 
     # Read in place: bytes, a zmq frame or a memoryview.
     requests, aborts, control, log = _decode_input(data)
     for req in requests:
-        _prepare(req)
+        _prepare(req, arena)
     pkg = IPCPackage(requests)
     pkg.abort_ids = aborts
     pkg.log = log
@@ -373,3 +457,32 @@ def decode_output(data: bytes):
     pkg.prompt_cache = msg.prompt_cache
     pkg.prompts = msg.prompts
     return pkg
+
+
+# ---------------------------------------------------------------------------
+# Between pipeline stages
+# ---------------------------------------------------------------------------
+def encode_registers(seqs) -> bytes:
+    """The msgpack ``Register``s of first-stage request records."""
+    regs = []
+    for seq in seqs:
+        so = getattr(seq, "structured_output", None)
+        regs.append(Register(
+            seq.seq_id, list(seq.token_ids[:seq.prompt_len]), seq.prompt_len,
+            list(seq.finish_tokens), bool(seq.ignore_eos), seq.output_len,
+            float(seq.temperature), float(seq.top_p), seq.top_k,
+            float(seq.repetition_penalty), seq.raw_prompt_len,
+            seq.repetition_penalty != 1.0,
+            None if so is None else Structured(
+                so.schema, so.tag, so.think_start, so.think_end, so.thinking,
+                so.allow_think_start, list(so.prefix_tail)),
+        ))
+    return _encoder.encode(regs) if regs else b""
+
+
+def decode_stage_payload(data) -> StagePayload:
+    return _stage_payload_decoder.decode(data)
+
+
+def decode_stage_logprobs(data) -> StageLogprobs:
+    return _stage_logprobs_decoder.decode(data)

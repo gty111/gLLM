@@ -41,6 +41,8 @@ from gllm._offline_tokenizer import nixl_write_pieces
 from gllm.disagg import protocol
 from gllm.disagg.paging import num_pages, rows_per_page
 from gllm.disagg.protocol import emb_fail_notif, emb_notif, emb_partial_notif
+from gllm.multimodal.common import media_row_width
+from gllm.multimodal.media import media_key
 from gllm.distributed.wire import MODEL_INPUTS, decode_tensor
 from gllm.engine.encoder_pipeline import (
     EncoderPipeline,
@@ -65,6 +67,7 @@ class EncoderWorker:
         media_arena,
         processor_config_hash: str = "",
         max_vis_tokens: int = 16384,
+        cache_mb: float = 256.0,
         video_segments: int = 1,
         nixl_backend: str = "UCX",
     ):
@@ -75,13 +78,11 @@ class EncoderWorker:
         self.media_arena = media_arena
         self.processor_config_hash = processor_config_hash
         self.max_vis_tokens = max_vis_tokens
+        self.cache_mb = cache_mb
         self.video_segments = video_segments
         self.nixl_backend = nixl_backend
 
-        vc = runner.model_loader.config.vision_config
-        self.feat_dim = int(
-            vc.out_hidden_size * (1 + len(getattr(vc, "deepstack_visual_indexes", [])))
-        )
+        self.feat_dim = media_row_width(runner.model_loader.config)
 
         self.cmd_sock: Optional[zmq.Socket] = None  # PULL: commands in
         self.evt_sock: Optional[zmq.Socket] = None  # PUSH: events out
@@ -120,14 +121,16 @@ class EncoderWorker:
         self.evt_sock.connect(self.event_addr)
 
         # NIXL endpoint: persistent registered send buffer (encoder GPU),
-        # paged into ~1 MiB staging pages.
+        # paged into ~1 MiB staging pages: room for the largest item plus
+        # ``cache_mb`` of finished items kept for repeats.
         self.nixl = NixlEndpoint(
             name=f"encoder-{self.encoder_id}", backends=(self.nixl_backend,)
         )
         dtype = self.runner.dtype
         per_page = rows_per_page(1 << 20, self.feat_dim, dtype)
-        pages = num_pages(self.max_vis_tokens, per_page)
         row_bytes = self.feat_dim * torch.empty((), dtype=dtype).element_size()
+        pages = (num_pages(self.max_vis_tokens, per_page)
+                 + int(self.cache_mb * (1 << 20)) // (per_page * row_bytes))
         send_buf = torch.empty(pages * per_page * row_bytes, dtype=torch.uint8, device="cuda")
         self.staging = PagedStaging(send_buf, dtype, self.feat_dim, per_page)
         self.send_reg = self.nixl.register(send_buf)
@@ -180,14 +183,22 @@ class EncoderWorker:
         """A work item for an item the encoder preprocessed."""
         _, raw, num_tokens, _grid, chash, tensors, token = cmd
         job = protocol.decode_job(raw)
-        w = WorkItem(order=0, job=job, num_tokens=num_tokens, chash=chash,
+        key = media_key(chash) if chash else None
+        w = WorkItem(order=0, job=job, num_tokens=num_tokens, key=key,
                      t_arrive=time.monotonic())
-        cached = self.runner.mm_embed_cache.get(chash)
-        if cached is not None:
-            w.cached = cached[0]
-            w.seg_rows = [(0, num_tokens)]
+        hit = self.staging.lookup(key) if key is not None else None
+        if hit is not None:
+            # Staged already: sent from its pages, nothing to encode.
+            w.cached, segments = hit
+            w.cached_pages = [pages for pages, _ in segments]
+            w.seg_rows = [rows for _, rows in segments]
+            if w.seg_rows[-1][1] != num_tokens:
+                for _ in segments:
+                    self.staging.release(w.cached)
+                raise ValueError(f"{w.seg_rows[-1][1]} cached rows for {num_tokens} tokens")
             self._consumed.put(token)
         else:
+            w.kept = {} if key is not None else None
             w.on_consumed = lambda: self._consumed.put(token)
             mm_input = {
                 t[0]: decode_tensor(t, self.media_arena)
@@ -225,6 +236,7 @@ class EncoderWorker:
                 w = self._active.pop(key, None)
                 if w is not None:
                     w.failed = True  # drops its staged / queued segments
+                    self.staging.discard(w)
             elif kind == "encode":
                 try:
                     w = self._encode_item(cmd)
@@ -280,7 +292,7 @@ class EncoderWorker:
             for t in waiting:
                 w = t["w"]
                 if w.failed:
-                    self.staging.free(t["pages"])
+                    self.staging.drop(w, t["pages"])
                     continue
                 t["dst"] = self._targets.get((w.job.seq_id, w.job.item_idx))
                 if t["dst"] is None:
@@ -293,7 +305,7 @@ class EncoderWorker:
                             f"{self.target_timeout_s:.0f}s; dropped"
                         )
                         w.failed = True
-                        self.staging.free(t["pages"])
+                        self.staging.drop(w, t["pages"])
                         self._forget(w)
                         self._report_failure(w.job)
                         continue
@@ -398,6 +410,7 @@ class EncoderWorker:
 
     def _forget(self, w) -> None:
         """Stop tracking a failed item so a re-dispatched job runs again."""
+        self.staging.discard(w)
         key = (w.job.seq_id, w.job.item_idx)
         if self._active.get(key) is w:
             del self._active[key]
@@ -405,7 +418,7 @@ class EncoderWorker:
 
     def _abandon(self, t: dict) -> None:
         w = t["w"]
-        self.staging.free(t["pages"])
+        self.staging.drop(w, t["pages"])
         if not w.failed:
             w.failed = True
             self._forget(w)

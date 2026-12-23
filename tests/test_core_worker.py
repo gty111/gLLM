@@ -13,7 +13,6 @@ predecessor, else from the host relay, which needs the record's placeholders
 to be exactly where the runner expects them.
 """
 import contextlib
-import pickle
 from collections import deque
 from types import SimpleNamespace
 
@@ -26,6 +25,7 @@ from engine_core_sim import (  # noqa: E402
     EOS, PAGE_SIZE, S0, Spec, draft, fold, fold_all, model, oracle, repeat_workload, workload,
 )
 
+from gllm.distributed import wire  # noqa: E402
 from gllm.distributed.comm import IPCPackage  # noqa: E402
 from gllm.distributed.wire import decode_input, decode_output, encode_input  # noqa: E402
 from gllm.runtime.sequence import GenerationSequence  # noqa: E402
@@ -223,6 +223,8 @@ class _Runner:
         self.mtp_enabled = spec_k > 0
         self.speculative_num_draft_tokens = spec_k
         self._mtp_max_batch = 0
+        self.tie_overflow_logs = 0
+        self.log_mtp_tie_overflow = self._count_tie_overflow_log
         # Device state per request slot: tokens in the KV cache, and the
         # uncached last token a verify leaves for its successor (the sampler's
         # ``LastTokens`` sees only plain steps).
@@ -252,6 +254,9 @@ class _Runner:
         self.forwards = []
         self.dummies = 0
 
+
+    def _count_tie_overflow_log(self):
+        self.tie_overflow_logs += 1
     def _mm_precompute_hash(self, seq):
         pass
 
@@ -300,8 +305,7 @@ class _Runner:
     def step_once_mtp_async(self):
         return self._verify(self.mtp_decode, [])
 
-    def step_once_mtp_mixed(self, decode, prefill, *, async_publish=False):
-        assert async_publish
+    def step_once_mtp_mixed(self, decode, prefill):
         return self._verify(list(decode), list(prefill))
 
     def _verify(self, decode, prefill):
@@ -471,7 +475,7 @@ class _Pipe:
 
     def send(self, payload):
         # Through the wire format, as across processes.
-        self.payloads.append(pickle.loads(pickle.dumps(payload)))
+        self.payloads.append(wire.decode_stage_payload(wire.encode_raw(payload)))
 
     def recv(self):
         return self.payloads.popleft() if self.payloads else None
@@ -660,8 +664,9 @@ def test_core_worker_hybrid_state(monkeypatch, pages, seed):
 
 
 @pytest.mark.parametrize("pages,seed", [(60, 2)])
-def test_core_worker_speculative(monkeypatch, pages, seed):
+def test_core_worker_speculative(monkeypatch, caplog, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _InputData)
+    caplog.set_level("INFO")
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     w = _worker(pages, spec_k=2)
     w.model_runner.forward_stream.wait_stream = lambda stream: None
@@ -671,6 +676,11 @@ def test_core_worker_speculative(monkeypatch, pages, seed):
     mr = w.model_runner
     assert mr.spec_steps > 0 and mr.chained > 0
     assert w.core.num_free_pages() + 1 == pages
+    # The status log reports the draft acceptance the core counted.
+    w._log_spec_accept()
+    logged = [r.getMessage() for r in caplog.records if "MTP metrics" in r.getMessage()]
+    assert logged and mr.tie_overflow_logs > 0
+    assert w.core.take_spec_accept() == (0, 0, [])
 
 
 @pytest.mark.parametrize("pages,seed,hybrid", [
@@ -745,8 +755,8 @@ def test_pipelined_step_takes_prompt_logprobs_from_the_sidecar():
     worker = CoreWorker.__new__(CoreWorker)
     worker._pipelined = True
     data = [None, (5, -0.5, [], [])]
-    sidecar = ("overlap_logprobs", [(-0.1, [3, 4], [-0.1, -2.0]), None], {3: data})
-    worker.comm = SimpleNamespace(recv_tokens=lambda block: sidecar)
+    sidecar = wire.encode_raw(wire.StageLogprobs([(-0.1, [3, 4], [-0.1, -2.0]), None], {3: data}))
+    worker.comm = SimpleNamespace(recv_logprobs=lambda: wire.decode_stage_logprobs(sidecar))
     entry = SimpleNamespace(seqs=[None, None], samples=[1, 0], reqs=[3, 5],
                             logprobs=[1, -1], prompt_logprobs=[0, -1])
     rows, shipped = worker._collect_sidecar(entry)
@@ -940,11 +950,27 @@ def test_pd_handoff_worker_terminal_on_source(monkeypatch, budget):
 @pytest.mark.parametrize("options", [
     dict(temperature=0.5),
     dict(temperature=0, logprobs_enabled=True),
-    dict(temperature=0, mm_contents={"image": ["a.png"]}),
 ])
 def test_pd_handoff_worker_rejects_unsupported_requests(options):
     worker = _pd_worker(4)
     seq, = _wire([GenerationSequence(7, [1], [], 3, **options)])
+    with pytest.raises(ValueError, match="greedy"):
+        worker.run_pd_prefill(None, seq)
+    _pd_drained(worker)
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_pd_handoff_worker_rejects_media(external):
+    from gllm.disagg.lm_manager import admit_seq
+    from gllm.distributed.wire import MediaItem, Request, encode_raw
+
+    worker = _pd_worker(4)
+    req = Request(7, [1, 2], [], 3, 3, 4096, False, 0.0, 1.0, 1, 1.0,
+                  media=None if external else [MediaItem("image")])
+    seq = core_worker.WireRequest(encode_raw(req))
+    if external:
+        admit_seq(SimpleNamespace(uses_mrope=False), seq, [1, 2], [1, 42], 3,
+                  [(42, 1, 1, 2)], ([1], [0], [0]), [(1, 2)], None)
     with pytest.raises(ValueError, match="greedy"):
         worker.run_pd_prefill(None, seq)
     _pd_drained(worker)

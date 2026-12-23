@@ -1,16 +1,11 @@
-import asyncio
 import hashlib
 import logging
 import math
 import os
-import socket
 import tempfile
-import uuid
-from functools import partial
 from pathlib import Path
 from typing import (
     Any,
-    Awaitable,
     Callable,
     Dict,
     List,
@@ -42,26 +37,6 @@ def init_logger():
         handler.setFormatter(formatter)
 
 
-def make_async(func: Callable[P, T]) -> Callable[P, Awaitable[T]]:
-    """Take a blocking function, and run it on in an executor thread.
-
-    This function prevents the blocking function from blocking the
-    asyncio event loop.
-    The code in this function needs to be thread safe.
-    """
-
-    def _async_wrapper(*args: P.args, **kwargs: P.kwargs) -> asyncio.Future:
-        loop = asyncio.get_event_loop()
-        p_func = partial(func, *args, **kwargs)
-        return loop.run_in_executor(executor=None, func=p_func)
-
-    return _async_wrapper
-
-
-def random_uuid() -> str:
-    return str(uuid.uuid4().hex)
-
-
 def async_tensor_h2d(
     data: list,
     dtype: torch.dtype,
@@ -88,15 +63,6 @@ def make_socket(ctx, path: str, type):
         return socket
     else:
         assert 0
-
-
-def find_free_port(host="0.0.0.0"):
-    """Ask the OS for a free TCP port on ``host`` (bind to :0)."""
-    bind_host = "" if host in ("0.0.0.0", "", None) else host
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind((bind_host, 0))
-        return s.getsockname()[1]
 
 
 def make_pull_random(ctx, host):
@@ -206,10 +172,6 @@ def round_up(x: int, y: int) -> int:
     return ((x + y - 1) // y) * y
 
 
-def round_down(x: int, y: int) -> int:
-    return (x // y) * y
-
-
 def cdiv(a: int, b: int) -> int:
     """Ceiling division."""
     return -(a // -b)
@@ -243,13 +205,3 @@ def cast_overflow_tensors(
         clamp_value = torch.finfo(tensors.dtype).max - offset
         tensors = torch.clamp(tensors, min=-clamp_value, max=clamp_value)
     return tensors
-
-
-def unify_decode(tokenizer, token_ids, skip_special_tokens: bool = True):
-    """Decode token ids back to text.
-
-    By default special tokens (e.g. ``<|im_end|>``, ``<|endoftext|>``) are
-    skipped so that the user-visible chat output stays clean across all
-    chat-tuned models, without needing per-model stop-string lists.
-    """
-    return tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)

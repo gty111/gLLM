@@ -7,121 +7,18 @@ original meaning.
 """
 
 import hashlib
-from collections import OrderedDict
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
-from transformers.image_utils import load_images
-from transformers.video_utils import load_video
 
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
-from gllm.multimodal import mrope
 from gllm.disagg.paging import PagedRows
 from gllm.multimodal.batching import pack_media_items, split_media_items
+from gllm.multimodal.common import media_row_width
 from gllm.multimodal.media import local_media
 from gllm.runtime.core_plan import MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, MM_STRAY, MM_WAITING
 from gllm.runtime.sequence import GenerationSequence
-
-
-# High-id offset for the synthetic ``pad_id``s spliced into the prefix-cache
-# key. The flag bit ``1 << 30`` keeps these well above any real vocab id (the
-# largest model in this repo, Qwen3.5, tops out around 250k) and below the
-# default ``int64`` tokenizer ceiling. The low 30 bits carry 30 bits of the
-# multimodal content hash so two distinct images produce different pad ids
-# with overwhelming probability.
-_MM_PAD_ID_BASE = 1 << 30
-_MM_PAD_ID_MASK = _MM_PAD_ID_BASE - 1
-
-
-def _mm_pad_id_from_hash(mm_hash: bytes) -> int:
-    return _MM_PAD_ID_BASE | (int.from_bytes(mm_hash[:4], "big") & _MM_PAD_ID_MASK)
-
-
-def _hash_tensor_bytes(*tensors: torch.Tensor) -> bytes:
-    """Stable digest over the concatenated raw bytes of one or more tensors.
-
-    Vision-tower inputs (pixel_values, grid_thw, timestamps, ...) are CPU-
-    side when this runs (forced by ``_mm_prepare_cpu``), so we can lift the
-    underlying storage directly without an extra D2H copy.
-    """
-    h = hashlib.sha256()
-    for t in tensors:
-        if t is None:
-            h.update(b"\x00")
-            continue
-        if t.device.type != "cpu":
-            t = t.detach().cpu()
-        t = t.contiguous()
-        # Mix dtype + shape so two tensors with identical bytes but
-        # different reinterpretations can't collide.
-        h.update(str(t.dtype).encode())
-        h.update(repr(tuple(t.shape)).encode())
-        # Raw bytes via a uint8 view: numpy has no bfloat16.
-        h.update(memoryview(t.reshape(-1).view(torch.uint8).numpy()))
-    return h.digest()
-
-
-class MultiModalEmbeddingCache:
-    """LRU cache over ``model.embed_multimodal(**mm_input)`` outputs.
-
-    Key is the prompt-level digest of all of a sequence's multimodal items
-    (concatenation of per-item sha256s, computed once in
-    :meth:`_mm_prepare_cpu`). Value is the per-item embedding tuple that
-    ``embed_multimodal`` returns — i.e. the same shape the model expects to
-    splice back into the input embeddings.
-
-    Eviction is byte-aware so a single huge ViT output can't squat on the
-    pool indefinitely; once the running total exceeds ``max_bytes`` we evict
-    LRU until back under the cap.
-    """
-
-    def __init__(self, max_entries: int = 64, max_mb: float = 256.0):
-        self._cache: "OrderedDict[bytes, tuple]" = OrderedDict()
-        self.max_entries = max_entries
-        self.max_bytes = int(max_mb * 1024 * 1024)
-        self._cur_bytes = 0
-        self.hits = 0
-        self.misses = 0
-
-    @staticmethod
-    def _size_of(value) -> int:
-        if value is None:
-            return 0
-        total = 0
-        for t in value:
-            if isinstance(t, torch.Tensor):
-                total += t.element_size() * t.numel()
-        return total
-
-    def get(self, key: Optional[bytes]):
-        if key is None:
-            return None
-        v = self._cache.get(key)
-        if v is None:
-            self.misses += 1
-            return None
-        self.hits += 1
-        self._cache.move_to_end(key)
-        return v
-
-    def put(self, key: Optional[bytes], value) -> None:
-        if key is None or value is None:
-            return
-        sz = self._size_of(value)
-        if sz > self.max_bytes:
-            # Don't even try to cache something that wouldn't fit; the
-            # eviction loop would just thrash.
-            return
-        if key in self._cache:
-            self._cur_bytes -= self._size_of(self._cache[key])
-            self._cache.move_to_end(key)
-        self._cache[key] = value
-        self._cur_bytes += sz
-        # Evict by entry count first, then by byte budget.
-        while len(self._cache) > self.max_entries or self._cur_bytes > self.max_bytes:
-            _, evicted = self._cache.popitem(last=False)
-            self._cur_bytes -= self._size_of(evicted)
 
 
 class MtpVisual(NamedTuple):
@@ -158,13 +55,8 @@ class MmMixin:
     # ---- media rows in arena slots ------------------------------------------
 
     def mm_row_width(self) -> int:
-        """Width of one encoded media row: the vision output, with any
-        deepstack levels concatenated."""
-        vision = getattr(self.model.config, "vision_config", None)
-        out = getattr(vision, "out_hidden_size", None)
-        if out is None:
-            return int(self.hidden_size)
-        return int(out * (1 + len(getattr(vision, "deepstack_visual_indexes", None) or [])))
+        """Width of one encoded media row (see :func:`media_row_width`)."""
+        return media_row_width(self.model.config, self.hidden_size)
 
     @torch.inference_mode()
     def mm_profile_encoder(self) -> Optional[int]:
@@ -303,21 +195,16 @@ class MmMixin:
             ctx["mrope_positions"] = rows.positions
         return ctx
 
-    def _mm_set_mrope(self, seq, image_grid_thw, video_grid_thw) -> None:
-        """Give ``seq`` its prompt's rotary segment table and offset."""
-        config = self.model.config
-        vision = config.vision_config
-
-        def grids(thw):
-            return [] if thw is None else [list(map(int, g)) for g in thw.tolist()]
-
-        seq.mrope_table, seq.mrope_delta = mrope.segments(
-            seq.token_ids, grids(image_grid_thw), grids(video_grid_thw),
-            image_token_id=config.image_token_id, video_token_id=config.video_token_id,
-            spatial_merge_size=vision.spatial_merge_size,
-            tokens_per_second=(getattr(vision, "tokens_per_second", None) or 1.0),
-            per_frame_video=getattr(self.model, "mrope_per_frame_video", False),
-        )
+    def mm_mrope_spec(self) -> Optional[Tuple[int, float, bool]]:
+        """``(spatial_merge_size, tokens_per_second, per_frame_video)`` the
+        Rust side computes each prompt's rotary segment table from, or
+        ``None`` when the model has no multimodal rotary positions."""
+        if not self.uses_mrope:
+            return None
+        vision = self.model.config.vision_config
+        return (int(vision.spatial_merge_size),
+                float(getattr(vision, "tokens_per_second", None) or 1.0),
+                bool(getattr(self.model, "mrope_per_frame_video", False)))
 
     def _mm_placeholder_ids(self) -> torch.Tensor:
         """The model's media placeholder ids, on the device."""
@@ -338,99 +225,15 @@ class MmMixin:
     def _mm_run_processor(
         self, seq: GenerationSequence
     ) -> Tuple[Dict, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Run image/video processors for ``seq.mm_contents``.
-
-        Returns ``(mm_input, image_grid_thw, video_grid_thw)``. The
-        grid tensors are forced to CPU because ``get_input_positions``
-        (and our content hashing) does per-element Python indexing on
-        them; leaving CUDA tensors there would trigger a D2H sync per
-        element and serialize the prepare-input stage against the
-        previous batch's forward.
-        """
-        mm_input: Dict = {}
-        image_grid_thw: Optional[torch.Tensor] = None
-        video_grid_thw: Optional[torch.Tensor] = None
+        """The prompt's processor outputs ``(mm_input, image_grid_thw,
+        video_grid_thw)``: the front end (or the encoder service's front
+        end) ran the image/video processors and expanded the placeholders;
+        the worker never decodes raw media itself."""
         preprocessed = (seq.mm_contents or {}).get("preprocessed")
-        if preprocessed is not None:
-            # A gateway already ran the image/video processors (and expanded
-            # the prompt's placeholders); its tensors stand in for theirs.
-            mm_input = dict(preprocessed)
-            image_grid_thw = mm_input.get("image_grid_thw")
-            video_grid_thw = mm_input.get("video_grid_thw")
-            return mm_input, image_grid_thw, video_grid_thw
-        if seq.mm_contents is not None and self.is_kimi_mm:
-            return self._mm_run_processor_kimi(seq)
-        if seq.mm_contents is not None:
-            if len(seq.mm_contents["image"]) != 0:
-                images = load_images(seq.mm_contents["image"])
-                images_input = self.image_processor(images=images)
-                mm_input.update(images_input)
-                image_grid_thw = images_input["image_grid_thw"]
-            if len(seq.mm_contents["video"]) != 0:
-                videos = []
-                video_metadata = []
-                for video_content in seq.mm_contents["video"]:
-                    video_data, metadata = load_video(video_content)
-                    videos.append(video_data)
-                    video_metadata.append(metadata)
-                videos_input = self.video_processor(
-                    videos=videos,
-                    video_metadata=video_metadata,
-                )
-                mm_input.update(videos_input)
-                video_grid_thw = videos_input["video_grid_thw"]
-        if isinstance(image_grid_thw, torch.Tensor):
-            image_grid_thw = image_grid_thw.cpu()
-        if isinstance(video_grid_thw, torch.Tensor):
-            video_grid_thw = video_grid_thw.cpu()
-        return mm_input, image_grid_thw, video_grid_thw
-
-    def _mm_run_processor_kimi(
-        self, seq: GenerationSequence
-    ) -> Tuple[Dict, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Kimi-K2.5 image + video preprocessing.
-
-        ``KimiK25VisionProcessor.preprocess`` takes a list of media dicts
-        (``{"type":"image",...}`` or ``{"type":"video_chunk",...}``) and returns
-        ``pixel_values`` (patchified, ``[sum(t*h*w), 3, ps, ps]``) plus
-        ``grid_thws`` (``[num_items, 3]``; video chunks have ``t>1``). We build
-        one combined media list in embed order -- all images first, then every
-        video's temporal chunks -- matching ``build_kimi_input_ids``'s
-        placeholder order and ``embed_multimodal``'s iteration. ``grid_thws`` is
-        surfaced as ``image_grid_thw`` so the generic content-hashing path
-        (``prod(dim=-1)`` + ``split``) covers every item, while ``grid_thws``
-        stays in ``mm_input`` for ``embed_multimodal``.
-        """
-        from PIL import Image as _PILImage
-        from transformers.image_utils import load_image as _hf_load_image
-
-        from gllm.models.kimi_k25_vision import split_video_chunks
-
-        medias = []
-        for img_ref in seq.mm_contents["image"]:
-            pil = (
-                img_ref
-                if isinstance(img_ref, _PILImage.Image)
-                else _hf_load_image(img_ref)
-            )
-            medias.append({"type": "image", "image": pil})
-        cfg = self.processor.media_processor.media_proc_cfg
-        for vid_ref in seq.mm_contents["video"]:
-            for chunk in split_video_chunks(vid_ref, cfg):
-                medias.append(chunk)
-
-        mm_input: Dict = {}
-        image_grid_thw: Optional[torch.Tensor] = None
-        if medias:
-            preprocessed = self.processor.media_processor.preprocess(
-                medias, return_tensors="pt"
-            )
-            mm_input["pixel_values"] = preprocessed["pixel_values"]
-            mm_input["grid_thws"] = preprocessed["grid_thws"]
-            image_grid_thw = preprocessed["grid_thws"]
-        if isinstance(image_grid_thw, torch.Tensor):
-            image_grid_thw = image_grid_thw.cpu()
-        return mm_input, image_grid_thw, None
+        if preprocessed is None:
+            raise RuntimeError(f"seq {seq.seq_id}: media must arrive preprocessed by the front end")
+        mm_input = dict(preprocessed)
+        return mm_input, mm_input.get("image_grid_thw"), mm_input.get("video_grid_thw")
 
     def _mm_build_is_multimodal_cpu(
         self, seq: GenerationSequence, start: int = 0, end: Optional[int] = None
@@ -455,9 +258,11 @@ class MmMixin:
         placeholder ids every image-bearing prompt would share pages over
         its image span (wrong-image answers).
 
+        The front end sends each item's content digest and the prompt with
+        those keys spliced over the placeholders (``seq.hash_token_ids``);
+        a request without them is refused.
+
         Side effects:
-            * ``seq.hash_token_ids`` is populated when the prompt has
-              at least one mm item, ``None`` otherwise.
             * ``seq._mm_precomputed`` keeps the processor outputs and the
               placeholder mask, to encode the prompt's items whenever the
               core names them (again after a recompute).
@@ -472,24 +277,27 @@ class MmMixin:
         if getattr(seq, "_mm_precomputed", None) is not None:
             return  # already built (e.g. preemption + re-schedule).
 
+        # The front end keys each item by content (prompt order) and
+        # splices those keys into ``hash_token_ids``.
+        item_hashes = getattr(seq, "mm_item_hashes", None)
+        if not item_hashes or seq.hash_token_ids is None:
+            raise RuntimeError(f"seq {seq.seq_id}: the front end sent no media keys")
         mm_input, image_grid_thw, video_grid_thw = self._mm_run_processor(seq)
         input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(seq)
-        mm_bundle_key, item_hashes, prompt_order = self._mm_item_hashes(
-            seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu)
 
         if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
-            self._mm_set_mrope(seq, image_grid_thw, video_grid_thw)
+            raise RuntimeError(f"seq {seq.seq_id}: the front end sent no rotary table")
         seq._mm_precomputed = {
             "mm_input": mm_input,
             "image_grid_thw": image_grid_thw,
             "video_grid_thw": video_grid_thw,
             "input_ids_cpu": input_ids_cpu,
             "is_multimodal_cpu": is_multimodal_cpu,
-            "mm_bundle_key": mm_bundle_key,
+            "mm_bundle_key": hashlib.sha256(b"".join(item_hashes)).digest(),
         }
-        self._mm_layout(seq, item_hashes, prompt_order)
+        self._mm_layout(seq, item_hashes)
 
-    def _mm_layout(self, seq, item_hashes, prompt_order: bool) -> None:
+    def _mm_layout(self, seq, item_hashes) -> None:
         """Split the prompt's media into items the core caches by content:
         one per image or video when the model describes its encoder inputs
         per item, else the whole prompt's media as one."""
@@ -510,145 +318,8 @@ class MmMixin:
         seq._media = local_media(
             pre["input_ids_cpu"], pre["is_multimodal_cpu"], modality_ids,
             [(part.modality, part.cost) for part in parts] if parts else None,
-            item_hashes or [], bundle, prompt_order=prompt_order)
+            item_hashes or [], bundle)
         seq._mm_parts = parts if seq._media is not None and seq._media.encode != [None] else None
-
-    def _mm_item_hashes(
-        self, seq, mm_input, image_grid_thw, video_grid_thw, is_multimodal_cpu,
-    ) -> Tuple[Optional[bytes], List[bytes], bool]:
-        """Set ``seq.hash_token_ids``; return the prompt's media key, each
-        item's digest, and whether those are in prompt order (else in the
-        model's embedding order).
-
-        The front end sends each item's digest (prompt order) and the
-        spliced prompt; a request without them hashes its processor outputs
-        here."""
-        item_hashes = getattr(seq, "mm_item_hashes", None)
-        if item_hashes:
-            if seq.hash_token_ids is None:
-                seq.hash_token_ids = self._splice_mm_pad_ids(
-                    seq.token_ids, is_multimodal_cpu, item_hashes)
-            return hashlib.sha256(b"".join(item_hashes)).digest(), list(item_hashes), True
-        mm_bundle_key, item_hashes = self._build_mm_content_hashes(
-            mm_input, image_grid_thw, video_grid_thw
-        )
-        seq.hash_token_ids = (
-            self._splice_mm_pad_ids(seq.token_ids, is_multimodal_cpu, item_hashes)
-            if item_hashes else None
-        )
-        return mm_bundle_key, item_hashes, False
-
-    @staticmethod
-    def _build_mm_content_hashes(
-        mm_input: Dict,
-        image_grid_thw: Optional[torch.Tensor],
-        video_grid_thw: Optional[torch.Tensor],
-    ) -> Tuple[Optional[bytes], List[bytes]]:
-        """Hash each MM item's content, return (prompt-level key, per-item).
-
-        Per-item hash mixes pixel bytes + grid shape so two crops of the
-        same image with different processor settings still differ. The
-        prompt-level key is the concatenation of all per-item digests in
-        the order they appear in ``mm_input`` (image items, then video
-        items, mirroring :meth:`embed_multimodal`'s iteration). ``None`` is
-        returned when there's nothing multimodal in the prompt — that
-        signals downstream that the seq is text-only and falls back to the
-        cheap ``token_ids`` cache key.
-        """
-        item_hashes: List[bytes] = []
-
-        pixel_values = mm_input.get("pixel_values")
-        if pixel_values is not None and image_grid_thw is not None:
-            sizes = image_grid_thw.prod(dim=-1).tolist()
-            if isinstance(pixel_values, torch.Tensor):
-                chunks = pixel_values.split(sizes, dim=0)
-            else:
-                chunks = pixel_values
-            for chunk, thw in zip(chunks, image_grid_thw):
-                item_hashes.append(_hash_tensor_bytes(chunk, thw))
-
-        pixel_values_videos = mm_input.get("pixel_values_videos")
-        if pixel_values_videos is not None and video_grid_thw is not None:
-            sizes = video_grid_thw.prod(dim=-1).tolist()
-            if isinstance(pixel_values_videos, torch.Tensor):
-                chunks = pixel_values_videos.split(sizes, dim=0)
-            else:
-                chunks = pixel_values_videos
-            for chunk, thw in zip(chunks, video_grid_thw):
-                item_hashes.append(_hash_tensor_bytes(chunk, thw))
-
-        if not item_hashes:
-            return None, []
-        bundle = hashlib.sha256()
-        for h in item_hashes:
-            bundle.update(h)
-        return bundle.digest(), item_hashes
-
-    @staticmethod
-    def _splice_mm_pad_ids(
-        token_ids: List[int],
-        is_multimodal_cpu: torch.Tensor,
-        item_hashes: List[bytes],
-    ) -> List[int]:
-        """Return a copy of ``token_ids`` with placeholder spans rewritten.
-
-        Each contiguous run of multimodal placeholders is replaced by a
-        single ``pad_id`` derived from the next item's content hash, so the
-        engine core's prefix-cache key naturally diverges between prompts
-        whose only difference is the image content. Mirrors
-        sglang's ``pad_input_tokens`` trick adapted to gllm's flat-page
-        cache layout.
-        """
-        mask = (
-            is_multimodal_cpu.tolist()
-            if isinstance(is_multimodal_cpu, torch.Tensor)
-            else list(is_multimodal_cpu)
-        )
-        out = list(token_ids)
-        n = len(out)
-        i = 0
-        item_idx = 0
-        while i < n:
-            if not mask[i]:
-                i += 1
-                continue
-            j = i
-            while j < n and mask[j]:
-                j += 1
-            # ``item_hashes`` exhaustion would mean the processor produced
-            # fewer MM items than there are placeholder spans, which
-            # indicates a tokenizer/processor mismatch. We leave excess
-            # spans untouched (falls back to the raw token id), which is
-            # the safe-but-conservative behavior — at worst it widens the
-            # cache hit set, never causing a false hit.
-            if item_idx < len(item_hashes):
-                pad_id = _mm_pad_id_from_hash(item_hashes[item_idx])
-                for k in range(i, j):
-                    out[k] = pad_id
-                item_idx += 1
-            i = j
-        return out
-
-    @staticmethod
-    def _splice_mm_item_ids(
-        token_ids: List[int],
-        is_multimodal_cpu: torch.Tensor,
-        spans: List[Tuple[int, int]],
-        item_hashes: List[bytes],
-    ) -> List[int]:
-        """``token_ids`` with each item's placeholders, inside its prompt
-        span ``[start, end)``, rewritten to an id derived from its content
-        hash (prompt order), as the front end lays them out. An item may
-        hold several placeholder runs (a video's frame groups between their
-        timestamps)."""
-        mask = is_multimodal_cpu.tolist()
-        out = list(token_ids)
-        for (start, end), digest in zip(spans, item_hashes, strict=True):
-            pad_id = _mm_pad_id_from_hash(digest)
-            for k in range(start, end):
-                if mask[k]:
-                    out[k] = pad_id
-        return out
 
     def _mm_run_encodes(self, encodes) -> None:
         """Encode the media items the plan named into their slots, packing

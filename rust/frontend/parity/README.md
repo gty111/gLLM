@@ -7,7 +7,7 @@ the front end, and always after moving the vLLM crates to a new `rev` in
 
 | Script | Needs | Checks |
 | --- | --- | --- |
-| `render_parity.py <model> [dsv4\|dsv32]` | CPU | prompt tokens: offline Python encode path vs `--render-request` |
+| `render_parity.py <model>` | CPU | prompt tokens: the model's Hugging Face chat template vs `--render-request` |
 | `encoder_parity.py <model>` | CPU | prompt tokens vs a DeepSeek V4 / V4.1 checkpoint's own encoder |
 | `compare_servers.py <ref> <new>` | 2 servers | chat, completions, logprobs, structured output, tools, media, streaming, abort, profile, sleep/wake, Responses |
 | `compare_disagg.py <ref> <new>` | 2 LM nodes + encoders | encoder disaggregation answers (text, PNG, JPEG, two images, video) |
@@ -23,8 +23,8 @@ The CPU scripts use the binary given by `--frontend` (default: the
 1. Build the current binary and keep a copy as the reference.
 2. Change the rev, copy the new `Cargo.lock` and `[patch.crates-io]` from that
    vLLM rev, then `cargo build --release` and `cargo clippy --all-targets`.
-3. CPU: `render_parity.py` on a Qwen model, and on DeepSeek V4 with `dsv4`;
-   `encoder_parity.py` on DeepSeek V4 and V4.1.
+3. CPU: `render_parity.py` on a Qwen model; `encoder_parity.py` on DeepSeek
+   V4 and V4.1.
 4. GPU, in one job: start the reference and the new binary on separate GPUs
    with the same model and engine flags (a multimodal Qwen model covers the
    most), then `compare_servers.py ref new`. Run `dp_check.py` on the new

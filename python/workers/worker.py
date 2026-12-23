@@ -69,52 +69,57 @@ def _merge_inputs(packages, translate=None) -> IPCPackage:
     return cum
 
 
-# TP fan-out message kinds: nothing this iteration, the front end's own frames
-# plus the driver's decisions, or a pickled package.
-_TP_EMPTY, _TP_FRAMES, _TP_PICKLE = b"", b"F", b"P"
+# TP fan-out message kinds: nothing this iteration, or the front end's own
+# frames plus the driver's decisions.
+_TP_EMPTY, _TP_FRAMES = b"", b"F"
 
 
-def _pack_tp_input(cum: Optional[IPCPackage], frames: List[bytes], refused: List[int]) -> List[bytes]:
+def _pack_tp_input(cum: Optional[IPCPackage], frames: List[bytes], refused: List[int],
+                   media=()) -> List[bytes]:
     """The driver's input for its TP peers, as message parts.
 
-    The common case forwards the front end's msgpack frames unchanged with a
-    small header of what the driver decided (refused requests, rewritten
-    output constraints, the translated control command, the log flag); each
-    peer decodes them itself. Disaggregation events and media tensors (which
-    may live in shared memory a peer on another node cannot map) still go as
-    a pickled package.
+    The front end's msgpack frames go unchanged, after a small header of what
+    the driver decided: refused requests, rewritten output constraints, the
+    translated control command, the log flag and this iteration's
+    disaggregation events. Peers decode the frames themselves; media tensors
+    in the front end's arena are views a peer on the same node maps too. A
+    peer on another node cannot, so ``media`` lists the ``(offset, nbytes)``
+    arena ranges to send along (see :func:`wire.arena_ranges`).
     """
     if cum is None:
         return [_TP_EMPTY]
-    if cum.disagg_events is not None or any(
-        seq.mm_contents is not None or getattr(seq, "mm_items", None)
-        for seq in cum.schedule_lists
-    ):
-        import pickle
-
-        return [_TP_PICKLE, pickle.dumps(cum, protocol=pickle.HIGHEST_PROTOCOL)]
     specs = [
         [seq.seq_id, seq.structured_output.schema, seq.structured_output.tag]
         for seq in cum.schedule_lists
         if seq.structured_output is not None
     ]
     data = cum.control_data
+    events = cum.disagg_events.to_wire() if cum.disagg_events is not None else None
     header = [refused, specs, cum.control_cmd_code,
-              list(data) if isinstance(data, tuple) else data, cum.log]
-    return [_TP_FRAMES, wire.encode_raw(header), *frames]
+              list(data) if isinstance(data, tuple) else data, cum.log, events,
+              [offset for offset, _ in media]]
+    parts = [_TP_FRAMES, wire.encode_raw(header), *frames]
+    if media:
+        arena = memoryview(wire.media_arena())
+        parts.extend(arena[offset:offset + nbytes] for offset, nbytes in media)
+    return parts
 
 
 def _unpack_tp_input(parts) -> Optional[IPCPackage]:
-    """Inverse of :func:`_pack_tp_input` on received zmq frames."""
+    """Inverse of :func:`_pack_tp_input` on received zmq frames. The
+    disaggregation events stay in their wire form (``cum.disagg_events``);
+    the worker rebuilds them against its own records."""
     kind = parts[0].bytes
     if kind == _TP_EMPTY:
         return None
-    if kind == _TP_PICKLE:
-        import pickle
-
-        return pickle.loads(parts[1].buffer)
-    refused, specs, code, data, log = wire.decode_raw(parts[1].buffer)
-    cum = _merge_inputs([wire.decode_input(f.buffer) for f in parts[2:]])
+    refused, specs, code, data, log, events, offsets = wire.decode_raw(parts[1].buffer)
+    frames = parts[2:len(parts) - len(offsets)]
+    # Writable copies, like the arena the front end's views come from.
+    arena = {
+        offset: bytearray(part.buffer)
+        for offset, part in zip(offsets, parts[len(parts) - len(offsets):])
+    } if offsets else None
+    cum = _merge_inputs([wire.decode_input(f.buffer, arena) for f in frames])
     if refused:
         drop = set(refused)
         cum.schedule_lists = [s for s in cum.schedule_lists if s.seq_id not in drop]
@@ -130,6 +135,7 @@ def _unpack_tp_input(parts) -> Optional[IPCPackage]:
     cum.control_cmd_code = code
     cum.control_data = tuple(data) if code in _MEMORY_CMDS else data
     cum.log = log
+    cum.disagg_events = events
     return cum
 
 
@@ -141,6 +147,9 @@ class Worker(TorchProfilerMixin):
     media_arena = None
     # Encoder-disaggregation coordinator (PP0 TP0 of an LM node only).
     _disagg_coord = None
+    # A TP peer's disaggregated requests awaiting admission, by seq_id: the
+    # records the coordinator's admissions are rebuilt from.
+    _disagg_pending = None
 
     def __init__(
         self,
@@ -376,10 +385,10 @@ class Worker(TorchProfilerMixin):
         A disaggregated multimodal request carries ``seq.mm_items`` (the raw
         per-item content the encoder needs) and a *skeleton* token-id list. It
         must not enter the scheduler until its visual embeddings have arrived.
-        On TP0 it is handed to the coordinator; on the other TP ranks it is
-        simply dropped -- the expanded, ready seq arrives later as a fanned-out
-        ADMIT event (see :meth:`_apply_disagg_events`). Everything else (text,
-        and the monolith path) goes straight to the scheduler on every column.
+        On TP0 it is handed to the coordinator; the other TP ranks keep the
+        record until the coordinator's fanned-out admission expands it (see
+        :meth:`_apply_disagg_events`). Everything else (text, and the monolith
+        path) goes straight to the scheduler on every column.
         """
         if not self._is_disagg_lm:
             self.scheduler.add_new_requests(seqs)
@@ -389,7 +398,13 @@ class Worker(TorchProfilerMixin):
             if getattr(seq, "mm_items", None):
                 if self._disagg_coord is not None:
                     self._disagg_coord.submit(seq)
-                # non-TP0: drop; the expanded seq returns via an ADMIT event.
+                else:
+                    # As the coordinator does with what it was handed.
+                    seq.mm_items = None
+                    seq.mm_contents = None
+                    if self._disagg_pending is None:
+                        self._disagg_pending = {}
+                    self._disagg_pending[seq.seq_id] = seq
             else:
                 direct.append(seq)
         if direct:
@@ -398,34 +413,29 @@ class Worker(TorchProfilerMixin):
     def _apply_disagg_events(self, events) -> None:
         """Apply one iteration's fanned-out disagg events on this column.
 
-        Runs identically on every PP0 TP rank (TP0 applies the authoritative
-        objects it built; peers apply their freshly-pickled copies). ``ADMIT``
-        registers the gate state + adds the expanded seq to this column's
-        scheduler; ``ALLOC`` / ``UNPIN`` claim and release media slots in
-        *this rank's* engine core; ``EMB_READY`` advances readiness (the rows
-        are read in place later).
+        Runs identically on every PP0 TP rank (TP0 applies the objects it
+        built; peers theirs, rebuilt from the wire form). ``ADMIT`` adds the
+        expanded seq to this column's scheduler; ``ALLOC`` / ``UNPIN`` claim
+        and release media slots in *this rank's* engine core; ``EMB_READY``
+        tells the core which rows landed, which bounds the seq's prefill
+        (the rows are read in place later).
         Keeping all of them on the same fanned-out stream guarantees every
         column mutates its scheduler / model runner / arena in lockstep.
         """
         if not events:
             return
-        mr = self.model_runner
         if events.allocs:
             pages = self._disagg_claim(events.allocs)
             if self._disagg_coord is not None:
                 self._disagg_coord.on_pages(events.allocs, pages)
-        for seq, state in events.admits:
-            mr.disagg_register(seq.seq_id, state)
-            self.scheduler.add_new_requests([seq])
-        for seq_id, idx in events.refetch:
-            mr.disagg_refetch(seq_id, idx)
-        for seq_id, idx, _lo, hi, final in events.emb_ready:
-            mr.disagg_mark_ready(seq_id, idx, hi, final)
+        if events.admits:
+            self.scheduler.add_new_requests(events.admits)
+        self._disagg_landed(events.emb_ready)
         if events.aborts:
             # An admitted seq whose encode failed unrecoverably (coordinator
             # watchdog gave up). Drop it from every column's scheduler in this
-            # same iteration; ``check_abort_seqs`` -> ``model_runner.free``
-            # reclaims its page / SSM slot + disagg state on each rank.
+            # same iteration; the core's abort -> ``model_runner.free``
+            # reclaims its page / SSM slot on each rank.
             self.scheduler.add_abort_ids(events.aborts)
         # After the admits, which hand the requests their claimed slots.
         self._disagg_unpin(events.unpins)
@@ -487,6 +497,7 @@ class Worker(TorchProfilerMixin):
         cum: Optional[IPCPackage] = None
         frames: List[bytes] = []
         refused: List[int] = []
+        media = []
         if self._polls_frontend():
             while True:
                 frame = self.comm.recv_input_frame()
@@ -496,6 +507,9 @@ class Worker(TorchProfilerMixin):
             cum = _merge_inputs(
                 [wire.decode_input(f) for f in frames], self._translate_control_cmd
             )
+            if self.config.nnodes > 1 and get_tp_size() > 1:
+                # Peers on other nodes decode every frame, refused ones too.
+                media = wire.arena_ranges(cum.schedule_lists)
             if cum.schedule_lists:
                 admitted = self._refuse_invalid_requests(cum.schedule_lists)
                 if len(admitted) != len(cum.schedule_lists):
@@ -531,7 +545,7 @@ class Worker(TorchProfilerMixin):
 
         if get_tp_size() > 1:
             if get_tp_rank() == 0:
-                self.comm.send_input_to_tp(_pack_tp_input(cum, frames, refused))
+                self.comm.send_input_to_tp(_pack_tp_input(cum, frames, refused, media))
             else:
                 cum = _unpack_tp_input(self.comm.recv_input_from_tp())
 
@@ -541,7 +555,14 @@ class Worker(TorchProfilerMixin):
         if cum.schedule_lists:
             self._admit_requests(cum.schedule_lists)
         if cum.disagg_events is not None:
-            self._apply_disagg_events(cum.disagg_events)
+            events = cum.disagg_events
+            if isinstance(events, list):  # a TP peer: the wire form
+                from gllm.disagg.lm_manager import DisaggEvents
+
+                if self._disagg_pending is None:
+                    self._disagg_pending = {}
+                events = DisaggEvents.from_wire(events, self.model_runner, self._disagg_pending)
+            self._apply_disagg_events(events)
         if cum.abort_ids:
             self.scheduler.add_abort_ids(cum.abort_ids)
             # TP0 also releases the embedding pages of aborted seqs still
@@ -549,6 +570,9 @@ class Worker(TorchProfilerMixin):
             # teardown above already covers admitted seqs on every column).
             if self._disagg_coord is not None:
                 self._disagg_coord.abort(cum.abort_ids)
+            elif self._disagg_pending:
+                for seq_id in cum.abort_ids:
+                    self._disagg_pending.pop(seq_id, None)
         if cum.log is not None:
             self.scheduler.set_log(cum.log)
         if cum.control_cmd_code in _MEMORY_CMDS:
@@ -557,7 +581,7 @@ class Worker(TorchProfilerMixin):
             self._pending_memory_cmd = (cum.control_cmd_code, cum.control_data)
         elif cum.control_cmd_code != 0:
             # Apply locally on this column driver, then forward to
-            # PP-other followers via the SchedulePayload mechanism so
+            # PP-other followers on the stage-payload socket so
             # they enable / disable the profiler in the same iter.
             self._apply_control_cmd(cum.control_cmd_code, cum.control_data)
             if get_pp_size() > 1:

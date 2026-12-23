@@ -228,31 +228,36 @@ def test_dsv4_state_segment_is_request_owned_and_resets_reused_slots():
     first, = take_blocks(segment, 1)
     second, = take_blocks(segment, 1)
     assert first is not None and second is not None and first != second
-    first_state = segment.state_view(first, 0)
-    first_state.kv.fill_(3)
-    first_state.score.fill_(5)
-    assert torch.all(segment.state_view(first, 0).kv == 3)
-    assert torch.all(segment.state_view(second, 0).kv == 0)
-    assert torch.all(torch.isneginf(segment.state_view(second, 0).score))
+    def state(block, indexer=False):
+        return segment.gather_states(
+            torch.tensor([block], dtype=torch.int32), 0, indexer=indexer)
 
     slots = torch.tensor([first, second], dtype=torch.int32)
+    main = segment.gather_states(slots, 0)
+    main.kv[0].fill_(3)
+    main.score[0].fill_(5)
+    segment.store_states(slots, 0, main)
+    assert torch.all(state(first).kv == 3)
+    assert torch.all(state(second).kv == 0)
+    assert torch.all(torch.isneginf(state(second).score))
+
     gathered = segment.gather_states(slots, 0, indexer=True)
     gathered.kv[0].fill_(7)
     gathered.score[0].fill_(11)
     segment.store_states(slots, 0, gathered, indexer=True)
-    assert torch.all(segment.state_view(first, 0, indexer=True).kv == 7)
-    assert torch.all(segment.state_view(first, 0, indexer=True).score == 11)
-    assert torch.all(segment.state_view(second, 0, indexer=True).kv == 0)
+    assert torch.all(state(first, True).kv == 7)
+    assert torch.all(state(first, True).score == 11)
+    assert torch.all(state(second, True).kv == 0)
 
     return_blocks(segment, [first])
     reused, = take_blocks(segment, 1)
     assert reused == first
-    reset = segment.state_view(reused, 0)
+    reset = state(reused)
     assert torch.all(reset.kv == 0)
     assert torch.all(torch.isneginf(reset.score))
 
 
-def test_dsv4_paged_banks_share_page_lifetime_and_map_compressed_rows():
+def test_dsv4_paged_banks_share_page_lifetime():
     cfg = DeepseekV4KVCacheConfig(
         compress_ratios=[0, 4, 128, 4], head_dim=16, index_head_dim=8
     )
@@ -290,10 +295,6 @@ def test_dsv4_paged_banks_share_page_lifetime_and_map_compressed_rows():
     assert segment.dsv4_index_cache[3].shape == (3, 16, 8)
     assert segment.dsv4_compressed_cache[2].shape == (3, 1, 16)
     assert segment.dsv4_compressed_cache[0] is None
-    assert cfg.compressed_page_position(15, 64, 4) == (0, 15)
-    assert cfg.compressed_page_position(16, 64, 4) == (1, 0)
-    assert cfg.compressed_page_position(0, 64, 128) == (1, 0)
-    assert cfg.compressed_page_position(1, 64, 128) == (3, 0)
 
     page, page2 = take_pages(segment, 2)
     segment.dsv4_compressed_cache[1][page].fill_(2)
@@ -305,20 +306,6 @@ def test_dsv4_paged_banks_share_page_lifetime_and_map_compressed_rows():
             segment.dsv4_compressed_cache[1],
             segment.dsv4_index_cache[1],
         )
-    )
-    page_table = [page, page2]
-    compressed_values = torch.stack(
-        [torch.full((16,), 5, dtype=torch.bfloat16),
-         torch.full((16,), 7, dtype=torch.bfloat16)]
-    )
-    segment.store_dsv4_compressed(
-        1, page_table, [15, 16], compressed_values
-    )
-    torch.testing.assert_close(
-        segment.gather_dsv4_compressed(1, page_table, [15, 16]),
-        compressed_values,
-        rtol=0,
-        atol=0,
     )
     return_pages(segment, [page, page2])
 

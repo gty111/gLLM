@@ -2,13 +2,10 @@ import queue
 import threading
 from typing import Dict, List, Optional
 
-import torch
-import torch.distributed as dist
 import zmq
 
 from gllm.distributed import wire
 from gllm.distributed.parallel_state import (
-    get_ipc_tp_group,
     get_output_rank,
     get_pp_rank,
     get_pp_size,
@@ -20,7 +17,6 @@ from gllm.distributed.parallel_state import (
     send_obj_list,
 )
 from gllm.runtime.sequence import GenerationSequence
-from gllm.scheduling.distributed import SchedulePayload
 from gllm.utils import make_pull_random, make_socket
 
 _SHUTDOWN = object()  # sentinel pushed onto a sender queue to drain it
@@ -62,7 +58,7 @@ class IPCPackage:
         # Per-token logprobs aligned with ``next_tokens`` (one entry per acted
         # seq). Each entry is ``(sampled_logprob, top_ids, top_vals)`` or
         # ``None`` when the seq did not request logprobs. Empty on the common
-        # (no-logprobs) path so it adds nothing to the pickled payload.
+        # (no-logprobs) path so it adds nothing to the encoded payload.
         self.logprobs = []
         # Prompt-token logprobs, keyed by seq_id, sent once when a seq finishes
         # prefill. Each value is a list
@@ -96,7 +92,6 @@ class zmqComm:
         schedule_path,
         output_path,
         token_path,
-        frontend=False,
         dp_rank=0,
         dp_size=1,
     ):
@@ -106,13 +101,10 @@ class zmqComm:
         self.schedule_path = schedule_path
         self.output_path = output_path
         self.token_path = token_path
-        self.frontend = frontend
         # Data-parallel (DP) attention. When ``dp_size > 1`` the engine runs
         # ``dp_size`` independent full-model replicas. Each replica binds its
-        # *own* request PULL socket (``schedule_path_dp{r}``) and the frontend
-        # keeps one PUSH socket per replica so it can round-robin new requests
-        # and broadcast aborts/control. Outputs still fan-in to the single
-        # frontend output PULL. ``dp_rank`` selects this replica's request path.
+        # *own* request PULL socket (``schedule_path_dp{r}``), which the front
+        # end pushes to; outputs fan in to the front end's single output PULL.
         self.dp_rank = dp_rank
         self.dp_size = dp_size
 
@@ -122,37 +114,18 @@ class zmqComm:
         # for why we avoid the prior fresh-thread-per-send pattern.
         self._senders: Dict["zmq.Socket", "queue.SimpleQueue"] = {}
 
-        if self.frontend:  # front-end process
-            if self.dp_size > 1:
-                # One PUSH per DP replica (connects to that replica's request
-                # PULL bind). Enables explicit round-robin of new requests and
-                # broadcast of aborts/control across replicas. ``request_socket``
-                # aliases replica 0 for any legacy single-socket call site.
-                self.request_sockets = [
-                    make_socket(self.ctx, f"{self.schedule_path}_dp{r}", zmq.PUSH)
-                    for r in range(self.dp_size)
-                ]
-                self.request_socket = self.request_sockets[0]
-            else:
-                self.request_socket = make_socket(
-                    self.ctx, self.schedule_path, zmq.PUSH
-                )
-            self.output_socket = make_socket(self.ctx, self.output_path, zmq.PULL)
-            return
-
         # Worker socket layout: every PP-0 TP rank is a *column driver*. Column
         # ``k`` consists of (PP=0,TP=k), (PP=1,TP=k), ..., (PP=N-1,TP=k);
         # the driver runs its own deterministic scheduler and only sends
-        # ``SchedulePayload`` to *its own column's* PP-other ranks. New
+        # ``wire.StagePayload`` to *its own column's* PP-other ranks. New
         # requests / aborts / control commands arrive at rank 0 from the
         # frontend and are fanned out to PP=0 TP peers via zmq PUSH/PULL
         # (:meth:`send_input_to_tp`). The fan-out deliberately avoids
         # NCCL: a NCCL broadcast shares NVLink with the model's per-layer
         # all-reduce and produced 5-9 ms decode-AR tail spikes on ~1 % of
         # decode iters; zmq stays on the CPU and never touches NVLink.
-        # Tokens still funnel through rank 0 (output_rank still uses a
-        # single PULL into rank 0); rank 0 NCCL-broadcasts the result
-        # within the PP-0 TP group via :meth:`broadcast_tokens_to_tp`.
+        # The last stage sends logprobs back to its column driver over the
+        # token socket; sampled tokens stay on the device.
         #
         # For PP=1 (overlap path) the per-column structure collapses
         # cleanly: ``schedule_other_sockets`` is empty, no tokens leg,
@@ -168,7 +141,7 @@ class zmqComm:
         # sole poller, unchanged). DP+EP: each DP group's tp_rank==0 is a
         # driver, so there are ``dp_size`` drivers, each binding a *distinct*
         # request path (``schedule_path_dp{dp_rank}``); the frontend keeps one
-        # PUSH per DP group pointed at these paths (see the frontend branch).
+        # PUSH per DP group pointed at these paths.
         if pp_rank == 0 and tp_rank == 0:
             req_path = self.schedule_path
             if self.dp_size > 1:
@@ -318,20 +291,13 @@ class zmqComm:
                     zmq.PUSH,
                 )
 
-    def send_tokens(self, tokens):
-        # ``tokens`` is either a plain ``list`` of token ids or a
-        # ``(tokens, gen_logprobs, prompt_logprobs)`` tuple (PP>1 logprobs ride
-        # the same socket back to rank 0). ``recv_tokens`` returns it verbatim
-        # for the caller to unpack.
-        assert type(tokens) in (list, tuple)
-        self.token_socket.send_pyobj(tokens)
+    def send_logprobs(self, logprobs: "wire.StageLogprobs") -> None:
+        """The last stage's logprobs of one step, back to the first stage."""
+        self.token_socket.send(wire.encode_raw(logprobs), copy=False)
 
-    def recv_tokens(self, block: bool = False):
-        if block or self.token_socket.poll(timeout=0) != 0:
-            next_tokens = self.token_socket.recv_pyobj()
-            return next_tokens
-        else:
-            return None
+    def recv_logprobs(self) -> "wire.StageLogprobs":
+        """Block for the last stage's next :meth:`send_logprobs`."""
+        return wire.decode_stage_logprobs(self.token_socket.recv(copy=False).buffer)
 
     def send_output(self, output):
         self.output_socket.send(wire.encode_output(output), copy=False)
@@ -340,17 +306,12 @@ class zmqComm:
         """An output message already encoded (see ``wire.encode_output``)."""
         self.output_socket.send(data, copy=False)
 
-    def recv_output(self):
-        if self.output_socket.poll(timeout=0) != 0:
-            return wire.decode_output(self.output_socket.recv(copy=False).buffer)
-        else:
-            return None
-
     def _get_sender(self, socket: "zmq.Socket") -> "queue.SimpleQueue":
-        """Return a persistent FIFO that ships pyobjs to ``socket``.
+        """Return a persistent FIFO whose thread encodes payloads and ships
+        them to ``socket``.
 
-        Originally we spun up a fresh ``threading.Thread(target=socket.send_pyobj)``
-        for every send. Profiler showed ~205 us per ``threading.start()`` call
+        Originally we spun up a fresh sending ``threading.Thread`` for every
+        send. Profiler showed ~205 us per ``threading.start()`` call
         and ~28 ms / run of pure thread-creation overhead (Qwen3-0.6B TP=2,
         137 batches, two sends per batch). Replacing those one-shot threads
         with one long-lived sender per socket drops each send to a
@@ -369,13 +330,12 @@ class zmqComm:
         q: "queue.SimpleQueue" = queue.SimpleQueue()
 
         def _run() -> None:
-            send_pyobj = socket.send_pyobj
             while True:
                 payload = q.get()
                 if payload is _SHUTDOWN:
                     return
                 try:
-                    send_pyobj(payload)
+                    socket.send(wire.encode_raw(payload), copy=False)
                 except Exception:
                     # Mirror the prior fire-and-forget behaviour: a failing
                     # send used to crash a one-shot thread silently. Don't
@@ -389,9 +349,10 @@ class zmqComm:
 
     def send_schedule_payload(
         self,
-        payload: SchedulePayload,
+        payload: "wire.StagePayload",
     ):
-        """Ship one :class:`SchedulePayload` to this column's PP-other ranks.
+        """Ship one :class:`~gllm.distributed.wire.StagePayload` to this
+        column's PP-other ranks (encoded on the sender thread).
 
         With the per-column scheduler design each PP-0 TP rank runs its
         own deterministic scheduler and fans new front-end work out via
@@ -424,7 +385,7 @@ class zmqComm:
         followers). For PP=1 the socket list is empty and this is a
         no-op.
         """
-        payload = SchedulePayload(
+        payload = wire.StagePayload(
             control_cmd=control_cmd_code,
             control_data=profile_session_dir,
         )
@@ -446,33 +407,9 @@ class zmqComm:
     # (zmq, not NCCL, for the NVLink-contention reason documented there).
     #
     # Determinism rule: every PP=0 TP rank MUST call this every iteration
-    # in the same order. Rank 0 sends EXACTLY ONE pyobj per iter (possibly
-    # ``None``); peers block-recv exactly once. Skipping the call would
+    # in the same order. Rank 0 sends EXACTLY ONE message per iter (possibly
+    # the empty one); peers block-recv exactly once. Skipping the call would
     # desync the column-driver schedulers across TP ranks.
-
-    def _ensure_tp_broadcast_state(self) -> None:
-        """Lazy init of state used by :meth:`broadcast_tokens_to_tp`.
-
-        ``broadcast_tokens_to_tp`` still rides NCCL (it's only used
-        on the PP>1 path with one call per iter, where forward-path
-        AR contention is irrelevant), so we keep the small CUDA
-        scratch tensors used by the length+payload protocol there.
-        """
-        if getattr(self, "_tp_bcast_flag_gpu", None) is None:
-            self._tp_bcast_flag_gpu = torch.zeros(1, dtype=torch.long, device="cuda")
-            # Pinned host buffer so the .item() readback after the
-            # broadcast goes through pinned-memory DMA instead of the
-            # default malloc-cudaMemcpyAsync-sync dance. ~1us savings
-            # per iter, but it's on the critical path so it adds up.
-            self._tp_bcast_flag_cpu = torch.zeros(
-                1, dtype=torch.long, device="cpu", pin_memory=True
-            )
-            # Source rank inside the TP group: tp_rank == 0 of this TP
-            # subgroup. ``get_rank() - get_tp_rank()`` is that group's tp0
-            # global rank -- equal to ``pp_rank * tp_size`` for the non-DP case
-            # and to ``dp_rank * tp_size`` for DP+TP (each DP group broadcasts
-            # its own sampled tokens within its own TP subgroup).
-            self._tp_bcast_src_rank = get_rank() - get_tp_rank()
 
     def send_input_to_tp(self, parts) -> None:
         """Rank-0-driven fan-out of one iteration's input to PP=0 TP peers.
@@ -495,83 +432,10 @@ class zmqComm:
         """A peer's blocking receive of the driver's :meth:`send_input_to_tp`."""
         return self._input_tp_recv_socket.recv_multipart(copy=False)
 
-    def broadcast_tokens_to_tp(
-        self, next_tokens: Optional[List[int]]
-    ) -> Optional[List[int]]:
-        """Rank-0-driven broadcast of sampled tokens to PP-0 TP peers.
-
-        Used by the non-overlap (Worker) path when ``pp_size > 1``: the
-        last-PP TP=0 rank pushes a list of integer token ids into
-        rank 0 over zmq, and rank 0 then has to make that list visible
-        to every column driver on PP=0 so each driver's scheduler can
-        ``add_next_tokens`` and process the iteration's output. We
-        carry the list as an int64 GPU tensor so that the broadcast
-        rides the existing TP NCCL communicator (no second backend, no
-        gloo round trip).
-
-        For the overlap path this method is unnecessary: sampled tokens
-        already travel GPU-side (within TP and, for PP>1, through the FutureMap
-        feedback path), and every PP-0 TP rank D2H-copies its result locally.
-
-        Returns ``None`` (on every TP rank in lockstep) when the source
-        rank had no tokens to broadcast this iter -- callers can then
-        use ``is not None`` to decide whether to enqueue, which keeps
-        "no message" distinct from a hypothetical empty token list.
-        """
-        if get_tp_size() <= 1:
-            return next_tokens
-
-        self._ensure_tp_broadcast_state()
-        src = self._tp_bcast_src_rank
-        # Tokens are small; reuse the dedicated IPC group so we don't
-        # serialize behind forward AR (same reasoning as
-        # :meth:`send_input_to_tp`).
-        tp_group = get_ipc_tp_group()
-        device = torch.device("cuda", torch.cuda.current_device())
-
-        # Phase 1: broadcast the length so non-source ranks know how
-        # much to allocate.
-        len_gpu = self._tp_bcast_flag_gpu  # reused 1-element scratch
-        if get_rank() == src:
-            len_gpu.fill_(len(next_tokens) if next_tokens else 0)
-        dist.broadcast(len_gpu, src=src, group=tp_group)
-        self._tp_bcast_flag_cpu.copy_(len_gpu, non_blocking=False)
-        n = int(self._tp_bcast_flag_cpu.item())
-        if n == 0:
-            return None
-
-        # Phase 2: broadcast the int64 token tensor of length n.
-        tok_tensor = torch.empty(n, dtype=torch.long, device=device)
-        if get_rank() == src:
-            tok_tensor.copy_(
-                torch.as_tensor(next_tokens, dtype=torch.long, device="cpu"),
-                non_blocking=True,
-            )
-        dist.broadcast(tok_tensor, src=src, group=tp_group)
-        return tok_tensor.cpu().tolist()
-
-    def recv_schedule_payload(self) -> Optional[SchedulePayload]:
+    def recv_schedule_payload(self) -> Optional["wire.StagePayload"]:
         if self.schedule_socket.poll(timeout=0) != 0:
-            payload = self.schedule_socket.recv_pyobj()
-            assert isinstance(payload, SchedulePayload), (
-                f"unexpected schedule payload {type(payload).__name__!r}: "
-                "all schedule sends should go through send_schedule_payload"
-            )
-            return payload
+            return wire.decode_stage_payload(self.schedule_socket.recv(copy=False).buffer)
         return None
-
-    def send_ipc_package(self, ipc_package):
-        self.request_socket.send(wire.encode_input(ipc_package), copy=False)
-
-    def send_ipc_package_to_dp(self, ipc_package, dp_index):
-        """Send a package to one DP replica (frontend, dp_size > 1 only)."""
-        self.request_sockets[dp_index].send(wire.encode_input(ipc_package), copy=False)
-
-    def broadcast_ipc_package_to_dp(self, ipc_package):
-        """Send a copy of the package to every DP replica (aborts/control)."""
-        data = wire.encode_input(ipc_package)
-        for sock in self.request_sockets:
-            sock.send(data)
 
     def wait_for_input(self, timeout_ms: int) -> None:
         """Block until front-end input is waiting or ``timeout_ms`` passes."""

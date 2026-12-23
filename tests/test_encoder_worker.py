@@ -25,8 +25,7 @@ class _Runner:
     """One embedding row per pixel row, valued by the row's first pixel."""
 
     def __init__(self):
-        self.cache = {}
-        self.mm_embed_cache = SimpleNamespace(get=self.cache.get, put=self.cache.__setitem__)
+        self.encoded = 0
         self.spatial_merge_size = 1
         self.model_loader = SimpleNamespace(
             config=SimpleNamespace(vision_config=SimpleNamespace(out_hidden_size=FEAT))
@@ -34,6 +33,7 @@ class _Runner:
         self.dtype = torch.float32
 
     def encode_segment(self, mm):
+        self.encoded += 1
         px = mm.get("pixel_values", mm.get("pixel_values_videos"))
         return px[:, :1].expand(-1, FEAT).clone()
 
@@ -139,9 +139,14 @@ def test_image_from_the_arena_lands_in_the_target_pages(worker):
     assert worker.w.nixl.notifs == [("lm-0", emb_notif(7, 0))]
     assert torch.equal(_lm_rows(worker.lm, 5, 2)[:, 0], torch.tensor([1.0, 2.0]))
     assert torch.equal(_lm_rows(worker.lm, 2, 1)[:, 0], torch.tensor([3.0]))
-    # The same content again comes from the embedding cache.
+    # The same content again is sent from the staging pages that kept it.
     worker.send("encode", _job(8, 0, "image"), 3, [1, 1, 3], b"h", tensors, 42)
     assert worker.events(1) == [["consumed", 42]]
+    worker.send("target", 8, 0, [0, 7])
+    assert worker.events(1) == [["done", 8, 0]]
+    assert torch.equal(_lm_rows(worker.lm, 0, 2)[:, 0], torch.tensor([1.0, 2.0]))
+    assert torch.equal(_lm_rows(worker.lm, 7, 1)[:, 0], torch.tensor([3.0]))
+    assert worker.w.runner.encoded == 1
 
 
 def test_video_streams_in_segments_of_whole_groups(worker):
@@ -159,6 +164,13 @@ def test_video_streams_in_segments_of_whole_groups(worker):
     assert _lm_rows(worker.lm, 6, 2)[:, 0].tolist() == [12.0, 12.0]
     notifs = [m for _, m in worker.w.nixl.notifs]
     assert notifs[-1] == emb_notif(8, 1) and len(notifs) >= 2
+    # Cached in its segments' pages: sent again segment by segment.
+    worker.send("encode", _job(9, 0, "video"), 6, [3, 1, 2], b"v", tensors, 6)
+    assert worker.events(1) == [["consumed", 6]]
+    worker.send("target", 9, 0, [0, 1, 2])
+    assert worker.events(1) == [["done", 9, 0]]
+    assert [_lm_rows(worker.lm, p, 2)[0, 0].item() for p in range(3)] == [10.0, 11.0, 12.0]
+    assert worker.w.runner.encoded == 2
 
 
 def test_bad_inputs_fail_the_item_and_free_the_tensors(worker):

@@ -17,7 +17,6 @@ from typing import Dict
 import torch
 from logger import logger
 
-from gllm.multimodal.mixin import MultiModalEmbeddingCache
 from gllm.runtime.model_loader import (
     ModelLoader, check_vision_attention_backend, resolve_vision_attention_backend,
 )
@@ -30,7 +29,6 @@ class VisionEncoderRunner:
         self,
         model_path: str,
         load_format: str = "auto",
-        mm_embed_cache_mb: float = 256.0,
         max_num_batched_tokens: int = 8192,
         attention_backend: str = "auto",
     ):
@@ -48,10 +46,6 @@ class VisionEncoderRunner:
         assert self.model_loader.use_mm, (
             f"{model_path} is not a multimodal model; nothing for the encoder "
             "to do"
-        )
-        # Per-replica content-hash -> embedding dedup cache.
-        self.mm_embed_cache = MultiModalEmbeddingCache(
-            max_entries=256, max_mb=mm_embed_cache_mb
         )
         self.model: torch.nn.Module = None
         self.dtype = self.model_loader.dtype

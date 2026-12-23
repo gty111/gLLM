@@ -125,6 +125,3 @@ class ShapePlanCache:
                 del self._plans[eager[0]]
             plan = self._plans[key] = self._factory()
         return plan
-
-    def is_captured(self, key: Hashable) -> bool:
-        return key in self._captured

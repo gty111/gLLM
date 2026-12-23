@@ -18,7 +18,6 @@ def test_staged_partition_ignores_records_and_counts_verify_rows():
     )
     data.num_decode_rows = lambda: InputData.num_decode_rows(data)
     assert InputData.num_decode_rows(data) == 2
-    assert InputData.row_span(data, 2) == (30, 35)
 
 
 def test_prefill_positions_continue_past_the_prompt_grid():
@@ -26,12 +25,11 @@ def test_prefill_positions_continue_past_the_prompt_grid():
     positions with the prompt's rotary offset."""
     import numpy as np
 
-    from gllm.multimodal import mrope
-    from mm_reference import span_positions
+    from mm_reference import mrope_segments, span_positions
 
     # text(0) | image 2x2 at [1, 5) | text(5)
     tokens = [1, 9, 9, 9, 9, 2]
-    table, delta = mrope.segments(tokens, [[1, 4, 4]], [], image_token_id=9,
+    table, delta = mrope_segments(tokens, [[1, 4, 4]], [], image_token_id=9,
                                   video_token_id=8, spatial_merge_size=2)
     assert delta == -2
     full = span_positions(table, 0, 9)

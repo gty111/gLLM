@@ -40,12 +40,9 @@ from gllm.layers.attention.qkv_backends import (
     create_qkv_attention_backend,
     find_qkv_attention_layers,
 )
-from gllm.disagg.runner_mixin import DisaggMixin
 from gllm.layers.fused_allreduce_norm import prepare_fused_allreduce_norm
 from gllm.layers.sampler import Sampler
 from gllm.multimodal.mixin import MmMixin
-# Re-exported from its historical location for callers and tests.
-from gllm.disagg.runner_mixin import DisaggSeqState as DisaggSeqState  # noqa: F401
 from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
 from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
@@ -69,7 +66,6 @@ from gllm.speculative.backend import select_speculative_backend
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
 from gllm.speculative.staging import MtpStagingBuffers
 from gllm.speculative.relay import DraftSeeds
-from gllm.tokenizers.mixin import TokenizerMixin
 
 # Upper bound on the float32 logprob matrix materialized per LM-head call when
 # computing prompt logprobs (rows x vocab x 4 bytes).
@@ -103,7 +99,7 @@ def apply_mm_processor_pixels(
 
 
 class ModelRunner(
-    MtpMixin, MmMixin, DisaggMixin, TokenizerMixin, CudaGraphMixin,
+    MtpMixin, MmMixin, CudaGraphMixin,
 ):
     def __init__(self, config: EngineConfig):
         self.config = config
@@ -146,19 +142,6 @@ class ModelRunner(
         self.tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast] = (
             AutoTokenizer.from_pretrained(self.model_path, trust_remote_code=True)
         )
-        # DeepSeek-V3.2 ships no usable chat_template; it bundles the official
-        # message encoder at ``<model_path>/encoding/encoding_dsv32.py``. Flag it
-        # so ``encode`` renders the reference DSML prompt (thinking gating, tool
-        # calls) instead of a hand-written Jinja template. We only store a bool
-        # (the loaded encoder is a module object and is NOT picklable -- the
-        # runner is pickled to spawn TP workers); the encoder itself is
-        # lazy-loaded per process inside ``encode`` via a module-level cache.
-        architecture = getattr(self.model_loader, "architecture", None)
-        self._deepseek_encoder_variant = {
-            "DeepseekV32ForCausalLM": "dsv32",
-            "DeepseekV4ForCausalLM": "dsv4",
-        }.get(architecture)
-        self._use_dsv32_encoder = self._deepseek_encoder_variant == "dsv32"
         self.maxp = config.maxp
         self.maxd = config.maxd
         self.minp = config.minp
@@ -171,11 +154,6 @@ class ModelRunner(
         self.min_new_token_ratio = config.min_new_token_ratio
         self.schedule_method = config.schedule_method
         self.sampler = Sampler(self.tokenizer)
-        # Per-batch-row generation logprobs from the most recent ``step_once``
-        # (non-overlap path); consumed by the worker and carried alongside the
-        # sampled tokens (incl. over the token socket under PP>1). ``None`` when
-        # the last batch requested no logprobs.
-        self._last_logprobs = None
         # Prompt logprobs per request slot: lists still filling across
         # prefill chunks, and completed lists not yet claimed (by the first
         # stage's collect, or the PP output rank's sidecar). The plan asks
@@ -279,19 +257,12 @@ class ModelRunner(
             _text_cfg.mtp_enabled = resolved_mtp_enabled
         propagate_serving_config(self.model_loader.config)
 
-        # Kimi-K2.5 ships a bespoke processor (``KimiK25Processor``) whose API
-        # and outputs diverge from the Qwen-VL ``AutoProcessor`` contract:
-        # output keys are ``pixel_values``/``grid_thws`` (not
-        # ``image_grid_thw``), no separate ``image_processor``/
-        # ``video_processor`` split, and the chat template emits a single
-        # ``<|media_pad|>`` per image that must be expanded downstream.
-        if self.use_mm and self.is_kimi_mm:
-            self.processor = AutoProcessor.from_pretrained(
-                self.model_path, trust_remote_code=True, use_fast=True
-            )
-            self.image_processor = None
-            self.video_processor = None
-        elif self.use_mm:
+        # Media arrive preprocessed by the front end; the worker keeps the
+        # image processor only to build the encoder's profiling input.
+        # Kimi-K2.5's bespoke processor has no image processor of that shape.
+        self.image_processor = None
+        self.video_processor = None
+        if self.use_mm and not self.is_kimi_mm:
             self.processor = AutoProcessor.from_pretrained(
                 self.model_path,
                 use_fast=True,
@@ -318,7 +289,6 @@ class ModelRunner(
         # ``(seq_id, mrope delta)`` learned since the worker last handed them
         # to the engine core, which stages each request's delta in its rows.
 
-        self._init_disagg_state()
 
 
         # cuda graph
@@ -894,7 +864,6 @@ class ModelRunner(
         # path publishes its fixed-width result into this GPU/pinned-host ring
         # instead of synchronizing on ``Tensor.cpu()`` in the launch call.
         self._mtp_async_state: Optional[MtpAsyncBatchState] = None
-        self._mtp_async_publish = False
         # One-shot warning for unsupported visual KV refresh (e.g. a last PP
         # stage without the encoder's features). Qwen's local encoder supplies
         # shifted visual rows, including prefill chunk-boundary lookahead.
@@ -1257,27 +1226,6 @@ class ModelRunner(
     def check_decode_batch(self):
         return self.input_data.num_prefills == 0
 
-    @staticmethod
-    def _build_logprob_rows(tops, logprobs):
-        """Materialize per-batch-row generation logprobs as a Python list.
-
-        ``logprobs`` is the GPU tuple from ``Sampler.compute_logprobs``
-        (``sampled`` ``[B]``, ``top_vals`` ``[B, k]``, ``top_ids`` ``[B, k]``)
-        and ``tops`` each row's top-token count from the plan (-1: none).
-        Returns a list in batch order: ``None`` for rows without logprobs,
-        else ``(sampled, top_ids, top_vals)`` sliced to the row's own count.
-        """
-        sampled, top_vals, top_ids = logprobs
-        sampled = sampled.cpu().tolist()
-        top_vals = top_vals.cpu().tolist()
-        top_ids = top_ids.cpu().tolist()
-        rows = []
-        for i, k in enumerate(tops):
-            if k < 0:
-                rows.append(None)
-                continue
-            rows.append((sampled[i], top_ids[i][:k], top_vals[i][:k]))
-        return rows
 
     def _compute_prompt_logprobs(self, seqs, hidden_states):
         """Accumulate prompt-token logprobs for prefilling seqs (pp_size==1).
@@ -1381,127 +1329,13 @@ class ModelRunner(
                 del self._prompt_logprobs[req]
                 self._prompt_logprobs_ready[req] = data
 
-    @torch.inference_mode()
-    def step_once(self, dp_padded_size: Optional[int] = None):
-        num_cal_tokens = self.input_data.tokens_cpu.shape[0]
-        # Fused MTP path: every seq's uncached token already has a draft seed
-        # (recorded by whichever target forward sampled it), so the step goes
-        # straight to draft/verify. Anything else runs the ordinary forward
-        # below, which records the seeds for the next step. The engine core
-        # never speculates a step that reports logprobs.
-        if (
-            self.mtp_enabled
-            and dp_padded_size is None
-            and not is_dp_attn()
-            and is_last_pp_rank()
-            and self.input_data.num_prefills == 0
-            and self.input_data.num_decodes > 0
-            and self.mtp_speculate_batch(self.input_data.num_decodes)
-            and self.check_decode_batch()
-        ):
-            seqs = self.input_data.seqs[: self.input_data.num_decodes]
-            if seqs:
-                x1, hidden = self._mtp_step_inputs(seqs, self._mtp_async_publish)
-                # Fused bypasses the sampler/logprobs block below. x1 is the
-                # already-emitted uncached token; ``_mtp_decode`` emits the
-                # accepted drafts plus the new bonus.
-                self._last_logprobs = None
-                return self._mtp_decode(hidden, x1)
-        if dp_padded_size is not None:
-            # DP+EP CUDA-graph decode: every group pads to the *same*
-            # group-wide bucket (chosen by the driver via ``dp_select_bucket``)
-            # so the captured global ``dp_size * bucket`` MoE batch matches.
-            num_real_tokens = self.input_data.pad_for_cuda_graph(dp_padded_size)
-            self.size_to_graph[dp_padded_size].replay()
-            num_cal_tokens = num_real_tokens
-        elif is_dp_attn():
-            # DP+EP eager path (prefill / mixed, or bucket miss): plain forward.
-            # The per-group bucket decision was already made by the driver, so
-            # never fall into the local-only bucket selection below.
-            self.forward()
-        # Only pure decode batches use CUDA graph.
-        elif self.check_decode_batch():
-            # Find the smallest captured bucket >= actual batch size.
-            padded_size = None
-            for bucket in self.capture_sizes:
-                if bucket >= num_cal_tokens:
-                    padded_size = bucket
-            if padded_size is not None and padded_size in self.size_to_graph:
-                # Pad input buffers to the bucket size with dummy values, then
-                # replay the pre-captured graph.
-                num_real_tokens = self.input_data.pad_for_cuda_graph(padded_size)
-                self.size_to_graph[padded_size].replay()
-                # After replay, use only the real-token slice for logits.
-                num_cal_tokens = num_real_tokens
-            else:
-                if not self._run_generic_piecewise_forward(num_cal_tokens):
-                    self.forward()
-        else:
-            if not self._run_generic_piecewise_forward(num_cal_tokens):
-                self.forward()
-        if is_last_pp_rank():
-            hidden = self.output_hidden_states[:num_cal_tokens]
-            logits = self.model.compute_logits(self.input_data, hidden)
-            self.input_data.prepare_sample()
-            # Logprobs are only computable on the output rank (only it holds the
-            # gathered full-vocab logits) and only worth the extra full-vocab
-            # log_softmax + top-k when some seq in the batch asked for them.
-            # ``_last_logprobs`` (per-batch-row list) is picked up by the worker
-            # and travels with ``next_tokens`` -- including back to rank 0 over
-            # the token socket under PP>1, where the sampling rank is a follower.
-            seqs = self.input_data.seqs
-            structured = self.sampler.structured_step(self.input_data)
-            self._last_logprobs = None
-            tops = self.input_data.row_logprobs_cpu
-            if is_output_rank() and (tops >= 0).any():
-                next_tokens_gpu, logprobs = self.sampler.forward_gpu(
-                    logits, self.input_data, True, int(tops.max())
-                )
-                self._last_logprobs = self._build_logprob_rows(tops.tolist(), logprobs)
-                next_tokens = next_tokens_gpu.cpu().tolist()
-            elif structured:
-                next_tokens_gpu = self.sampler.forward_gpu(logits, self.input_data)
-                next_tokens = None
-            else:
-                next_tokens = self.sampler.forward(logits, self.input_data)
-            if structured:
-                # Matchers on all sampling ranks must consume the same token.
-                # Preserve the tensor identity retained by StructuredSampler.
-                if get_tp_size() > 1:
-                    src = get_rank() - get_tp_rank() if is_dp_attn() else get_output_rank()
-                    dist.broadcast(next_tokens_gpu, src=src, group=get_tp_group())
-                self.sampler.stage_structured_feedback(next_tokens_gpu)
-                next_tokens = next_tokens_gpu.cpu().tolist()
-            # Prompt logprobs re-enter the LM head (a TP all-gather), so this
-            # runs on ALL last-PP TP ranks (not just the output rank) to keep
-            # the collective balanced; every rank has the same real seqs, so
-            # they compute identical data and only tp0's copy is shipped.
-            self._compute_prompt_logprobs(seqs, hidden)
-            # Keep the MTP head's KV layer in lockstep with the target for
-            # every batch that does NOT go through the speculative path
-            # (prefill, chunked prefill, mixed, and plain decode).  Without
-            # this the head attends over recycled pages it never wrote.
-            self._mtp_sync_kv(
-                self.input_data,
-                hidden,
-                tail_seqs=self.input_data.seqs,
-                tail_next_tokens=next_tokens,
-            )
-            # Seed the next MTP step from the rows that sampled a token.
-            self._mtp_record_relay(self.input_data, hidden)
-            return next_tokens
-        return (
-            self.output_hidden_states[:num_cal_tokens],
-            self.output_residual[:num_cal_tokens],
-        )
 
     def free_follower_state(self, seq_id: int, req: Optional[int] = None) -> None:
         """Drop a released request's per-seq runner state; pages and state
         blocks belong to the engine core.
 
         Drops the prompt logprobs and draft seed of the request's slot
-        ``req`` (when it held one) and, for VL on the first PP rank, its
-        encoder-disaggregation state.
+        ``req`` (when it held one).
         """
         if req is not None:
             self.sampler.release(req)
@@ -1509,8 +1343,6 @@ class ModelRunner(
             self._prompt_logprobs_ready.pop(req, None)
             if self.mtp_enabled:
                 self._mtp_seeds.release(req)
-        if self.use_mm and is_first_pp_rank():
-            self._disagg_free(seq_id)
 
 
 class OverlapModelRunner(ModelRunner):
@@ -1910,8 +1742,7 @@ class OverlapModelRunner(ModelRunner):
                 )
             if next_tokens_gpu is not None:
                 self.sampler.stage_structured_feedback(next_tokens_gpu, stream=self.copy_stream)
-            # Same MTP head KV maintenance as the synchronous ``step_once``:
-            # this is the non-speculative overlap step (pure prefill, an MTP
+            # MTP head KV maintenance for the non-speculative overlap step (pure prefill, an MTP
             # batch-size crossover, ...), and without it those tokens leave a
             # gap the draft would later read off a recycled page.  It must run
             # AFTER the broadcast -- a rank that wrote different head KV would

@@ -1,33 +1,40 @@
-"""Prompt tokens: the Python encode path (offline `LLM`) vs `gllm-frontend --render-request`.
-usage: render_parity.py <model dir> [dsv4|dsv32] [--frontend BIN]   (CPU only)"""
-import copy, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, types
-from pathlib import Path
+"""Prompt tokens: the model's own Hugging Face chat template vs `gllm-frontend --render-request`.
+usage: render_parity.py <model dir> [--frontend BIN]   (CPU only)
+DeepSeek checkpoints that bundle their own message encoder: use encoder_parity.py."""
+import copy, json, shutil, subprocess, tempfile
 import argparse
 _ap = argparse.ArgumentParser()
 _ap.add_argument("model")
-_ap.add_argument("variant", nargs="?", choices=["dsv4", "dsv32"])
 _ap.add_argument("--frontend", default=shutil.which("gllm-frontend"),
                  help="gllm-frontend binary (default: the one on PATH)")
 _args = _ap.parse_args()
-M, VARIANT, BIN = _args.model, _args.variant, _args.frontend
+M, BIN = _args.model, _args.frontend
 
 from transformers import AutoTokenizer
-from gllm.tokenizers.mixin import TokenizerMixin
-import gllm.tokenizers.deepseek_official as dso
-
-if VARIANT:
-    # Some caches ship only the compiled encoder; load it like the .py.
-    src = Path(M, "encoding", f"encoding_{VARIANT}.py")
-    if not src.exists():
-        pyc = next(Path(M, "encoding", "__pycache__").glob(f"encoding_{VARIANT}.*.pyc"))
-        loader = importlib.machinery.SourcelessFileLoader(f"encoding_{VARIANT}", str(pyc))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)
-        dso.load_deepseek_encoder = lambda path, variant: mod
 
 tok = AutoTokenizer.from_pretrained(M, trust_remote_code=True)
-stub = types.SimpleNamespace(tokenizer=tok, model_path=M, _deepseek_encoder_variant=VARIANT, use_mm=False)
-encode = TokenizerMixin.encode.__get__(stub)
+
+
+def template_messages(messages):
+    """OpenAI messages as chat templates take them: ``developer`` is the
+    legacy ``system`` role, and tool-call arguments are a mapping rather
+    than their JSON wire string (invalid or non-object JSON stays as is)."""
+    messages = copy.deepcopy(messages)
+    for m in messages:
+        if m.get("role") == "developer":
+            m["role"] = "system"
+        if m.get("content") is None:
+            m["content"] = ""
+        for call in m.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            if isinstance(fn.get("arguments"), str):
+                try:
+                    args = json.loads(fn["arguments"])
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(args, dict):
+                    fn["arguments"] = args
+    return messages
 
 
 def py_tokens(body):
@@ -37,8 +44,14 @@ def py_tokens(body):
         kwargs.setdefault("enable_thinking", False); kwargs.setdefault("thinking", False)
     elif effort is not None:
         kwargs.setdefault("reasoning_effort", effort)
-    out = encode(copy.deepcopy(body["messages"]), chat=True, chat_template_kwargs=kwargs or None,
-                 tools=body.get("tools"))
+    if body.get("tools"):
+        kwargs["tools"] = body["tools"]
+    out = tok.apply_chat_template(template_messages(body["messages"]), add_generation_prompt=True,
+                                  tokenize=True, **kwargs)
+    if hasattr(out, "input_ids"):
+        out = out.input_ids
+    elif isinstance(out, dict):
+        out = out["input_ids"]
     return list(out)
 
 
@@ -72,6 +85,7 @@ cases = {
         {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function",
          "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
         {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"}], "tools": tools},
+    "developer": {"messages": [{"role": "developer", "content": "You are terse."}] + user},
     "multi-turn": {"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello."},
                                 {"role": "user", "content": "2+2?"}]},
 }

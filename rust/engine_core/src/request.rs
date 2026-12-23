@@ -58,6 +58,10 @@ pub struct Extras {
     /// Send the prompt back with the first token: it was expanded after the
     /// front end submitted it (media an outside encoder fills).
     pub report_prompt: bool,
+    /// For media an outside encoder fills, each item's whole expansion
+    /// `[start, end)` (prompt order); prefill waits for its rows to land.
+    /// Empty when the runner encodes the media itself.
+    pub remote_spans: Vec<(usize, usize)>,
 }
 
 impl Default for Extras {
@@ -72,6 +76,7 @@ impl Default for Extras {
             media: Vec::new(),
             layout: MediaLayout::default(),
             report_prompt: false,
+            remote_spans: Vec::new(),
         }
     }
 }
@@ -96,6 +101,9 @@ pub struct Request {
     pub computed: usize,
     /// Query tokens of the step this request was last scheduled into.
     pub to_compute: usize,
+    /// End of matched KV pages before falling back to a recurrent snapshot.
+    /// Only a prefill split hint, never a count of computed tokens.
+    pub shared_prefix_end: usize,
     pub page_table: Vec<u32>,
     /// Bumped whenever the page table restarts.
     pub epoch: u64,
@@ -160,6 +168,22 @@ pub struct MediaUse {
     /// Held since the current scheduling pass began: a deferral gives it
     /// back.
     pub new: bool,
+    /// The rows an outside encoder has written so far; `None` for an item
+    /// the runner encodes.
+    pub arrival: Option<Arrival>,
+}
+
+/// How far an outside encoder's rows for one item have landed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Arrival {
+    /// The item's whole expansion `[from, to)`, markers and timestamps
+    /// included.
+    pub from: usize,
+    pub to: usize,
+    /// Rows `[0, landed)` are in the item's slots.
+    pub landed: usize,
+    /// Every row landed.
+    pub done: bool,
 }
 
 impl Request {
@@ -190,12 +214,23 @@ impl Request {
         extras: Extras,
     ) -> Self {
         let n = tokens.len();
+        let arrivals = extras.remote_spans.iter().map(|&(from, to)| Some(Arrival { from, to, landed: 0, done: false }));
         let media = extras
             .media
             .iter()
-            .map(|&(key, rows, start, end)| MediaUse { key, rows, start, end, item: None, wanted: false, new: false })
+            .zip(arrivals.chain(std::iter::repeat(None)))
+            .map(|(&(key, rows, start, end), arrival)| MediaUse {
+                key,
+                rows,
+                start,
+                end,
+                item: None,
+                wanted: false,
+                new: false,
+                arrival,
+            })
             .collect();
-        Self {
+        let mut req = Self {
             seq_id,
             tokens,
             pending: 0,
@@ -206,6 +241,7 @@ impl Request {
             ignore_eos,
             computed: 0,
             to_compute: 0,
+            shared_prefix_end: 0,
             page_table: Vec::new(),
             epoch: 0,
             hashes: Vec::new(),
@@ -225,7 +261,38 @@ impl Request {
             media,
             prompt_cache: None,
             prompt_cache_sent: false,
+        };
+        req.prefill_limit = req.arrival_limit();
+        req
+    }
+
+    /// How far prefill may go while an outside encoder's rows are still
+    /// landing: up to the first placeholder whose row has not (an item
+    /// with none landed stops at its expansion's start). `None` once every
+    /// row is in.
+    pub fn arrival_limit(&self) -> Option<usize> {
+        let pos = &self.extras.layout.pos;
+        self.media
+            .iter()
+            .filter_map(|m| {
+                let a = m.arrival.filter(|a| !a.done)?;
+                Some(match a.landed {
+                    0 => a.from,
+                    n if n >= m.rows => a.to,
+                    n => pos[pos.partition_point(|&p| (p as usize) < m.start) + n] as usize,
+                })
+            })
+            .min()
+    }
+
+    /// Rows `[0, rows)` of item `idx` landed (`done`: all of them); the
+    /// prefill bound follows.
+    pub fn note_arrival(&mut self, idx: usize, rows: usize, done: bool) {
+        if let Some(a) = self.media.get_mut(idx).and_then(|m| m.arrival.as_mut()) {
+            a.landed = rows;
+            a.done = done;
         }
+        self.prefill_limit = self.arrival_limit();
     }
 
     /// Committed plus pending tokens.
@@ -282,7 +349,51 @@ impl Request {
         self.to_compute = 0;
         self.prompt_len = self.len();
         self.page_table.clear();
+        self.shared_prefix_end = 0;
         self.spec_pending = false;
         self.pending_boundary = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `[t, s, IMG x 2, e, t, s, IMG x 2, e]` behind a text token: one video
+    /// of two frame groups (rows 0-3 at 3, 4, 8, 9), filled from outside.
+    fn video_request() -> Request {
+        let extras = Extras {
+            media: vec![(7, 4, 3, 10)],
+            layout: MediaLayout { pos: vec![3, 4, 8, 9], item: vec![0; 4], row: vec![0, 1, 2, 3], segments: Vec::new() },
+            remote_spans: vec![(1, 11)],
+            ..Extras::default()
+        };
+        Request::new(1, vec![0; 12], vec![], 4, false, extras)
+    }
+
+    #[test]
+    fn prefill_waits_for_each_row_of_an_outside_item() {
+        let mut req = video_request();
+        // Nothing landed: not even the markers before the first frame.
+        assert_eq!(req.prefill_limit, Some(1));
+        req.note_arrival(0, 2, false);
+        assert_eq!(req.prefill_limit, Some(8));
+        req.note_arrival(0, 4, false);
+        assert_eq!(req.prefill_limit, Some(11));
+        req.note_arrival(0, 4, true);
+        assert_eq!(req.prefill_limit, None);
+    }
+
+    #[test]
+    fn media_the_runner_encodes_never_bound_prefill() {
+        let extras = Extras {
+            media: vec![(7, 2, 1, 3)],
+            layout: MediaLayout { pos: vec![1, 2], item: vec![0; 2], row: vec![0, 1], segments: Vec::new() },
+            ..Extras::default()
+        };
+        let mut req = Request::new(1, vec![0; 4], vec![], 4, false, extras);
+        assert_eq!(req.prefill_limit, None);
+        req.note_arrival(0, 1, false);
+        assert_eq!(req.prefill_limit, None);
     }
 }

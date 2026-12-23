@@ -1,7 +1,23 @@
 """Media rows in arena slots, as a plan names them, for runner tests."""
 import torch
 
-from gllm.multimodal.media import remote_media
+import numpy as np
+
+from gllm.multimodal.media import PromptMedia, media_key
+
+
+def remote_media(mask, spans, digests):
+    """The layout an outside encoder fills, item ``i`` over ``spans[i]``
+    (prompt order), as the disaggregation control plane computes it."""
+    m = mask.numpy()
+    items, pos, item_of, row_of = [], [], [], []
+    for i, ((start, end), digest) in enumerate(zip(spans, digests)):
+        at = (start + np.flatnonzero(m[start:end])).tolist()
+        items.append((media_key(digest), len(at), at[0], at[-1] + 1))
+        pos += at
+        item_of += [i] * len(at)
+        row_of += list(range(len(at)))
+    return PromptMedia.from_core(len(m), items, (pos, item_of, row_of))
 
 
 def media_of(seq, spans):

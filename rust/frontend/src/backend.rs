@@ -962,8 +962,14 @@ fn hash_token_ids(prompt: &[u32], features: &MmFeatures, items: &[wire::MediaIte
     out
 }
 
+/// The id an item's placeholders take in the prefix-cache key: a flag bit
+/// above any vocabulary id, and 30 bits of the item's digest.
+pub(crate) fn media_id(hash: &[u8]) -> u32 {
+    MEDIA_ID_BASE | (u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) & (MEDIA_ID_BASE - 1))
+}
+
 fn splice_media_id(out: &mut [u32], offset: usize, length: usize, mask: Option<&[u8]>, hash: &[u8]) {
-    let id = MEDIA_ID_BASE | (u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) & (MEDIA_ID_BASE - 1));
+    let id = media_id(hash);
     for j in 0..length {
         if mask.is_none_or(|m| m.get(j).is_some_and(|&b| b != 0))
             && let Some(slot) = out.get_mut(offset + j)

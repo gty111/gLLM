@@ -61,7 +61,7 @@ def test_priority_queue_orders_and_closes():
 
 
 def test_done_prefix_rows_requires_leading_run():
-    w = WorkItem(order=0, job=None, num_tokens=9, chash=b"")
+    w = WorkItem(order=0, job=None, num_tokens=9, key=None)
     w.seg_rows = [(0, 3), (3, 6), (6, 9)]
     w.seg_done = [False, True, True]
     assert w.done_prefix_rows() == 0
@@ -95,10 +95,10 @@ class _FakeRunner:
     feat = 4
 
     def __init__(self):
-        self.cache = {}
-        self.mm_embed_cache = SimpleNamespace(get=self.cache.get, put=self.cache.__setitem__)
+        self.encoded = 0
 
     def encode_segment(self, mm):
+        self.encoded += 1
         px = mm["pixel_values_videos"]
         if px[0, 0] < 0:
             raise RuntimeError("corrupt segment")
@@ -106,15 +106,15 @@ class _FakeRunner:
         return px[:: h * w, :1].repeat_interleave(h * w, 0).expand(-1, self.feat).clone()
 
 
-def _item(order, chash, groups, value=0.0, merge=1, max_segments=4):
+def _item(order, key, groups, value=0.0, merge=1, max_segments=4):
     t = groups
     px = torch.arange(t, dtype=torch.float32).repeat_interleave(2).view(-1, 1) + value
     mm = {"pixel_values_videos": px, "video_grid_thw": torch.tensor([[t, 1, 2]])}
     segs, rows = split_segments(mm, merge, max_segments, 100)
     consumed = []
     w = WorkItem(order=order, job=SimpleNamespace(seq_id=order, item_idx=0), num_tokens=2 * t,
-                 chash=chash, segments=segs, seg_rows=rows, seg_done=[False] * len(rows),
-                 on_consumed=lambda: consumed.append(chash))
+                 key=key, segments=segs, seg_rows=rows, seg_done=[False] * len(rows),
+                 kept={}, on_consumed=lambda: consumed.append(key))
     return w, consumed
 
 
@@ -136,7 +136,7 @@ def _run(pipe, items, timeout=10):
 def test_pipeline_streams_all_segments_with_correct_rows():
     runner = _FakeRunner()
     pipe = EncoderPipeline(runner, _staging(8))
-    items = [_item(i, f"v{i}".encode(), 4) for i in range(3)]
+    items = [_item(i, 10 + i, 4) for i in range(3)]
     staged = _run(pipe, [w for w, _ in items])
     pipe.close()
     assert len(staged) == 12
@@ -145,19 +145,46 @@ def test_pipeline_streams_all_segments_with_correct_rows():
         assert w.seg_rows[seg] == (2 * seg, 2 * seg + 2)
     for w, consumed in items:
         assert all(w.seg_done) and w.done_prefix_rows() == w.num_tokens == 8
-        assert consumed == [w.chash] and w.segments == []
-        # The whole item's rows are cached for a later job.
-        assert runner.cache[w.chash][0][:, 0].tolist() == [0, 0, 1, 1, 2, 2, 3, 3]
+        assert consumed == [w.key] and w.segments == []
+    # Staging holds one item: the pages kept for earlier ones went to later
+    # segments, and the last item is cached in its segments' pages.
+    st = pipe.staging
+    assert st.lookup(10) is None and st.lookup(11) is None
+    item, segments = st.lookup(12)
+    rows = torch.cat([st.rows[st.row_index(pages, hi - lo)] for pages, (lo, hi) in segments])
+    assert rows[:, 0].tolist() == [0, 0, 1, 1, 2, 2, 3, 3]
+    for _ in segments:
+        st.release(item)
+    assert st.free_rows == 8
+
+
+def test_a_cached_item_is_sent_from_its_pages_without_encoding():
+    runner = _FakeRunner()
+    pipe = EncoderPipeline(runner, _staging(16))
+    first, _ = _item(0, 5, 2, value=3.0)
+    _run(pipe, [first])
+    assert runner.encoded == 2
+    again = WorkItem(order=1, job=SimpleNamespace(seq_id=1, item_idx=0), num_tokens=4, key=5)
+    again.cached, segments = pipe.staging.lookup(5)
+    again.cached_pages = [pages for pages, _ in segments]
+    again.seg_rows = [rows for _, rows in segments]
+    again.seg_done = [False] * len(segments)
+    staged = _run(pipe, [again])
+    pipe.close()
+    assert runner.encoded == 2 and all(again.seg_done)
+    assert [rows[:, 0].tolist() for _, _, rows in staged] == [[3.0, 3.0], [4.0, 4.0]]
+    # Unheld again: a later allocation may take its pages.
+    assert pipe.staging.free_rows == 16 and len(pipe.staging.alloc(16)) == 8
 
 
 def test_pipeline_drops_failed_item_but_serves_others():
     pipe = EncoderPipeline(_FakeRunner(), _staging(8))
-    bad, bad_consumed = _item(0, b"bad", 3)
+    bad, bad_consumed = _item(0, 1, 3)
     bad.segments[1]["pixel_values_videos"] = -bad.segments[1]["pixel_values_videos"] - 1
-    good, _ = _item(1, b"good", 3)
+    good, _ = _item(1, 2, 3)
     staged = _run(pipe, [bad, good])
     pipe.close()
     assert len([s for s in staged if s[0] is good]) == 3 and not good.failed
     assert bad.failed and pipe.failed.get_nowait() is bad
-    assert bad_consumed == [b"bad"]
+    assert bad_consumed == [1]
     assert [s[1] for s in staged if s[0] is bad] == [0]

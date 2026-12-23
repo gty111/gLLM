@@ -57,7 +57,7 @@ class _StubDrafter:
                            q=out[1] if isinstance(out, tuple) else None)
 
 
-def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
+def _runner(monkeypatch, *, sparse, tp_override=False):
     runner = MtpMixin()
     n, k, vocab, hidden = 3, 3, 8, 2
     seqs = [SimpleNamespace(
@@ -83,14 +83,12 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
     runner.max_running_seqs = n
     runner._mtp_can_sample = True
     runner._mtp_sampling_seen = False
-    runner._mtp_async_publish = asynchronous
     runner._mtp_async_state = None
     runner._mtp_prep_epoch = 0
     runner._mtp_seeds = DraftSeeds(n, "cuda", hidden, torch.float32)
     runner._mtp_rng = None
     runner._mtp_step = 0
     runner._mtp_draft_graph = True
-    runner._record_mtp_metrics = lambda *args: None
     runner.sampler = Sampler()
     drafts = torch.ones(n, k, device="cuda", dtype=torch.int64)
     q = torch.zeros(n, k, vocab, device="cuda")
@@ -109,7 +107,7 @@ def _runner(monkeypatch, *, asynchronous, sparse, tp_override=False):
         return None, MtpQDist(dense=q)
 
     runner._drafter = _StubDrafter(runner, draft)
-    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden, None, [])
+    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden, None)
     runner._mtp_sample_params = lambda *args, **kwargs: (
         torch.ones(n, 1, device="cuda"), torch.full((n,), 2, device="cuda"),
         torch.ones(n, device="cuda"),
@@ -164,15 +162,13 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
 
 
 @cuda
-@pytest.mark.parametrize("backend,asynchronous,temperature,top_k", [
-    ("mtp_graph", True, .6, 1), ("mtp_eager", False, 0., 20), ("dspark", True, 0., -1),
+@pytest.mark.parametrize("backend,temperature,top_k", [
+    ("mtp_graph", .6, 1), ("mtp_eager", 0., 20), ("dspark", 0., -1),
 ])
 def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
-    monkeypatch, backend, asynchronous, temperature, top_k,
+    monkeypatch, backend, temperature, top_k,
 ):
-    from gllm.runtime.input_data import InputData
-
-    runner, seqs, hidden = _runner(monkeypatch, asynchronous=asynchronous, sparse=False)
+    runner, seqs, hidden = _runner(monkeypatch, sparse=False)
     runner.memory_manager.dtype = torch.bfloat16
     runner.memory_manager.build_repetition_penalty_mask = lambda seqs, ids, rows, penalties: None
     runner.capture_sizes = [3]
@@ -186,7 +182,7 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     expected = Sampler().forward_gpu(logits.clone(), data)
     assert expected.tolist() == [1, 1, 1]
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
-        logits.repeat_interleave(4, dim=0), hidden, None, [])
+        logits.repeat_interleave(4, dim=0), hidden, None)
     drafts = expected[:, None].expand(3, 3).clone()
 
     def propose(*args, **kwargs):
@@ -201,9 +197,8 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
 
     runner._mtp_sample_params = runner._mtp_rng_step = sampled_path
     result = runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
-    if asynchronous:
-        valid, result = result.collect()
-        assert valid == [4, 4, 4]
+    valid, result = result.collect()
+    assert valid == [4, 4, 4]
     assert result == [[1, 1, 1, 1]] * 3
     assert not runner._mtp_sampling_seen
     torch.testing.assert_close(runner.penalty_commits[0][1],
@@ -211,15 +206,13 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
 
 
 @cuda
-@pytest.mark.parametrize("asynchronous,temperature,top_k", [(True, 1e-6, 20), (False, 1e-5, 65)])
+@pytest.mark.parametrize("temperature,top_k", [(1e-6, 20), (1e-5, 65)])
 def test_decode_small_positive_temperature_preserves_staged_target_support(
-    monkeypatch, asynchronous, temperature, top_k,
+    monkeypatch, temperature, top_k,
 ):
     from gllm.layers import sampler as sampler_module
-    from gllm.runtime.input_data import InputData
 
-    runner, seqs, hidden = _runner(
-        monkeypatch, asynchronous=asynchronous, sparse=top_k == 20)
+    runner, seqs, hidden = _runner(monkeypatch, sparse=top_k == 20)
     vocab = 129  # Larger than the erroneous 65-slot route.
     runner.memory_manager.vocab_size = vocab
     runner.memory_manager.dtype = torch.bfloat16
@@ -244,7 +237,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     if top_k == -1:
         assert bool((expected[:, 65:] > 0).all())
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
-        logits.repeat_interleave(4, dim=0), hidden, None, [])
+        logits.repeat_interleave(4, dim=0), hidden, None)
     drafts = torch.ones((3, 3), device="cuda", dtype=torch.int64)
     dense_q = torch.zeros((3, 3, vocab), device="cuda")
     dense_q[:, :, 1] = 1.
@@ -278,9 +271,8 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
 
     runner._mtp_target_accept = inspect
     result = runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
-    if asynchronous:
-        valid, result = result.collect()
-        assert all(1 <= n <= 4 for n in valid)
+    valid, result = result.collect()
+    assert all(1 <= n <= 4 for n in valid)
     assert seen and len(result) == 3
     for name, value in saved_q.items():
         assert torch.equal(getattr(q, name), value)

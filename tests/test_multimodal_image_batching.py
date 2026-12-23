@@ -26,13 +26,13 @@ def runner(budget, encode, tokens=None):
     return instance
 
 
-def request(instance, seq_id, ids, mm_input, hashes=None, prompt_order=False):
+def request(instance, seq_id, ids, mm_input, hashes=None):
     """A request as admitted: its media laid out in items."""
     ids = torch.tensor(ids)
     seq = SimpleNamespace(seq_id=seq_id, _mm_precomputed=dict(
         mm_input=mm_input, input_ids_cpu=ids, is_multimodal_cpu=ids >= 125,
         mm_bundle_key=b"bundle%d" % seq_id))
-    instance._mm_layout(seq, hashes, prompt_order)
+    instance._mm_layout(seq, hashes)
     return seq
 
 
@@ -119,7 +119,7 @@ def test_items_follow_the_prompt_across_modalities():
     }
     # The video comes first in the prompt; digests are in prompt order.
     seq = request(instance, 1, [VIDEO] * 3 + [5] + [IMAGE] * 2, mm_input,
-                  hashes=[b"v" * 8, b"i" * 8], prompt_order=True)
+                  hashes=[b"v" * 8, b"i" * 8])
     media = seq._media
     assert media.spans == [(0, 3), (4, 6)] and media.rows == [3, 2]
     assert media.keys == [media_key(b"v" * 8), media_key(b"i" * 8)]

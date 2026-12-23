@@ -388,7 +388,7 @@ class CacheArena:
 
 
 class ArenaSlotAllocator:
-    """``IDAllocator``-compatible facade for one registered cache type."""
+    """Slot allocator of one registered cache type."""
 
     def __init__(self, arena: CacheArena, cache_type: str):
         self.arena = arena
@@ -413,21 +413,8 @@ class ArenaSlotAllocator:
         if self.arena.allocator.retain_many(self.cache_type, ids) is None:
             raise RuntimeError(f"cannot retain occupied {self.cache_type} arena slots")
 
-    def free_many(self, ids: Iterable[int]) -> None:
-        """Return a cohort in one allocator transaction.
-
-        Sequence teardown commonly releases a contiguous KV page table.  The
-        arena allocator can coalesce those physical extents before updating
-        every registered cache-type grid, which is lost when callers invoke
-        ``free`` once per page.
-        """
-        self.arena.allocator.free(self.cache_type, ids)
-
     def is_free(self, id: int) -> bool:
         return self.arena.allocator.is_free(self.cache_type, id)
-
-    def get_num_used_ids(self):
-        return self.arena.allocator.num_used_physical_pages
 
     def get_num_free_ids(self):
         return self.arena.allocator.num_available_slots(self.cache_type)

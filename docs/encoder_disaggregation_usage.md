@@ -195,7 +195,7 @@ You normally only need `--model-path`, the GPU index, the LM `--port`, and
 | `--nixl-backend` (LM / encoder) | `UCX` | NIXL transport backend. The data-plane endpoint is auto-negotiated via the exchanged metadata, so there is no port to configure (UCX picks ephemeral ports; same-host encoders need no distinct NIXL port). |
 | `--zmq-listen` (encoder) | `0.0.0.0:0` | Job control-plane port (ephemeral by default). |
 | `--max-vis-tokens` (encoder) | `16384` | Rows of the paged send buffer; one image or video segment must fit. |
-| `--mm-embed-cache-size` (encoder) | `256` (MB) | Per-replica content_hash→embedding dedup cache. |
+| `--mm-embed-cache-size` (encoder) | `256` (MB) | Staging-buffer room for finished embeddings kept by content, so a repeated item is sent again without encoding it. |
 | `--python` (encoder) | `python` next to `gllm-encoder`, else on `PATH` | Interpreter that runs the GPU worker. |
 | `--media-arena-gb` (encoder) | `2` | Shared memory for preprocessed tensors on their way to the GPU worker; an item larger than this is refused. |
 | `--prep-threads` (encoder) | `8` | Media items decoded and preprocessed at once. |

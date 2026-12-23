@@ -36,16 +36,17 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 from logger import logger
 
-from gllm.disagg.runner_mixin import DisaggSeqState
-from gllm.multimodal.media import remote_media
-from gllm.runtime.model_runner import ModelRunner
-from gllm.runtime.sequence import resolve_output_len
+from gllm.distributed.wire import mrope_table
+from gllm.multimodal.media import PromptMedia
 from gllm.transfer.nixl_transfer import NixlEndpoint, RemoteRegion
+
+if TYPE_CHECKING:
+    from gllm.runtime.model_runner import ModelRunner
 
 
 # Largest share of the cache arena that embedding pages may hold.
@@ -61,17 +62,13 @@ class DisaggEvents:
     iteration -- the basis of column-driver determinism under TP>1.
     """
 
-    # (expanded request record, freshly-built :class:`DisaggSeqState`):
-    # register the state + add the seq to the scheduler.
-    admits: List[Tuple[object, DisaggSeqState]] = field(default_factory=list)
+    # Expanded request records to add to the scheduler.
+    admits: List[object] = field(default_factory=list)
     # (seq_id, item_idx, key, num_pages): claim media slots for an item
     # (prompt order, content ``key``) from the engine core, in order; once
     # one fails the rest fail too (identically on every rank). A cached
     # item comes back without a write.
     allocs: List[Tuple[int, int, int, int]] = field(default_factory=list)
-    # (seq_id, item_idx): an admitted seq's item is encoded again; its rows
-    # land anew.
-    refetch: List[Tuple[int, int]] = field(default_factory=list)
     # (seq_id, item_idx, row_start, row_end, final): rows
     # ``[row_start, row_end)`` of the item have landed in its pages. Whole
     # items arrive as one ``(0, num_tokens, True)`` event; segment-streamed
@@ -84,15 +81,42 @@ class DisaggEvents:
     # seq_ids to abort: an *already-admitted* seq whose encode failed
     # unrecoverably (watchdog gave up). Fanned out so every column drops it from
     # its scheduler in the same iteration (model_runner.free reclaims the page /
-    # SSM slot + disagg state); its pages follow a later ``unpins`` entry.
+    # SSM slot); its pages follow a later ``unpins`` entry.
     # Pre-admission give-ups never reach a scheduler, so they are not listed
     # here.
     aborts: List[int] = field(default_factory=list)
+    # The control plane's admissions ``(seq_id, token_ids, hash_token_ids,
+    # output_len, items, placeholders, spans, mrope)`` behind ``admits``:
+    # what the other TP ranks rebuild their own records from.
+    admitted: List[tuple] = field(default_factory=list)
+    # seq_ids dropped before admission (refused, failed): the other TP ranks
+    # forget the records they hold for them.
+    dropped: List[int] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         return bool(
-            self.admits or self.allocs or self.refetch or self.emb_ready or self.unpins
-            or self.aborts
+            self.admits or self.allocs or self.emb_ready or self.unpins
+            or self.aborts or self.dropped
+        )
+
+    def to_wire(self) -> list:
+        """The events as plain values, for the msgpack TP fan-out."""
+        return [self.allocs, self.emb_ready, self.unpins, self.aborts,
+                self.admitted, self.dropped]
+
+    @classmethod
+    def from_wire(cls, raw, mr: ModelRunner, pending: Dict[int, object]) -> "DisaggEvents":
+        """A TP peer's events: admissions are rebuilt from the request records
+        the peer decoded from the same front-end input (``pending``)."""
+        allocs, emb_ready, unpins, aborts, admitted, dropped = raw
+        for seq_id in dropped:
+            pending.pop(seq_id, None)
+        return cls(
+            admits=[admit_seq(mr, pending.pop(a[0]), *a[1:]) for a in admitted],
+            allocs=[tuple(a) for a in allocs],
+            emb_ready=[tuple(e) for e in emb_ready],
+            unpins=[tuple(u) for u in unpins],
+            aborts=aborts,
         )
 
 
@@ -184,6 +208,34 @@ class DisaggReceiver:
             "nixl_meta": self.nixl.local_meta(),
             "region": self.arena_region,
         }
+
+
+def admit_seq(mr: ModelRunner, seq, token_ids, hash_token_ids, output_len, items,
+              placeholders, spans, mrope):
+    """The request record for an admission the control plane
+    (``DisaggControl``) built: the expanded prompt and its prefix-cache key,
+    the output budget, the media items with each placeholder's row, each
+    item's expansion ``spans`` (prefill waits for an item's rows from its
+    span's start) and the rotary segment table (flat) and offset for a model
+    with multimodal rotary positions.
+
+    Every PP0 TP rank builds its own from the same admission, so the records
+    stay identical across the column."""
+    seq.token_ids = list(token_ids)
+    seq.hash_token_ids = list(hash_token_ids)
+    seq.output_len = int(output_len)
+    # The expansion redefines the prompt: its raw length and the prefill
+    # boundary move together.
+    seq.raw_prompt_len = seq.prompt_len = len(seq.token_ids)
+    seq._media = PromptMedia.from_core(len(seq.token_ids), items, placeholders)
+    seq._remote_spans = [tuple(span) for span in spans]
+    # The core receives the offset at admission.
+    if mr.uses_mrope:
+        if mrope is None:
+            raise RuntimeError("the control plane sent no rotary table for an M-RoPE model")
+        seq.mrope_table = mrope_table(mrope[0])
+        seq.mrope_delta = int(mrope[1])
+    return seq
 
 
 class DisaggCoordinator:
@@ -289,6 +341,7 @@ class DisaggCoordinator:
             overlap=self.overlap,
             redispatch_timeout_s=self.redispatch_timeout_s,
             max_attempts=self.max_redispatch_attempts,
+            mrope=self.mr.mm_mrope_spec(),
             log_level="debug" if logger.isEnabledFor(logging.DEBUG) else "info",
             **self._ranks(self.rank_handshakes),
         )
@@ -377,14 +430,15 @@ class DisaggCoordinator:
         self._sync_encoders()
         opened = self._open_gates()
         notifs = [msg for msgs in self.nixl.poll_notifs().values() for msg in msgs]
-        admits, allocs, refetch, emb_ready, unpins, aborts, dropped = self.ctl.poll(
+        admits, allocs, emb_ready, unpins, aborts, dropped = self.ctl.poll(
             self.media_slots(), notifs, opened)
-        events = DisaggEvents(allocs=allocs, refetch=refetch, unpins=unpins, aborts=aborts)
+        events = DisaggEvents(allocs=allocs, unpins=unpins, aborts=aborts)
         failed = set()
         for seq_id, *admit in admits:
             seq = self._seqs.pop(seq_id)
             try:
-                events.admits.append(self._admit(seq, *admit))
+                events.admits.append(admit_seq(self.mr, seq, *admit))
+                events.admitted.append((seq_id, *admit))
             except ValueError as exc:
                 # The expanded prompt is a bad request (e.g. longer than the
                 # context window), as the server would have said up front.
@@ -401,6 +455,8 @@ class DisaggCoordinator:
         for seq_id, code, message in dropped:
             if self._seqs.pop(seq_id, None) is not None:
                 self._errors[seq_id] = (code, message)
+                failed.add(seq_id)
+        events.dropped = sorted(failed)
         return events
 
     def _admit_failed(self, seq_id: int, code: str, message: str) -> None:
@@ -412,54 +468,3 @@ class DisaggCoordinator:
         a scheduler since the last call; the caller answers their clients."""
         errors, self._errors = self._errors, {}
         return errors
-
-    @torch.inference_mode()
-    def _admit(self, seq, expanded, spans, modalities, grids, hashes):
-        """The expanded seq (one placeholder per visual row, item ``i`` over
-        ``spans[i]``) and its gate state, as the monolith would build them."""
-        # The frontend only knew the skeleton length. Re-resolve omitted
-        # budgets, and reject explicit budgets that no longer fit.
-        seq.output_len = resolve_output_len(
-            len(expanded), seq.requested_output_len, seq.model_max_length
-        )
-
-        # Grids (CPU long tensors) for m-rope, in image-then-video order
-        # (== embed_multimodal order).
-        def _group(kind, values):
-            return [v for v, m in zip(values, modalities) if m == kind]
-
-        def _grid_tensor(kind) -> Optional[torch.Tensor]:
-            rows = _group(kind, grids)
-            return torch.tensor(rows, dtype=torch.long, device="cpu") if rows else None
-
-        image_grid_thw = _grid_tensor("image")
-        video_grid_thw = _grid_tensor("video")
-        input_ids_cpu = torch.tensor(expanded, device="cpu")
-        placeholder = torch.tensor(self.mr.model.get_mm_placeholder_token_ids(), device="cpu")
-        is_multimodal_cpu = torch.isin(input_ids_cpu, placeholder)
-        seq.hash_token_ids = ModelRunner._splice_mm_item_ids(
-            expanded, is_multimodal_cpu, spans, hashes)
-        seq.token_ids = expanded
-        # VL placeholder expansion redefines the *original* prompt, so reset
-        # both the raw length and the dynamic prefill boundary together.
-        seq.raw_prompt_len = len(expanded)
-        seq.prompt_len = len(expanded)
-        # The core caches each item's rows by content.
-        seq._media = remote_media(is_multimodal_cpu, spans, hashes)
-        # The rotary segment table, now that every grid is known; the core
-        # receives its offset at admission.
-        if self.mr.uses_mrope:
-            self.mr._mm_set_mrope(seq, image_grid_thw, video_grid_thw)
-        state = DisaggSeqState(
-            num_items=len(spans),
-            item_span=list(spans),
-            item_modality=list(modalities),
-            item_ready=[False] * len(spans),
-            item_rows=[0] * len(spans),
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
-            input_ids_cpu=input_ids_cpu,
-            is_multimodal_cpu=is_multimodal_cpu,
-            prompt_len=len(expanded),
-        )
-        return seq, state

@@ -8,12 +8,11 @@ import numpy as np
 import pytest
 import torch
 
-from gllm.multimodal import mrope
-from gllm.multimodal.media import remote_media
 from gllm.runtime.core_plan import Plan
 from gllm.runtime.input_data import StagedRows
 from gllm.runtime.sequence import GenerationSequence
-from mm_reference import assert_media_rows_equal, media_rows
+from mm_reference import assert_media_rows_equal, media_rows, mrope_segments
+from mm_slots import remote_media
 
 IMG, VID = 126, 127
 PAGE = 4
@@ -58,7 +57,7 @@ def _requests(rng, n, tps):
         if spans:
             mask = torch.isin(torch.tensor(tokens), torch.tensor([IMG, VID]))
             seq._media = remote_media(mask, spans, keys)
-            seq.mrope_table, seq.mrope_delta = mrope.segments(
+            seq.mrope_table, seq.mrope_delta = mrope_segments(
                 tokens, grids["image"], grids["video"], image_token_id=IMG,
                 video_token_id=VID, spatial_merge_size=1, tokens_per_second=tps)
         seqs.append(seq)
