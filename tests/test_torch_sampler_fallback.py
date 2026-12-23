@@ -216,8 +216,7 @@ def test_target_chunking_preserves_batch_temperature_gate(chunk_requests, width)
     runner = MtpMixin()
     vocab = 4
     runner._TARGET_P_CHUNK_BYTES = (
-        (runner._TARGET_P_BYTES_PER_ELEMENT + runner._TARGET_FILTER_BYTES_PER_ELEMENT)
-        * vocab * width * chunk_requests
+        runner._TARGET_P_BYTES_PER_ELEMENT * vocab * width * chunk_requests
     )
     logits = torch.tensor([[0., -1., -2., -3.]] * 3)
     temps = torch.tensor([[1.+5e-6], [1.], [.6]])
@@ -263,15 +262,14 @@ def test_target_bf16_mixed_greedy_scaling_tie_matches_ordinary(monkeypatch, samp
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("top_k", [2, 64])
 @pytest.mark.parametrize("top_p", [.9])
-@pytest.mark.parametrize("capacity", [84, None])
-def test_target_matches_reference_and_independent_groups(device, dtype, top_k, top_p, capacity):
+def test_target_matches_reference_and_independent_groups(device, dtype, top_k, top_p):
     values = [[2.-i/16 for i in range(129)], [0.]*129]
     logits = torch.tensor(values, dtype=dtype, device=device)
     temps = torch.full((2, 1), .6, dtype=dtype, device=device)
     ks = torch.full((2,), top_k, dtype=torch.int32, device=device)
     ps = torch.full((2,), top_p, dtype=dtype, device=device)
     original = logits.clone()
-    p = target_probs(logits, temps, ks, ps, capacity=capacity)
+    p = target_probs(logits, temps, ks, ps)
     expected = reference_target_probs(logits, temps, ks, ps)
     assert torch.equal(p > 0, expected > 0)
     torch.testing.assert_close(p, expected, atol=1e-7, rtol=1e-6)
@@ -279,10 +277,7 @@ def test_target_matches_reference_and_independent_groups(device, dtype, top_k, t
     assert p[1].gt(0).all()
 
 
-@pytest.mark.parametrize("k,temperature", [
-    (-1, .6), (1, 1e-5), (20, 1.00001e-5), (64, 0.), (65, 1e-6),
-])
-def test_target_capacity_routes_from_staged_parameters(k, temperature):
+def test_target_routing_reads_staged_parameters():
     from types import SimpleNamespace
     from gllm.speculative.mtp import MtpMixin
     from staged_steps import staged_verify_step
@@ -290,34 +285,22 @@ def test_target_capacity_routes_from_staged_parameters(k, temperature):
     runner = MtpMixin()
     runner.memory_manager = SimpleNamespace(vocab_size=129, dtype=torch.float32)
 
-    def routing(seqs):
+    def routing(*settings):
+        seqs = [SimpleNamespace(temperature=t, top_k=k, top_p=1.) for t, k in settings]
         runner._mtp_staged_step = staged_verify_step(seqs, 129, 2, ctx=[1] * len(seqs),
                                                      device="cpu")
-        sampling = runner._mtp_target_sampling(len(seqs))
-        return sampling[4], sampling[6]
+        has_greedy, need_temperature = runner._mtp_target_sampling(len(seqs))[3:]
+        return has_greedy, need_temperature
 
-    def capacity(seqs):
-        return routing(seqs)[0]
-
-    seqs = [SimpleNamespace(temperature=temperature, top_k=k, top_p=1.0)]
-    effective_k = 1 if temperature == 0 else (129 if k == -1 else k)
-    expected = min(effective_k + 64, 129) if effective_k <= 64 else None
-    assert capacity(seqs) == expected
-    # Temperature zero stages top-k 1 whatever the request's own top-k.
-    seqs[0].temperature = 0.
-    assert capacity(seqs) == 65
-    seqs.append(SimpleNamespace(temperature=1., top_k=-1, top_p=1.0))
-    assert routing(seqs) == (None, (True, False))
-    # Only the limits some row has are filtered for.
-    assert routing(seqs[1:]) == (None, (False, False))
-    seqs[1].top_p = .9
-    assert routing(seqs[1:]) == (None, (False, True))
+    assert routing((1., -1)) == (False, False)
+    assert routing((1., 20), (.6, 20)) == (False, True)
+    # Temperature zero stages top-k 1 at temperature 1 whatever the
+    # request's own top-k.
+    assert routing((0., 64), (1., -1)) == (True, False)
 
 
-@pytest.mark.parametrize("capacity,k,chunk_requests", [
-    (None, 0, 1), (None, 3, 3), (2, 1, 1), (2, 3, 3),
-])
-def test_target_accept_residual_preserves_selected_global_ids(capacity, k, chunk_requests):
+@pytest.mark.parametrize("k,chunk_requests", [(0, 1), (1, 1), (3, 3)])
+def test_target_accept_residual_preserves_selected_global_ids(k, chunk_requests):
     from gllm.speculative.mtp import MtpMixin
     runner = MtpMixin()
     n, width, vocab = 3, k+1, 4
@@ -328,13 +311,10 @@ def test_target_accept_residual_preserves_selected_global_ids(capacity, k, chunk
     drafts = torch.zeros(n, k, dtype=torch.long)
     q_d = torch.ones(n, k)
     uniforms = torch.full((n, k), .99)
-    bytes_per_element = runner._TARGET_P_BYTES_PER_ELEMENT
-    if capacity is None:
-        bytes_per_element += runner._TARGET_FILTER_BYTES_PER_ELEMENT
-    runner._TARGET_P_CHUNK_BYTES = bytes_per_element * vocab * width * chunk_requests
+    runner._TARGET_P_CHUNK_BYTES = runner._TARGET_P_BYTES_PER_ELEMENT * vocab * width * chunk_requests
     expected_na, expected_p = reference_accept(logits, temps, ks, ps, drafts, q_d, uniforms)
     accepted, p = runner._mtp_target_accept(
-        logits, temps, ks, ps, drafts, q_d, uniforms, capacity=capacity)
+        logits, temps, ks, ps, drafts, q_d, uniforms)
     assert torch.equal(accepted, expected_na)
     torch.testing.assert_close(p, expected_p, atol=0, rtol=0)
     q = torch.tensor([[.8, .2, 0., 0.]]*n) if k else None
@@ -347,8 +327,7 @@ def test_target_accept_residual_preserves_selected_global_ids(capacity, k, chunk
 @pytest.mark.parametrize("dtype,direction", [
     (torch.float32, -1), (torch.bfloat16, 0), (torch.float32, 1),
 ])
-@pytest.mark.parametrize("capacity", [3, None])
-def test_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction, capacity):
+def test_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction):
     from gllm.speculative.mtp import MtpMixin
     logits = torch.tensor([[0., -.5, -1., -5.], [1.21875, 1.2265625, -1000., -1000.]], dtype=dtype)
     temps = torch.tensor([[1.], [.6]], dtype=dtype)
@@ -356,7 +335,7 @@ def test_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction, cap
     if direction:
         ps = torch.nextafter(ps, torch.full_like(ps, 0. if direction < 0 else float("inf")))
     ks = torch.tensor([2, 1])
-    actual = target_probs(logits, temps, ks, ps, capacity=capacity)
+    actual = target_probs(logits, temps, ks, ps)
     expected = reference_target_probs(logits, temps, ks, ps)
     assert torch.equal(actual > 0, expected > 0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)

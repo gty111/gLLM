@@ -258,16 +258,14 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     runner._drafter = _StubDrafter(runner, propose)
     accept, seen = runner._mtp_target_accept, []
 
-    def inspect(values, temps, ks, ps, *args, capacity, **kwargs):
-        expected_capacity = top_k + 64 if top_k == 20 else None
-        assert capacity == expected_capacity
+    def inspect(values, temps, ks, ps, *args, **kwargs):
         torch.testing.assert_close(temps, data.temperature[:, None].repeat_interleave(4, 0),
                                    atol=0, rtol=0)
         torch.testing.assert_close(ks, data.top_k.repeat_interleave(4), atol=0, rtol=0)
         torch.testing.assert_close(ps, data.top_p.repeat_interleave(4), atol=0, rtol=0)
-        result = accept(values, temps, ks, ps, *args, capacity=capacity, **kwargs)
+        result = accept(values, temps, ks, ps, *args, **kwargs)
         _assert_target_p(result[1], expected)
-        seen.append(capacity)
+        seen.append(result)
         return result
 
     runner._mtp_target_accept = inspect
@@ -280,9 +278,8 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
 
 
 @cuda
-@pytest.mark.parametrize("limits", [(True, True), (False, False)])
 @pytest.mark.parametrize("sparse_q,dtype", [(False, torch.float32), (True, torch.bfloat16)])
-def test_target_acceptance_helpers_replay_changed_inputs(sparse_q, dtype, limits):
+def test_target_acceptance_helpers_replay_changed_inputs(sparse_q, dtype):
     """Synthetic acceptance/probability graph; no target backbone or weights."""
     runner = MtpMixin()
     n, k, vocab = 4, 2, 129
@@ -306,8 +303,7 @@ def test_target_acceptance_helpers_replay_changed_inputs(sparse_q, dtype, limits
 
     def run():
         q_d = runner._mtp_q_drawn(q, drafts)
-        na, p_row = runner._mtp_target_accept(logits, temps, ks, ps, drafts, q_d, u,
-                                              limits=limits)
+        na, p_row = runner._mtp_target_accept(logits, temps, ks, ps, drafts, q_d, u)
         q_row = runner._mtp_q_row(q, na.long().clamp(max=k - 1), vocab)
         residual = torch.where((na < k).unsqueeze(1),
                                (p_row - q_row).clamp_min(0), p_row)
@@ -430,9 +426,8 @@ def test_target_temperature_gate_matches_real_ordinary_entry(
 
 
 @cuda
-@pytest.mark.parametrize("cap", [84, None])
-@pytest.mark.parametrize("dtype,sparse_q", [(torch.float32, True), (torch.bfloat16, False)])
-def test_target_accept_replays_without_scalar_reads(dtype, sparse_q, cap):
+@pytest.mark.parametrize("dtype,sparse_q", [(torch.float16, True), (torch.bfloat16, False)])
+def test_target_accept_replays_without_scalar_reads(dtype, sparse_q):
     runner = MtpMixin()
     n, k, vocab = 3, 3, 129
     dev = "cuda"
@@ -453,7 +448,7 @@ def test_target_accept_replays_without_scalar_reads(dtype, sparse_q, cap):
     u = torch.tensor([[.99, .1, .1], [.1, .99, .1], [.01, .01, .01]], device=dev)
     def execute():
         na, p = runner._mtp_target_accept(
-            logits, temps, ks, ps, drafts, q_d, u, capacity=cap)
+            logits, temps, ks, ps, drafts, q_d, u)
         q_row = runner._mtp_q_row(dist, na.clamp(max=k-1), vocab)
         weights = runner._mtp_target_residual(p, q_row, na == k)
         tokens = torch.multinomial(weights, 1).squeeze(1)
@@ -526,16 +521,11 @@ def test_target_accept_matches_reference_over_a_real_vocabulary(limits, dtype):
     q_d = torch.linspace(.05, 1., n * k, device="cuda").view(n, k)
     u = torch.rand((n, k), device="cuda", generator=generator)
     expected_na, expected = reference_accept(logits, temps, ks, ps, drafts, q_d, u)
-    na, actual = MtpMixin()._mtp_target_accept(
-        logits, temps, ks, ps, drafts, q_d, u,
-        limits=(any(0 < a for a, _ in rows), any(b < 1 for _, b in rows)))
+    na, actual = MtpMixin()._mtp_target_accept(logits, temps, ks, ps, drafts, q_d, u)
     assert torch.equal(na, expected_na)
     assert 0 < int(na.sum()) < n * k
-    # The kept sets may differ only by the tie group on the top-p boundary,
-    # whose cumulative mass equals p up to float rounding.
-    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-3)
-    unlimited_p = torch.tensor([b >= 1 for _, b in rows], device="cuda")
-    assert torch.equal((actual > 0)[unlimited_p], (expected > 0)[unlimited_p])
+    assert torch.equal(actual > 0, expected > 0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=2e-6)
 
 
 @cuda
@@ -551,3 +541,33 @@ def test_unlimited_target_row_keeps_every_token_beside_limited_rows():
     expected = reference_target_probs(logits, torch.ones(2, 1, device="cuda"), ks, ps)
     assert bool((actual[0] > 0).all())
     _assert_target_p(actual, expected)
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("shape", ["flat", "peaked", "one", "equal"])
+def test_cutoff_and_mass_match_sorting(dtype, shape):
+    """The cutoff is exact, however many values lie above it: on a peaked row
+    a large top-k reaches probabilities many histogram passes down."""
+    from gllm.speculative.compact_target import _cutoff_mass_torch, cutoff_mass
+
+    vocab = 40001
+    limits = [(vocab, 1.), (-1, 0.), (1, 1.), (20, .95), (200, .3), (-1, .95), (-1, .9999),
+              (3, .5), (5000, 1.), (39000, .99), (vocab - 1, 1.)]
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    logits = torch.randn(len(limits), vocab, device="cuda", generator=generator) * 3
+    if shape == "peaked":
+        logits[:, 7:40] += 25
+    elif shape == "one":
+        logits[:, 7] = 60
+    elif shape == "equal":
+        logits.zero_()
+    probs = logits.to(dtype).softmax(-1)
+    ks = torch.tensor([k for k, _ in limits], dtype=torch.int32, device="cuda")
+    ps = torch.tensor([p for _, p in limits], device="cuda")
+    cutoff, mass = cutoff_mass(probs, ks, ps)
+    expected_cutoff, expected_mass = _cutoff_mass_torch(probs, ks, ps)
+    positive = probs > 0
+    assert torch.equal((probs >= cutoff[:, None]) & positive,
+                       (probs >= expected_cutoff[:, None]) & positive)
+    torch.testing.assert_close(mass, expected_mass, atol=0, rtol=2e-6)

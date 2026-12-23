@@ -31,11 +31,7 @@ from gllm.runtime.input_data import InputData, RowLayout
 from gllm.runtime.input_kernels import RowField
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
-from gllm.speculative.compact_target import (
-    accept_and_select,
-    filtered_cutoff_mass,
-    window_cutoff_mass,
-)
+from gllm.speculative.compact_target import accept_and_select, cutoff_mass
 from gllm.speculative.drafter import DraftRequest
 from gllm.speculative.repetition_penalty import SpeculativeRepetitionPenalty
 from gllm.utils import async_tensor_h2d
@@ -335,22 +331,10 @@ class MtpMixin:
         return tok
 
     def _mtp_probs_from_logits(self, logits, nd: int):
-        """Apply the verify rows' sampling transform (temp -> softmax ->
-        top-k/top-p renorm) to ``logits`` [nd, vocab], returning proposal
-        probabilities q. Target p follows the ordinary joint contract
-        independently; q need only describe the actual draft draws.
-        """
-        from flashinfer.sampling import top_k_renorm_prob, top_p_renorm_prob
-
-        temps, top_ks, top_ps = self._mtp_sample_params(nd)
-        probs = torch.softmax(logits.float() / temps, dim=-1)
-        # Renorm only when some row restricts, read from the host copy.
-        host_ks, host_ps = self._mtp_host_top_ks(nd), self._mtp_host_top_ps(nd)
-        if (host_ks < self.memory_manager.vocab_size).any():
-            probs = top_k_renorm_prob(probs, top_ks)
-        if (host_ps < 1.0).any():
-            probs = top_p_renorm_prob(probs, top_ps)
-        return probs
+        """Proposal probabilities q ``[nd, vocab]`` of the verify rows' draft
+        ``logits`` under their sampling settings. Target p follows ordinary
+        sampling independently; q need only describe the actual draws."""
+        return self._mtp_probs_static(logits, *self._mtp_sample_params(nd))
 
     def _mtp_chained(self) -> bool:
         """Whether this speculative step continues the one in flight on the
@@ -413,21 +397,12 @@ class MtpMixin:
 
     def _mtp_target_sampling(self, nd: int):
         """Target p's inputs: ``(temps, top_ks, top_ps)`` on the device, and
-        the host routing of the batch -- whether a row is greedy, the candidate
-        window when every top-k is small (else ``None``), whether any row
-        scales by temperature (as :func:`~gllm.runtime.input_data.sample_flags`,
-        resolved once so chunking cannot change a row's transform) and
-        whether any row limits top-k and top-p."""
+        from the host whether a row is greedy and whether any row scales by
+        temperature (as :func:`~gllm.runtime.input_data.sample_flags`,
+        resolved once so chunking cannot change a row's transform)."""
         host_temps, host_ks, temps, top_ks, top_ps = self._mtp_staged_sampling(nd)
-        capacity = None
-        if ((host_ks > 0) & (host_ks <= self._TARGET_TOP_K_LIMIT)).all():
-            capacity = min(int(host_ks.max()) + self._SPARSE_TIE_MARGIN,
-                           self.memory_manager.vocab_size)
-        host_ps = self._mtp_host_top_ps(nd)
-        limits = (bool(((host_ks > 0) & (host_ks < self.memory_manager.vocab_size)).any()),
-                  bool(((host_ps > 0) & (host_ps < 1)).any()))
-        return (temps, top_ks, top_ps, bool((host_ks == 1).any()), capacity,
-                bool((np.abs(host_temps - 1.0) > 1e-5).any()), limits)
+        return (temps, top_ks, top_ps, bool((host_ks == 1).any()),
+                bool((np.abs(host_temps - 1.0) > 1e-5).any()))
 
     def _mtp_sample_params(self, nd: int):
         """The draft's ``(temps[nd,1], top_ks[nd], top_ps[nd])`` for the
@@ -458,19 +433,12 @@ class MtpMixin:
         return plan.sampling[n:n + nd].view(np.float32)
 
     def _mtp_probs_static(self, logits, temps, top_ks, top_ps):
-        """Graph-safe variant of ``_mtp_probs_from_logits``: all inputs are
-        static GPU tensors (no python seq list, no ``.item()`` guards) so the
-        whole thing is CUDA-graph capturable. Always applies top-k/top-p renorm
-        kernels unconditionally (a seq that doesn't restrict passes top_k=vocab /
-        top_p=1, which the kernels treat as no-ops). ``temps`` [n,1], ``top_ks``
-        [n] int32, ``top_ps`` [n] float32.
-        """
-        from flashinfer.sampling import top_k_renorm_prob, top_p_renorm_prob
-
-        probs = torch.softmax(logits.float() / temps, dim=-1)
-        probs = top_k_renorm_prob(probs, top_ks)
-        probs = top_p_renorm_prob(probs, top_ps)
-        return probs
+        """The filtered, normalized distribution of each row, ``[n, vocab]``
+        f32. ``temps`` is ``[n, 1]``. No scalar reads, so CUDA graphs capture
+        it."""
+        probs = logits.div(temps.to(logits.dtype)).softmax(-1)
+        cutoff, mass = cutoff_mass(probs, top_ks, top_ps)
+        return torch.where(probs >= cutoff[:, None], probs / mass[:, None], 0.)
 
     @contextlib.contextmanager
     def mtp_profile_step(self):
@@ -505,7 +473,7 @@ class MtpMixin:
         rows = nd * (1 + k)
 
         def params(n, *, param_dtype=torch.float32):
-            # Unrestricted top-k with a top-p cut: the dense draft q, both renorms.
+            # Unrestricted top-k: the draft q is dense.
             return (
                 torch.ones((n, 1), dtype=param_dtype, device=dev),
                 torch.full((n,), vocab, dtype=torch.int32, device=dev),
@@ -529,35 +497,28 @@ class MtpMixin:
             u = torch.zeros((nd, k), device=dev)
             q_drawn = q.gather(2, drafts.unsqueeze(-1)).squeeze(-1)
             q_dist = MtpQDist(dense=q)
-            # Run the accept with both filters and with the candidate window,
-            # and the selected residual, before allocating the cache arena.
-            capacity = min(self._TARGET_TOP_K_LIMIT + self._SPARSE_TIE_MARGIN, vocab)
-            for cap in (None, capacity):
-                target_params = params(rows, param_dtype=self.memory_manager.dtype)
-                if cap is not None:
-                    target_params[1].fill_(min(self._TARGET_TOP_K_LIMIT, vocab))
-                na, p_row = self._mtp_target_accept(
-                    v_logits, *target_params, drafts, q_drawn, u, capacity=cap,
-                    has_greedy=False,
-                )
-                q_row = self._mtp_q_row(q_dist, na.clamp(max=k-1), vocab)
-                resid = self._mtp_target_residual(p_row, q_row, na == k)
-                sampled = torch.multinomial(resid, 1)
-                del na, p_row, q_row, resid, sampled, target_params
+            # The accept and the selected residual, before allocating the
+            # cache arena.
+            na, p_row = self._mtp_target_accept(
+                v_logits, *params(rows, param_dtype=self.memory_manager.dtype),
+                drafts, q_drawn, u, has_greedy=False,
+            )
+            q_row = self._mtp_q_row(q_dist, na.clamp(max=k-1), vocab)
+            resid = self._mtp_target_residual(p_row, q_row, na == k)
+            torch.multinomial(resid, 1)
+            del na, p_row, q_row, resid
             del q_dist, q_drawn, drafts, u
         torch.cuda.synchronize()
         del q, v_logits
 
     # Planning allowance for the target accept, per element of a chunk's
-    # ``[rows, vocab]`` logits: the scaled logits and their probabilities
-    # (the kernels read them in place), and for the top-k / top-p filters the
-    # float probabilities and one filter's result. This is not a measured
-    # allocator bound: arena profiling must exercise the same transforms and
-    # residual lifetimes. One complete request is the minimum block even if
-    # it exceeds this budget.
+    # ``[rows, vocab]`` logits: the scaled logits and their probabilities,
+    # which the kernels read in place. This is not a measured allocator
+    # bound: arena profiling must exercise the same transforms and residual
+    # lifetimes. One complete request is the minimum block even if it exceeds
+    # this budget.
     _TARGET_P_CHUNK_BYTES = 512 << 20
     _TARGET_P_BYTES_PER_ELEMENT = 4
-    _TARGET_FILTER_BYTES_PER_ELEMENT = 8
 
     @staticmethod
     def _mtp_q_drawn(q_dist, drafts):
@@ -584,12 +545,9 @@ class MtpMixin:
         return result.scatter_(1, indices, vals)
 
 
-    _TARGET_TOP_K_LIMIT = 64
-
     @staticmethod
     def _mtp_target_stats(
-        logits, temps, top_ks, top_ps, *,
-        capacity=None, limits=(True, True), need_temperature=True, has_greedy=True,
+        logits, temps, top_ks, top_ps, *, need_temperature=True, has_greedy=True,
     ):
         """Target p of each row as ``(probs, cutoff, mass, greedy_ids)``.
 
@@ -605,16 +563,12 @@ class MtpMixin:
         probs = scaled.softmax(-1)
         greedy_ids = torch.where(top_ks == 1, scaled.argmax(-1), -1) if has_greedy else None
         del scaled
-        if capacity is None:
-            cutoff, mass = filtered_cutoff_mass(probs, top_ks, top_ps, *limits)
-        else:
-            values = probs.topk(min(capacity, probs.shape[-1]), dim=-1, sorted=True).values
-            cutoff, mass = window_cutoff_mass(probs, values.float(), top_ks, top_ps)
+        cutoff, mass = cutoff_mass(probs, top_ks, top_ps)
         return probs, cutoff, mass, greedy_ids
 
     def _mtp_target_accept(
         self, logits, temps, top_ks, top_ps, drafts, q_d, u, *,
-        capacity=None, limits=(True, True), need_temperature=True, has_greedy=True,
+        need_temperature=True, has_greedy=True,
     ):
         """Rejection accept against the target distribution p.
 
@@ -622,16 +576,11 @@ class MtpMixin:
         ``[nd, k]``: accept a draft with probability ``min(1, p/q)``. Returns
         the accepted count ``[nd]`` and p on the row where each request stops
         ``[nd, vocab]`` (its residual or bonus row).
-
-        ``capacity`` is the candidate window when every top-k is small.
-        Otherwise ``limits`` says whether any row limits top-k and top-p.
         """
         nd, k = drafts.shape
         width, vocab = k + 1, logits.shape[-1]
-        element_bytes = self._TARGET_P_BYTES_PER_ELEMENT
-        if capacity is None and any(limits):
-            element_bytes += self._TARGET_FILTER_BYTES_PER_ELEMENT
-        per = max(self._TARGET_P_CHUNK_BYTES // (element_bytes * vocab * width), 1)
+        per = max(self._TARGET_P_CHUNK_BYTES
+                  // (self._TARGET_P_BYTES_PER_ELEMENT * vocab * width), 1)
         accepted = torch.empty(nd, dtype=torch.int64, device=logits.device)
         p_row = torch.empty((nd, vocab), dtype=torch.float32, device=logits.device)
         for a in range(0, nd, per):
@@ -639,7 +588,6 @@ class MtpMixin:
             rows = slice(a * width, b * width)
             probs, cutoff, mass, greedy_ids = self._mtp_target_stats(
                 logits[rows], temps[rows], top_ks[rows], top_ps[rows],
-                capacity=capacity, limits=limits,
                 need_temperature=need_temperature, has_greedy=has_greedy,
             )
             accept_and_select(
@@ -1378,14 +1326,12 @@ class MtpMixin:
 
         # Target p follows ordinary sampling; proposal q records the actual
         # draft distribution and may have a smaller or different support.
-        # p uses original masses and full tie support; how its cutoff is found
-        # is routed from host request parameters.
+        # p uses original masses and full tie support.
         p_inputs = None
-        target_capacity = None
         if _use_rej:
             num_v = nd * (1 + kk)
-            (temps, top_ks, top_ps, target_has_greedy, target_capacity,
-             target_need_temperature, target_limits) = self._mtp_target_sampling(nd)
+            (temps, top_ks, top_ps, target_has_greedy,
+             target_need_temperature) = self._mtp_target_sampling(nd)
             rep = 1 + kk
             p_inputs = (
                 v_logits[:num_v], temps.repeat_interleave(rep, dim=0),
@@ -1434,16 +1380,16 @@ class MtpMixin:
                 u = torch.rand((nd, kk), generator=gen, device=dev)
                 na_gpu, p_row = self._mtp_target_accept(
                     *p_inputs, d_gpu, q_d, u,
-                    need_temperature=target_need_temperature, capacity=target_capacity,
-                    limits=target_limits, has_greedy=target_has_greedy,
+                    need_temperature=target_need_temperature,
+                    has_greedy=target_has_greedy,
                 )
             else:
                 d_gpu = None
                 empty = torch.empty((nd, 0), device=dev)
                 na_gpu, p_row = self._mtp_target_accept(
                     *p_inputs, empty.long(), empty, empty,
-                    need_temperature=target_need_temperature, capacity=target_capacity,
-                    limits=target_limits, has_greedy=target_has_greedy,
+                    need_temperature=target_need_temperature,
+                    has_greedy=target_has_greedy,
                 )
             na_l = na_gpu.to(torch.long)
             # q stays the actual proposal distribution, aligned by global ID.

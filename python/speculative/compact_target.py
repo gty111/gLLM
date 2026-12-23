@@ -1,100 +1,83 @@
-"""Fused kernels of the MTP target accept.
+"""Fused kernels of speculative sampling.
 
-A verify row's target p keeps the most probable tokens under the joint
+A sampling distribution keeps the most probable tokens under the joint
 top-k / top-p rule, whole tie groups included, so two numbers describe it:
 the cutoff (the smallest kept probability) and the kept mass. No row is
-filtered or renormalized in memory: the accept reads p only where it is
-needed -- at each draft and on the row where a request stops -- as
-``x / mass if x >= cutoff else 0``.
-
-``window_cutoff_mass`` finds the two numbers from a row's largest
-probabilities, when every top-k is small. ``filtered_cutoff_mass`` takes any
-limits, by reducing FlashInfer's top-k / top-p results.
+sorted, filtered or renormalized in memory: a token's probability is
+``x / mass if x >= cutoff else 0``, read only where it is needed.
 """
 
 import torch
 import triton
 import triton.language as tl
 
-try:
-    from flashinfer.sampling import top_k_renorm_probs, top_p_renorm_probs
-except (ImportError, OSError):  # FlashInfer is unavailable on ROCm.
-    top_k_renorm_probs = top_p_renorm_probs = None
-
 _ROW_BLOCK = 4096
+# Distinct probabilities one pass over a row counts, and tokens per read.
+_BINS = 2048
+_HIST_BLOCK = 8192
+# Bit pattern of 1.0. A positive probability's pattern, read as an integer,
+# lies in [1, _ONE] and orders like its value.
+_ONE = {torch.bfloat16: 0x3F80, torch.float16: 0x3C00}
 
 
 @triton.jit
-def _max_combine(a, b):
-    return tl.maximum(a, b)
+def _from_bits(bits, BF16: tl.constexpr):
+    if BF16:
+        return bits.to(tl.int16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+    else:
+        return bits.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
 
 
 @triton.jit
-def _window_kernel(values, top_ks, top_ps, cutoff, mass, WIDTH, BLOCK: tl.constexpr):
-    """Per row: cutoff = the smallest kept window value, mass = their sum.
+def _cutoff_kernel(bits, stride, top_ks, top_ps, cutoff, mass, VOCAB, ONE: tl.constexpr,
+                   BF16: tl.constexpr, BINS: tl.constexpr, BLOCK: tl.constexpr):
+    """Per row: the cutoff and the kept mass, exactly.
 
-    A token is kept when its whole tie group starts within top-k and the
-    mass of the more probable groups is below top-p (or top-p is off)."""
+    A 16-bit probability takes so few values that a histogram can hold one
+    bin per value. Each pass counts the next ``BINS`` values in descending
+    order and stops at the first one where the running count reaches top-k
+    or the running mass reaches top-p: the last tie group kept. The first
+    pass nearly always finds it."""
     row = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, BLOCK)
-    valid = offs < WIDTH
-    v = tl.load(values + row * WIDTH + offs, valid, other=0.)
-    prev = tl.load(values + row * WIDTH + offs - 1, valid & (offs > 0), other=0.)
-    starts = (offs == 0) | (v != prev)
-    group = tl.associative_scan(tl.where(starts, offs, 0), 0, _max_combine)
-    # Mass of every more probable group: the exclusive prefix sum at the
-    # group's first token (prefix sums never decrease, so the running max
-    # over group starts carries it to the whole group).
-    above = tl.associative_scan(tl.where(starts, tl.cumsum(prev, 0), 0.), 0, _max_combine)
+    base = bits + row * stride
     k = tl.load(top_ks + row)
     p = tl.load(top_ps + row).to(tl.float32)
-    keep = valid & (group < k) & (v > 0) & ((p <= 0) | (p >= 1) | (above < p))
-    tl.store(cutoff + row, tl.min(tl.where(keep, v, float("inf")), 0))
-    tl.store(mass + row, tl.sum(tl.where(keep, v, 0.), 0))
-
-
-@triton.jit
-def _count_kernel(probs, stride, cutoff, mass, WIDTH, VOCAB, BLOCK: tl.constexpr):
-    """Add the kept tokens past the window: they all sit at the cutoff."""
-    row = tl.program_id(0).to(tl.int64)
-    cut = tl.load(cutoff + row)
-    count = tl.zeros([BLOCK], tl.int32)
-    for start in range(0, VOCAB, BLOCK):
-        offs = start + tl.arange(0, BLOCK)
-        x = tl.load(probs + row * stride + offs, offs < VOCAB, other=0.).to(tl.float32)
-        count += ((x >= cut) & (offs < VOCAB)).to(tl.int32)
-    extra = tl.maximum(tl.sum(count, 0) - WIDTH, 0)
-    tl.store(mass + row, tl.load(mass + row) + cut * extra.to(tl.float32))
-
-
-@triton.jit
-def _raise_cutoff_kernel(probs, stride, kept, limited, cutoff, VOCAB, BLOCK: tl.constexpr):
-    """Raise a limited row's cutoff to the smallest probability its filter
-    kept. A filter keeps every token at or above a threshold, so the larger
-    cutoff of two filters keeps exactly the tokens both of them kept."""
-    row = tl.program_id(0).to(tl.int64)
-    if tl.load(limited + row) != 0:
-        low = tl.full([BLOCK], float("inf"), tl.float32)
+    limit_k = (k > 0) & (k < VOCAB)
+    limit_p = (p > 0) & (p < 1)
+    cut = 0.
+    kept = 0.
+    if limit_k | limit_p:
+        k = tl.where(limit_k, k, VOCAB + 1)
+        p = tl.where(limit_p, p, float("inf"))
+        bins = tl.arange(0, BINS)
+        count = 0
+        found = 0
+        for step in range(0, tl.cdiv(ONE, BINS)):
+            if found == 0:
+                top = ONE - step * BINS
+                hist = tl.zeros([BINS], tl.int32)
+                for start in range(0, VOCAB, BLOCK):
+                    offs = start + tl.arange(0, BLOCK)
+                    x = tl.load(base + offs, offs < VOCAB, other=0).to(tl.int32)
+                    hist += tl.histogram(top - x, BINS, mask=x > 0)
+                values = _from_bits(tl.maximum(top - bins, 0), BF16)
+                masses = hist.to(tl.float32) * values
+                counts = count + tl.cumsum(hist, 0)
+                totals = kept + tl.cumsum(masses, 0)
+                last = tl.min(tl.where((counts >= k) | (totals >= p), bins, BINS), 0)
+                count += tl.sum(hist, 0)
+                kept += tl.sum(tl.where(bins <= last, masses, 0.), 0)
+                if last < BINS:
+                    found = 1
+                    cut = tl.sum(tl.where(bins == last, values, 0.), 0)
+    else:
+        total = tl.zeros([BLOCK], tl.float32)
         for start in range(0, VOCAB, BLOCK):
             offs = start + tl.arange(0, BLOCK)
-            inside = offs < VOCAB
-            x = tl.load(probs + row * stride + offs, inside, other=0.).to(tl.float32)
-            keep = (x > 0) & (tl.load(kept + row * VOCAB + offs, inside, other=0.) > 0)
-            low = tl.where(keep, tl.minimum(low, x), low)
-        tl.store(cutoff + row, tl.maximum(tl.load(cutoff + row), tl.min(low, 0)))
-
-
-@triton.jit
-def _mass_kernel(probs, stride, cutoff, mass, VOCAB, BLOCK: tl.constexpr):
-    """Per row: the sum of the probabilities at or above the cutoff."""
-    row = tl.program_id(0).to(tl.int64)
-    cut = tl.load(cutoff + row)
-    total = tl.zeros([BLOCK], tl.float32)
-    for start in range(0, VOCAB, BLOCK):
-        offs = start + tl.arange(0, BLOCK)
-        x = tl.load(probs + row * stride + offs, offs < VOCAB, other=0.).to(tl.float32)
-        total += tl.where(x >= cut, x, 0.)
-    tl.store(mass + row, tl.sum(total, 0))
+            total += _from_bits(tl.load(base + offs, offs < VOCAB, other=0), BF16)
+        kept = tl.sum(total, 0)
+    tl.store(cutoff + row, cut)
+    tl.store(mass + row, kept)
 
 
 @triton.jit
@@ -139,69 +122,35 @@ def _selected_row_kernel(probs, stride, cutoff, mass, greedy, accepted, out, WID
     tl.store(out + seq * VOCAB + offs, p, inside)
 
 
-def _window_cutoff_mass_torch(probs, values, top_ks, top_ps):
-    width = values.shape[1]
-    ranks = torch.arange(width, device=values.device).expand_as(values)
+def _cutoff_mass_torch(probs, top_ks, top_ps):
+    """:func:`cutoff_mass` by sorting each row."""
+    values = probs.float().sort(dim=-1, descending=True).values
+    top_ks = torch.where(top_ks <= 0, values.shape[1], top_ks)
+    ranks = torch.arange(values.shape[1], device=values.device).expand_as(values)
     starts = torch.cat((torch.ones_like(values[:, :1], dtype=torch.bool),
                         values[:, 1:] != values[:, :-1]), dim=1)
     groups = torch.where(starts, ranks, 0).cummax(1).values
-    cumulative = values.cumsum(1)
-    above = cumulative.gather(1, (groups - 1).clamp_min_(0))
+    above = values.cumsum(1).gather(1, (groups - 1).clamp_min_(0))
     above.masked_fill_(groups == 0, 0.)
     keep = (groups < top_ks[:, None]) & (values > 0)
     keep &= ((top_ps[:, None] <= 0) | (top_ps[:, None] >= 1)
              | (above < top_ps[:, None]))
-    cutoff = torch.where(keep, values, torch.inf).amin(1, keepdim=True)
-    count = (probs >= cutoff).sum(1, keepdim=True, dtype=torch.int32)
-    mass = torch.where(keep, values, 0.).sum(1, keepdim=True)
-    mass += cutoff * (count - width).clamp_min_(0)
-    return cutoff.view(-1), mass.view(-1)
+    return (torch.where(keep, values, torch.inf).amin(1),
+            torch.where(keep, values, 0.).sum(1))
 
 
-def window_cutoff_mass(probs, values, top_ks, top_ps):
-    """``(cutoff, mass)`` of each row (``[rows]``, f32) of ``probs``,
-    given its sorted top ``values``."""
-    if not probs.is_cuda:
-        return _window_cutoff_mass_torch(probs, values, top_ks, top_ps)
-    rows, width = values.shape
+def cutoff_mass(probs, top_ks, top_ps):
+    """``(cutoff, mass)`` (``[rows]``, f32) of each row of ``probs`` under its
+    joint top-k / top-p limits. A top-k outside ``(0, vocab)`` or a top-p
+    outside ``(0, 1)`` does not limit its row."""
+    if not probs.is_cuda or probs.dtype not in _ONE:
+        return _cutoff_mass_torch(probs, top_ks, top_ps)
+    rows, vocab = probs.shape
     cutoff = torch.empty(rows, dtype=torch.float32, device=probs.device)
     mass = torch.empty_like(cutoff)
-    _window_kernel[(rows,)](values, top_ks, top_ps, cutoff, mass, width,
-                            BLOCK=triton.next_power_of_2(width))
-    _count_kernel[(rows,)](probs, probs.stride(0), cutoff, mass, width, probs.shape[1],
-                           BLOCK=_ROW_BLOCK)
-    return cutoff, mass
-
-
-def filtered_cutoff_mass(probs, top_ks, top_ps, limit_k=True, limit_p=True):
-    """:func:`window_cutoff_mass` for any top-k / top-p.
-
-    ``limit_k`` / ``limit_p`` say whether any row has that limit; a filter no
-    row needs is skipped. Rows without a limit (top-k outside ``(0, vocab)``,
-    top-p outside ``(0, 1)``) keep every token even beside limited ones: the
-    filter itself would drop tokens whose mass rounds away at a top-p of 1.
-    """
-    rows, vocab = probs.shape
-    if not probs.is_cuda or (top_p_renorm_probs is None and (limit_k or limit_p)):
-        values = probs.float().sort(dim=-1, descending=True).values
-        return _window_cutoff_mass_torch(
-            probs, values, torch.where(top_ks <= 0, vocab, top_ks), top_ps)
-    cutoff = torch.zeros(rows, dtype=torch.float32, device=probs.device)
-    mass = torch.empty_like(cutoff)
-    wide = probs.float() if limit_k or limit_p else None
-    if limit_k:
-        limited = (top_ks > 0) & (top_ks < vocab)
-        kept = top_k_renorm_probs(wide, torch.where(limited, top_ks, vocab).to(torch.int32))
-        _raise_cutoff_kernel[(rows,)](probs, probs.stride(0), kept, limited.to(torch.uint8),
-                                      cutoff, vocab, BLOCK=_ROW_BLOCK)
-        del kept
-    if limit_p:
-        limited = (top_ps > 0) & (top_ps < 1)
-        kept = top_p_renorm_probs(wide, torch.where(limited, top_ps, 1.).float())
-        _raise_cutoff_kernel[(rows,)](probs, probs.stride(0), kept, limited.to(torch.uint8),
-                                      cutoff, vocab, BLOCK=_ROW_BLOCK)
-        del kept
-    _mass_kernel[(rows,)](probs, probs.stride(0), cutoff, mass, vocab, BLOCK=_ROW_BLOCK)
+    _cutoff_kernel[(rows,)](
+        probs.view(torch.int16), probs.stride(0), top_ks, top_ps, cutoff, mass, vocab,
+        ONE=_ONE[probs.dtype], BF16=probs.dtype == torch.bfloat16, BINS=_BINS, BLOCK=_HIST_BLOCK)
     return cutoff, mass
 
 
