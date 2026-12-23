@@ -13,6 +13,7 @@ from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.relay import DraftSeeds
+from mtp_reference import reference_accept, reference_target_probs, target_probs
 from staged_steps import sample_rows, staged_verify_step
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -279,12 +280,13 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
 
 
 @cuda
+@pytest.mark.parametrize("limits", [(True, True), (False, False)])
 @pytest.mark.parametrize("sparse_q,dtype", [(False, torch.float32), (True, torch.bfloat16)])
-def test_target_acceptance_helpers_replay_changed_inputs(sparse_q, dtype):
+def test_target_acceptance_helpers_replay_changed_inputs(sparse_q, dtype, limits):
     """Synthetic acceptance/probability graph; no target backbone or weights."""
     runner = MtpMixin()
     n, k, vocab = 4, 2, 129
-    runner._DENSE_P_CHUNK_BYTES = runner._TARGET_P_WORK_BYTES_PER_ELEMENT * vocab * (k + 1) * 2
+    runner._TARGET_P_CHUNK_BYTES = runner._TARGET_P_BYTES_PER_ELEMENT * vocab * (k + 1) * 2
     probabilities = torch.zeros(n, k + 1, vocab, device="cuda")
     probabilities[..., 0] = .2
     probabilities[..., 1] = .3
@@ -304,7 +306,8 @@ def test_target_acceptance_helpers_replay_changed_inputs(sparse_q, dtype):
 
     def run():
         q_d = runner._mtp_q_drawn(q, drafts)
-        na, p_row = runner._mtp_dense_accept(logits, temps, ks, ps, drafts, q_d, u)
+        na, p_row = runner._mtp_target_accept(logits, temps, ks, ps, drafts, q_d, u,
+                                              limits=limits)
         q_row = runner._mtp_q_row(q, na.long().clamp(max=k - 1), vocab)
         residual = torch.where((na < k).unsqueeze(1),
                                (p_row - q_row).clamp_min(0), p_row)
@@ -362,7 +365,7 @@ def test_one_proposal_first_output_matches_full_target_distribution(sparse_q):
     else:
         q = MtpQDist(dense=q_row.unsqueeze(1))
     logits = p.log().expand(n * 2, vocab).contiguous()
-    na, target = runner._mtp_dense_accept(
+    na, target = runner._mtp_target_accept(
         logits, torch.ones(n * 2, 1, device="cuda"),
         torch.full((n * 2,), vocab, device="cuda"),
         torch.ones(n * 2, device="cuda"), drafts,
@@ -421,20 +424,19 @@ def test_target_temperature_gate_matches_real_ordinary_entry(
     expected[greedy, tokens[greedy]] = 1
     need_temperature = data.sample_flags.temperature
     original = logits.clone()
-    actual = MtpMixin._mtp_target_probs_static(
-        logits, temps[:, None], ks, ps, need_temperature=need_temperature)
-    torch.testing.assert_close(actual, expected, atol=0., rtol=0.)
-    assert torch.equal(actual > 0, expected > 0)
+    actual = target_probs(logits, temps[:, None], ks, ps, need_temperature=need_temperature)
+    _assert_target_p(actual, expected)
     torch.testing.assert_close(logits, original, atol=0., rtol=0.)
 
 
 @cuda
+@pytest.mark.parametrize("cap", [84, None])
 @pytest.mark.parametrize("dtype,sparse_q", [(torch.float32, True), (torch.bfloat16, False)])
-def test_compact_target_shared_accept_replays_without_scalar_reads(dtype, sparse_q):
+def test_target_accept_replays_without_scalar_reads(dtype, sparse_q, cap):
     runner = MtpMixin()
-    n, k, vocab, cap = 3, 3, 129, 84
+    n, k, vocab = 3, 3, 129
     dev = "cuda"
-    runner._DENSE_P_CHUNK_BYTES = runner._COMPACT_P_WORK_BYTES_PER_ELEMENT*vocab*(k+1)
+    runner._TARGET_P_CHUNK_BYTES = runner._TARGET_P_BYTES_PER_ELEMENT*vocab*(k+1)
     logits = torch.linspace(2, -10, vocab, dtype=dtype, device=dev).repeat(n*(k+1), 1)
     temps = torch.full((n*(k+1), 1), .6, dtype=dtype, device=dev)
     ks = torch.full((n*(k+1),), 20, device=dev)
@@ -482,7 +484,7 @@ def test_compact_target_shared_accept_replays_without_scalar_reads(dtype, sparse
             logits[-(k+1):].fill_(-1000.)
             logits[-(k+1):, 0] = 1.21875
             logits[-(k+1):, 1] = 1.2265625
-        expected_na, expected_p = runner._mtp_dense_accept(logits, temps, ks, ps, drafts, q_d, u)
+        expected_na, expected_p = reference_accept(logits, temps, ks, ps, drafts, q_d, u)
         q_row = runner._mtp_q_row(dist, expected_na.clamp(max=k-1), vocab)
         expected = runner._mtp_target_residual(expected_p, q_row, expected_na == k)
         torch.cuda.synchronize()
@@ -500,3 +502,52 @@ def test_compact_target_shared_accept_replays_without_scalar_reads(dtype, sparse
         assert actual.gather(1, tokens[:, None]).gt(0).all()
     graph.reset()
 
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("limits", [
+    [(-1, 1.)], [(-1, .95)], [(200, 1.)], [(200, .9)], [(-1, .3), (5000, 1.)],
+    # Unlimited, wide, small and greedy requests in one batch.
+    [(-1, 1.), (-1, .5), (200, .9), (20, .95), (1, 1.), (5000, 1.)],
+], ids=["free", "top-p", "top-k", "both", "either", "mixed"])
+def test_target_accept_matches_reference_over_a_real_vocabulary(limits, dtype):
+    n, k, vocab = 12, 3, 151936
+    generator = torch.Generator(device="cuda").manual_seed(377)
+    logits = torch.randn(n * (k + 1), vocab, device="cuda", generator=generator) * 2.5
+    logits[:, :50] += 6
+    logits = logits.to(dtype)
+    rows = [limits[i % len(limits)] for i in range(n)]
+    ks = torch.tensor([vocab if a < 0 else a for a, _ in rows], dtype=torch.int32, device="cuda")
+    ps = torch.tensor([b for _, b in rows], device="cuda")
+    ks, ps = ks.repeat_interleave(k + 1), ps.repeat_interleave(k + 1)
+    temps = torch.full((n * (k + 1), 1), .7, device="cuda")
+    drafts = logits.view(n, k + 1, vocab)[:, :k].argmax(-1)
+    # Proposals from under- to over-confident: some accepted, some rejected.
+    q_d = torch.linspace(.05, 1., n * k, device="cuda").view(n, k)
+    u = torch.rand((n, k), device="cuda", generator=generator)
+    expected_na, expected = reference_accept(logits, temps, ks, ps, drafts, q_d, u)
+    na, actual = MtpMixin()._mtp_target_accept(
+        logits, temps, ks, ps, drafts, q_d, u,
+        limits=(any(0 < a for a, _ in rows), any(b < 1 for _, b in rows)))
+    assert torch.equal(na, expected_na)
+    assert 0 < int(na.sum()) < n * k
+    # The kept sets may differ only by the tie group on the top-p boundary,
+    # whose cumulative mass equals p up to float rounding.
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-3)
+    unlimited_p = torch.tensor([b >= 1 for _, b in rows], device="cuda")
+    assert torch.equal((actual > 0)[unlimited_p], (expected > 0)[unlimited_p])
+
+
+@cuda
+def test_unlimited_target_row_keeps_every_token_beside_limited_rows():
+    """A top-p filter at 1 drops tokens whose mass rounds away; a row without
+    a limit must not go through it."""
+    vocab = 4096
+    logits = torch.full((2, vocab), -20., device="cuda")
+    logits[:, 0] = 0.
+    ks = torch.tensor([vocab, 20], dtype=torch.int32, device="cuda")
+    ps = torch.tensor([1., .5], device="cuda")
+    actual = target_probs(logits, torch.ones(2, 1, device="cuda"), ks, ps)
+    expected = reference_target_probs(logits, torch.ones(2, 1, device="cuda"), ks, ps)
+    assert bool((actual[0] > 0).all())
+    _assert_target_p(actual, expected)
