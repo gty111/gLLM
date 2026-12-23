@@ -37,7 +37,7 @@ def byte_compiler():
 @pytest.fixture
 def backend(monkeypatch, byte_compiler):
     monkeypatch.setattr(so, "compiler", lambda *args: byte_compiler)
-    return so.StructuredSampler(None)
+    return so.StructuredSampler(so.Grammars(lambda: None, 260))
 
 
 def sequence(schema):

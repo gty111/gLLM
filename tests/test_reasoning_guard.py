@@ -81,7 +81,7 @@ def test_non_native_marker_does_not_close_thinking():
 
 def test_speculative_guard_forks_and_rewinds():
     tok = ByteTokenizer()
-    backend = so.StructuredSampler(tok)
+    backend = so.StructuredSampler(so.Grammars(lambda: tok, 259))
     spec = so.StructuredOutput(None, 257, 258, True)
     seq = GenerationSequence(0, [1], [256], 64, structured_output=spec)
     logits = torch.zeros(3, 259)

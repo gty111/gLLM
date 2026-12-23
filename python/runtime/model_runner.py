@@ -61,6 +61,7 @@ from gllm.speculative.backend import select_speculative_backend
 from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
 from gllm.speculative.staging import MtpStagingBuffers
 from gllm.speculative.relay import DraftSeeds
+from gllm.structured_output import Grammars
 
 # Upper bound on the float32 logprob matrix materialized per LM-head call when
 # computing prompt logprobs (rows x vocab x 4 bytes).
@@ -119,7 +120,15 @@ class ModelRunner(
         self.init_new_token_ratio = config.init_new_token_ratio
         self.min_new_token_ratio = config.min_new_token_ratio
         self.schedule_method = config.schedule_method
-        self.sampler = Sampler(lambda: self.tokenizer)
+        loader = self.model_loader
+        eos = loader.generation_config.eos_token_id
+        self.grammars = Grammars(
+            lambda: self.tokenizer,
+            # As wide as the logits.
+            getattr(loader.config, "padded_vocab_size", loader.vocab_size),
+            eos if isinstance(eos, (list, tuple)) else () if eos is None else (eos,),
+        )
+        self.sampler = Sampler(self.grammars)
         # Prompt logprobs per request slot: lists still filling across
         # prefill chunks, and completed lists not yet claimed (by the first
         # stage's collect, or the PP output rank's sidecar). The plan asks

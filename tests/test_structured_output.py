@@ -44,7 +44,7 @@ def backend(monkeypatch):
     )
     compiler = xgr.GrammarCompiler(info, max_threads=1)
     monkeypatch.setattr(so, "compiler", lambda *args: compiler)
-    return so.StructuredSampler(None)
+    return so.StructuredSampler(so.Grammars(lambda: None, 131))
 
 
 def seq(spec=None, seq_id=0):
