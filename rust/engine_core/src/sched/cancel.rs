@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use gllm_protocol::Output;
 
+use super::handoff::PdPhase;
 use super::{Core, Release, Row, Runner};
 use crate::Result;
 
@@ -55,6 +56,13 @@ impl Core {
         for id in out.errors.keys() {
             out.finished.push(*id);
             self.abort_ids.remove(id);
+        }
+        // A ready export is live but deliberately in neither queue.
+        if let Some((r, PdPhase::Ready { attempt: None, .. })) = self.pd {
+            let id = self.rq(r).seq_id;
+            if self.abort_ids.remove(&id) {
+                self.retire(r, &mut out, Release::Now)?;
+            }
         }
         self.sweep_aborts(false, &mut out)?;
         self.sweep_aborts(true, &mut out)?;

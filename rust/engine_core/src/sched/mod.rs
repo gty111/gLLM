@@ -19,12 +19,14 @@ mod batch;
 mod cancel;
 mod check;
 mod collect;
+pub mod handoff;
 mod launch;
 mod preempt;
 mod requests;
 mod reserve;
 mod spec;
 
+use handoff::PdPhase;
 pub use spec::SpecAccept;
 
 /// One row of a scheduled step.
@@ -111,6 +113,8 @@ enum Release<'a> {
 
 pub struct Core {
     cfg: Config,
+    /// The request a prefill/decode handoff dedicates this core to.
+    pd: Option<(u32, PdPhase)>,
     pub kv: KvCache,
     reqs: Vec<Option<Request>>,
     free_slots: Vec<u32>,
@@ -176,6 +180,7 @@ impl Core {
             new_token_ratio: cfg.init_new_token_ratio,
             min_reserve_pages: cfg.pp_size.max(1),
             cfg,
+            pd: None,
             kv,
             reqs: Vec::new(),
             free_slots: Vec::new(),

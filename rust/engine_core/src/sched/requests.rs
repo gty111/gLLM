@@ -38,6 +38,9 @@ impl Core {
         ignore_eos: bool,
         extras: Extras,
     ) -> Result<()> {
+        if self.pd.is_some() {
+            bail!("a handoff requires a dedicated core");
+        }
         if self.by_seq.contains_key(&seq_id) {
             bail!("request {seq_id} is already admitted");
         }
@@ -63,6 +66,14 @@ impl Core {
         }
         let mut req = Request::new(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras);
         self.kv.attach_media(&mut req)?;
+        let r = self.insert_request(req);
+        self.prefill.push_back(r);
+        Ok(())
+    }
+
+    /// Register a request without deciding which queue may run it.
+    pub(super) fn insert_request(&mut self, req: Request) -> u32 {
+        let seq_id = req.seq_id;
         let r = match self.free_slots.pop() {
             Some(r) => {
                 self.reqs[r as usize] = Some(req);
@@ -74,8 +85,16 @@ impl Core {
             }
         };
         self.by_seq.insert(seq_id, r);
-        self.prefill.push_back(r);
-        Ok(())
+        r
+    }
+
+    /// Register the group of slots for encoded media (see
+    /// [`crate::kv::KvCache::register_mm`]).
+    pub fn register_mm(&mut self, span: usize, rows: usize, remote: bool) -> Result<()> {
+        if self.pd.is_some() {
+            bail!("cannot register a media cache during handoff");
+        }
+        self.kv.register_mm(span, rows, remote)
     }
 
     /// Describe each step's multimodal prefill rows in its plan.
@@ -154,7 +173,8 @@ impl Core {
     /// Nothing to schedule, launched or still to report: a rejection is
     /// reported by the next tick.
     pub fn idle(&self) -> bool {
-        self.running.is_empty()
+        self.pd.is_none()
+            && self.running.is_empty()
             && self.num_launched() == 0
             && self.prefill.is_empty()
             && self.decode.is_empty()
@@ -206,6 +226,9 @@ impl Core {
             self.release_mm(r)?;
             let req = self.reqs[r as usize].take().unwrap();
             self.by_seq.remove(&req.seq_id);
+            if self.pd.is_some_and(|(slot, _)| slot == r) {
+                self.pd = None;
+            }
             self.free_slots.push(r);
             if req.penalty_row > 0 {
                 self.free_penalty_rows.push(req.penalty_row);

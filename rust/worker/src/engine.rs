@@ -6,6 +6,7 @@ use gllm_engine_core::request::Extras;
 use gllm_protocol::{LogprobRow, PromptLogprob};
 
 use gllm_engine_core::plan::{BatchPlan, Collected};
+use gllm_engine_core::sched::handoff::{CopyFailure, ImportOutcome, PdPrompt};
 use gllm_engine_core::sched::{Core, Runner};
 use gllm_engine_core::EngineError;
 use crate::record::{Records, Request};
@@ -118,6 +119,9 @@ fn logprob_rows(v: &Bound<'_, PyAny>) -> PyResult<Vec<Option<LogprobRow>>> {
 fn err(e: EngineError) -> PyErr {
     PyRuntimeError::new_err(e.0)
 }
+
+pyo3::create_exception!(gllm._worker, HandoffRejected, PyRuntimeError, "A handoff refused before any KV was written.");
+pyo3::create_exception!(gllm._worker, HandoffUnknown, PyRuntimeError, "A handoff whose outcome cannot be established.");
 
 #[pyclass(module = "gllm._worker", unsendable)]
 pub struct EngineCore {
@@ -389,6 +393,89 @@ impl EngineCore {
         self.admit(py, record, MediaPlacement { items: media, placeholders, mrope_delta, segments, remote_spans })
     }
 
+    /// Admit a greedy text request whose decode another worker takes over
+    /// (see `gllm.workers.pd_worker`). The core must be idle.
+    fn add_pd_prefill(&mut self, py: Python<'_>, record: Py<Request>) -> PyResult<()> {
+        let req = record.borrow(py);
+        let r = &req.req;
+        if r.temperature != 0.0 || r.repetition_penalty != 1.0 || r.has_media() || r.disagg_items.is_some()
+            || r.logprobs.is_some() || r.prompt_logprobs.is_some() || r.structured.is_some()
+        {
+            return Err(PyValueError::new_err("a handoff requires greedy text without logprobs or constraints"));
+        }
+        let seq_id = r.seq_id;
+        self.core
+            .add_pd_prefill(
+                seq_id, core_tokens(&r.token_ids), core_tokens(&r.finish_tokens), r.output_len as usize, r.ignore_eos,
+            )
+            .map_err(err)?;
+        drop(req);
+        self.records.insert(seq_id, record);
+        Ok(())
+    }
+
+    /// The ready `(seq_id, source step)` ticket, scoped to this core.
+    fn pd_ready(&self) -> Option<(u64, u64)> {
+        self.core.pd_ready()
+    }
+
+    /// The pages holding the prompt's KV, and what the peer needs to go on.
+    /// Pins them until [`Self::pd_resolve`] with the same `attempt`.
+    fn pd_export(&mut self, ticket: (u64, u64), attempt: u128) -> PyResult<(Vec<u32>, PdPrompt)> {
+        self.core.pd_export(ticket, attempt).map_err(err)
+    }
+
+    fn pd_resolve(&mut self, ticket: (u64, u64), attempt: u128, committed: bool) -> PyResult<()> {
+        self.core.pd_resolve(ticket, attempt, committed).map_err(err)
+    }
+
+    /// Take over a prefilled request: `receive(pages, prompt length, page
+    /// size, slots)` returns `None` once its KV landed, or raises after all
+    /// writes stopped; `HandoffUnknown` if that cannot be established.
+    /// `False` when the prompt does not fit.
+    fn pd_import(
+        &mut self,
+        py: Python<'_>,
+        seq_id: u64,
+        prompt: PdPrompt,
+        receive: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let slots = self.core.kv.num_pages;
+        let (history, stops, budget, ignore_eos, _) = &prompt;
+        let ids = |tokens: &[i32]| tokens.iter().map(|&t| t as u32).collect::<Vec<_>>();
+        // As the source admitted it: the first sample is output.
+        let req = gllm_protocol::Request {
+            seq_id,
+            token_ids: ids(history.split_last().map_or(&[], |(_, prompt)| prompt)),
+            finish_tokens: ids(stops),
+            output_len: *budget as u64,
+            ignore_eos: *ignore_eos,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 1,
+            repetition_penalty: 1.0,
+            ..Default::default()
+        };
+        let record = Py::new(py, Request::new(py, req))?;
+        let outcome = self.core.pd_import(seq_id, prompt, |pages, n, size| {
+            match receive.call1((pages.to_vec(), n, size, slots)) {
+                Ok(value) if value.is_none() => Ok(()),
+                Ok(_) => Err(CopyFailure::Unknown(HandoffUnknown::new_err("synchronous KV copy must return None"))),
+                Err(e) if e.is_instance_of::<HandoffUnknown>(py) => Err(CopyFailure::Unknown(e)),
+                Err(e) => Err(CopyFailure::Stopped(e)),
+            }
+        });
+        match outcome.map_err(err)? {
+            ImportOutcome::Rejected(reason) => Err(HandoffRejected::new_err(reason.0)),
+            ImportOutcome::NoSpace => Ok(false),
+            ImportOutcome::CopyFailed(e) => Err(e),
+            ImportOutcome::Committed => {
+                self.records.insert(seq_id, record);
+                Ok(true)
+            }
+        }
+    }
+
     /// Rows `[0, rows)` of media item `idx` of request `seq_id` landed
     /// from an outside encoder; `done` when all of them did.
     pub(crate) fn media_landed(&mut self, seq_id: u64, idx: usize, rows: usize, done: bool) {
@@ -415,7 +502,7 @@ impl EngineCore {
     /// prompts; `remote` ones are filled by an encoder outside the plans.
     #[pyo3(signature = (span, rows, remote=false))]
     fn register_mm(&mut self, span: usize, rows: usize, remote: bool) -> PyResult<()> {
-        self.core.kv.register_mm(span, rows, remote).map_err(err)
+        self.core.register_mm(span, rows, remote).map_err(err)
     }
 
     /// Claim media item `idx` (content `key`, `count` slots) of request

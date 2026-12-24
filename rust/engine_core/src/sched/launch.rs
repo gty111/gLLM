@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use super::handoff::PdPhase;
 use super::{Batch, Core, Deferred, Launched, Row, Runner};
 use crate::mm_rows::{self, RowRef};
 use crate::plan::BatchPlan;
@@ -34,6 +35,7 @@ impl Core {
             self.can_export_in_chunk_snapshot(0, stride)
         });
         let alignment = self.cfg.state.as_ref().map_or(0, |s| s.snapshot_alignment);
+        let pd = self.pd;
         for (i, row) in rows.iter().enumerate() {
             let r = row.req;
             let Some(req) = self.reqs[r as usize].as_mut().filter(|q| q.seq_id == row.seq_id) else {
@@ -95,9 +97,16 @@ impl Core {
                 // absent while a launched step's tokens are pending.
                 plan.anchor.push(if verifying { req.tokens.get(ctx).copied().unwrap_or(0) } else { 0 });
             }
-            let device = verifying || ctx >= req.prompt_len;
-            if device {
+            let decode = verifying || ctx >= req.prompt_len;
+            // The device has no last token of a newly imported request.
+            // Stage its first sample literally, still as a decode row.
+            let imported = req.launches == 0 && pd == Some((r, PdPhase::Decode));
+            let device = decode && !imported;
+            if decode {
                 plan.num_decode += 1;
+                if imported {
+                    plan.tokens.push(req.tokens[ctx]);
+                }
             } else {
                 plan.tokens.extend_from_slice(&req.tokens[ctx..ctx + qlen]);
                 let end = ctx + qlen;
@@ -110,7 +119,7 @@ impl Core {
                     capture.push((i, req.page_table[end / page_size - 1], end));
                 }
             }
-            if !device && req.media.iter().any(|u| u.item.is_some()) {
+            if !decode && req.media.iter().any(|u| u.item.is_some()) {
                 let req = self.reqs[r as usize].take().unwrap();
                 let (encode, read) = self.kv.media_for_row(&req);
                 let finishes = ctx + qlen >= req.prompt_len;
@@ -242,6 +251,7 @@ impl Core {
                 continue;
             }
             let pp = self.cfg.pp_size;
+            let source = self.pd == Some((row.req, PdPhase::Prefill));
             let req = self.rq_mut(row.req);
             req.computed += req.to_compute;
             if !req.computed_prompt() {
@@ -251,7 +261,9 @@ impl Core {
             req.pending += 1;
             let launches = req.launches;
             deferred.push(Deferred { idx, req: row.req, seq_id: row.seq_id, pos, width: 1, launches });
-            if req.generated() >= req.output_len {
+            // A handoff's source stops before build() can prefetch a decode,
+            // even if collecting the first sample lags this launch.
+            if req.generated() >= req.output_len || source {
                 continue;
             }
             if pp > 1 {

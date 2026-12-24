@@ -39,6 +39,8 @@ fn init_logging(level: &str) {
 fn _worker(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(init_logging, m)?)?;
     m.add_class::<engine::EngineCore>()?;
+    m.add("HandoffRejected", m.py().get_type::<engine::HandoffRejected>())?;
+    m.add("HandoffUnknown", m.py().get_type::<engine::HandoffUnknown>())?;
     m.add_class::<first_stage::FirstStage>()?;
     m.add_class::<later_stage::LaterStage>()?;
     m.add_class::<ports::PyPull>()?;

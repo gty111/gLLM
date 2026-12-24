@@ -13,7 +13,7 @@ import os
 import sys
 import time
 import traceback
-from typing import List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Union
 
 import torch
 import torch.distributed as dist
@@ -36,9 +36,11 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.input_data import InputData
-from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
+
+if TYPE_CHECKING:
+    from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 
 
 class Worker(TorchProfilerMixin):
@@ -52,7 +54,7 @@ class Worker(TorchProfilerMixin):
     def __init__(
         self,
         config: EngineConfig,
-        model_runner: Union[ModelRunner, OverlapModelRunner],
+        model_runner: Union["ModelRunner", "OverlapModelRunner"],
         local_rank,
         pp_rank,
         tp_rank,
@@ -154,10 +156,7 @@ class Worker(TorchProfilerMixin):
         self.rank = get_rank()
         torch.cuda.set_device(f"cuda:{self.local_rank}")
 
-        self.links = comm.connect(
-            self.host_addr, self.config.launch_mode, self.master_addr, *self.socket_paths,
-            dp_rank=self.dp_rank, dp_size=self.dp_size,
-        )
+        self.links = self._connect()
 
         # Bring up the custom NVLink-P2P all-reduce path before the model
         # runner builds CUDA graphs -- graph capture has to see the same
@@ -203,6 +202,12 @@ class Worker(TorchProfilerMixin):
             self.model_runner.grammars.warm_up()
 
         logger.info(f"Initialization complete")
+
+    def _connect(self) -> comm.Links:
+        return comm.connect(
+            self.host_addr, self.config.launch_mode, self.master_addr, *self.socket_paths,
+            dp_rank=self.dp_rank, dp_size=self.dp_size,
+        )
 
     def _maybe_init_disagg(self):
         """Bring up the LM-side disagg state on every PP0 TP rank.

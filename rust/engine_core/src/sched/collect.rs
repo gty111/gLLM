@@ -3,6 +3,7 @@
 
 use gllm_protocol::Output;
 
+use super::handoff::PdPhase;
 use super::{Core, Launched, Release, Row, Runner};
 use crate::request::Request;
 use crate::{bail, Result};
@@ -75,6 +76,18 @@ impl Core {
             let prompt = if computed_prompt { req.take_prompt() } else { None };
             self.reqs[d.req as usize] = Some(req);
             res?;
+            if self.pd == Some((d.req, PdPhase::Prefill)) {
+                // An abort can drain this launch before the queue sweep.
+                // No first token has been published, even at EOS or budget 1.
+                if self.abort_ids.remove(&d.seq_id) {
+                    self.retire(d.req, &mut out, Release::NextLaunch)?;
+                    continue;
+                }
+                if !eos && !at_max {
+                    self.pd = Some((d.req, PdPhase::Ready { step: launched.step, attempt: None }));
+                    continue;
+                }
+            }
             if computed_prompt {
                 out.push_row(d.seq_id, wire_tokens(vec![tok]), extras);
                 out.prompt_cache.extend(cache.map(|usage| (d.seq_id, usage)));
