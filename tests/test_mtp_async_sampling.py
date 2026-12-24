@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from gllm.layers import sampling_kernels as kernels
 from gllm.layers.sampler import Sampler
 from gllm._engine_core import sampling_params
 from gllm.speculative import mtp as mtp_module
@@ -22,6 +23,7 @@ from gllm.layers.sampling_kernels import (
     draw,
     draw_seeds,
     sample,
+    scaled_softmax,
 )
 from mtp_reference import (
     assert_drawn,
@@ -126,7 +128,7 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     runner._drafter = _StubDrafter(runner, draft)
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden, None)
     runner._mtp_sample_params = lambda *args, **kwargs: (
-        torch.ones(n, 1, device="cuda"), torch.full((n,), 2, device="cuda"),
+        torch.ones(n, device="cuda"), torch.full((n,), 2, device="cuda"),
         torch.ones(n, device="cuda"),
     )
     runner.penalty_commits = []
@@ -229,6 +231,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     from gllm.layers import sampler as sampler_module
 
     runner, seqs, hidden = _runner(monkeypatch, top_k=top_k)
+    del runner._mtp_sample_params  # Read the staged parameters, not the stub's.
     vocab = 129  # Larger than the erroneous 65-slot route.
     runner.memory_manager.vocab_size = vocab
     runner.memory_manager.dtype = torch.bfloat16
@@ -268,13 +271,12 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     accept, seen = runner._mtp_target_accept, []
 
     def inspect(values, temps, ks, ps, *args, **kwargs):
-        torch.testing.assert_close(temps, data.temperature[:, None].repeat_interleave(4, 0),
+        torch.testing.assert_close(temps, data.temperature.repeat_interleave(4),
                                    atol=0, rtol=0)
         torch.testing.assert_close(ks, data.top_k.repeat_interleave(4), atol=0, rtol=0)
         torch.testing.assert_close(ps, data.top_p.repeat_interleave(4), atol=0, rtol=0)
         result = accept(values, temps, ks, ps, *args, **kwargs)
-        routing = {name: kwargs[name] for name in ("need_temperature", "has_greedy")}
-        _assert_target_p(target_probs(values, temps, ks, ps, **routing),
+        _assert_target_p(target_probs(values, temps, ks, ps, has_greedy=kwargs["has_greedy"]),
                          expected.repeat_interleave(4, 0))
         seen.append(result)
         return result
@@ -300,7 +302,7 @@ def test_target_accept_replays_changed_inputs(monkeypatch, dtype):
     probabilities[..., 1] = .3
     probabilities[..., -1] = .5
     logits = probabilities.log().to(dtype).reshape(-1, vocab)
-    temps = torch.ones(n * (k + 1), 1, device="cuda")
+    temps = torch.ones(n * (k + 1), device="cuda")
     ks = torch.full((n * (k + 1),), vocab, device="cuda")
     ps = torch.ones(n * (k + 1), device="cuda")
     drafts = torch.zeros(n, k, dtype=torch.int64, device="cuda")
@@ -350,12 +352,12 @@ def test_one_proposal_first_output_matches_full_target_distribution():
     p = torch.tensor([.2, .3, .5], device="cuda")
     q_row = torch.tensor([.8, .2, 0.], device="cuda").expand(n, vocab).contiguous()
     q = ProposalDist.zeros(n, 1, vocab, torch.float32, "cuda")
-    drafts = q.draw(0, q_row.log(), torch.ones(n, 1, device="cuda"),
+    drafts = q.draw(0, q_row.log(), torch.ones(n, device="cuda"),
                     torch.full((n,), vocab, dtype=torch.int32, device="cuda"),
                     torch.ones(n, device="cuda")).unsqueeze(1)
     logits = p.log().expand(n * 2, vocab).contiguous()
     na, bonus = runner._mtp_target_accept(
-        logits, torch.ones(n * 2, 1, device="cuda"),
+        logits, torch.ones(n * 2, device="cuda"),
         torch.full((n * 2,), vocab, device="cuda"),
         torch.ones(n * 2, device="cuda"), drafts, q, torch.rand(n, 1, device="cuda"))
     first = torch.where(na > 0, drafts[:, 0], bonus)
@@ -375,7 +377,7 @@ def test_one_proposal_first_output_matches_full_target_distribution():
     (torch.bfloat16, 1.+5e-6, "sampled_peer"),
     (torch.float16, 1.-5e-6, "greedy_peer"),
 ])
-def test_target_temperature_gate_matches_real_ordinary_entry(
+def test_target_temperature_matches_real_ordinary_entry(
     monkeypatch, dtype, temperature, context,
 ):
     from gllm.layers import sampler as sampler_module
@@ -390,7 +392,7 @@ def test_target_temperature_gate_matches_real_ordinary_entry(
     temps = torch.tensor([s.temperature for s in seqs], device="cuda")
     ks = torch.tensor([s.top_k for s in seqs], dtype=torch.int32, device="cuda")
     ps = torch.ones(len(seqs), device="cuda")
-    ps[0] = logits[0].softmax(-1)[0].float()
+    ps[0] = scaled_softmax(logits, temps)[0, 0].float()
     data = SimpleNamespace(seqs=seqs, temperature=temps, top_k=ks, top_p=ps,
                            **sample_rows(seqs))
     captured = []
@@ -407,9 +409,8 @@ def test_target_temperature_gate_matches_real_ordinary_entry(
     greedy = ks == 1
     expected[greedy] = 0
     expected[greedy, tokens[greedy]] = 1
-    need_temperature = data.sample_flags.temperature
     original = logits.clone()
-    actual = target_probs(logits, temps[:, None], ks, ps, need_temperature=need_temperature)
+    actual = target_probs(logits, temps, ks, ps)
     _assert_target_p(actual, expected)
     torch.testing.assert_close(logits, original, atol=0., rtol=0.)
 
@@ -422,9 +423,9 @@ def test_target_accept_replays_without_scalar_reads(monkeypatch, dtype):
     dev = "cuda"
     runner._TARGET_P_CHUNK_BYTES = runner._TARGET_P_BYTES_PER_ELEMENT*vocab*(k+1)
     logits = torch.linspace(2, -10, vocab, dtype=dtype, device=dev).repeat(n*(k+1), 1)
-    temps = torch.full((n*(k+1), 1), .6, dtype=dtype, device=dev)
+    temps = torch.full((n*(k+1),), .6, device=dev)
     ks = torch.full((n*(k+1),), 20, device=dev)
-    ps = torch.full((n*(k+1),), .9, dtype=dtype, device=dev)
+    ps = torch.full((n*(k+1),), .9, device=dev)
     drafts = torch.tensor([[0, 1, 2], [2, 1, 0], [1, 0, 3]], device=dev)
     q = torch.zeros(n, k, vocab, device=dev)
     q[:, :, :4] = .25
@@ -493,7 +494,7 @@ def test_target_accept_matches_reference_over_a_real_vocabulary(limits, dtype):
     ks = torch.tensor([vocab if a < 0 else a for a, _ in rows], dtype=torch.int32, device="cuda")
     ps = torch.tensor([b for _, b in rows], device="cuda")
     ks, ps = ks.repeat_interleave(k + 1), ps.repeat_interleave(k + 1)
-    temps = torch.full((n * (k + 1), 1), .7, device="cuda")
+    temps = torch.full((n * (k + 1),), .7, device="cuda")
     drafts = logits.view(n, k + 1, vocab)[:, :k].argmax(-1)
     # Proposals from under- to over-confident: some accepted, some rejected.
     weight = torch.linspace(.05, 1., n * k, device="cuda").view(n, k)
@@ -523,7 +524,7 @@ def test_vanished_residual_falls_back_to_the_target():
     q = _proposal(probs[:n, None].clone())
     drafts = torch.full((n, 1), 5000, device="cuda")
     na, tokens = MtpMixin()._mtp_target_accept(
-        probs.log(), torch.ones(2 * n, 1, device="cuda"),
+        probs.log(), torch.ones(2 * n, device="cuda"),
         torch.full((2 * n,), vocab, dtype=torch.int32, device="cuda"),
         torch.ones(2 * n, device="cuda"), drafts, q, torch.ones(n, 1, device="cuda"))
     assert not na.any()
@@ -539,10 +540,36 @@ def test_unlimited_target_row_keeps_every_token_beside_limited_rows():
     logits[:, 0] = 0.
     ks = torch.tensor([vocab, 20], dtype=torch.int32, device="cuda")
     ps = torch.tensor([1., .5], device="cuda")
-    actual = target_probs(logits, torch.ones(2, 1, device="cuda"), ks, ps)
-    expected = reference_target_probs(logits, torch.ones(2, 1, device="cuda"), ks, ps)
+    actual = target_probs(logits, torch.ones(2, device="cuda"), ks, ps)
+    expected = reference_target_probs(logits, torch.ones(2, device="cuda"), ks, ps)
     assert bool((actual[0] > 0).all())
     _assert_target_p(actual, expected)
+
+
+@cuda
+@pytest.mark.parametrize("library", [True, False])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_scaled_softmax_rounds_only_the_probabilities(monkeypatch, library, dtype):
+    """Each probability is the float64 one within a rounding of the output
+    dtype, for the library's kernel and ours, whatever the temperature."""
+    if not library:
+        monkeypatch.setattr(kernels, "_flashinfer_softmax", None)
+    rows, vocab = 16, 40000
+    generator = torch.Generator("cuda").manual_seed(29)
+    logits = (torch.randn(rows, vocab, device="cuda", generator=generator) * 4 + 9).to(dtype)
+    logits[1, 5:] = float("-inf")
+    temps = torch.linspace(.3, 1.9, rows, device="cuda")
+    original = logits.clone()
+    out = torch.empty_like(logits)
+    actual = scaled_softmax(logits, temps, out=out)
+    assert actual.data_ptr() == out.data_ptr()
+    assert torch.equal(logits, original)
+    expected = (logits.double() / temps.double()[:, None]).softmax(-1)
+    # Half a unit in the last place, plus float32 evaluation of exp.
+    normal = expected > torch.finfo(dtype).smallest_normal * 4
+    error = ((actual.double() - expected).abs() / expected)[normal]
+    assert float(error.max()) < torch.finfo(dtype).eps / 2 + 1e-5
+    assert bool((actual[1, 5:] == 0).all())
 
 
 @cuda

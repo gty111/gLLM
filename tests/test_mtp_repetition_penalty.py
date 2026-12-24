@@ -159,7 +159,7 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
         _mtp_bcast_tp=lambda token: token,
         memory_manager=SimpleNamespace(vocab_size=4),
         _mtp_sample_params=lambda nd: (
-            torch.ones(nd, 1, device='cuda'), torch.full((nd,), 4, dtype=torch.int32, device='cuda'),
+            torch.ones(nd, device='cuda'), torch.full((nd,), 4, dtype=torch.int32, device='cuda'),
             torch.ones(nd, device='cuda')),
     )
     # History [0, 1]: one cached token before the uncached x1 = 1.

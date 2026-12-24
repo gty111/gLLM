@@ -151,7 +151,7 @@ def test_sampled_pick_records_the_distribution_it_draws_from():
     torch.manual_seed(0)
     vocab, rows = 128, 4096
     logits = torch.randn(2, vocab, device="cuda").to(torch.bfloat16)
-    temps = torch.full((rows, 1), 0.8, device="cuda")
+    temps = torch.full((rows,), 0.8, device="cuda")
     top_ks = torch.full((rows,), 8, dtype=torch.int32, device="cuda")
     top_ps = torch.full((rows,), 0.9, device="cuda")
     q = ProposalDist.zeros(rows, 2, vocab, torch.bfloat16, "cuda")

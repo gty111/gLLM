@@ -100,7 +100,7 @@ def test_speculative_target_matches_independent_reference(values, temperature, k
     logits = torch.tensor([values], dtype=torch.float64)
     original = logits.clone()
     actual = target_probs(
-        logits, torch.tensor([[temperature]], dtype=logits.dtype),
+        logits, torch.tensor([temperature]),
         torch.tensor([k]), torch.tensor([p], dtype=logits.dtype),
     )
     expected = torch.tensor([_target_reference(values, temperature, k, p)],
@@ -112,7 +112,7 @@ def test_speculative_target_matches_independent_reference(values, temperature, k
 
 def test_speculative_target_retains_ties_beyond_proposal_window():
     actual = target_probs(
-        torch.zeros(1, 129), torch.ones(1, 1),
+        torch.zeros(1, 129), torch.ones(1),
         torch.tensor([20]), torch.tensor([.1]),
     )
     torch.testing.assert_close(actual, torch.full((1, 129), 1 / 129))
@@ -168,16 +168,13 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
         if k == 1:
             expected[i].zero_()
             expected[i, tokens[i]] = 1.
-    actual = target_probs(
-        logits, temps[:, None], ks, ps,
-        need_temperature=data.sample_flags.temperature,
-    )
+    actual = target_probs(logits, temps, ks, ps)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("chunk_requests", [1, 3])
 @pytest.mark.parametrize("width", [1, 3])
-def test_target_chunking_preserves_batch_temperature_gate(chunk_requests, width):
+def test_target_chunking_preserves_each_temperature(chunk_requests, width):
     from gllm.speculative.mtp import MtpMixin
     from gllm.layers.sampling_kernels import ProposalDist
 
@@ -187,45 +184,38 @@ def test_target_chunking_preserves_batch_temperature_gate(chunk_requests, width)
         runner._TARGET_P_BYTES_PER_ELEMENT * vocab * width * chunk_requests
     )
     logits = torch.tensor([[0., -1., -2., -3.]] * 3)
-    temps = torch.tensor([[1.+5e-6], [1.], [.6]])
+    temps = torch.tensor([1.+5e-6, 1., .6])
     ks, ps = torch.full((3,), 4), torch.ones(3)
     k = width - 1
     # Every draft is token 1, certain under q: p(1)/q(1) against the uniform
     # just below and above shows which transform each request's p took.
-    p = reference_target_probs(logits, temps, ks, ps, need_temperature=True)[:, 1:2]
+    p = reference_target_probs(logits, temps, ks, ps)[:, 1:2]
     q = ProposalDist(torch.tensor([0., 1., 0., 0.]).expand(k, 3, vocab),
                      torch.zeros(3, k), torch.ones(3, k))
     for uniform, count in ((torch.nextafter(p, torch.zeros(())), k), (p, 0)):
         accepted, _ = runner._mtp_target_accept(
-            logits.repeat_interleave(width, dim=0), temps.repeat_interleave(width, dim=0),
+            logits.repeat_interleave(width, dim=0), temps.repeat_interleave(width),
             ks.repeat_interleave(width), ps.repeat_interleave(width),
             torch.ones((3, k), dtype=torch.int64), q if k else None, uniform.expand(3, k),
-            need_temperature=True,
         )
         assert accepted.tolist() == [count] * 3
 
 
 @pytest.mark.parametrize("sampled_peer", [False, True])
-def test_target_bf16_mixed_greedy_scaling_tie_matches_ordinary(sampled_peer):
+def test_greedy_token_does_not_depend_on_sampled_peers(sampled_peer):
+    """Scaling these BF16 logits by .6 in BF16 would tie them."""
     from types import SimpleNamespace
     seqs = [SimpleNamespace(temperature=.6, top_k=1, top_p=1.),
             SimpleNamespace(temperature=1., top_k=2 if sampled_peer else 1, top_p=1.)]
     logits = torch.tensor([[1.21875, 1.2265625], [0., -1.]], dtype=torch.bfloat16)
     data = SimpleNamespace(seqs=seqs, **sample_rows(seqs),
-                           temperature=torch.tensor([.6, 1.], dtype=torch.bfloat16),
+                           temperature=torch.tensor([.6, 1.]),
                            top_k=torch.tensor([s.top_k for s in seqs]),
-                           top_p=torch.ones(2, dtype=torch.bfloat16))
-    ordinary = sampler.Sampler()
-    tokens = ordinary.forward_gpu(logits.clone(), data)
-    flags = data.sample_flags
-    # Entirely greedy batches bypass temperature scaling in both paths.
-    actual = target_probs(
-        logits, data.temperature[:, None], data.top_k, data.top_p,
-        need_temperature=flags.temperature and not flags.all_greedy)
-    assert tokens[0].item() == (0 if sampled_peer else 1)
-    assert actual[0].tolist() == ([1., 0.] if sampled_peer else [0., 1.])
-    if not sampled_peer:
-        assert torch.equal(actual.argmax(-1), tokens)
+                           top_p=torch.ones(2))
+    tokens = sampler.Sampler().forward_gpu(logits.clone(), data)
+    actual = target_probs(logits, data.temperature, data.top_k, data.top_p)
+    assert tokens[0].item() == 1
+    assert actual[0].tolist() == [0., 1.]
 
 
 @pytest.mark.parametrize("device", ["cpu"])
@@ -235,9 +225,9 @@ def test_target_bf16_mixed_greedy_scaling_tie_matches_ordinary(sampled_peer):
 def test_target_matches_reference_and_independent_groups(device, dtype, top_k, top_p):
     values = [[2.-i/16 for i in range(129)], [0.]*129]
     logits = torch.tensor(values, dtype=dtype, device=device)
-    temps = torch.full((2, 1), .6, dtype=dtype, device=device)
+    temps = torch.full((2,), .6, device=device)
     ks = torch.full((2,), top_k, dtype=torch.int32, device=device)
-    ps = torch.full((2,), top_p, dtype=dtype, device=device)
+    ps = torch.full((2,), top_p, device=device)
     original = logits.clone()
     p = target_probs(logits, temps, ks, ps)
     expected = reference_target_probs(logits, temps, ks, ps)
@@ -259,14 +249,15 @@ def test_target_routing_reads_staged_parameters():
         seqs = [SimpleNamespace(temperature=t, top_k=k, top_p=1.) for t, k in settings]
         runner._mtp_staged_step = staged_verify_step(seqs, 129, 2, ctx=[1] * len(seqs),
                                                      device="cpu")
-        has_greedy, need_temperature = runner._mtp_target_sampling(len(seqs))[3:]
-        return has_greedy, need_temperature
+        temps, _, top_ps, has_greedy = runner._mtp_target_sampling(len(seqs))
+        assert temps.dtype == top_ps.dtype == torch.float32
+        return temps.tolist(), has_greedy
 
-    assert routing((1., -1)) == (False, False)
-    assert routing((1., 20), (.6, 20)) == (False, True)
+    assert routing((1., -1)) == ([1.], False)
+    assert routing((1., 20), (.5, 20)) == ([1., .5], False)
     # Temperature zero stages top-k 1 at temperature 1 whatever the
     # request's own top-k.
-    assert routing((0., 64), (1., -1)) == (True, False)
+    assert routing((0., 64), (1., -1)) == ([1., 1.], True)
 
 
 @pytest.mark.parametrize("k,chunk_requests", [(0, 1), (1, 1), (3, 3)])
@@ -278,7 +269,7 @@ def test_target_accept_draws_from_the_residual_in_every_chunk(k, chunk_requests)
     n, width, vocab = 3, k+1, 4
     logits = torch.tensor([[2., 1., 0., -1.], [0.]*4, [0., -1., -2., -3.]])
     logits = logits.repeat_interleave(width, 0)
-    temps = torch.ones(n*width, 1)
+    temps = torch.ones(n*width)
     ks, ps = torch.full((n*width,), 2), torch.ones(n*width)
     drafts = torch.zeros(n, k, dtype=torch.long)
     q = ProposalDist(torch.tensor([.8, .2, 0., 0.]).expand(k, n, vocab),
@@ -297,7 +288,7 @@ def test_target_accept_draws_from_the_residual_in_every_chunk(k, chunk_requests)
 ])
 def test_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction):
     logits = torch.tensor([[0., -.5, -1., -5.], [1.21875, 1.2265625, -1000., -1000.]], dtype=dtype)
-    temps = torch.tensor([[1.], [.6]], dtype=dtype)
+    temps = torch.tensor([1., .6])
     ps = logits[0].softmax(-1)[:1].repeat(2)
     if direction:
         ps = torch.nextafter(ps, torch.full_like(ps, 0. if direction < 0 else float("inf")))

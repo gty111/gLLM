@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from gllm.layers.sampler import _joint_top_k_top_p_probs
+from gllm.layers.sampling_kernels import scaled_softmax
 from gllm.speculative.mtp import MtpMixin
 
 
@@ -28,19 +29,18 @@ def target_probs(logits, temps, top_ks, top_ps, **routing):
     return torch.where(greedy[:, None] >= 0, (ids == greedy[:, None]).float(), p)
 
 
-def reference_target_probs(logits, temps, top_ks, top_ps, *, need_temperature=True):
-    scaled = logits.clone().div_(temps) if need_temperature else logits
-    result = _joint_top_k_top_p_probs(torch.softmax(scaled, dim=-1).float(), top_ks, top_ps)
-    one_hot = torch.zeros_like(result).scatter_(1, scaled.argmax(1, keepdim=True), 1.)
+def reference_target_probs(logits, temps, top_ks, top_ps):
+    probs = scaled_softmax(logits, temps)
+    result = _joint_top_k_top_p_probs(probs.float(), top_ks, top_ps)
+    one_hot = torch.zeros_like(result).scatter_(1, logits.argmax(1, keepdim=True), 1.)
     return torch.where((top_ks == 1).unsqueeze(1), one_hot, result)
 
 
-def reference_accept(logits, temps, top_ks, top_ps, drafts, q, u, *, need_temperature=True):
+def reference_accept(logits, temps, top_ks, top_ps, drafts, q, u):
     """``(accepted[n], weights[n, vocab])``: what the token after the accepted
     drafts must be drawn from."""
     n, k = drafts.shape
-    p = reference_target_probs(
-        logits, temps, top_ks, top_ps, need_temperature=need_temperature).view(n, k + 1, -1)
+    p = reference_target_probs(logits, temps, top_ks, top_ps).view(n, k + 1, -1)
     rows = torch.arange(n, device=p.device)
     if k == 0:
         return torch.zeros_like(rows), p[:, 0]

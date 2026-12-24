@@ -129,7 +129,7 @@ class DSparkDrafter(Drafter):
         dev = gp.device
         block_table = gp.enable_block_table()
         rows, k = buckets[-1], self.num_draft_tokens
-        self._temp = torch.ones((rows, 1), dtype=torch.float32, device=dev)
+        self._temp = torch.ones(rows, dtype=torch.float32, device=dev)
         self._topk = torch.ones(rows, dtype=torch.int32, device=dev)
         self._topp = torch.ones(rows, dtype=torch.float32, device=dev)
         self._sampled_drafts = torch.zeros((rows, k), dtype=torch.int64, device=dev)
@@ -180,7 +180,7 @@ class DSparkDrafter(Drafter):
             if not sampled:
                 graphs[bucket].replay()
                 return DraftResult(drafts_gpu=self._drafts[:nd])
-            self._temp[:nd, 0].copy_(temps.squeeze(1))
+            self._temp[:nd].copy_(temps)
             self._topk[:nd].copy_(top_ks)
             self._topp[:nd].copy_(top_ps)
             if bucket > nd:  # padded rows: neutral, discarded parameters

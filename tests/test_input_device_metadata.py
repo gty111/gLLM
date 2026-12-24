@@ -268,7 +268,7 @@ def test_mixed_step_samples_its_trailing_rows():
     idata = _input_data()
     pool = list(range(1, 1000))
     seqs = []
-    for sid, (t, p, k) in enumerate([(0.0, 1.0, -1), (0.7, 0.9, 20), (1.3, 0.5, -1)]):
+    for sid, (t, p, k) in enumerate([(0.0, 1.0, -1), (0.7, 0.999, 20), (1.3, 0.5, -1)]):
         seq = _Seq(sid, list(range(1, 20)))
         seq.to_compute_token_num = 19
         seq.temperature, seq.top_p, seq.top_k = t, p, k
@@ -278,8 +278,9 @@ def test_mixed_step_samples_its_trailing_rows():
     idata.seqs = seqs[1:]
     idata.prepare_sample(first_row=1)
     torch.cuda.synchronize()
-    assert idata.temperature.float().tolist() == pytest.approx([0.7, 1.3], rel=1e-2)
-    assert idata.top_p.float().tolist() == pytest.approx([0.9, 0.5], rel=1e-2)
+    # Exact in FP32: 16-bit floats would round top-p .999 to 1.
+    assert idata.temperature.tolist() == pytest.approx([0.7, 1.3], rel=1e-6)
+    assert idata.top_p.tolist() == pytest.approx([0.999, 0.5], rel=1e-6)
     assert idata.top_k.tolist() == [20, 1000]
 
 

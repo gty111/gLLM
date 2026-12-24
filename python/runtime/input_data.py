@@ -267,9 +267,9 @@ class InputData:
         lo, hi = self.prepare_sample_flags(first_row)
         sampling = self.staged_dev.sampling
         rows = sampling.shape[0] // 5
-        dtype = self.memory_manager.dtype
-        self.temperature = sampling[lo:hi].view(torch.float32).to(dtype)
-        self.top_p = sampling[rows + lo:rows + hi].view(torch.float32).to(dtype)
+        # Kept in f32: a half-precision top-p of 0.999 would be 1, no limit.
+        self.temperature = sampling[lo:hi].view(torch.float32)
+        self.top_p = sampling[rows + lo:rows + hi].view(torch.float32)
         self.top_k = sampling[2 * rows + lo:2 * rows + hi]
         # The per-seq ``[batch, vocab]`` repetition-penalty mask, gathered
         # from the memory manager's pool rows, which the engine core hands

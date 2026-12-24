@@ -3,7 +3,7 @@ import torch
 
 from gllm.runtime.input_data import InputData
 from gllm.layers.repetition_penalty import apply_scaling_penalties
-from gllm.layers.sampling_kernels import sample
+from gllm.layers.sampling_kernels import sample, scaled_softmax
 
 
 def _joint_top_k_top_p_probs(
@@ -71,11 +71,12 @@ class Sampler:
 
     @staticmethod
     def warm_up(vocab: int, dtype: torch.dtype, device) -> None:
-        """Compile the sampling kernel, so that no request waits for it."""
+        """Compile the sampling kernels, so that no request waits for them."""
         _fused_top_k_top_p_sample(
-            torch.full((1, vocab), 1 / vocab, dtype=dtype, device=device),
+            scaled_softmax(torch.zeros((1, vocab), dtype=dtype, device=device),
+                           torch.ones(1, device=device)),
             torch.full((1,), -1, dtype=torch.int32, device=device),
-            torch.ones(1, dtype=dtype, device=device),
+            torch.ones(1, device=device),
         )
 
     def bind(self, req: int, seq) -> None:
@@ -165,8 +166,7 @@ class Sampler:
             active = self._structured.apply(logits, structured)
 
         if flags.all_greedy:
-            # argmax is invariant to positive temperature scaling, so the
-            # full-vocab div_ would be wasted work here -- skip it.
+            # argmax is invariant to positive temperature scaling.
             next_tokens = torch.argmax(logits, dim=-1)
             if active is not None:
                 self._structured.record(active, next_tokens)
@@ -176,10 +176,7 @@ class Sampler:
                 )
             return next_tokens
 
-        if flags.temperature:
-            logits.div_(input_data.temperature.unsqueeze(1))
-
-        probs = torch.softmax(logits, dim=-1)
+        probs = scaled_softmax(logits, input_data.temperature)
         greedy_mask = None
         top_p = input_data.top_p
         if flags.has_greedy:
@@ -193,6 +190,8 @@ class Sampler:
         if active is not None:
             self._structured.record(active, next_tokens)
         if return_logprobs:
+            if flags.temperature:
+                logits = logits.float() / input_data.temperature.unsqueeze(1)
             return next_tokens, self.compute_logprobs(
                 logits, next_tokens, num_logprobs
             )

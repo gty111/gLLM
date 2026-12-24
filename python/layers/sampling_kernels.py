@@ -6,6 +6,10 @@ the cutoff (the smallest kept probability) and the kept mass. No row is
 sorted, filtered or renormalized in memory: a token's probability is
 ``x / mass if x >= cutoff else 0``, read only where it is needed. Drafts are
 drawn from, and rejection-tested against, that same form.
+
+Temperatures and top-p stay in float32 and the logits are scaled in float32:
+only the finished probabilities are rounded to the logits dtype, whose few
+distinct values the kernels build on.
 """
 
 from dataclasses import dataclass
@@ -14,6 +18,12 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+try:
+    from flashinfer.batch_invariant.support import BatchInvariantUnsupportedError
+    from flashinfer.sampling import softmax as _flashinfer_softmax
+except (ImportError, OSError):
+    _flashinfer_softmax = None
 
 _ROW_BLOCK = 4096
 # Distinct probabilities one pass over a row counts, and tokens per read. A
@@ -38,7 +48,52 @@ def _from_bits(bits, BF16: tl.constexpr):
         return bits.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["temps"])
+def _softmax_kernel(logits, stride, temps, probs, probs_stride, VOCAB, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    base = logits + row * stride
+    scale = 1.0 / tl.load(temps + row).to(tl.float32)
+    peaks = tl.full([BLOCK], float("-inf"), tl.float32)
+    for start in range(0, VOCAB, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        x = tl.load(base + offs, offs < VOCAB, other=float("-inf")).to(tl.float32)
+        peaks = tl.maximum(peaks, x)
+    peak = tl.max(peaks, 0)
+    sums = tl.zeros([BLOCK], tl.float32)
+    for start in range(0, VOCAB, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        x = tl.load(base + offs, offs < VOCAB, other=float("-inf")).to(tl.float32)
+        sums += tl.exp((x - peak) * scale)
+    norm = 1.0 / tl.sum(sums, 0)
+    for start in range(0, VOCAB, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        x = tl.load(base + offs, offs < VOCAB, other=float("-inf")).to(tl.float32)
+        p = tl.exp((x - peak) * scale) * norm
+        tl.store(probs + row * probs_stride + offs, p.to(probs.dtype.element_ty), offs < VOCAB)
+
+
+def scaled_softmax(logits, temps, out=None):
+    """``softmax(logits / temps)`` of each row (``temps`` is ``[rows]``),
+    computed in float32 and rounded once, to the logits dtype. ``logits`` are
+    left as they are."""
+    if not logits.is_cuda:
+        probs = (logits.float() / temps[:, None]).softmax(-1).to(logits.dtype)
+        return probs if out is None else out.copy_(probs)
+    if out is None:
+        out = torch.empty_like(logits)
+    # The library's kernel wants a recent GPU and aligned, contiguous rows.
+    if (_flashinfer_softmax is not None and logits.is_contiguous() and out.is_contiguous()
+            and logits.data_ptr() % 16 == 0 and out.data_ptr() % 16 == 0):
+        try:
+            return _flashinfer_softmax(logits, temps, batch_invariant=True, out=out)
+        except BatchInvariantUnsupportedError:
+            pass
+    _softmax_kernel[(logits.shape[0],)](
+        logits, logits.stride(0), temps, out, out.stride(0), logits.shape[1], BLOCK=_ROW_BLOCK)
+    return out
+
+
+@triton.jit(do_not_specialize_on_alignment=["top_ks", "top_ps"])
 def _cutoff_kernel(bits, stride, top_ks, top_ps, cutoff, mass, VOCAB, ONE: tl.constexpr,
                    BF16: tl.constexpr, BINS: tl.constexpr, BLOCK: tl.constexpr):
     """Per row: the cutoff and the kept mass, exactly.
@@ -448,11 +503,10 @@ class ProposalDist:
 
     def draw(self, j, logits, temps, top_ks, top_ps, generator=None):
         """Draw draft ``j`` of the leading rows from their ``logits`` under
-        their sampling settings (``temps`` is ``[rows, 1]``), recording the
+        their sampling settings (``temps`` is ``[rows]``), recording the
         distribution. No scalar reads, so CUDA graphs capture it."""
         n = logits.shape[0]
-        probs = self.probs[j, :n]
-        torch.softmax(torch.div(logits, temps, out=torch.empty_like(probs)), -1, out=probs)
+        probs = scaled_softmax(logits, temps, out=self.probs[j, :n])
         cutoff, mass, tokens = cutoff_mass_draw(
             probs, top_ks, top_ps, draw_seeds(n, logits.device, generator))
         self.cutoff[:n, j].copy_(cutoff)
