@@ -116,8 +116,8 @@ token at each position (plus top-k). It:
   right semantics for scoring given text;
 - handles **chunked prefill** by filling only the positions the current chunk
   covers; prefix-cache-skipped positions stay `null`;
-- accumulates into `GenerationSequence.prompt_logprobs_data`, a list of length
-  `raw_prompt_len` (`None` or `(token_id, logprob, top_ids, top_vals)`).
+- accumulates into `Request.prompt_logprobs_data`, a list of length
+  `prompt_len` (`None` or `(token_id, logprob, top_ids, top_vals)`).
 
 ### 3.3 `logits_from_hidden`
 
@@ -206,8 +206,8 @@ latching `_prompt_logprobs_sent` so later decode steps don't resend it.
   `tensor_model_parallel_all_gather`. This collective must be balanced, so the
   helper is invoked on **every** TP rank of the last PP stage — not just the
   output rank. That is safe because every TP rank of the stage holds identical
-  seqs (real `GenerationSequence` for PP=1, identical `FollowerSeq` mirrors for PP>1) with
-  full `token_ids`, `raw_prompt_len`, `computed_token_num`, and identical
+  seqs (`Request` records) with
+  full `token_ids`, `prompt_len`, `computed_token_num`, and identical
   `hidden_states` / `query_start_loc`. The per-seq `project` calls therefore
   match count and
   shape bit-for-bit across ranks (including heterogeneous batches, since all
@@ -219,13 +219,13 @@ latching `_prompt_logprobs_sent` so later decode steps don't resend it.
 
 - **Generation logprobs: supported.** The sampling rank is a follower on the last
   PP stage. The plan names which rows want logprobs and how many top tokens.
-  The logprobs ride the token ZMQ socket back to rank 0 as a msgpack
-  `StageLogprobs` (`send_logprobs` / `recv_logprobs`), where the core attaches
-  them.
+  The last stage sends them to the first stage's driver as a msgpack
+  `StageLogprobs` (`rust/protocol/src/stage.rs`), and the worker loop attaches
+  them to the step's tokens.
 - **Prompt logprobs: supported.** The output-rank follower has the hidden
-  states + LM head, so it computes prompt logprobs locally. `Register` /
-  `FollowerSeq` now mirror `prompt_logprobs_enabled`, `num_prompt_logprobs` and
-  `raw_prompt_len`, and the follower keeps the full prompt `token_ids`
+  states + LM head, so it computes prompt logprobs locally. Later stages' records
+  mirror `prompt_logprobs_enabled`, `num_prompt_logprobs` and
+  `prompt_len`, and the follower keeps the full prompt `token_ids`
   (`_keeps_token_ids` is forced on) to look up the target token at each
   position. `_compute_prompt_logprobs` accumulates into the mirror's
   `prompt_logprobs_data`; the step a prompt finishes prefill, the completed list
@@ -326,8 +326,8 @@ curl -s localhost:8200/v1/chat/completions -H 'Content-Type: application/json' -
 | `python/runtime/model_runner.py` | `_build_logprob_rows`, `_compute_prompt_logprobs`, overlap staging |
 | `python/models/*.py` | `logits_from_hidden` (LM-head projection) |
 | `python/scheduling/scheduler.py` | queue logprobs with tokens, `_attach_prompt_logprobs` |
-| `python/distributed/comm.py` | `IPCPackage.logprobs` / `prompt_logprobs`, token socket tuple |
-| `python/workers/worker.py`, `workers/overlap.py` | carry logprobs alongside tokens (incl. PP>1) |
-| `python/distributed/wire.py` | `Register` / `StageLogprobs` between pipeline stages (PP>1) |
+| `python/workers/core_worker.py` | hand a step's logprobs to the worker loop |
+| `rust/worker/src/{first,later}_stage.rs` | carry logprobs alongside tokens (incl. PP>1) |
+| `rust/protocol/src/stage.rs` | `Register` / `StageLogprobs` between pipeline stages (PP>1) |
 | `python/runtime/sequence.py` | per-seq logprob flags + `prompt_logprobs_data` |
 | `python/distributed/wire.py` | logprob rows on the front end <-> worker wire |

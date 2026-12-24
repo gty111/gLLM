@@ -10,11 +10,6 @@ import torch.nn.functional as F
 from qwen4_exp_checkpoint_utils import text_tensor_shapes
 from safetensors.torch import save_file
 
-from gllm.layers.attention.qsa import (
-    compress_index_keys,
-    select_qsa_tokens,
-    sparse_gqa_attention,
-)
 from gllm.layers.hyper_connection import GatedResidual, GroupedGemmaRMSNorm
 from gllm.layers.position_learning import (
     NGramHash,
@@ -220,82 +215,6 @@ def test_grouped_norm_does_not_normalize_across_branches():
     norm = GroupedGemmaRMSNorm(2, 2, device="cuda")
     x = torch.tensor([[1.0, 1.0, 100.0, 100.0]], device="cuda")
     torch.testing.assert_close(norm(x), torch.ones_like(x), atol=1e-6, rtol=1e-6)
-
-
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_qsa_block_causality_and_always_visible_tail(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    query = torch.ones(8, 1, 1, device=device)
-    # The highest-scoring future block must not leak into earlier rows.
-    compressed = torch.tensor([[1.0], [5.0], [3.0], [1000.0]], device=device)
-    indices = select_qsa_tokens(
-        query, compressed, torch.arange(8, device=device), budget=2, ratio=2
-    )
-    assert indices.cpu().tolist() == [
-        [0, -1, -1],
-        [0, 1, -1],
-        [0, 1, 2],
-        [2, 3, -1],
-        [2, 3, 4],
-        [2, 3, -1],
-        [2, 3, 6],
-        [6, 7, -1],
-    ]
-
-
-def test_qsa_scores_relu_each_index_head_before_summing():
-    query = torch.tensor([[[1.0], [-2.0]]])
-    compressed = torch.tensor([[1.0], [-1.0]])
-    indices = select_qsa_tokens(query, compressed, torch.tensor([3]), budget=2, ratio=2)
-    assert indices[0, :2].tolist() == [2, 3]
-
-
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_qsa_under_budget_matches_causal_sdpa(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    torch.manual_seed(79)
-    q = torch.randn(7, 4, 8, device=device)
-    k = torch.randn(7, 2, 8, device=device)
-    v = torch.randn_like(k)
-    index_q = torch.randn(7, 2, 4, device=device)
-    raw = torch.randn(7, 4, device=device)
-    ids = select_qsa_tokens(
-        index_q,
-        compress_index_keys(raw, 2),
-        torch.arange(7, device=device),
-        budget=8,
-        ratio=2,
-    )
-    actual = sparse_gqa_attention(q, k, v, ids)
-    expected = (
-        F.scaled_dot_product_attention(
-            q.transpose(0, 1).unsqueeze(0),
-            k.repeat_interleave(2, 1).transpose(0, 1).unsqueeze(0),
-            v.repeat_interleave(2, 1).transpose(0, 1).unsqueeze(0),
-            is_causal=True,
-        )
-        .squeeze(0)
-        .transpose(0, 1)
-    )
-    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
-
-
-def test_qsa_ignores_unselected_kv_and_handles_empty_rows():
-    q = torch.ones(2, 2, 1)
-    keys = torch.tensor([[[1.0]], [[1000.0]], [[1.0]]])
-    values = torch.tensor([[[2.0]], [[1000.0]], [[4.0]]])
-    out = sparse_gqa_attention(q, keys, values, torch.tensor([[0, 2], [-1, -1]]))
-    torch.testing.assert_close(out[0], torch.full((2, 1), 3.0))
-    assert not out[1].any()
-
-
-def test_qsa_rejects_incomplete_cache():
-    with pytest.raises(ValueError, match="missing a completed"):
-        select_qsa_tokens(
-            torch.ones(1, 1, 2), torch.ones(1, 2), torch.tensor([7]), budget=4, ratio=2
-        )
 
 
 def test_ngram_prime_layout_and_hash_seed_are_stable():

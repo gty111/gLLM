@@ -7,11 +7,10 @@ import torch
 
 from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
 from gllm.runtime.input_kernels import RowField, derive_token_metadata
-from gllm._engine_core import encode_host_rows, mla_context_chunks
+from gllm._worker import Request, encode_host_rows, mla_context_chunks
 from gllm.runtime.core_plan import DeviceStep, shared_host_plan_staging
 from gllm.runtime.device_page_table import shared_device_page_tables
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.runtime.sequence import GenerationSequence
 
 
 def _words(x) -> bytes:
@@ -61,7 +60,7 @@ class RowLayout(NamedTuple):
 class StagedInputMaterializer:
     """Install a step the engine core already packed (see ``cal_input_staged``)."""
 
-    seqs: List[GenerationSequence]
+    seqs: List[Request]
     step: object
     device: object
     materialization = MetadataMaterialization.CPU
@@ -267,16 +266,16 @@ class InputData:
         lo, hi = self.prepare_sample_flags(first_row)
         sampling = self.staged_dev.sampling
         rows = sampling.shape[0] // 5
-        dtype = self.memory_manager.dtype
-        self.temperature = sampling[lo:hi].view(torch.float32).to(dtype)
-        self.top_p = sampling[rows + lo:rows + hi].view(torch.float32).to(dtype)
+        # Kept in f32: a half-precision top-p of 0.999 would be 1, no limit.
+        self.temperature = sampling[lo:hi].view(torch.float32)
+        self.top_p = sampling[rows + lo:rows + hi].view(torch.float32)
         self.top_k = sampling[2 * rows + lo:2 * rows + hi]
         # The per-seq ``[batch, vocab]`` repetition-penalty mask, gathered
         # from the memory manager's pool rows, which the engine core hands
         # out per request.
         self.rep_rows = self.row_penalty_row_cpu[lo:hi]
         self.rep_penalties = self.row_penalty_cpu[lo:hi]
-        self.repetition_penalty = self.memory_manager.build_repetition_penalty_mask(
+        self.repetition_penalty = self.memory_manager.penalty_pool.gather(
             self.seqs, self.row_seq_cpu[lo:hi], self.rep_rows, self.rep_penalties)
         self.needs_repetition_penalty = self.repetition_penalty is not None
 
@@ -294,7 +293,7 @@ class InputData:
         return lo, hi
 
     def stage_sequences(
-        self, seqs: List[GenerationSequence], rows, *, num_decodes: int = 0,
+        self, seqs: List[Request], rows, *, num_decodes: int = 0,
         num_mtp_verify_rows: int = 0, layout: Optional[RowLayout] = None,
         stream: Optional[torch.cuda.Stream] = None, snapshots=None,
     ):
@@ -352,7 +351,7 @@ class InputData:
         return 1 if self.use_recurrent_state else 0
 
     def cal_input_staged(
-        self, seqs: List[GenerationSequence], step, device, *, num_decodes: int,
+        self, seqs: List[Request], step, device, *, num_decodes: int,
         num_mtp_verify_rows: int = 0,
     ):
         """Materialize a step from the engine core's packed input
@@ -536,7 +535,7 @@ class InputData:
             self._set_mla_metadata()
 
     def stage_and_set_input(
-        self, seqs: List[GenerationSequence], rows, *, num_decodes: int = 0,
+        self, seqs: List[Request], rows, *, num_decodes: int = 0,
         num_mtp_verify_rows: int = 0, layout: Optional[RowLayout] = None,
     ):
         """:meth:`stage_sequences` into this input's buffers."""
@@ -579,7 +578,7 @@ class InputData:
     def mark_gpu_buffer_shapes(
         self,
         *,
-        seqs: List[GenerationSequence],
+        seqs: List[Request],
         plan: ForwardMetadataPlan,
     ):
         """Declare that the GPU buffers were filled without the CPU builders.

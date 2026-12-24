@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from gllm.layers.repetition_penalty import RepetitionPenaltyPool
 from gllm.utils import async_tensor_h2d
 
 
@@ -77,13 +78,13 @@ def _commit_kernel(pool, slots, penalties, candidates, accepted,
 
 @dataclass
 class SpeculativeRepetitionPenalty:
-    manager: object
+    pool: RepetitionPenaltyPool
     history: torch.Tensor
     slots: torch.Tensor
     values: torch.Tensor
 
     @classmethod
-    def prepare(cls, manager, seqs, seq_ids, rows, penalties):
+    def prepare(cls, pool, seqs, seq_ids, rows, penalties):
         """``seq_ids``, ``rows`` and ``penalties`` hold each row's request,
         penalty-pool row and repetition penalty, as the engine core packed
         them (host arrays)."""
@@ -91,7 +92,7 @@ class SpeculativeRepetitionPenalty:
             return None
         # The pool seeds each request's prompt once; the commit below adds
         # the accepted tokens on the device.
-        history = manager.build_repetition_penalty_mask(seqs, seq_ids, rows, penalties)
+        history = pool.gather(seqs, seq_ids, rows, penalties)
         if history is None:
             return None
         slots = async_tensor_h2d(
@@ -100,7 +101,7 @@ class SpeculativeRepetitionPenalty:
         values = async_tensor_h2d(
             np.asarray(penalties, dtype=np.float32).tolist(), history.dtype, history.device, True,
         )
-        return cls(manager, history, slots, values)
+        return cls(pool, history, slots, values)
 
     def verify(self, logits, candidates):
         apply_speculative_penalties(logits, self.history, self.values, candidates)
@@ -109,7 +110,7 @@ class SpeculativeRepetitionPenalty:
         # Mixed-prefill sampling may grow the pool after prepare(). Look up the
         # current allocation here; row numbers survive pool growth.
         _commit_kernel[(candidates.shape[0],)](
-            self.manager._rep_pool, self.slots, self.values, candidates, accepted,
+            self.pool.rows, self.slots, self.values, candidates, accepted,
             VOCAB=self.history.shape[1], WIDTH=candidates.shape[1],
             STRIDE=candidates.stride(0), BLOCK=triton.next_power_of_2(candidates.shape[1]),
         )

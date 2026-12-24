@@ -74,9 +74,9 @@ lands.
 
 ### Messages
 
-`python/distributed/wire.py` and `rust/frontend/src/wire.rs` define the same
-structs (msgpack arrays in field order); keep them in sync, and append new
-fields at the end with a default.
+`rust/protocol` defines the messages (msgpack arrays in field order), once for
+the front end, the encoder service and the workers, which read and write them
+through `gllm._worker`. Append new fields at the end with a default.
 
 ```
 Input   { requests: [Request], aborts: [seq_id], control: None | Control, log: None | bool }

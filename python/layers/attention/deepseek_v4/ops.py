@@ -6,7 +6,6 @@ import math
 from functools import lru_cache
 
 import torch
-import torch.nn.functional as F
 
 from gllm.layers.quantization.fp8 import per_token_group_fp8_fake_quant_inplace
 
@@ -142,72 +141,6 @@ def fp8_fake_quantize_inplace(
         x,
         group_size,
         round_scale=True,
-    )
-
-
-def window_indices(
-    window_size: int,
-    batch_size: int,
-    sequence_length: int,
-    start_pos: int,
-    *,
-    device: torch.device | str | None = None,
-) -> torch.Tensor:
-    """Build the reference circular sliding-window indices."""
-    if start_pos >= window_size - 1:
-        cursor = start_pos % window_size
-        matrix = torch.cat(
-            [
-                torch.arange(cursor + 1, window_size, device=device),
-                torch.arange(0, cursor + 1, device=device),
-            ]
-        )
-    elif start_pos > 0:
-        matrix = F.pad(
-            torch.arange(start_pos + 1, device=device),
-            (0, window_size - start_pos - 1),
-            value=-1,
-        )
-    else:
-        base = torch.arange(sequence_length, device=device).unsqueeze(1)
-        matrix = (base - window_size + 1).clamp(0) + torch.arange(
-            min(sequence_length, window_size), device=device
-        )
-        matrix = torch.where(matrix > base, -1, matrix)
-    return (
-        matrix.to(torch.int32)
-        .unsqueeze(0)
-        .expand(batch_size, -1, -1)
-        .contiguous()
-    )
-
-
-def compressed_indices(
-    ratio: int,
-    batch_size: int,
-    sequence_length: int,
-    start_pos: int,
-    offset: int,
-    *,
-    device: torch.device | str | None = None,
-) -> torch.Tensor:
-    """Build causal indices for non-indexed compressed attention (C128)."""
-    if start_pos > 0:
-        matrix = torch.arange(0, (start_pos + 1) // ratio, device=device) + offset
-    else:
-        matrix = torch.arange(sequence_length // ratio, device=device).repeat(
-            sequence_length, 1
-        )
-        valid_count = (
-            torch.arange(1, sequence_length + 1, device=device).unsqueeze(1)
-            // ratio
-        )
-        matrix = torch.where(matrix >= valid_count, -1, matrix + offset)
-    return (
-        matrix.to(torch.int32)
-        .unsqueeze(0)
-        .expand(batch_size, -1, -1)
-        .contiguous()
     )
 
 
@@ -347,11 +280,9 @@ def sparse_attention_fused(
 
 __all__ = [
     "apply_rope_inplace",
-    "compressed_indices",
     "fp8_fake_quantize_inplace",
     "precompute_rope_frequencies",
     "serving_max_length",
     "sparse_attention_reference",
     "sparse_attention_fused",
-    "window_indices",
 ]

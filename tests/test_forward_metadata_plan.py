@@ -83,7 +83,7 @@ def test_host_rows_encode_as_a_staged_plan():
     import numpy as np
     import torch
 
-    from gllm._engine_core import encode_host_rows
+    from gllm._worker import encode_host_rows
     from gllm.runtime.core_plan import DeviceStep, Plan
 
     ctx, table, pages = [4, 0, 9], [7, 2, 5], [1, 1, 2]
@@ -124,7 +124,7 @@ def test_host_rows_encode_as_a_staged_plan():
 def test_host_rows_default_to_the_dummy_row():
     from types import SimpleNamespace
 
-    from gllm._engine_core import encode_host_rows
+    from gllm._worker import encode_host_rows
     from gllm.runtime.core_plan import Plan
 
     seqs = [SimpleNamespace(temperature=0.0, top_p=1.0, top_k=-1)] * 3
@@ -141,7 +141,7 @@ def test_host_rows_carry_their_snapshot_work():
 
     import numpy as np
 
-    from gllm._engine_core import encode_host_rows
+    from gllm._worker import encode_host_rows
     from gllm.runtime.core_plan import Plan
 
     seqs = [SimpleNamespace(temperature=0.0, top_p=1.0, top_k=-1)] * 3
@@ -171,7 +171,7 @@ def test_mla_context_chunks_match_the_torch_reference():
     import numpy as np
     import torch
 
-    from gllm._engine_core import mla_context_chunks
+    from gllm._worker import mla_context_chunks
 
     def reference(ctx, workspace, page_size):
         ctx = torch.tensor(ctx, dtype=torch.int32)

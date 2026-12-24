@@ -8,11 +8,17 @@ potentially lagging overlap placeholders.
 
 import json
 import re
+import sys
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from weakref import WeakKeyDictionary
 
 import torch
+from logger import logger
 
 
 def normalize_format(fmt):
@@ -173,36 +179,143 @@ def normalize_structural_tag(text):
     return json.dumps(tag, ensure_ascii=False)
 
 
-def validate_structured_output(spec, tokenizer, vocab_size, stop_tokens):
-    """Normalize and compile a request's constraint before it is admitted.
+def _compile(schema, tag, grammar_compiler):
+    """The compiled grammar of a request's constraint.
 
-    A front end that cannot compile grammars itself sends the spec as is; a bad
-    schema must be refused here rather than fail inside the sampler. Returns
-    the spec to use; raises ``ValueError`` with a client-facing message.
+    A front end that cannot compile grammars itself sends the constraint as
+    is; a bad one is refused here with a client-facing ``ValueError``.
     """
-    import dataclasses
-
-    tag = spec.tag
-    schema = spec.schema
     try:
-        if schema is not None:
-            # Same checks and rewrites the server applied to response formats:
-            # refuse constraints the grammar cannot enforce.
-            schema = normalize_format(
-                {"type": "json_schema", "json_schema": {"name": "output", "schema": json.loads(schema)}}
-            )
         if tag is not None:
-            tag = normalize_structural_tag(tag)
-            compiler(tokenizer, vocab_size, tuple(stop_tokens)).compile_structural_tag(tag)
-        elif schema is not None:
-            compiler(tokenizer, vocab_size, tuple(stop_tokens)).compile_json_schema(schema, strict_mode=False)
+            return grammar_compiler.compile_structural_tag(normalize_structural_tag(tag))
+        # Same checks and rewrites the server applied to response formats:
+        # refuse constraints the grammar cannot enforce.
+        schema = normalize_format(
+            {"type": "json_schema", "json_schema": {"name": "output", "schema": json.loads(schema)}}
+        )
+        return grammar_compiler.compile_json_schema(schema, strict_mode=False)
     except ValueError:
         raise
     except Exception as exc:
         raise ValueError(f"Invalid structured output constraint: {exc}") from exc
-    if tag == spec.tag and schema == spec.schema:
-        return spec
-    return dataclasses.replace(spec, tag=tag, schema=schema)
+
+
+class Grammars:
+    """Compiles output constraints on background threads.
+
+    A schema can take seconds to compile, so nothing on the worker's loop may
+    wait for one: the first stage admits a request only once its grammar is
+    ready (``Worker._hold_for_grammars``), and every rank that samples starts
+    compiling when it first hears of the request. Compiling releases the GIL.
+    Methods are for the worker's own thread.
+    """
+
+    THREADS = 4
+    # Compiled grammars kept for requests to come, by their reported size.
+    CACHE_BYTES = 64 * 1024 * 1024
+    # A compile slower than this is worth a log line.
+    SLOW_SECONDS = 1.0
+
+    def __init__(self, load_tokenizer, vocab_size, stop_tokens=()):
+        self._load_tokenizer = load_tokenizer
+        self._vocab_size = vocab_size
+        self._stop_tokens = stop_tokens
+        self._tokenizer = None
+        # Guards the tokenizer and the building of a compiler.
+        self._lock = threading.Lock()
+        self._pool = None
+        self._recent: "OrderedDict[tuple, Future]" = OrderedDict()
+        # The grammar of each live request, whatever the cache drops.
+        self._held = WeakKeyDictionary()
+
+    @property
+    def tokenizer(self):
+        if self._tokenizer is None:
+            with self._lock:
+                return self._get_tokenizer()
+        return self._tokenizer
+
+    def _get_tokenizer(self):
+        if self._tokenizer is None:
+            self._tokenizer = self._load_tokenizer()
+        return self._tokenizer
+
+    def _submit(self, fn, *args) -> Future:
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(self.THREADS, thread_name_prefix="grammar")
+        return self._pool.submit(fn, *args)
+
+    def _build(self, schema, tag, stops):
+        with self._lock:
+            tokenizer = self._get_tokenizer()
+            if schema is None and tag is None:
+                return None  # only the reasoning guard, which needs the tokenizer
+            grammar_compiler = compiler(tokenizer, self._vocab_size, stops)
+        start = time.perf_counter()
+        ctx = _compile(schema, tag, grammar_compiler)
+        elapsed = time.perf_counter() - start
+        if elapsed > self.SLOW_SECONDS:
+            logger.info("Compiled a grammar of %d characters in %.1fs", len(tag or schema), elapsed)
+        return ctx
+
+    def _warm_up(self):
+        start = time.perf_counter()
+        # Mostly Python: let the worker's loop take the GIL back sooner than
+        # after the usual 5 ms, each time a step needs it.
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-4)
+        try:
+            stops = set(self._stop_tokens)
+            eos = self.tokenizer.eos_token_id
+            if eos is not None:
+                stops.add(eos)
+            # Any object: also the grammar of ``json_object``.
+            self._build('{"type":"object"}', None, tuple(sorted(stops)))
+        except Exception as exc:
+            logger.warning("Structured output is not warmed up: %s: %s", type(exc).__name__, exc)
+        else:
+            logger.info("Structured output ready in %.1fs", time.perf_counter() - start)
+        sys.setswitchinterval(interval)
+
+    def warm_up(self) -> None:
+        """Load the tokenizer and build the usual compiler in the background."""
+        self._submit(self._warm_up)
+
+    def compile(self, schema, tag, stop_tokens) -> Future:
+        """The compiled grammar, started now unless it is known."""
+        key = (schema, tag, tuple(sorted(set(stop_tokens))))
+        future = self._recent.get(key)
+        if future is None or (future.done() and future.exception() is not None):
+            future = self._recent[key] = self._submit(self._build, *key)
+        self._recent.move_to_end(key)
+        self._trim()
+        return future
+
+    def _trim(self) -> None:
+        done = [(k, f) for k, f in self._recent.items() if f.done()]
+        sizes = {}
+        for key, future in done:
+            if future.exception() is not None:
+                sizes[key] = 0
+            else:
+                ctx = future.result()
+                sizes[key] = 0 if ctx is None else ctx.memory_size_bytes
+        total = sum(sizes.values())
+        newest = next(reversed(self._recent))
+        for key, _ in done:
+            if total <= self.CACHE_BYTES and len(self._recent) <= 256:
+                break
+            if key != newest:
+                total -= sizes[key]
+                del self._recent[key]
+
+    def request(self, seq) -> Future:
+        """The grammar of ``seq``'s output constraint, kept while it lives."""
+        future = self._held.get(seq)
+        if future is None:
+            spec = seq.structured_output
+            future = self._held[seq] = self.compile(spec.schema, spec.tag, seq.finish_tokens)
+        return future
 
 
 class _State:
@@ -221,7 +334,7 @@ class _State:
         self.guard = None
         if self.tokenizer is not None and (self.ctx is None or (
                 self.spec.tag is not None and (self.spec.thinking or self.spec.allow_think_start))):
-            from gllm._offline_tokenizer import ReasoningGuard
+            from gllm._worker import ReasoningGuard
 
             self.guard = ReasoningGuard(
                 self.tokenizer, prefilled=self.spec.thinking, prefix=self.spec.prefix_tail,
@@ -311,22 +424,20 @@ class _State:
 
 
 class StructuredSampler:
-    def __init__(self, tokenizer):
-        self.tokenizer = tokenizer
+    def __init__(self, grammars):
+        self.grammars = grammars
         self.states = WeakKeyDictionary()
         self._gpu_mask = None
         self._feedback_rows = []
 
-    def _state(self, seq, vocab_size):
+    def _state(self, seq):
         state = self.states.get(seq)
         if state is None:
-            spec = seq.structured_output
-            ctx = None
-            if spec.tag is not None:
-                ctx = compiler(self.tokenizer, vocab_size, tuple(seq.finish_tokens)).compile_structural_tag(spec.tag)
-            elif spec.schema is not None:
-                ctx = compiler(self.tokenizer, vocab_size, tuple(seq.finish_tokens)).compile_json_schema(spec.schema, strict_mode=False)
-            state = self.states[seq] = _State(ctx, spec, seq.finish_tokens, self.tokenizer)
+            # Ready by now on the rank that admitted the request; a TP peer or
+            # a later stage started at the same time and may still finish it.
+            ctx = self.grammars.request(seq).result()
+            state = self.states[seq] = _State(
+                ctx, seq.structured_output, seq.finish_tokens, self.grammars.tokenizer)
         return state
 
     @staticmethod
@@ -391,10 +502,10 @@ class StructuredSampler:
         for i, (seq, tokens) in enumerate(zip(seqs, candidates)):
             if getattr(seq, "structured_output", None) is None:
                 continue
-            state = self._state(seq, logits.shape[-1])
+            state = self._state(seq)
             # The pending token is this verify's x1 unless the history lacks
             # it: leave x1 to the trial matcher.
-            position = positions[i] - seq.raw_prompt_len
+            position = positions[i] - seq.prompt_len
             previous = None
             if position > len(state.history) and state.pending is not None:
                 value = state.pending
@@ -421,15 +532,6 @@ class StructuredSampler:
         xgr.apply_token_bitmask_inplace(logits, mask.to(logits.device, non_blocking=logits.is_cuda))
         return active
 
-    def commit_speculative(self, active, consumed, bonuses):
-        for row, state in active:
-            for token in consumed[row]:
-                state.accept(token)
-                state.history.append(token)
-            # The bonus is emitted but not consumed yet: the same pending
-            # convention as plain sampling, so either kind of step follows.
-            state.pending = torch.tensor(bonuses[row], dtype=torch.int64)
-
     def mask(self, logits, seqs, ends, samples):
         prepared = self.prepare(seqs, ends, samples, logits.shape[-1], logits.device)
         return self.apply(logits, prepared)
@@ -446,8 +548,8 @@ class StructuredSampler:
         for row, seq in enumerate(seqs):
             if getattr(seq, "structured_output", None) is None or not samples[row]:
                 continue  # intermediate prefill samples are discarded
-            state = self._state(seq, vocab_size)
-            active.append((row, int(ends[row]) - seq.raw_prompt_len, state))
+            state = self._state(seq)
+            active.append((row, int(ends[row]) - seq.prompt_len, state))
         if not active:
             return None
         # One batched feedback transfer. These views refer to the returned token

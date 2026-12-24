@@ -11,7 +11,7 @@ from multiprocessing.connection import Connection
 from typing import NamedTuple, Optional
 from uuid import uuid4
 
-from gllm._engine_core import HandoffRejected, HandoffUnknown
+from gllm._worker import HandoffRejected, HandoffUnknown
 
 
 class Prompt(NamedTuple):
@@ -29,14 +29,16 @@ class Prompt(NamedTuple):
         return len(self.history) - 1
 
 
-class _CopyFailed(Exception):
-    """The synchronous writer stopped. Rust must still undo the reservation."""
+class _Cancelled(Exception):
+    """P launched no write. Rust must still undo the reservation."""
 
 
 class PDManager:
     """One request per dedicated core and one pipe per attempt.
 
-    The timeout bounds polling only. The caller must supervise both processes
+    The timeout bounds P's write and each wait for a reply; D, whose wait for
+    the write starts before P prepares it, allows twice as long. It bounds
+    polling only: the caller must supervise both processes
     since sending a large frame or reading a partial frame can still block.
     On HandoffUnknown discard both workers and never replay the request.
     """
@@ -63,8 +65,8 @@ class PDManager:
         source, target = Pipe()
         return cls(source, timeout), cls(target, timeout)
 
-    def _recv(self):
-        if not self.conn.poll(self.timeout):
+    def _recv(self, timeout=None):
+        if not self.conn.poll(self.timeout if timeout is None else timeout):
             raise TimeoutError("handoff reply timed out")
         return self.conn.recv()
 
@@ -119,7 +121,7 @@ class PDManager:
         with self._take_endpoint():
             self.conn.send((None, None))
 
-    def receive(self, core, reserve, *, validate=None, register=None) -> Optional[bool]:
+    def receive(self, core, reserve, *, validate=None) -> Optional[bool]:
         """D: reserve first, commit only after P confirms write completion."""
         with self._take_endpoint():
             key, prompt = self._recv()
@@ -145,7 +147,8 @@ class PDManager:
                     raise HandoffRejected(f"could not prepare destination KV: {exc}") from exc
                 try:
                     self.conn.send((key, "reserved", target))
-                    reply = self._recv()
+                    # Giving up first would lose a request P still completes.
+                    reply = self._recv(2 * self.timeout)
                     if reply not in ((key, "cancel"), (key, "written")):
                         raise ValueError("unexpected write completion")
                 except BaseException as exc:
@@ -153,17 +156,7 @@ class PDManager:
                     # Even a failed send may have exposed the descriptors.
                     raise HandoffUnknown("destination may still be written") from exc
                 if reply == (key, "cancel"):
-                    raise _CopyFailed
-                try:
-                    # Last fallible step before Rust commits. A failed copy
-                    # must never leave a phantom entry in the worker.
-                    if register is not None and register(ticket[0], prompt) is not None:
-                        raise HandoffUnknown("synchronous registration must return None")
-                except HandoffUnknown:
-                    raise
-                except Exception as exc:
-                    self.copy_error = exc
-                    raise _CopyFailed from exc
+                    raise _Cancelled
 
             try:
                 # Only the pipe carries the checkpoint identity.
@@ -172,46 +165,9 @@ class PDManager:
                 self.rejection_reason = str(exc)
                 self.conn.send((key, "rejected", self.rejection_reason))
                 return False
-            except _CopyFailed:
+            except _Cancelled:
                 # The binding re-raises the callback exception after kv.free.
                 self.conn.send((key, "rolled_back"))
                 return False
             self.conn.send((key, "committed" if committed else "no_space"))
             return committed
-
-
-class _OfflineOutput:
-    """Only the output side of the worker's normal wire protocol is needed."""
-
-    def __init__(self, emit):
-        self.send_output_bytes = emit
-
-    def init(self):
-        pass
-
-
-def build_pd_worker(config, emit):
-    """Initialize one offline worker in a process with one visible GPU.
-
-    Call on each side before starting the handoff timeout. The caller owns
-    process lifetime and collects ordinary encoded output packages via emit.
-    """
-    if config.load_format != "auto":
-        raise ValueError("offline PD requires checkpoint weights, not dummy loading")
-    if (config.tp_size, config.pp_size, config.dp_size) != (1, 1, 1) or (
-        config.enable_prefix_caching or config.disagg_config is not None
-        or config.mtp_enabled or config.speculative_backend != "none"
-    ):
-        raise ValueError("offline PD requires single rank, no prefix cache or speculation")
-
-    import torch
-
-    if torch.cuda.device_count() != 1:
-        raise ValueError("expose exactly one CUDA device per offline PD worker")
-
-    from gllm.runtime.model_runner import OverlapModelRunner
-    from gllm.workers.core_worker import CoreWorker
-
-    worker = CoreWorker(config, OverlapModelRunner(config), 0, 0, 0, _OfflineOutput(emit), [0], None)
-    worker.init()
-    return worker

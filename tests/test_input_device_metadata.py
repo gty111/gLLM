@@ -19,7 +19,7 @@ def _input_data(max_rows=8, max_len=4096, use_mla=False):
         page_size=PAGE, use_mla=use_mla, kv_head_dim=576, use_recurrent_state=False,
         use_ssm_cache=False,
         dtype=torch.bfloat16, vocab_size=1000, requires_mrope_buffer=True,
-        build_repetition_penalty_mask=lambda seqs, ids, rows, penalties: None,
+        penalty_pool=SimpleNamespace(gather=lambda seqs, ids, rows, penalties: None),
     )
     return InputData(True, mm, max_len, max_running_seqs=max_rows)
 
@@ -179,7 +179,7 @@ class _CoreRunner:
     page-table row holds."""
 
     def __init__(self, idata, rows):
-        from gllm._engine_core import EngineCore
+        from gllm._worker import EngineCore
 
         self.idata = idata
         self.core = EngineCore(
@@ -193,7 +193,7 @@ class _CoreRunner:
         self.pending = {}
         self.steps = 0
 
-    def launch(self, data):
+    def launch(self, data, *_):
         from gllm.runtime.core_plan import PlanStaging
         from gllm.runtime.input_data import InputData
 
@@ -243,6 +243,8 @@ class _CoreRunner:
 def test_core_staged_input_matches_page_tables(rows):
     """Rows assigned (and, with few rows, reclaimed) by the core give the
     device metadata their pages imply."""
+    from gllm._worker import Request
+
     rng = random.Random(rows)
     idata = _input_data(max_rows=8)
     runner = _CoreRunner(idata, rows)
@@ -252,7 +254,7 @@ def test_core_staged_input_matches_page_tables(rows):
             prompt = list(runner.seqs[sid - 3].token_ids[:40]) + prompt
         seq = _Seq(sid, prompt)
         runner.seqs[sid] = seq
-        runner.core.add_request(sid, prompt, [0], rng.randint(1, 40), True)
+        runner.core.add_request(Request(sid, prompt, [0], rng.randint(1, 40), ignore_eos=True))
         runner.core.tick(runner)
     for _ in range(2000):
         if runner.core.idle() and runner.core.num_live_requests() == 0:
@@ -268,7 +270,7 @@ def test_mixed_step_samples_its_trailing_rows():
     idata = _input_data()
     pool = list(range(1, 1000))
     seqs = []
-    for sid, (t, p, k) in enumerate([(0.0, 1.0, -1), (0.7, 0.9, 20), (1.3, 0.5, -1)]):
+    for sid, (t, p, k) in enumerate([(0.0, 1.0, -1), (0.7, 0.999, 20), (1.3, 0.5, -1)]):
         seq = _Seq(sid, list(range(1, 20)))
         seq.to_compute_token_num = 19
         seq.temperature, seq.top_p, seq.top_k = t, p, k
@@ -278,8 +280,9 @@ def test_mixed_step_samples_its_trailing_rows():
     idata.seqs = seqs[1:]
     idata.prepare_sample(first_row=1)
     torch.cuda.synchronize()
-    assert idata.temperature.float().tolist() == pytest.approx([0.7, 1.3], rel=1e-2)
-    assert idata.top_p.float().tolist() == pytest.approx([0.9, 0.5], rel=1e-2)
+    # Exact in FP32: 16-bit floats would round top-p .999 to 1.
+    assert idata.temperature.tolist() == pytest.approx([0.7, 1.3], rel=1e-6)
+    assert idata.top_p.tolist() == pytest.approx([0.999, 0.5], rel=1e-6)
     assert idata.top_k.tolist() == [20, 1000]
 
 

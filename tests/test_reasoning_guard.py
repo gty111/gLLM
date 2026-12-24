@@ -6,8 +6,9 @@ import pytest
 import torch
 
 import gllm.structured_output as so
-from gllm._offline_tokenizer import ReasoningGuard
-from gllm.runtime.sequence import GenerationSequence
+from staged_rows import commit
+from gllm._worker import ReasoningGuard
+from gllm._worker import Request
 
 pytestmark = pytest.mark.core
 
@@ -81,16 +82,16 @@ def test_non_native_marker_does_not_close_thinking():
 
 def test_speculative_guard_forks_and_rewinds():
     tok = ByteTokenizer()
-    backend = so.StructuredSampler(tok)
+    backend = so.StructuredSampler(so.Grammars(lambda: tok, 259))
     spec = so.StructuredOutput(None, 257, 258, True)
-    seq = GenerationSequence(0, [1], [256], 64, structured_output=spec)
+    seq = Request(0, [1], [256], 64, structured_output=spec)
     logits = torch.zeros(3, 259)
     active = backend.mask_speculative(logits, [seq], [1], [[ord('a'), 258, ord('x')]])
     assert torch.isneginf(logits[0, 256])
     assert logits[1, 256] == 0
     assert not backend.states[seq].guard.allows_eos
     # Commit 'a' and the closing tag; 'x' is the bonus, the next x1.
-    backend.commit_speculative(active, [[ord('a'), 258]], [ord('x')])
+    commit(backend, [seq], active, [[ord('a'), 258]], [ord('x')])
     backend.mask_speculative(torch.zeros(1, 259), [seq], [3], [[ord('x')]])
     assert backend.states[seq].guard.allows_eos
     # A shorter context rewinds to it (a discarded speculative suffix).

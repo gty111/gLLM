@@ -8,10 +8,7 @@ from typing import Tuple
 import torch
 import triton
 
-from gllm.layers.ops.fla.utils import tensor_cache
 
-
-@tensor_cache
 def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
     return cu_seqlens[1:] - cu_seqlens[:-1]
 

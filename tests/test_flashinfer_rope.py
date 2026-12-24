@@ -86,11 +86,24 @@ def _build_interleaved_rope():
     )
 
 
+def apply_interleaved_rope(x: torch.Tensor, mrope_section: list[int]) -> torch.Tensor:
+    """Interleave the per-axis (T/H/W) cos/sin halves into the layout expected
+    by interleaved MRoPE.
+
+    Input  ``x``: ``(3, num_tokens, half_rotary_dim)`` — dim 0 is T/H/W.
+    Output      ``(num_tokens, half_rotary_dim)`` where pair ``3*k`` comes
+                from T, ``3*k+1`` from H, ``3*k+2`` from W, padded with T
+                once a section is exhausted.
+    """
+    x_t = x[0].clone()
+    x_t[..., 1 : mrope_section[1] * 3 : 3] = x[1, ..., 1 : mrope_section[1] * 3 : 3]
+    x_t[..., 2 : mrope_section[2] * 3 : 3] = x[2, ..., 2 : mrope_section[2] * 3 : 3]
+    return x_t
+
+
 @torch.inference_mode()
 def test_interleaved_mrope_combined_gather_is_bitwise_exact():
     """The one-shot axis gather must equal the clone-and-patch reference."""
-    from gllm.layers.rotary_embedding import apply_interleaved_rope
-
     torch.manual_seed(43)
     rope = _build_interleaved_rope()
     positions = torch.randint(0, 512, (3, 128), device="cuda")
@@ -119,10 +132,7 @@ def test_interleaved_mrope_rotates_in_place_without_losing_accuracy():
     replaced -- plus that the untouched dims and the input buffers are handled
     as the in-place contract requires.
     """
-    from gllm.layers.rotary_embedding import (
-        apply_interleaved_rope,
-        apply_rotary_emb_dispatch,
-    )
+    from gllm.layers.rotary_embedding import apply_rotary_emb_dispatch
 
     torch.manual_seed(43)
     rope = _build_interleaved_rope()

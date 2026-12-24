@@ -1,17 +1,9 @@
 import numpy as np
 import torch
 
-try:
-    from flashinfer.sampling import (
-        top_k_renorm_probs,
-        top_k_top_p_sampling_from_probs,
-        top_p_renorm_probs,
-    )
-except (ImportError, OSError):  # FlashInfer is unavailable on ROCm.
-    top_k_top_p_sampling_from_probs = top_k_renorm_probs = top_p_renorm_probs = None
-
 from gllm.runtime.input_data import InputData
 from gllm.layers.repetition_penalty import apply_scaling_penalties
+from gllm.layers.sampling_kernels import sample, scaled_softmax
 
 
 def _joint_top_k_top_p_probs(
@@ -45,39 +37,12 @@ def _joint_top_k_top_p_probs(
     return torch.zeros_like(probs, dtype=torch.float32).scatter_(1, token_ids, weights)
 
 
-def _joint_top_k_top_p_renorm(
-    probs: torch.Tensor, top_ks: torch.Tensor, top_ps: torch.Tensor,
-) -> torch.Tensor:
-    """``_joint_top_k_top_p_probs`` without sorting the vocabulary.
-
-    FlashInfer finds each row's top-k and top-p thresholds on the original
-    probabilities (radix select); a token is kept when it passes both, which
-    is the joint rule. Equal to the sorted version up to float rounding of
-    the masses. CPU tensors, or no FlashInfer, take the sorted version.
-    """
-    if top_p_renorm_probs is None or not probs.is_cuda:
-        return _joint_top_k_top_p_probs(probs, top_ks, top_ps)
-    probs = probs.float().contiguous()
-    vocab = probs.shape[-1]
-    # Unbounded limits keep every positive token; the kernels would still
-    # threshold them (a top-p of 1 drops tokens whose mass rounds away).
-    no_k = ((top_ks <= 0) | (top_ks >= vocab)).unsqueeze(1)
-    no_p = ((top_ps <= 0) | (top_ps >= 1)).unsqueeze(1)
-    ks = torch.where(no_k.squeeze(1), vocab, top_ks).to(torch.int32)
-    ps = torch.where(no_p.squeeze(1), 1., top_ps).float()
-    keep = (top_k_renorm_probs(probs, ks) > 0) | no_k
-    keep &= (top_p_renorm_probs(probs, ps) > 0) | no_p
-    keep &= probs > 0
-    weights = torch.where(keep, probs, 0.)
-    return weights.div_(weights.sum(dim=1, keepdim=True))
-
-
 def _top_k_top_p_torch(
     probs: torch.Tensor,
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
 ) -> torch.Tensor:
-    """Apply joint top-k/top-p filtering and sample without FlashInfer."""
+    """Apply joint top-k/top-p filtering and sample with PyTorch."""
     filtered = _joint_top_k_top_p_probs(probs, top_ks, top_ps)
     return torch.multinomial(filtered, 1).squeeze(1)
 
@@ -87,26 +52,32 @@ def _fused_top_k_top_p_sample(
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
 ) -> torch.Tensor:
-    """Use FlashInfer when available, otherwise sample with PyTorch."""
-    if top_k_top_p_sampling_from_probs is None:
+    """One int64 token per row, in one kernel on NVIDIA GPUs."""
+    if not probs.is_cuda or torch.version.hip:
         return _top_k_top_p_torch(probs, top_ks, top_ps)
-    return top_k_top_p_sampling_from_probs(
-        probs.float().contiguous(),
-        top_ks.to(torch.int32),
-        top_ps,
-        filter_apply_order="joint",
-    ).to(torch.int64)  # Same wire dtype as argmax and the PP FutureMap receiver.
+    return sample(probs, top_ks.to(torch.int32), top_ps)
 
 
 class Sampler:
 
-    def __init__(self, tokenizer=None):
-        self.tokenizer = tokenizer
+    def __init__(self, grammars=None):
+        # ``gllm.structured_output.Grammars``, for structured-output requests.
+        self._grammars = grammars
         self._structured = None
         # Which request slots of the engine core hold a structured-output
         # request, so a step finds its grammar rows without its records.
         self._structured_reqs = np.zeros(0, dtype=bool)
         self._num_structured = 0
+
+    @staticmethod
+    def warm_up(vocab: int, dtype: torch.dtype, device) -> None:
+        """Compile the sampling kernels, so that no request waits for them."""
+        _fused_top_k_top_p_sample(
+            scaled_softmax(torch.zeros((1, vocab), dtype=dtype, device=device),
+                           torch.ones(1, device=device)),
+            torch.full((1,), -1, dtype=torch.int32, device=device),
+            torch.ones(1, device=device),
+        )
 
     def bind(self, req: int, seq) -> None:
         """``seq`` now holds the core's request slot ``req``."""
@@ -156,7 +127,7 @@ class Sampler:
         if self._structured is None:
             from gllm.structured_output import StructuredSampler
 
-            self._structured = StructuredSampler(self.tokenizer)
+            self._structured = StructuredSampler(self._grammars)
         seqs = input_data.seqs
         rows = input_data.staged_rows()
         first = input_data.sample_first_row or 0
@@ -195,8 +166,7 @@ class Sampler:
             active = self._structured.apply(logits, structured)
 
         if flags.all_greedy:
-            # argmax is invariant to positive temperature scaling, so the
-            # full-vocab div_ would be wasted work here -- skip it.
+            # argmax is invariant to positive temperature scaling.
             next_tokens = torch.argmax(logits, dim=-1)
             if active is not None:
                 self._structured.record(active, next_tokens)
@@ -206,10 +176,7 @@ class Sampler:
                 )
             return next_tokens
 
-        if flags.temperature:
-            logits.div_(input_data.temperature.unsqueeze(1))
-
-        probs = torch.softmax(logits, dim=-1)
+        probs = scaled_softmax(logits, input_data.temperature)
         greedy_mask = None
         top_p = input_data.top_p
         if flags.has_greedy:
@@ -223,6 +190,8 @@ class Sampler:
         if active is not None:
             self._structured.record(active, next_tokens)
         if return_logprobs:
+            if flags.temperature:
+                logits = logits.float() / input_data.temperature.unsqueeze(1)
             return next_tokens, self.compute_logprobs(
                 logits, next_tokens, num_logprobs
             )

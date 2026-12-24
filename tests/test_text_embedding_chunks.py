@@ -2,10 +2,11 @@ import pytest
 import torch
 
 from gllm.multimodal.media import local_media
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from mm_reference import mrope_segments, span_positions
 from mm_slots import media_of, place
 from staged_rows import staged
+from staged_steps import commit
 
 
 @pytest.mark.parametrize(('uses_mrope', 'tuple_output'), [(False, False), (True, True)])
@@ -13,7 +14,7 @@ from staged_rows import staged
 def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, uses_mrope, tuple_output):
     runner, weight, calls = make_mm_runner(uses_mrope, tuple_output)
     tokens = [10, 11, 126, 13, 14, 15, 16, 17, 18, 19]
-    seq = GenerationSequence(1, tokens, [], output_len=8)
+    seq = Request(1, tokens, [], output_len=8)
     if uses_mrope:
         # A Qwen-VL step without media embeds and positions on the device.
         seq.computed_token_num, seq.to_compute_token_num = 3, 4
@@ -42,7 +43,7 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, u
     seq.to_compute_token_num = 3
     output, _ = runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
     torch.testing.assert_close(output, reference[7:])
-    seq.token_ids.append(20)
+    commit(seq, 20)
     seq.computed_token_num = seq.prompt_len
     seq.to_compute_token_num = 1
     decode = runner._mm_prepare_cpu([seq], **staged([seq], 1, runner=runner))
@@ -59,15 +60,15 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, u
 @torch.inference_mode()
 def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm_runner):
     runner, weight, calls = make_mm_runner(True, True)
-    decode = GenerationSequence(1, [10, 11, 12], [], output_len=8)
+    decode = Request(1, [10, 11, 12], [], output_len=8)
     decode.prompt_len = 2
     decode.computed_token_num = 2
     decode.to_compute_token_num = 1
     decode.mrope_delta = 5
-    text = GenerationSequence(2, [20, 21, 22, 23, 24], [], output_len=8)
+    text = Request(2, [20, 21, 22, 23, 24], [], output_len=8)
     text.computed_token_num = 2
     text.to_compute_token_num = 2
-    media = GenerationSequence(3, [30, 126, 126, 33], [], output_len=8, mm_contents={'image': ['unused'], 'video': []})
+    media = Request(3, [30, 126, 126, 33], [], output_len=8, mm_contents={'image': ['unused'], 'video': []})
     media.mrope_table, media.mrope_delta = mrope_segments(
         media.token_ids, [[1, 1, 2]], [], image_token_id=126, video_token_id=127, spatial_merge_size=1)
     media.computed_token_num = 1
@@ -116,9 +117,9 @@ def test_visual_chunks_cross_items_prefix_hits_and_preemption(make_mm_runner):
     cleared, written = [], []
     runner.model._clear_deepstack_input_embeds = lambda n: cleared.append(n)
     runner.model._set_deepstack_input_embeds = lambda chunk, offset: written.append(chunk.clone())
-    seq = GenerationSequence(4, tokens, [], output_len=8, mm_contents={'image': ['first', 'second'], 'video': []})
+    seq = Request(4, tokens, [], output_len=8, mm_contents={'image': ['first', 'second'], 'video': []})
     seq._media = local_media(torch.tensor(tokens), mask, {}, None, [], b'bundle')
-    seq._mm_parts, seq._core_req = None, 0
+    seq._mm_parts, seq.slot = None, 0
     seq._mm_precomputed = {'mm_input': {'pixel_values': torch.empty(1)}}
     assert seq._media.rows == [5] and seq._media.encode == [None]
     slots = [7, 2, 4]
@@ -165,7 +166,7 @@ def test_disaggregated_items_read_from_their_slots(make_mm_runner):
     tokens = [10, 11, 126, 126, 20, 21, 127, 127, 30]
     mask = torch.tensor(tokens) >= 126
     features = torch.arange(4 * 4, dtype=torch.float32).reshape(4, 4) + 1000
-    seq = GenerationSequence(5, tokens, [], output_len=8)
+    seq = Request(5, tokens, [], output_len=8)
     media_of(seq, [(2, 4), (6, 8)])
     # Item 0 in slot 2, item 1 in slot 0 (slots need not be in order).
     place(runner, seq, features, [[2], [0]])

@@ -69,7 +69,7 @@ class LLM:
         log_level: str = "warn",
         **engine_kwargs,
     ):
-        from gllm._offline_tokenizer import Engine
+        from gllm._frontend import Engine
 
         argv = cli_args.engine_argv(**engine_kwargs)
         self.model_path = model_path

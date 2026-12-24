@@ -9,11 +9,7 @@ import triton
 import triton.language as tl
 
 from gllm.layers.ops.fla.index import prepare_chunk_indices
-from gllm.layers.ops.fla.op import exp, safe_exp
-from gllm.layers.ops.fla.utils import check_shared_mem, is_nvidia_hopper
-
-BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
-NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
+from gllm.layers.ops.fla.op import safe_exp
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -92,7 +88,7 @@ def chunk_fwd_kernel_o(
         g += bos * H + i_h
         p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
         b_g = tl.load(p_g, boundary_check=(0,))
-        b_o = b_o * exp(b_g)[:, None]
+        b_o = b_o * tl.exp(b_g)[:, None]
         b_A = b_A * safe_exp(b_g[:, None] - b_g[None, :])
 
     o_i = tl.arange(0, BT)

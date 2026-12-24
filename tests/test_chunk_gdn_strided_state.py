@@ -42,14 +42,14 @@ def test_chunk_gdn_updates_arena_strided_state_in_place():
         initial_state_indices=state_indices,
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=True,
-    )[0]
+    )
     arena_out = chunk_gated_delta_rule(
         q, k, v, g, beta,
         initial_state=arena_state,
         initial_state_indices=state_indices,
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=True,
-    )[0]
+    )
 
     torch.cuda.synchronize()
     assert torch.equal(reference_out, arena_out)
@@ -102,7 +102,7 @@ def test_chunk_gdn_reads_strided_value_projection_bitwise_exact():
         initial_state_indices=state_indices,
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=True,
-    )[0]
+    )
     strided_out = chunk_gated_delta_rule(
         q,
         k,
@@ -113,7 +113,7 @@ def test_chunk_gdn_reads_strided_value_projection_bitwise_exact():
         initial_state_indices=state_indices,
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=True,
-    )[0]
+    )
 
     torch.cuda.synchronize()
     assert torch.equal(reference_out, strided_out)
@@ -147,7 +147,7 @@ def test_chunk_gdn_checkpoint_matches_separate_prefix_forward():
             initial_state=state, initial_state_indices=metadata(indices),
             cu_seqlens=metadata(bounds), use_qk_l2norm_in_kernel=True,
             checkpoints=checkpoints,
-        )[0]
+        )
 
     output = forward(slice(None), state, [0, end, total], [1, 3],
                      metadata([[prefix, 2], [-1, -1]]))

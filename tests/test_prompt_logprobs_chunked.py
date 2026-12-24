@@ -26,7 +26,6 @@ def _seq(seq_id, token_ids, top):
     return SimpleNamespace(
         seq_id=seq_id,
         token_ids=list(token_ids),
-        raw_prompt_len=len(token_ids),
         prompt_len=len(token_ids),
         computed_token_num=0,
         to_compute_token_num=len(token_ids),
@@ -71,7 +70,7 @@ def test_prompt_logprobs_project_bounded_rows_and_match_one_shot(monkeypatch):
     assert set(runner._prompt_logprobs_ready) == {1, 2}
     for seq, start in ((seqs[0], 0), (seqs[1], 11)):
         data = runner.take_prompt_logprobs(seq.seq_id)
-        n = seq.raw_prompt_len - 1
+        n = seq.prompt_len - 1
         full = torch.log_softmax((hidden[start:start + n] @ head.weight).float(), dim=-1)
         assert data[0] is None
         for j in range(n):

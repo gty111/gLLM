@@ -15,10 +15,10 @@ import torch
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
 from gllm.disagg.paging import PagedRows
 from gllm.multimodal.batching import pack_media_items, split_media_items
-from gllm.multimodal.common import media_row_width
+from gllm.multimodal.common import media_row_width, profile_images
 from gllm.multimodal.media import local_media
 from gllm.runtime.core_plan import MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, MM_STRAY, MM_WAITING
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 
 
 class MtpVisual(NamedTuple):
@@ -61,27 +61,20 @@ class MmMixin:
     @torch.inference_mode()
     def mm_profile_encoder(self) -> Optional[int]:
         """Run the largest encoder call a step can launch, for the cache
-        arena's runtime headroom: images at the processor's pixel bound, as
-        many as one call packs (``max_num_batched_tokens`` rows) or one when
-        a single image is larger. Returns the rows encoded; ``None`` when
-        there is no image processor to build the inputs."""
-        from PIL import Image
-
-        processor = self.image_processor
-        if processor is None:
+        arena's runtime headroom: images at the pixel bound, as many as one
+        call packs (``max_num_batched_tokens`` rows) or one when a single
+        image is larger. Returns the rows encoded; ``None`` for models whose
+        images have no pixel bound."""
+        if self.mm_max_pixels is None:
             return None
-        max_pixels = getattr(processor, "max_pixels", None) or (processor.size or {}).get("longest_edge")
-        if not max_pixels:
-            return None
-        side = int(max_pixels ** 0.5)
-        image = Image.new("RGB", (side, side), (127, 127, 127))
+        vision = self.model_loader.config.vision_config
+        one = profile_images(vision, self.mm_max_pixels, 1)
         describe = getattr(self.model, "multimodal_batch_layout", None)
         count = 1
         if describe is not None:
-            one = dict(processor(images=[image], return_tensors="pt"))
             rows = sum(sum(layout.costs) for layout in describe(one))
             count = max(1, self.max_num_batched_tokens // max(rows, 1))
-        mm_input = dict(processor(images=[image] * count, return_tensors="pt"))
+        mm_input = profile_images(vision, self.mm_max_pixels, count)
         out = self.model.embed_multimodal(**mm_input)
         torch.cuda.synchronize()
         return sum(int(e.shape[0]) for e in out or ())
@@ -98,7 +91,7 @@ class MmMixin:
             return arena.cache(MM_EMBED)
         width = self.mm_row_width()
         dtype = self.model_loader.dtype
-        rows = rows_per_page(arena.physical_page_bytes, width, dtype)
+        rows = rows_per_page(arena.grid.page_bytes, width, dtype)
         cache = arena.register_cache(embed_layout(MM_EMBED, width, dtype, rows))
         self._mm_pool = cache.tensor("rows")
         self._mm_rows_per_slot = rows
@@ -148,7 +141,7 @@ class MmMixin:
 
     @torch.inference_mode()
     def _mm_prepare_cpu(
-        self, seqs: List[GenerationSequence], *, num_decodes: int, rows,
+        self, seqs: List[Request], *, num_decodes: int, rows,
     ) -> Dict:
         """CPU phase of :meth:`mm_prepare_inputs`.
 
@@ -180,7 +173,7 @@ class MmMixin:
         ctx = {"encodes": encodes, "ids": ids[num_decode_tokens:int(rows.qsl[-1])],
                "mm": mm, "mrope_positions": None, "num_decode_tokens": num_decode_tokens}
         if mm is None:
-            if encodes or any(getattr(seq, "_media", None) is not None
+            if encodes or any(getattr(seq, "_media", None) is not None or seq.disagg_items
                               for seq in seqs[num_decodes:]):
                 raise RuntimeError("media prefill rows without the plan's media rows")
             if self.uses_mrope:
@@ -223,7 +216,7 @@ class MmMixin:
         return torch.isin(input_ids_cpu, placeholder_token_id_cpu)
 
     def _mm_run_processor(
-        self, seq: GenerationSequence
+        self, seq: Request
     ) -> Tuple[Dict, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """The prompt's processor outputs ``(mm_input, image_grid_thw,
         video_grid_thw)``: the front end (or the encoder service's front
@@ -236,7 +229,7 @@ class MmMixin:
         return mm_input, mm_input.get("image_grid_thw"), mm_input.get("video_grid_thw")
 
     def _mm_build_is_multimodal_cpu(
-        self, seq: GenerationSequence, start: int = 0, end: Optional[int] = None
+        self, seq: Request, start: int = 0, end: Optional[int] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Build CPU IDs and placeholder mask for the requested token span.
 
@@ -249,7 +242,7 @@ class MmMixin:
         input_ids_cpu = torch.tensor(seq.token_ids[start:end], device="cpu")
         return input_ids_cpu, self._mm_placeholder_mask(input_ids_cpu)
 
-    def _mm_precompute_hash(self, seq: GenerationSequence) -> None:
+    def _mm_precompute_hash(self, seq: Request) -> None:
         """Run the processors and lay out the prompt's media items before
         the engine core admits it.
 
@@ -285,7 +278,7 @@ class MmMixin:
         mm_input, image_grid_thw, video_grid_thw = self._mm_run_processor(seq)
         input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(seq)
 
-        if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
+        if self.uses_mrope and seq.mrope is None:
             raise RuntimeError(f"seq {seq.seq_id}: the front end sent no rotary table")
         seq._mm_precomputed = {
             "mm_input": mm_input,
@@ -455,7 +448,7 @@ class MmMixin:
 
     @torch.inference_mode()
     def mm_prepare_inputs(
-        self, seqs: List[GenerationSequence], *, num_decodes: int, rows,
+        self, seqs: List[Request], *, num_decodes: int, rows,
     ):
         """Prepare embeddings and positions using the caller-owned partition."""
         ctx = self._mm_prepare_cpu(seqs, num_decodes=num_decodes, rows=rows)

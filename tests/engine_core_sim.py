@@ -44,6 +44,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+import frontend_wire
+
 EOS = 2
 # Image placeholder token and the embedding a row reads before it arrived.
 PAD = 1
@@ -582,7 +584,7 @@ class RustDriver:
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
                  state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8,
                  logprobs=(), mm_rows_per_slot=None, remote_media=False, host_buffers=None):
-        from gllm._engine_core import EngineCore
+        from gllm._worker import EngineCore
 
         hybrid = {}
         if state is not None:
@@ -756,7 +758,7 @@ class RustDriver:
 
     # ---- runner ----
 
-    def launch(self, data):
+    def launch(self, data, *_):
         from gllm.runtime.core_plan import Plan
 
         plan = Plan(data)
@@ -978,13 +980,15 @@ class RustDriver:
             admits, aborts, gates = self._encode_remote(admits, aborts, gates)
         self.embed.admit(admits, gates)
         for s in admits:
-            self.core.add_request(s.seq_id, list(s.prompt), [EOS], s.output_len, False,
-                                  hash_prompt=s.hash_prompt,
-                                  logprobs=2 if s.seq_id in self.logprobs else -1,
-                                  prompt_logprobs=0 if s.prompt_logprobs else -1,
-                                  repetition_penalty=penalty_of(s.seq_id),
-                                  report_prompt=s.seq_id in self.report_prompts,
-                                  **self._media_of(s))
+            self.core.add_request(frontend_wire.received(frontend_wire.Request(
+                s.seq_id, list(s.prompt), [EOS], s.output_len, None, 0, False,
+                temperature=0.6, top_p=0.9, top_k=10,
+                repetition_penalty=penalty_of(s.seq_id),
+                logprobs=2 if s.seq_id in self.logprobs else None,
+                prompt_logprobs=0 if s.prompt_logprobs else None,
+                # The prompt of a disaggregated request is reported back.
+                disagg_items=[] if s.seq_id in self.report_prompts else None,
+                hash_token_ids=s.hash_prompt)), **self._media_of(s))
             if s.prompt_logprobs:
                 self.wants_prompt.add(s.seq_id)
             self.added.add(s.seq_id)
@@ -1000,14 +1004,11 @@ class RustDriver:
         if self.host_buffers is None:
             outputs = self.core.take_outputs()
         else:
-            from gllm.distributed.wire import decode_output
-
             outputs = []
-            for data, _ in self.core.take_output_packages():
+            for data in self.core.take_output_packages():
                 self.trace.packages.append(bytes(data))
-                pkg = decode_output(data)
-                outputs.append((pkg.act_schedule_ids, pkg.next_tokens, pkg.free_ids,
-                                list((pkg.request_errors or {}).items())))
+                pkg = frontend_wire.decode_output(data)
+                outputs.append((pkg.seq_ids, pkg.tokens, pkg.finished, list(pkg.errors.items())))
         for seq_ids, tokens, free_ids, errors in outputs:
             self.trace.record(seq_ids, tokens, free_ids, dict(errors))
         # A request is dropped once, and only if no plan ever admitted it.

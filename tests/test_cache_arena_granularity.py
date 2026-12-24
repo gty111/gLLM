@@ -1,118 +1,89 @@
-"""Physical arena grain selection must preserve logical cache geometry."""
+"""Tensor views over the arena's slot grid (the grid itself is tested in Rust)."""
 import pytest
 import torch
 
-from gllm.runtime.cache_arena import (
-    CacheArena,
-    CacheLayout,
-    CacheTensorLayout,
-    common_page_grid,
-    select_physical_page_bytes,
-)
+from gllm.runtime.cache_arena import CacheArena, CacheLayout, CacheTensorLayout, page_grid
 
 
 def byte_layout(name, size):
     return CacheLayout(name, (CacheTensorLayout("data", torch.uint8, (size,)),))
 
 
-def test_single_group_and_non_power_of_two_gcd():
-    assert select_physical_page_bytes([byte_layout("kv", 1048576)]) == 1048576
-    layouts = [byte_layout("a", 3072), byte_layout("b", 4608)]
-    assert select_physical_page_bytes(layouts) == 1536
-
-
-@pytest.mark.parametrize("sizes", [(1536, 2560), (16, 48)])
-def test_floor_padding_preserves_tensor_views_and_exact_slot_capacity(sizes):
+@pytest.mark.parametrize("sizes", [(1536, 2560), (16, 48), (3072, 4608)])
+def test_padded_slots_keep_every_view_apart(sizes):
     layouts = [byte_layout("a", sizes[0]), byte_layout("b", sizes[1])]
-    grain = select_physical_page_bytes(layouts)
-    assert grain == 1024
-    arena = CacheArena(torch.zeros(12 * grain, dtype=torch.uint8), grain)
+    grid = page_grid(layouts)
+    arena = CacheArena(torch.zeros(12 * grid.page_bytes, dtype=torch.uint8), grid)
     for layout in layouts:
         cache = arena.register_cache(layout)
-        pages = (layout.entry_bytes + grain - 1) // grain
-        assert cache.cache_type.pages_per_slot == pages
-        assert cache.slot_bytes == pages * grain
-        assert cache.entry_bytes == layout.entry_bytes
-        assert cache.num_slots == 12 // pages
+        assert cache.slot_bytes == grid.span(layout.name) * grid.page_bytes
+        assert cache.num_slots == cache.capacity_slots == 12 // grid.span(layout.name)
         view = cache.tensor("data")
-        assert view.shape == (12 // pages, layout.entry_bytes)
-        assert view.stride(0) == pages * grain
-        view[-1].fill_(37)
-        assert torch.all(view[-1] == 37)
-    a = arena.allocator.allocate("a")[0]
-    arena.cache("a").tensor("data")[a].fill_(19)
-    b = arena.allocator.allocate("b")[0]
-    arena.cache("b").tensor("data")[b].fill_(23)
-    assert torch.all(arena.cache("a").tensor("data")[a] == 19)
-    arena.allocator.free("b", [b])
-    arena.allocator.free("a", [a])
-    assert arena.allocator.num_used_physical_pages == 0
+        assert view.shape == (cache.num_slots, layout.entry_bytes)
+        assert view.stride(0) == cache.slot_bytes
+        # A slot is exactly the physical pages its id names.
+        arena.backing.zero_()
+        view[1].fill_(37)
+        written = arena.backing.nonzero().flatten()
+        assert written[0] == cache.slot_bytes and len(written) == layout.entry_bytes
+    with pytest.raises(ValueError, match="already exists"):
+        arena.register_cache(layouts[0])
 
 
-def test_floor_keeps_mixed_scalar_banks_aligned():
+def test_mixed_scalar_banks_are_aligned_and_do_not_overlap():
     layout = CacheLayout("mixed", (
         CacheTensorLayout("tiny", torch.uint8, (1,)),
-        CacheTensorLayout("wide", torch.float64, (3,)),
+        CacheTensorLayout("wide", torch.float64, (3, 2)),
     ))
-    grain = select_physical_page_bytes([layout], min_page_bytes=1025)
-    assert grain == 1040
-    arena = CacheArena(torch.zeros(4 * grain, dtype=torch.uint8), grain)
+    grid = page_grid([layout])
+    arena = CacheArena(torch.zeros(4 * grid.page_bytes, dtype=torch.uint8), grid)
     cache = arena.register_cache(layout)
-    view = cache.tensor("wide")
-    assert view.stride(0) * view.element_size() == grain
-    assert view.data_ptr() % 8 == 0
-    view[3].fill_(42)
-    assert torch.all(view[3] == 42)
+    wide, tiny = cache.tensor("wide"), cache.tensor("tiny")
+    assert wide.shape == (4, 3, 2) and wide.stride()[1:] == (2, 1)
+    assert wide.stride(0) * 8 == grid.page_bytes
+    assert wide.storage_offset() == 1
+    wide[3].copy_(torch.arange(6.0).reshape(3, 2))
+    tiny[3].fill_(7)
+    assert torch.equal(wide[3], torch.arange(6.0, dtype=torch.float64).reshape(3, 2))
+    assert not wide[:3].any()
 
 
-@pytest.mark.parametrize("layouts,minimum", [([], 1024), ([byte_layout("a", 16)], 0)])
-def test_invalid_grain_selection_is_rejected(layouts, minimum):
-    with pytest.raises(ValueError):
-        select_physical_page_bytes(layouts, min_page_bytes=minimum)
+def test_only_the_committed_prefix_has_slots():
+    layout = byte_layout("kv", 2048)
+    grid = page_grid([layout])
+    arena = CacheArena(torch.zeros(10 * 2048, dtype=torch.uint8), grid)
+    arena.commit(4 * 2048)
+    cache = arena.register_cache(layout)
+    # The views cover the reserved range from the start, so growing the
+    # arena moves nothing a CUDA graph captured.
+    assert (cache.num_slots, cache.capacity_slots, arena.mapped.numel()) == (4, 10, 8192)
+    arena.commit(9 * 2048)
+    assert (cache.num_slots, cache.capacity_slots) == (9, 10)
+    for bad in (0, 100, 11 * 2048):
+        with pytest.raises(ValueError):
+            arena.commit(bad)
 
 
-def _stage_entries(attn_layers, gdn_layers):
-    # Per-layer sizes of a small hybrid model; stages own different layers.
-    return {"kv_cache": attn_layers * 32768, "ssm_state": gdn_layers * 1056768,
-            "ssm_snapshot": gdn_layers * 1056768}
+def test_a_cache_the_grid_was_not_built_with_takes_whole_pages():
+    grid = page_grid([byte_layout("kv", 4096)])
+    arena = CacheArena(torch.zeros(12 * 4096, dtype=torch.uint8), grid)
+    media = arena.register_cache(byte_layout("media", 5000))
+    assert (grid.page_bytes, media.slot_bytes, media.num_slots) == (4096, 8192, 6)
 
 
-@pytest.mark.parametrize("stages", [
-    [(3, 9), (4, 8)],
-    [(1, 11), (5, 7), (6, 0 + 6)],
-])
-def test_pipeline_stages_share_one_slot_grid(stages):
-    """A slot id names the same physical pages on every stage: each cache
-    spans the same number of pages, and every entry still fits."""
-    entries = [_stage_entries(a, g) for a, g in stages]
-    grids = [common_page_grid(entries, 16, rank) for rank in range(len(stages))]
-    spans = [{name: padded[name] // page for name in padded} for page, padded in grids]
-    assert all(s == spans[0] for s in spans)
-    for (page, padded), own in zip(grids, entries):
-        assert page % 16 == 0 and page >= 1024
-        for name, size in own.items():
-            assert padded[name] % page == 0 and padded[name] >= size
-            # No more padding than the cache's largest relative size needs,
-            # plus rounding: a page, and the alignment of each page.
-            ratio = max(e[name] / e["kv_cache"] for e in entries)
-            pages = padded[name] // page
-            assert padded[name] <= ratio * own["kv_cache"] * (1 + 1e-9) + page + 16 * pages
-
-
-def test_pipeline_slot_grid_registers_identical_spans():
-    entries = [_stage_entries(3, 9), _stage_entries(4, 8)]
-    types = []
-    for rank in range(2):
-        page, padded = common_page_grid(entries, 16, rank)
-        arena = CacheArena(torch.empty(64 * padded["kv_cache"], dtype=torch.uint8), page)
-        for name, size in entries[rank].items():
-            arena.register_cache(byte_layout(name, size), entry_bytes=padded[name])
-        types.append({name: arena.allocator.cache_type(name).pages_per_slot
-                      for name in entries[rank]}
-                     | {"pages": arena.allocator.num_physical_pages})
-    assert types[0] == types[1]
-
-
-def test_pipeline_slot_grid_refuses_different_caches():
+def test_ranks_agree_on_a_grid_from_what_they_gather():
+    """Pipeline stages of unequal layers: the same slots, their own sizes."""
+    stages = [[byte_layout("kv", k * 32768), byte_layout("state", s * 1056768)]
+              for k, s in ((3, 9), (4, 8))]
+    sent = []
+    for layouts in stages:
+        page_grid(layouts, lambda local: sent.append(local) or [local])
+    grids = [page_grid(layouts, lambda _: sent, rank) for rank, layouts in enumerate(stages)]
+    for name in ("kv", "state"):
+        assert grids[0].span(name) == grids[1].span(name)
+    for grid, layouts in zip(grids, stages):
+        arena = CacheArena(torch.empty(64 * grid.slot_bytes("kv"), dtype=torch.uint8), grid)
+        assert [arena.register_cache(x).num_slots for x in layouts] == [
+            grids[0].slots("kv"), grids[0].slots("state")]
     with pytest.raises(ValueError, match="different caches"):
-        common_page_grid([{"kv_cache": 1024}, {"kv_cache": 1024, "ssm_state": 4096}], 16, 0)
+        page_grid(stages[0], lambda local: [local, (local[0][:1], 16)])

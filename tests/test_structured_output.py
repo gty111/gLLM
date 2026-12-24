@@ -7,9 +7,10 @@ import pytest
 import torch
 
 import gllm.structured_output as so
-from staged_rows import staged, structured_mask, structured_rows
+from staged_rows import commit, staged, structured_mask, structured_rows
+from frontend_wire import records
 from gllm.layers.sampler import Sampler
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from staged_steps import sample_rows
 
 pytestmark = pytest.mark.core
@@ -19,14 +20,6 @@ SCHEMA = {
     "required": ["answer"], "additionalProperties": False,
 }
 
-
-
-def _preempt(s):
-    """The record as a preemption leaves it: the whole history is
-    prefilled again from scratch."""
-    s.computed_token_num = s.to_compute_token_num = 0
-    s.to_compute_tokens = None
-    s.prompt_len = len(s.token_ids)
 
 def fmt(schema=SCHEMA, strict=True):
     return {"type": "json_schema", "json_schema": {
@@ -44,12 +37,12 @@ def backend(monkeypatch):
     )
     compiler = xgr.GrammarCompiler(info, max_threads=1)
     monkeypatch.setattr(so, "compiler", lambda *args: compiler)
-    return so.StructuredSampler(None)
+    return so.StructuredSampler(so.Grammars(lambda: None, 131))
 
 
-def seq(spec=None, seq_id=0):
-    s = GenerationSequence(seq_id, [1], [128], 128,
-                           structured_output=spec or so.StructuredOutput(so.normalize_format(fmt())))
+def seq(spec=None, seq_id=0, **kw):
+    s = Request(seq_id, [1], [128], 128, **kw,
+                structured_output=spec or so.StructuredOutput(so.normalize_format(fmt())))
     s.computed_token_num = 0
     s.to_compute_token_num = 1
     return s
@@ -136,7 +129,7 @@ def test_async_feedback_waits_previous_copy_event(backend):
 
 def test_chunked_prefill_and_preemption(backend):
     a = seq()
-    a.raw_prompt_len = a.prompt_len = 3
+    a.prompt_len = 3
     active = structured_mask(backend, torch.zeros(1, 131), [a])
     assert not active and not backend.states
     a.computed_token_num = 2
@@ -167,8 +160,7 @@ def test_request_lifetime_and_id_reuse(backend):
 
 
 def test_sampler_greedy_cannot_bypass_mask(backend):
-    a = seq()
-    a.top_k = 1
+    a = seq(temperature=0.0)
     sampler = Sampler()
     sampler._structured = backend
     sampler.bind(0, a)
@@ -185,7 +177,7 @@ def test_sampler_greedy_cannot_bypass_mask(backend):
 
 def test_reprefill_feedback_does_not_replace_previous_committed_token(backend):
     a = seq()
-    a.raw_prompt_len = a.prompt_len = 3
+    a.prompt_len = 3
     a.computed_token_num = 2
     tokens = emit(backend, [a], [ord('{')])
     backend.stage_feedback(tokens)
@@ -206,23 +198,17 @@ def test_reasoning_cannot_finish_before_answer(backend):
     assert logits[0, 130] == 0
 
 
+class _Follower(SimpleNamespace):
+    __hash__ = object.__hash__
+
+
 def _follower(s):
-    """A later stage's record of ``s``, as the worker builds it."""
-    from gllm._engine_core import Followers
-    from gllm.distributed import wire
-
-    (follower,) = Followers().register(wire.encode_registers([s]))
-    follower.structured_output = wire.structured_output(follower.structured)
-    return follower
-
-
-def test_follower_spec_roundtrip():
-    a = seq(so.StructuredOutput('{"const":7}', 129, 130, True, True, (5, 6), tag=None))
-    follower = _follower(a)
-    assert follower.structured_output == a.structured_output
-    assert follower.mm_contents is None
-    import weakref
-    assert weakref.ref(follower)() is follower
+    """What a later stage's record of ``s`` has: no prompt."""
+    (follower,) = records([s])
+    return _Follower(
+        seq_id=follower.seq_id, slot=follower.slot, token_ids=None,
+        prompt_len=follower.prompt_len, finish_tokens=follower.finish_tokens,
+        structured_output=follower.structured_output)
 
 
 @pytest.mark.parametrize("schema,text", [
@@ -247,9 +233,8 @@ def test_schema_subset_is_actually_enforced(backend, schema, text):
 
 def test_no_grammar_gpu_work_for_ordinary_requests(monkeypatch):
     sampler = Sampler()
-    a = seq()
+    a = seq(temperature=0.0)
     a.structured_output = None
-    a.top_k = 1
     monkeypatch.setattr(so.StructuredSampler, "__init__", lambda *a: pytest.fail("ordinary request initialized grammar"))
     sampler.bind(0, a)
     result = sampler.forward_gpu(torch.tensor([[0., 1.]]),
@@ -266,7 +251,7 @@ def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
     assert logits[0, ord('"')] == 0
     assert torch.isfinite(logits[1:]).all()  # unreachable, no all-inf softmax
     assert backend.states[a].history == []
-    backend.commit_speculative(active, [[ord('{')]], [ord('"')])
+    commit(backend, [a], active, [[ord('{')]], [ord('"')])
     assert backend.states[a].history == [ord('{')]
     # Next relay consumes the bonus once and sees only committed history.
     logits = torch.zeros(3, 131)
@@ -274,7 +259,7 @@ def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
         logits, [a], [2], [[ord('"'), ord('x'), ord('"')]])
     assert logits[0, ord('x')] == 0
     assert logits[2, ord(':')] == 0
-    backend.commit_speculative(active, [[ord('"'), ord('x'), ord('"')]], [ord(':')])
+    commit(backend, [a], active, [[ord('"'), ord('x'), ord('"')]], [ord(':')])
     assert backend.states[a].history == list(map(ord, '{"x"'))
     # Relay-to-plain handoff stages ':' as the next uncached token.
     a.computed_token_num = 5
@@ -291,7 +276,7 @@ def test_speculative_thinking_boundary_eos_and_preemption(backend):
     assert torch.isneginf(logits[0, 128])
     assert logits[1, ord('7')] == 0 and torch.isneginf(logits[1, ord('x')])
     assert logits[2, 128] == 0
-    backend.commit_speculative(active, [[ord('a'), 130, ord('7')]], [128])
+    commit(backend, [a], active, [[ord('a'), 130, ord('7')]], [128])
     # A preempted context can rewind beyond the end-thinking boundary.
     backend.mask_speculative(torch.zeros(1, 131), [a], [1], [[ord('b')]])
     assert backend.states[a].history == [] and backend.states[a].thinking
@@ -307,7 +292,7 @@ def test_speculative_mixed_rows_and_prior_plain_pending(backend):
     assert torch.isfinite(logits[:2]).all()
     assert logits[2, 128] == 0
     assert torch.isneginf(logits[3, ord('x')])
-    backend.commit_speculative(active, [[0], [ord('2'), 128]], [0, 128])
+    commit(backend, [plain, a], active, [[0], [ord('2'), 128]], [0, 128])
     assert backend.states[a].history == [ord('1'), ord('2'), 128]
 
 
@@ -317,29 +302,12 @@ def test_grammar_valid_but_target_rejected_draft_does_not_leak(backend):
     active = backend.mask_speculative(logits, [a], [1], [list(map(ord, '"ad'))])
     assert logits[1, ord('b')] == logits[1, ord('d')] == 0
     # Target chooses b, not grammar-valid d. Only quote+a were accepted.
-    backend.commit_speculative(active, [list(map(ord, '"a'))], [ord('b')])
+    commit(backend, [a], active, [list(map(ord, '"a'))], [ord('b')])
     logits = torch.zeros(1, 131)
     backend.mask_speculative(logits, [a], [3], [[ord('b')]])
     assert logits[0, ord('c')] == 0
     assert torch.isneginf(logits[0, ord('d')])
     assert backend.states[a].history == list(map(ord, '"a'))
-
-
-def test_sparse_mtp_masked_padding_is_not_a_probability_tie_overflow():
-    from gllm.runtime.model_runner import ModelRunner
-
-    runner = SimpleNamespace(_mtp_tie_overflow=torch.tensor(0))
-    logits = torch.full((1, 16), float('-inf'))
-    logits[0, 3] = 4
-    probs, ids = ModelRunner._mtp_sparse_probs(
-        runner, logits, torch.ones(1, 1), torch.tensor([4]), torch.ones(1), 8)
-    assert runner._mtp_tie_overflow.item() == 0
-    assert probs.sum().item() == 1
-    assert ids[0, probs.argmax()].item() == 3
-    # Finite ties really can spill beyond the sparse window.
-    ModelRunner._mtp_sparse_probs(
-        runner, torch.zeros(1, 16), torch.ones(1, 1), torch.tensor([4]), torch.ones(1), 8)
-    assert runner._mtp_tie_overflow.item() == 1
 
 
 def completion(grid, seq_ids=(0,)):
@@ -366,7 +334,6 @@ def test_async_mask_uses_acceptance_not_scheduler_placeholders(backend):
     # x1 '"' consumed, draft 'a' accepted, bonus 'b' emitted.
     pending, calls = completion([[2, ord('"'), ord('a'), ord('b'), -1]])
     backend.record_speculative(active, pending)
-    a.token_ids.extend([-1, -1, -1])  # optimistic, not authoritative
     logits = torch.zeros(2, 131)
     next_active = backend.mask_speculative(logits, [a], [3], [[ord('b'), ord('c')]])
     assert backend.states[a].history == list(map(ord, '"a'))
@@ -431,13 +398,13 @@ def test_reprefill_keeps_grammar_on_the_same_record(backend, follower, chunk_end
         assert current.token_ids is None
     # The plan's rows; a later stage's record carries no progress.
     span = SimpleNamespace(computed_token_num=0, to_compute_token_num=1,
-                           prompt_len=current.raw_prompt_len)
+                           prompt_len=current.prompt_len)
     prefix = ([ord('x'), 130] if thinking else []) + list(map(ord, '{"answer":'))
     for token in prefix:
         emit(backend, [current], [token], [span])
     # Preempted: the plan prefills the prompt and the committed outputs
     # again; only its final chunk samples.
-    total = current.raw_prompt_len + len(prefix)
+    total = current.prompt_len + len(prefix)
     span.prompt_len = total
     span.computed_token_num, span.to_compute_token_num = 0, chunk_end
     assert backend.mask(torch.zeros(1, 131), [current], *structured_rows([span])) == []
@@ -482,12 +449,12 @@ def test_reprefill_same_object_discards_uncommitted_feedback(backend):
     prefix = list(map(ord, '{"answer":1'))
     for token in prefix:
         emit(backend, [s], [token])
-        s.token_ids.append(token)
     emit(backend, [s], [ord('2')])  # overlap sample not committed by scheduler
     previous_state = backend.states[s]
-    _preempt(s)
-    s.to_compute_token_num = s.prompt_len
-    emit(backend, [s], [ord('}')])
+    # Preempted: the whole committed history is prefilled again.
+    total = s.prompt_len + len(prefix)
+    span = SimpleNamespace(computed_token_num=0, to_compute_token_num=total, prompt_len=total)
+    emit(backend, [s], [ord('}')], [span])
     assert backend.states[s] is previous_state
     assert previous_state.history == prefix
 

@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from gllm.layers.ops.gemma_rmsnorm import gemma_rms_norm_reference_reduction
+from gllm.layers.ops.gemma_rmsnorm import gemma_rms_norm
 from gllm.layers.ops.mtp_embed_norm import fused_mtp_embed_hidden_gemma_norm
 
 
@@ -31,10 +31,10 @@ def test_fused_mtp_embed_norm_is_bitwise_exact(rows, weight_dtype):
     embedding = torch.nn.functional.embedding(token_ids, table)
     expected_embedding = torch.empty_like(embedding)
     expected_hidden = torch.empty_like(hidden)
-    gemma_rms_norm_reference_reduction(
+    gemma_rms_norm(
         expected_embedding, embedding, embedding_weight, 1e-6
     )
-    gemma_rms_norm_reference_reduction(
+    gemma_rms_norm(
         expected_hidden, hidden, hidden_weight, 1e-6
     )
     expected = torch.cat((expected_embedding, expected_hidden), dim=-1)

@@ -7,17 +7,18 @@ from uuid import uuid4
 import torch
 
 from gllm.disagg.pd_manager import HandoffRejected, HandoffUnknown
-from gllm.runtime.memory_manager import Segment
+from gllm.runtime.cache_segments import Segment
 from gllm.transfer.nixl_transfer import NixlEndpoint, RemoteRegion
 
 
 def checkpoint_id(runner) -> str:
-    """Fingerprint loaded state once per immutable offline worker, not the files on disk."""
+    """Fingerprint the loaded weights, wherever they were loaded from: KV is
+    only valid for the very weights that computed it."""
     state = runner.model.state_dict()
     if not state:
         raise ValueError("PD requires loaded model weights")
     digest = sha256()
-    digest.update(repr((str(runner.model_path), runner.memory_manager.dtype)).encode())
+    digest.update(repr(runner.memory_manager.dtype).encode())
     for name, tensor in sorted(state.items()):
         digest.update(repr((name, tuple(tensor.shape), tensor.dtype)).encode())
         # Bound host staging even for a large BF16 embedding table.
@@ -36,16 +37,16 @@ class Destination:
 
 
 class PDConnector:
-    """Register the dedicated worker's arena lazily and keep it for its lifetime."""
+    """The dedicated worker's arena, registered with NIXL for its lifetime."""
 
     def __init__(self, segment: Segment):
         self.segment = segment
-        slots = segment.id_allocator
-        self.cache = slots.arena.cache(slots.cache_type)
+        self.cache = segment.cache
         self.layout = self.cache.layout.tensors
         if tuple(bank.name for bank in self.layout) != ("key", "value"):
             raise ValueError("KV handoff requires plain GQA key and value banks")
-        self.endpoint = None
+        self.endpoint = NixlEndpoint(f"pd-{uuid4().hex}")
+        self.region = self.endpoint.region(self.endpoint.register(self.cache.arena.mapped))
         self.peer = None
         self.pending = None
 
@@ -57,10 +58,6 @@ class PDConnector:
             raise ValueError("invalid KV page grid or page table")
 
         backing = self.cache.arena.mapped
-        if self.endpoint is None:
-            endpoint = NixlEndpoint(f"pd-{uuid4().hex}")
-            self.region = endpoint.region(endpoint.register(backing))
-            self.endpoint = endpoint
         if backing.data_ptr() != self.region.base_addr or backing.nbytes != self.region.length:
             raise RuntimeError("KV arena changed during handoff")
         # Drain prior GPU work before reading P or exposing D to remote writes.
@@ -103,8 +100,9 @@ class PDConnector:
             raise HandoffUnknown("previous NIXL write unresolved")
         try:
             local = self._prepare(pages, n, size, target)
-        except ValueError as exc:
-            raise HandoffRejected(str(exc)) from exc
+        except Exception as exc:
+            # Whatever failed, no write was launched: P may retry.
+            raise HandoffRejected(f"could not prepare the KV write: {exc}") from exc
 
         # A failed launch or timeout does not prove the remote writer stopped.
         try:

@@ -115,6 +115,9 @@ impl Group {
         Err(ArenaError::Runtime("arena free-slot index is inconsistent"))
     }
 }
+fn set_bits(flags: &[bool]) -> Vec<usize> {
+    (0..flags.len()).filter(|&s| flags[s]).collect()
+}
 fn merge(mut ranges: Vec<Extent>) -> Vec<Extent> {
     ranges.sort_unstable();
     let mut result: Vec<Extent> = Vec::new();
@@ -130,14 +133,13 @@ fn merge(mut ranges: Vec<Extent>) -> Vec<Extent> {
 }
 pub struct ArenaCore {
     pages: usize,
-    // One byte per physical page; Python never maintains a shadow owner map.
+    // One byte per physical page.
     owned: Vec<u8>,
     // Materialize ages only when a prefix is actually retained.
     ages: Vec<u64>,
     clock: u64,
     used: usize,
     pub(crate) groups: Vec<Group>,
-    pub(crate) changed: Vec<Extent>,
     claimed: Vec<usize>,
 }
 impl ArenaCore {
@@ -218,9 +220,7 @@ impl ArenaCore {
             self.used += g.span;
             ranges.push((a, b));
         }
-        self.changed = merge(ranges);
-        for i in 0..self.changed.len() {
-            let (a, b) = self.changed[i];
+        for (a, b) in merge(ranges) {
             self.update(a, b, true);
         }
     }
@@ -236,7 +236,6 @@ impl ArenaCore {
             clock: 0,
             used: 0,
             groups: Vec::new(),
-            changed: Vec::new(),
             claimed: Vec::new(),
         })
     }
@@ -295,12 +294,10 @@ impl ArenaCore {
         id: usize,
         count: usize,
         slot: Option<usize>,
-        retain: bool,
     ) -> Result<Option<Vec<usize>>> {
         self.check_group(id)?;
-        self.changed.clear();
         self.claimed.clear();
-        if (slot.is_some() && count != 1) || (retain && slot.is_none()) {
+        if slot.is_some() && count != 1 {
             return Err(ArenaError::Value("invalid exact-slot allocation"));
         }
         if count == 0 {
@@ -310,11 +307,7 @@ impl ArenaCore {
         let slots = if let Some(s) = slot {
             g.extent(s)?;
             if g.live[s] {
-                return if retain {
-                    Ok(Some(vec![s]))
-                } else {
-                    Err(ArenaError::Runtime("arena slot is already live"))
-                };
+                return Err(ArenaError::Runtime("arena slot is already live"));
             }
             if g.occupied[s] != 0 {
                 return Ok(None);
@@ -377,9 +370,7 @@ impl ArenaCore {
             self.used -= g.span;
             ranges.push((a, b));
         }
-        self.changed = merge(ranges);
-        for i in 0..self.changed.len() {
-            let (a, b) = self.changed[i];
+        for (a, b) in merge(ranges) {
             self.update(a, b, false);
         }
         Ok(())
@@ -440,8 +431,8 @@ impl ArenaCore {
     ) -> Result<Vec<(usize, usize)>> {
         self.invalidate(id, self.claimed.clone(), callbacks, preserve)
     }
-    // Determine stale views while the new owner is already pinned. Python
-    // invokes policy callbacks after this method returns (no Rust borrow held).
+    /// Forget the retained contents of every slot that overlaps `slots`, just
+    /// claimed; returns those of the groups with a set flag in `callbacks`.
     pub fn invalidate(
         &mut self,
         id: usize,
@@ -495,60 +486,345 @@ impl ArenaCore {
         let g = &self.groups[id];
         Ok((g.free_count, g.live_count))
     }
-    pub fn status(&self) -> (usize, u64) {
-        (self.used, self.clock)
-    }
-    pub fn is_free(&self, id: usize, s: usize) -> Result<bool> {
+    /// Slots owned by a holder, ascending.
+    pub fn live_slots(&self, id: usize) -> Result<Vec<usize>> {
         self.check_group(id)?;
-        let g = &self.groups[id];
-        g.extent(s)?;
-        Ok(g.occupied[s] == 0)
+        Ok(set_bits(&self.groups[id].live))
     }
-    pub fn slots(&self, id: usize, kind: &str) -> Result<Vec<usize>> {
+    /// Slots whose contents a prefix may still reuse, ascending.
+    pub fn retained_slots(&self, id: usize) -> Result<Vec<usize>> {
         self.check_group(id)?;
-        let g = &self.groups[id];
-        Ok((0..g.live.len())
-            .filter(|&s| match kind {
-                "live" => g.live[s],
-                "retained" => g.retained[s],
-                _ => g.occupied[s] == 0,
-            })
-            .collect())
+        Ok(set_bits(&self.groups[id].retained))
     }
-    pub fn occupancy(&self, id: usize) -> Result<Vec<usize>> {
-        self.check_group(id)?;
-        Ok(self.groups[id].occupied.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KV: usize = 0;
+    const STATE: usize = 1;
+
+    /// One-page KV slots and three-page state slots, taken from the top.
+    fn arena(pages: usize) -> ArenaCore {
+        let mut a = ArenaCore::new(pages).unwrap();
+        a.register(1, false).unwrap();
+        a.register(3, true).unwrap();
+        a
     }
-    pub fn priorities(&self, id: usize) -> Result<Vec<u64>> {
-        self.check_group(id)?;
-        Ok(self.groups[id].priority.clone())
-    }
-    pub fn heap(&self, id: usize) -> Result<Vec<(u64, i64)>> {
-        self.check_group(id)?;
-        Ok(self.groups[id].heap.iter().map(|x| x.0).collect())
-    }
-    pub fn ages(&self) -> Vec<u64> {
-        if self.ages.is_empty() {
-            vec![0; self.pages]
-        } else {
-            self.ages.clone()
+
+    impl ArenaCore {
+        /// A claim as the core makes it: the stale views it overwrites go.
+        fn take(&mut self, id: usize, count: usize) -> Option<Vec<usize>> {
+            let slots = self.allocate(id, count, None).unwrap()?;
+            self.invalidate(id, slots.clone(), vec![], false).unwrap();
+            Some(slots)
+        }
+        fn take_slot(&mut self, id: usize, slot: usize) {
+            assert_eq!(self.allocate(id, 1, Some(slot)), Ok(Some(vec![slot])));
+            self.invalidate(id, vec![slot], vec![], false).unwrap();
+        }
+        fn hit(&mut self, id: usize, slots: &[usize]) -> Option<Vec<usize>> {
+            let slots = self.retain_many(id, slots.to_vec()).unwrap()?;
+            assert!(self.invalidate_claimed(id, vec![], true).unwrap().is_empty());
+            Some(slots)
+        }
+        /// Release a finished prefix, tail first.
+        fn cache_and_free(&mut self, slots: &[usize]) {
+            self.mark_cached(KV, slots.iter().rev().copied().collect()).unwrap();
+            self.free(KV, slots.to_vec()).unwrap();
+        }
+        fn free_slots(&self, id: usize) -> Vec<usize> {
+            let g = &self.groups[id];
+            (0..g.live.len()).filter(|&s| g.occupied[s] == 0).collect()
         }
     }
-    pub fn ranges(&self) -> Vec<(usize, usize, usize, usize)> {
-        let mut result = Vec::new();
-        for (i, g) in self.groups.iter().enumerate() {
-            for (s, &live) in g.live.iter().enumerate() {
-                if live {
-                    result.push((i, s, s * g.span, (s + 1) * g.span));
+
+    #[test]
+    fn unused_pages_go_first_then_the_oldest_prefix_from_its_tail() {
+        let mut a = arena(12);
+        let pages = a.take(KV, 4).unwrap();
+        a.cache_and_free(&pages);
+        assert_eq!(a.take(KV, 8), Some((4..12).collect()));
+        assert_eq!(a.take(KV, 4), Some(vec![3, 2, 1, 0]));
+
+        let mut a = arena(6);
+        let (older, newer) = (a.take(KV, 3).unwrap(), a.take(KV, 3).unwrap());
+        a.cache_and_free(&older);
+        a.cache_and_free(&newer);
+        assert_eq!(a.take(KV, 6), Some(vec![2, 1, 0, 5, 4, 3]));
+    }
+
+    #[test]
+    fn a_hit_makes_a_prefix_the_newest_and_keeps_its_contents() {
+        let mut a = arena(6);
+        let (older, newer) = (a.take(KV, 3).unwrap(), a.take(KV, 3).unwrap());
+        a.cache_and_free(&older);
+        a.cache_and_free(&newer);
+        assert_eq!(a.hit(KV, &older), Some(older.clone()));
+        assert_eq!(a.retained_slots(KV), Ok((0..6).collect()));
+        a.cache_and_free(&older);
+        assert_eq!(a.take(KV, 6), Some(vec![5, 4, 3, 2, 1, 0]));
+    }
+
+    #[test]
+    fn wide_slots_prefer_clean_extents_then_the_oldest() {
+        let mut a = arena(12);
+        for page in 9..12 {
+            a.take_slot(KV, page);
+        }
+        a.cache_and_free(&[9, 10, 11]);
+        let taken: Vec<_> = (0..4).map(|_| a.take(STATE, 1).unwrap()[0]).collect();
+        assert_eq!(taken, [2, 1, 0, 3]);
+
+        let mut a = arena(12);
+        let pages = a.take(KV, 12).unwrap();
+        for prefix in pages.chunks(3) {
+            a.cache_and_free(prefix);
+        }
+        // Age comes before the preference for high slots.
+        assert_eq!(a.take(STATE, 1), Some(vec![0]));
+        a.free(STATE, vec![0]).unwrap();
+        assert_eq!(a.take(KV, 3), Some(vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn held_pages_stay_and_a_batch_that_does_not_fit_takes_nothing() {
+        let mut a = arena(6);
+        let pages = a.take(KV, 6).unwrap();
+        a.cache_and_free(&pages[1..]);
+        assert_eq!(a.take(STATE, 2), None);
+        assert_eq!(a.take(STATE, 1), Some(vec![1]));
+        assert_eq!(a.take(KV, 2), Some(vec![2, 1]));
+        assert_eq!(a.take(KV, 1), None);
+        assert_eq!(a.hit(KV, &[0]), Some(vec![0]));
+    }
+
+    #[test]
+    fn a_refused_call_changes_nothing() {
+        let mut a = arena(12);
+        a.take_slot(STATE, 2);
+        let before = (a.owned.clone(), a.used);
+        assert_eq!(a.retain_many(KV, vec![0, 1, 6]), Ok(None));
+        assert!(matches!(a.retain_many(KV, vec![0, 1, 12]), Err(ArenaError::Index(_))));
+        assert_eq!(a.allocate(KV, 1, Some(6)), Ok(None));
+        assert!(a.allocate(STATE, 1, Some(2)).is_err());
+        assert!(a.allocate(KV, 2, Some(0)).is_err());
+        assert!(matches!(a.mark_cached(KV, vec![0]), Err(ArenaError::Runtime(_))));
+        assert_eq!((a.owned.clone(), a.used), before);
+        assert_eq!(a.hit(KV, &[0, 1, 0]), Some(vec![0, 1]));
+        assert_eq!(a.used, before.1 + 2);
+        for bad in [vec![0, 0], vec![0, 2]] {
+            assert!(matches!(a.free(KV, bad), Err(ArenaError::Runtime(_))));
+        }
+        assert!(matches!(a.mark_cached(KV, vec![0, 12]), Err(ArenaError::Index(_))));
+        assert_eq!((a.used, a.clock), (before.1 + 2, 0));
+    }
+
+    #[test]
+    fn overwriting_one_page_forgets_the_whole_wide_slot() {
+        for hit in [false, true] {
+            let mut a = arena(6);
+            a.take_slot(STATE, 0);
+            a.mark_cached(STATE, vec![0]).unwrap();
+            a.free(STATE, vec![0]).unwrap();
+            if hit {
+                a.hit(KV, &[0]);
+            } else {
+                a.take_slot(KV, 0);
+            }
+            assert_eq!(a.retained_slots(STATE), Ok(vec![]));
+            assert_eq!(a.ages[..3], [0, 0, 0]);
+            // No page of it keeps a phantom age.
+            assert_eq!(a.take(KV, 2), Some(vec![1, 2]));
+        }
+    }
+
+    #[test]
+    fn slots_past_a_bitset_word_are_found_in_order() {
+        for high in [false, true] {
+            let ordered = |mut v: Vec<usize>| {
+                v.sort_unstable();
+                if high {
+                    v.reverse();
+                }
+                v
+            };
+            let mut a = ArenaCore::new(131).unwrap();
+            a.register(1, high).unwrap();
+            assert_eq!(a.take(KV, 131), Some(ordered((0..131).collect())));
+            assert_eq!(a.take(KV, 1), None);
+            let released = vec![0, 1, 63, 64, 65, 127, 128, 130];
+            a.free(KV, released.clone()).unwrap();
+            assert_eq!(a.take(KV, 8), Some(ordered(released.clone())));
+            a.mark_cached(KV, vec![64, 130]).unwrap();
+            a.free(KV, released).unwrap();
+            let mut expected = ordered(vec![0, 1, 63, 65, 127, 128]);
+            expected.extend([64, 130]);
+            assert_eq!(a.take(KV, 8), Some(expected));
+            assert_eq!(a.used, 131);
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+        fn sample(&mut self, from: &[usize], n: usize) -> Vec<usize> {
+            let mut from = from.to_vec();
+            (0..n.min(from.len())).map(|_| from.swap_remove(self.below(from.len()))).collect()
+        }
+    }
+
+    const PAGES: usize = 257;
+
+    /// The same rules, page by page and without any index.
+    struct Oracle {
+        owners: Vec<Option<(usize, usize)>>,
+        ages: Vec<u64>,
+        clock: u64,
+        groups: Vec<(usize, bool, HashSet<usize>)>,
+    }
+    impl Oracle {
+        fn extent(&self, id: usize, slot: usize) -> std::ops::Range<usize> {
+            slot * self.groups[id].0..(slot + 1) * self.groups[id].0
+        }
+        fn slots(&self, id: usize) -> usize {
+            PAGES / self.groups[id].0
+        }
+        fn is_free(&self, id: usize, slot: usize) -> bool {
+            self.owners[self.extent(id, slot)].iter().all(|o| o.is_none())
+        }
+        fn age(&self, id: usize, slot: usize) -> u64 {
+            *self.ages[self.extent(id, slot)].iter().max().unwrap()
+        }
+        fn live(&self, id: usize) -> Vec<usize> {
+            let first = |s: &usize| self.owners[s * self.groups[id].0] == Some((id, *s));
+            (0..self.slots(id)).filter(first).collect()
+        }
+        /// Claims `slots` and returns the views that go stale, in order.
+        fn claim(&mut self, id: usize, slots: &[usize], keep: bool) -> Vec<(usize, usize)> {
+            for &s in slots {
+                let extent = self.extent(id, s);
+                self.owners[extent].fill(Some((id, s)));
+            }
+            let mut stale = Vec::new();
+            for &s in slots {
+                let pages = self.extent(id, s);
+                for other in 0..self.groups.len() {
+                    for t in 0..self.slots(other) {
+                        let e = self.extent(other, t);
+                        if e.end <= pages.start || pages.end <= e.start {
+                            continue;
+                        }
+                        if (keep && other == id && slots.contains(&t)) || stale.contains(&(other, t)) {
+                            continue;
+                        }
+                        stale.push((other, t));
+                        if self.groups[other].2.remove(&t) {
+                            self.ages[e].fill(0);
+                        }
+                    }
+                }
+            }
+            stale
+        }
+    }
+
+    #[test]
+    fn random_use_matches_a_page_by_page_account() {
+        for seed in 1..=3 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+            let mut a = ArenaCore::new(PAGES).unwrap();
+            let mut o = Oracle {
+                owners: vec![None; PAGES],
+                ages: vec![0; PAGES],
+                clock: 0,
+                groups: Vec::new(),
+            };
+            let register = |a: &mut ArenaCore, o: &mut Oracle, span, high| {
+                a.register(span, high).unwrap();
+                o.groups.push((span, high, HashSet::new()));
+            };
+            for (span, high) in [(16, false), (5, false), (37, true), (1, false)] {
+                register(&mut a, &mut o, span, high);
+            }
+            for step in 0..1000 {
+                if step == 80 || step == 280 {
+                    register(&mut a, &mut o, 7, false);
+                }
+                let id = rng.below(o.groups.len());
+                let callbacks = vec![true; o.groups.len()];
+                let live = o.live(id);
+                if !live.is_empty() && rng.below(2) == 0 {
+                    let count = 1 + rng.below(8);
+                    let slots = rng.sample(&live, count);
+                    if step > 150 && rng.below(10) < 3 {
+                        a.mark_cached(id, slots.clone()).unwrap();
+                        for &s in &slots {
+                            o.clock += 1;
+                            let extent = o.extent(id, s);
+                            o.ages[extent].fill(o.clock);
+                            o.groups[id].2.insert(s);
+                        }
+                    }
+                    a.free(id, slots.clone()).unwrap();
+                    for s in slots {
+                        let extent = o.extent(id, s);
+                        o.owners[extent].fill(None);
+                    }
+                } else if rng.below(2) == 0 {
+                    let count = 1 + rng.below(8);
+                    let mut free: Vec<_> = (0..o.slots(id)).filter(|&s| o.is_free(id, s)).collect();
+                    let high = o.groups[id].1;
+                    free.sort_by_key(|&s| (o.age(id, s), if high { -(s as i64) } else { s as i64 }));
+                    let expected = (free.len() >= count).then(|| free[..count].to_vec());
+                    assert_eq!(a.allocate(id, count, None).unwrap(), expected);
+                    if let Some(slots) = expected {
+                        let stale = o.claim(id, &slots, false);
+                        assert_eq!(a.invalidate(id, slots, callbacks, false).unwrap(), stale);
+                    }
+                } else {
+                    let count = if rng.below(2) == 0 { 3 } else { 1 };
+                    let slots: Vec<_> = (0..count).map(|_| rng.below(o.slots(id))).collect();
+                    let mut unique = Vec::new();
+                    for &s in &slots {
+                        if !unique.contains(&s) {
+                            unique.push(s);
+                        }
+                    }
+                    let fresh: Vec<_> =
+                        unique.iter().copied().filter(|s| !live.contains(s)).collect();
+                    let fits = fresh.iter().all(|&s| o.is_free(id, s));
+                    assert_eq!(a.retain_many(id, slots).unwrap(), fits.then_some(unique));
+                    if fits {
+                        let stale = o.claim(id, &fresh, true);
+                        assert_eq!(a.invalidate_claimed(id, callbacks, true).unwrap(), stale);
+                    }
+                }
+                let owned: Vec<bool> = o.owners.iter().map(|x| x.is_some()).collect();
+                assert_eq!(a.owned.iter().map(|&x| x != 0).collect::<Vec<_>>(), owned);
+                assert_eq!(a.used, owned.iter().filter(|&&x| x).count());
+                assert_eq!(a.clock, o.clock);
+                assert!(a.ages == o.ages || (a.ages.is_empty() && o.clock == 0));
+                for id in 0..o.groups.len() {
+                    let free: Vec<_> = (0..o.slots(id)).filter(|&s| o.is_free(id, s)).collect();
+                    let live = o.live(id);
+                    assert_eq!(a.counts(id), Ok((free.len(), live.len())));
+                    assert_eq!(a.live_slots(id), Ok(live));
+                    let mut retained: Vec<_> = o.groups[id].2.iter().copied().collect();
+                    retained.sort_unstable();
+                    assert_eq!(a.retained_slots(id), Ok(retained));
+                    for &s in &free {
+                        assert_eq!(a.groups[id].priority[s], o.age(id, s));
+                    }
+                    assert_eq!(a.free_slots(id), free);
                 }
             }
         }
-        result
-    }
-    pub fn changed_ranges(&self) -> Vec<Extent> {
-        self.changed.clone()
-    }
-    pub fn claimed_slots(&self) -> Vec<usize> {
-        self.claimed.clone()
     }
 }

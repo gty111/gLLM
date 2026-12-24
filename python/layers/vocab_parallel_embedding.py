@@ -73,10 +73,6 @@ class VocabParallelEmbeddingShardIndices:
         return self.num_org_elements_padded - self.num_org_elements
 
     @property
-    def num_added_vocab_padding(self) -> int:
-        return self.num_added_elements_padded - self.num_added_elements
-
-    @property
     def num_elements_padded(self) -> int:
         return self.num_org_elements_padded + self.num_added_elements_padded
 

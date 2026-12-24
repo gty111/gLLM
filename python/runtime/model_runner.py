@@ -1,18 +1,12 @@
 import gc
 import time
 from contextlib import nullcontext as _nullcontext
-from typing import Dict, List, Optional, Tuple, Union
+from functools import cached_property
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 from logger import logger
-from transformers import (
-    AutoProcessor,
-    AutoTokenizer,
-    PreTrainedTokenizer,
-    PreTrainedTokenizerFast,
-)
-from transformers.tokenization_utils_base import VERY_LARGE_INTEGER
 
 from gllm.distributed.parallel_state import (
     get_last_pp_rank,
@@ -42,6 +36,7 @@ from gllm.layers.attention.qkv_backends import (
 )
 from gllm.layers.fused_allreduce_norm import prepare_fused_allreduce_norm
 from gllm.layers.sampler import Sampler
+from gllm.multimodal.common import image_pixel_limit
 from gllm.multimodal.mixin import MmMixin
 from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
 from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
@@ -57,45 +52,20 @@ from gllm.runtime.model_loader import (
     propagate_serving_config, resolve_vision_attention_backend,
 )
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.speculative.async_state import MtpAsyncBatchState
 from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.backend import select_speculative_backend
-from gllm.speculative.mtp import MtpMixin, MtpQDist, MtpVerifyResult
+from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
 from gllm.speculative.staging import MtpStagingBuffers
 from gllm.speculative.relay import DraftSeeds
+from gllm.structured_output import Grammars
 
 # Upper bound on the float32 logprob matrix materialized per LM-head call when
 # computing prompt logprobs (rows x vocab x 4 bytes).
 _PROMPT_LOGPROBS_STEP_BYTES = 256 << 20
-
-
-def apply_mm_processor_pixels(
-    image_processor,
-    video_processor,
-    *,
-    min_pixels: Optional[int] = None,
-    max_pixels: Optional[int] = None,
-) -> None:
-    """Apply mm processor min/max pixel bounds to the image/video processors.
-
-    Sets both the ``*_pixels`` attributes and the ``size`` edge entries the
-    HF processors actually consult.
-    """
-    if min_pixels is not None:
-        image_processor.min_pixels = min_pixels
-        video_processor.min_pixels = min_pixels
-        image_processor.size["shortest_edge"] = min_pixels
-        video_processor.size["shortest_edge"] = min_pixels
-        logger.info(f"Min pixels: {min_pixels}")
-    if max_pixels is not None:
-        image_processor.max_pixels = max_pixels
-        video_processor.max_pixels = max_pixels
-        image_processor.size["longest_edge"] = max_pixels
-        video_processor.size["longest_edge"] = max_pixels
-        logger.info(f"Max pixels: {max_pixels}")
 
 
 class ModelRunner(
@@ -139,9 +109,6 @@ class ModelRunner(
         # Recurrent-state (GDN/Mamba) prefix-cache granularity, in tokens.
         # Only meaningful for hybrid models with prefix caching on.
         self.ssm_snapshot_stride_tokens = config.ssm_snapshot_stride_tokens
-        self.tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast] = (
-            AutoTokenizer.from_pretrained(self.model_path, trust_remote_code=True)
-        )
         self.maxp = config.maxp
         self.maxd = config.maxd
         self.minp = config.minp
@@ -153,10 +120,18 @@ class ModelRunner(
         self.init_new_token_ratio = config.init_new_token_ratio
         self.min_new_token_ratio = config.min_new_token_ratio
         self.schedule_method = config.schedule_method
-        self.sampler = Sampler(self.tokenizer)
+        loader = self.model_loader
+        eos = loader.generation_config.eos_token_id
+        self.grammars = Grammars(
+            lambda: self.tokenizer,
+            # As wide as the logits.
+            getattr(loader.config, "padded_vocab_size", loader.vocab_size),
+            eos if isinstance(eos, (list, tuple)) else () if eos is None else (eos,),
+        )
+        self.sampler = Sampler(self.grammars)
         # Prompt logprobs per request slot: lists still filling across
         # prefill chunks, and completed lists not yet claimed (by the first
-        # stage's collect, or the PP output rank's sidecar). The plan asks
+        # stage's collect, or the PP output rank's report). The plan asks
         # for a prompt's logprobs only until the engine core received them,
         # so a prompt recomputed after a preemption computes none. Both
         # dropped in ``free_follower_state``.
@@ -257,25 +232,12 @@ class ModelRunner(
             _text_cfg.mtp_enabled = resolved_mtp_enabled
         propagate_serving_config(self.model_loader.config)
 
-        # Media arrive preprocessed by the front end; the worker keeps the
-        # image processor only to build the encoder's profiling input.
-        # Kimi-K2.5's bespoke processor has no image processor of that shape.
-        self.image_processor = None
-        self.video_processor = None
+        # Media arrive preprocessed by the front end; the worker only needs the
+        # largest image one can hold, to profile the encoder. Kimi-K2.5's
+        # images are not bounded by pixels.
+        self.mm_max_pixels: Optional[int] = None
         if self.use_mm and not self.is_kimi_mm:
-            self.processor = AutoProcessor.from_pretrained(
-                self.model_path,
-                use_fast=True,
-                trust_remote_code=self.model_loader.remote_processor,
-            )
-            self.image_processor = self.processor.image_processor
-            self.video_processor = self.processor.video_processor
-            apply_mm_processor_pixels(
-                self.image_processor,
-                self.video_processor,
-                min_pixels=config.mm_processor_min_pixels,
-                max_pixels=config.mm_processor_max_pixels,
-            )
+            self.mm_max_pixels = config.mm_processor_max_pixels or image_pixel_limit(self.model_path)
 
         # lazy init
         self.model: torch.nn.Module = None
@@ -369,8 +331,18 @@ class ModelRunner(
             backend="dspark" if self.dspark_enabled else "mtp" if resolved_mtp_enabled else "none",
         )
 
+    @cached_property
+    def tokenizer(self):
+        """The front end tokenizes; only grammars, and a model length nobody
+        set, need the tokenizer here."""
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(self.model_path, trust_remote_code=True)
+
     def resolve_model_max_length(self, model_max_length):
         if model_max_length is None:
+            from transformers.tokenization_utils_base import VERY_LARGE_INTEGER
+
             if self.tokenizer.model_max_length != VERY_LARGE_INTEGER:
                 model_max_length = self.tokenizer.model_max_length
             if self.model_loader.generation_config.max_length != 20:
@@ -827,7 +799,7 @@ class ModelRunner(
                 "forwards.",
                 type(self.model).__name__,
             )
-        from gllm.layers.ops.fla._sgl_compat import set_piecewise_cuda_graph_enabled
+        from gllm.layers.ops.fla.layernorm_gated import set_piecewise_cuda_graph_enabled
 
         set_piecewise_cuda_graph_enabled(self._piecewise_cuda_graph_on)
         self._piecewise_runner = None
@@ -917,14 +889,6 @@ class ModelRunner(
         self._mtp_can_sample = self.mtp_enabled
         self._mtp_rng = None  # lazily built on the compute device
         self._mtp_step = 0
-        # Device-side counter of sparse-top-k tie overflows (see
-        # ``_mtp_sparse_probs``); read + reported at the 1 Hz metrics log so the
-        # hot path never syncs on it.
-        self._mtp_tie_overflow = torch.zeros((), dtype=torch.int64, device="cuda")
-        # The overflow counter is relevant only to rejection sampling. Greedy
-        # MTP must never read this CUDA scalar from the periodic metrics path:
-        # ``int(cuda_tensor)`` synchronizes the whole producer stream.
-        self._mtp_sampling_seen = False
         # Persistent staging for the ragged prefill suffix of a mixed MTP
         # target. These replace per-forward ``torch.as_tensor(list,
         # device="cuda")`` calls, whose pageable H2D copies introduce a hidden
@@ -950,7 +914,7 @@ class ModelRunner(
         warmup_pages = 1 + sum(-(-len(ids) // self.page_size) for ids in prefill_ids)
         if self._full_cuda_graph_on:
             warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
-        self.memory_manager.init(reserve_dummy_page=True, warmup_kv_pages=warmup_pages)
+        self.memory_manager.init(warmup_kv_pages=warmup_pages)
         lookahead = self.speculative_num_draft_tokens if self.mtp_enabled else 0
         if isinstance(self._drafter, DSparkDrafter):
             self._drafter.bind_kv(self.memory_manager.segment)
@@ -964,6 +928,9 @@ class ModelRunner(
         else:
             with self.flashinfer_autotune():
                 self.profile_run()
+        if is_last_pp_rank():
+            self.sampler.warm_up(self.memory_manager.vocab_size, self.model_loader.dtype,
+                                 self.output_hidden_states.device)
         # The runtime headroom the rest of the arena must leave: one eager
         # forward at the peak shape (a batch the graphs cannot take falls back
         # to it) with a speculative step's tensors, measured on its own. The
@@ -1021,7 +988,7 @@ class ModelRunner(
             self.input_data.embedding_size = hidden_states.shape[0]
 
     def prepare_input(
-        self, seqs: List[GenerationSequence] = None, input_data: InputData = None,
+        self, seqs: List[Request] = None, input_data: InputData = None,
         *, rows=None, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
         layout=None,
     ):
@@ -1066,7 +1033,7 @@ class ModelRunner(
         (such as SSM state) may own.
         """
         seqs = [
-            GenerationSequence(idx, [1, 2], [], output_len=1) for idx in range(size)
+            Request(idx, [1, 2], [], output_len=1) for idx in range(size)
         ]
         return seqs, ([1] * size, [[2]] * size)
 
@@ -1100,7 +1067,7 @@ class ModelRunner(
         remaining = total_tokens
         while remaining > 0:
             length = min(per_seq, remaining)
-            seqs.append(GenerationSequence(len(seqs), [1] * length, [], output_len=1))
+            seqs.append(Request(len(seqs), [1] * length, [], output_len=1))
             ids.append([1] * length)
             remaining -= length
         return seqs, ([0] * len(seqs), ids)
@@ -1237,19 +1204,18 @@ class ModelRunner(
         prefix-cache-skipped positions stay ``None``. The targets come from
         the staged rows: a chunk's own input ids, then the plan's next prompt
         token after a chunk that stops short; a record supplies only its
-        ``raw_prompt_len`` and settings.
+        ``prompt_len`` and settings.
 
         Runs on both PP=1 and the PP>1 output-rank follower. A completed list
         waits in ``self._prompt_logprobs_ready`` until claimed through
         :meth:`take_prompt_logprobs`: by the collect of the step under PP=1,
-        or by the output rank's sidecar to the first stage under PP>1.
+        or by the output rank to the first stage under PP>1.
 
         TP>1: ``logits_from_hidden`` -> ``ParallelLMHead`` issues a
         ``tensor_model_parallel_all_gather``, so this MUST be invoked on *every*
         TP rank of the (last-PP) stage, not just the output rank, or it
         deadlocks. That is safe because every TP rank of the stage holds
-        identical seqs (real ``GenerationSequence`` for PP=1, identical ``FollowerSeq``
-        mirrors for PP>1), identical ``hidden_states`` and ``query_start_loc``:
+        identical requests, identical ``hidden_states`` and ``query_start_loc``:
         the per-seq ``project`` calls (count + shapes) match bit-for-bit across
         ranks, so the collective is balanced. Each rank computes the same
         result; only the output rank's copy is actually shipped (others drop).
@@ -1275,7 +1241,7 @@ class ModelRunner(
                 continue
             req = int(reqs[i])
             c0, end, ids = rows.span(i)
-            prompt_len = seq.raw_prompt_len
+            prompt_len = seq.prompt_len
             start = int(rows.qsl[i])
             n = end - c0
             # positions p=c0+j predict prompt token p+1; only p+1 <= prompt_len-1
@@ -1663,7 +1629,7 @@ class OverlapModelRunner(ModelRunner):
             hidden = self.output_hidden_states[:num_cal_tokens]
             logits = self.model.compute_logits(self.input_data, hidden)
             self.input_data.prepare_sample()
-            self.memory_manager.apply_resolved_repetition_tokens(self.input_data)
+            self.memory_manager.penalty_pool.apply_resolved_tokens(self.input_data)
             next_tokens_gpu = None
             # ``lp_k`` doubles as the "logprobs requested this batch" flag for
             # the collect side: ``None`` => none requested (skip staging),

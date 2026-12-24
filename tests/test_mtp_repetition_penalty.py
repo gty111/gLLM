@@ -5,10 +5,10 @@ import numpy as np
 import pytest
 import torch
 
+from mtp_reference import proposal_probs
 from gllm.layers.repetition_penalty import apply_scaling_penalties
-from gllm.runtime.memory_manager import MemoryManager
-from gllm.runtime.model_runner import ModelRunner
-from gllm.runtime.sequence import GenerationSequence
+from gllm.layers.repetition_penalty import RepetitionPenaltyPool
+from gllm._worker import Request
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.repetition_penalty import (
     SpeculativeRepetitionPenalty, apply_speculative_penalties,
@@ -25,7 +25,7 @@ def _penalties(*seqs):
     return np.array([s.repetition_penalty for s in seqs], dtype=np.float32)
 
 
-def test_neutral_penalties_do_not_touch_manager():
+def test_neutral_penalties_do_not_touch_pool():
     assert SpeculativeRepetitionPenalty.prepare(
         object(), [SimpleNamespace(repetition_penalty=1.0)], np.zeros(1, dtype=np.int64),
         np.zeros(1, dtype=np.int64),
@@ -66,41 +66,31 @@ def test_verify_matches_ordinary_sampling_for_each_causal_prefix(dtype, width):
     torch.testing.assert_close(logits.float().softmax(-1), expected.float().softmax(-1))
 
 
-def _manager(vocab=64, capacity=2):
-    manager = MemoryManager.__new__(MemoryManager)
-    manager.dtype = torch.bfloat16
-    manager.vocab_size = vocab
-    manager.max_running_seqs = capacity
-    manager._rep_pool = None
-    manager._rep_owner = None
-    return manager
+def _pool(vocab=64, capacity=2):
+    return RepetitionPenaltyPool(vocab, torch.bfloat16, capacity)
 
 
 @cuda
 @pytest.mark.parametrize('accepted', [0, 1, 3])
 def test_only_accepted_prefix_survives_async_placeholders_and_slot_reuse(accepted):
-    manager = _manager()
-    seq = GenerationSequence(1, [2, 7, 7], [], output_len=16, repetition_penalty=1.05)
+    pool = _pool()
+    seq = Request(1, [2, 7, 7], [], output_len=16, repetition_penalty=1.05)
     # The engine core's pool row for the request.
     row = np.array([3])
-    state = SpeculativeRepetitionPenalty.prepare(manager, [seq], _ids(seq), row, _penalties(seq))
+    state = SpeculativeRepetitionPenalty.prepare(pool, [seq], _ids(seq), row, _penalties(seq))
     candidates = torch.tensor([[13, 17, 17, 23]], device='cuda')
     count = torch.tensor([accepted], device='cuda')
     state.commit(candidates, count)
-    # The successor can start before CPU finalization; placeholders must not
-    # become vocabulary indices or cause accepted GPU tokens to be forgotten.
-    seq.token_ids.extend([-1, -2, -3, -4])
-    successor = SpeculativeRepetitionPenalty.prepare(manager, [seq], _ids(seq), row, _penalties(seq))
+    # The successor can start before CPU finalization: the accepted tokens
+    # are known only to the device.
+    successor = SpeculativeRepetitionPenalty.prepare(pool, [seq], _ids(seq), row, _penalties(seq))
     expected = torch.ones_like(successor.history)
     ids = [2, 7] + [13, 17, 17, 23][:accepted+1]
     expected[0, ids] = state.values[0]
     torch.testing.assert_close(successor.history, expected, rtol=0, atol=0)
-    seq.token_ids[3:] = [13, 17, 17, 23][:accepted+1]
-    compacted = SpeculativeRepetitionPenalty.prepare(manager, [seq], _ids(seq), row, _penalties(seq))
-    torch.testing.assert_close(compacted.history, expected, rtol=0, atol=0)
     # The core passes the row to a later request once this one is released.
-    replacement = GenerationSequence(2, [31], [], output_len=16, repetition_penalty=0.8)
-    reused = SpeculativeRepetitionPenalty.prepare(manager, [replacement], _ids(replacement), row, _penalties(replacement))
+    replacement = Request(2, [31], [], output_len=16, repetition_penalty=0.8)
+    reused = SpeculativeRepetitionPenalty.prepare(pool, [replacement], _ids(replacement), row, _penalties(replacement))
     expected.fill_(1)
     expected[0, 31] = reused.values[0]
     torch.testing.assert_close(reused.history, expected, rtol=0, atol=0)
@@ -157,22 +147,25 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
         _prepare_attention_metadata=lambda inputs: None,
         _mtp_staged=lambda nd: (SimpleNamespace(meta=np.zeros((nd, 8), dtype=np.int64), state=None), None),
         _mtp_bcast_tp=lambda token: token,
-        _mtp_probs_from_logits=lambda logits, nd: logits.softmax(-1),
-        _q_dense=ModelRunner._q_dense,
+        memory_manager=SimpleNamespace(vocab_size=4),
+        _mtp_sample_params=lambda nd: (
+            torch.ones(nd, device='cuda'), torch.full((nd,), 4, dtype=torch.int32, device='cuda'),
+            torch.ones(nd, device='cuda')),
     )
     # History [0, 1]: one cached token before the uncached x1 = 1.
     args = ([SimpleNamespace()], [1], [1], torch.zeros(1, 2, device='cuda'))
     if sampled:
-        drafts, q = MtpHeadDrafter(runner)._chain_eager(
+        result = MtpHeadDrafter(runner)._chain_eager(
             *args, k=3, nd=1, gen=torch.Generator(device='cuda').manual_seed(7),
         )
+        drafts, q = result.drafts, result.q
         mask = history.clone()
         for pos, token in enumerate([1] + drafts[0][:-1]):
             mask[0, token] = 2
             expected = source.clone()
             apply_scaling_penalties(expected, mask)
-            torch.testing.assert_close(q.dense[:, pos], expected.softmax(-1))
+            torch.testing.assert_close(proposal_probs(q)[:, pos], expected.softmax(-1))
     else:
-        drafts = MtpHeadDrafter(runner)._chain_eager(*args, k=3, nd=1)
+        drafts = MtpHeadDrafter(runner)._chain_eager(*args, k=3, nd=1).drafts
         assert drafts == [[2, 3, 0]]
     torch.testing.assert_close(history, torch.tensor([[2., 1., 1., 1.]], device='cuda'))

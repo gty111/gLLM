@@ -5,8 +5,8 @@ implementations per shape and otherwise pick one by heuristic. Running a
 forward inside ``flashinfer.autotune`` benchmarks the candidates for every
 token bucket up to that forward's size and keeps the fastest; later calls
 outside the context reuse the choice. Results are cached per model,
-parallel layout, device and FlashInfer version, so only the first start
-pays for tuning.
+parallel layout and environment (device, FlashInfer and the CUDA libraries),
+so only the first start pays for tuning.
 """
 
 import hashlib
@@ -19,9 +19,26 @@ import torch
 from logger import logger
 
 
-def _cache_path(model_path: str, tp_rank: int, tp_size: int, max_tokens: int) -> Path:
+def _environment() -> dict:
+    """What FlashInfer records in a cache file and compares on load. It
+    ignores a file from another environment and never overwrites it, so a
+    path that did not change along would mean tuning again on every start."""
     import flashinfer
 
+    try:
+        from flashinfer.autotuner.autotuner import _collect_metadata
+    except ImportError:
+        try:
+            from flashinfer.autotuner import _collect_metadata
+        except ImportError:
+            return {
+                "flashinfer_version": getattr(flashinfer, "__version__", "unknown"),
+                "gpu": torch.cuda.get_device_name(),
+            }
+    return _collect_metadata()
+
+
+def _cache_path(model_path: str, tp_rank: int, tp_size: int, max_tokens: int) -> Path:
     config = Path(model_path, "config.json")
     try:
         model_id = config.read_text()
@@ -30,11 +47,11 @@ def _cache_path(model_path: str, tp_rank: int, tp_size: int, max_tokens: int) ->
     key = json.dumps(
         [
             hashlib.sha256(model_id.encode()).hexdigest(),
-            torch.cuda.get_device_name(),
-            getattr(flashinfer, "__version__", "unknown"),
+            _environment(),
             tp_size,
             max_tokens,
-        ]
+        ],
+        sort_keys=True,
     )
     digest = hashlib.sha256(key.encode()).hexdigest()[:16]
     root = Path(os.path.expanduser("~/.cache/gllm/flashinfer_autotune"))

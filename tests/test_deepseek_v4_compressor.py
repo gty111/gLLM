@@ -4,8 +4,23 @@ import torch
 from gllm.layers.attention.deepseek_v4.compressor import (
     CompressorState,
     compress_decode_batch,
-    make_compressor_state,
 )
+
+
+def make_compressor_state(
+    batch_size: int,
+    ratio: int,
+    head_dim: int,
+    *,
+    device: torch.device | str,
+) -> CompressorState:
+    overlap = ratio == 4
+    coff = 1 + overlap
+    shape = (batch_size, coff * ratio, coff * head_dim)
+    return CompressorState(
+        kv=torch.zeros(shape, device=device, dtype=torch.float32),
+        score=torch.full(shape, -torch.inf, device=device, dtype=torch.float32),
+    )
 
 
 # --- fused decode kernel -------------------------------------------------

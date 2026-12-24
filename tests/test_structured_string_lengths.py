@@ -6,7 +6,7 @@ import torch
 
 import gllm.structured_output as so
 from staged_rows import structured_mask
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 
 pytestmark = pytest.mark.core
 
@@ -37,11 +37,11 @@ def byte_compiler():
 @pytest.fixture
 def backend(monkeypatch, byte_compiler):
     monkeypatch.setattr(so, "compiler", lambda *args: byte_compiler)
-    return so.StructuredSampler(None)
+    return so.StructuredSampler(so.Grammars(lambda: None, 260))
 
 
 def sequence(schema):
-    seq = GenerationSequence(0, [1], [256], 256,
+    seq = Request(0, [1], [256], 256,
                              structured_output=so.StructuredOutput(so.normalize_format(fmt(schema))))
     seq.computed_token_num = 0
     seq.to_compute_token_num = 1

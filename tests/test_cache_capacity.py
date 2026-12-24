@@ -3,42 +3,24 @@ from types import SimpleNamespace
 
 import pytest
 
-from gllm.runtime.cache_arena import CacheArenaAllocator
+from gllm._worker import ArenaGrid
 from gllm.runtime.memory_manager import MemoryManager
 
 pytestmark = pytest.mark.core
 
 
-def manager(*, pages=40, state=None, speculative_num_draft_tokens=0, dummy_kv=True, draft_bytes=None):
-    allocator = CacheArenaAllocator(pages)
-    allocator.register_type("kv", 16, 16)
+def manager(*, pages=40, state=None, speculative_num_draft_tokens=0):
+    # A state block takes three pages, padding included.
+    caches = [("kv_cache", 1024)] + ([("state", 2100)] if state else [])
+    grid = ArenaGrid([caches], 0, 16)
+    grid.pages = pages
     mm = MemoryManager.__new__(MemoryManager)
-    mm.cache_arena = SimpleNamespace(allocator=allocator)
+    mm.cache_arena = SimpleNamespace(grid=grid)
     mm.page_size = 16
     mm.speculative_num_draft_tokens = speculative_num_draft_tokens
-    mm.ssm_segment = mm.dsv4_state_segment = mm.dspark_segment = None
-    if state is not None:
-        # 33 bytes needs three physical pages, including alignment padding.
-        allocator.register_type("state", 33, 16, prefer_high=True)
-        allocator.allocate("state", slot=0)
-        segment = SimpleNamespace(arena_type="state")
-        if state == "ssm":
-            mm.ssm_segment = segment
-        else:
-            mm.dsv4_state_segment = segment
-    if dummy_kv:
-        allocator.allocate("kv")
-    mm.segment = SimpleNamespace(
-        get_num_free_pages=lambda: allocator.num_available_slots("kv"),
-        id_allocator=SimpleNamespace(cache_type="kv"),
-    )
-    if draft_bytes is not None:
-        allocator.register_type("draft", draft_bytes, 16)
-        mm.dspark_segment = SimpleNamespace(
-            get_num_free_pages=lambda: allocator.num_available_slots("draft"),
-            id_allocator=SimpleNamespace(cache_type="draft"),
-        )
-    return mm, allocator
+    mm.ssm_cache_config = object() if state == "ssm" else None
+    mm.dsv4_state_cache_config = object() if state == "dsv4" else None
+    return mm
 
 
 @pytest.mark.parametrize("state,speculative_num_draft_tokens,lookahead,expected", [
@@ -49,31 +31,20 @@ def manager(*, pages=40, state=None, speculative_num_draft_tokens=0, dummy_kv=Tr
 def test_capacity_includes_aligned_states_dummy_slots_and_lookahead(
     state, speculative_num_draft_tokens, lookahead, expected
 ):
-    mm, _ = manager(state=state, speculative_num_draft_tokens=speculative_num_draft_tokens)
+    mm = manager(state=state, speculative_num_draft_tokens=speculative_num_draft_tokens)
     assert mm.validate_model_max_length(expected, mtp_lookahead=lookahead) == expected
     with pytest.raises(RuntimeError, match="exceeds single-request cache capacity"):
         mm.validate_model_max_length(expected + 1, mtp_lookahead=lookahead)
 
 
-def test_no_graph_dummy_reservation_leaves_all_kv_pages_available():
-    mm, _ = manager(pages=4, dummy_kv=False)
-    assert mm.validate_model_max_length(64) == 64
-
-
 def test_recurrent_only_viability_does_not_guarantee_max_context():
-    mm, allocator = manager(pages=18, state="ssm", speculative_num_draft_tokens=3)
     # Four working states fit; the naive KV-only budget also fits 128 tokens.
-    assert allocator.num_available_slots("state") >= 4
-    assert mm.get_num_free_pages() * 16 >= 128
+    mm = manager(pages=18, state="ssm", speculative_num_draft_tokens=3)
     with pytest.raises(RuntimeError, match="Reduce --model-max-length to <= 29"):
         mm.validate_model_max_length(128, mtp_lookahead=3)
 
 
-def test_failed_working_state_claim_leaves_no_partial_reservation():
-    mm, allocator = manager(pages=9, state="ssm", speculative_num_draft_tokens=3)
-    free = allocator.num_available_slots("state")
+def test_an_arena_too_small_for_the_working_states_is_refused():
+    mm = manager(pages=9, state="ssm", speculative_num_draft_tokens=3)
     with pytest.raises(RuntimeError, match="cannot hold the recurrent working states"):
         mm.validate_model_max_length(16, mtp_lookahead=3)
-    assert allocator.num_available_slots("state") == free
-
-

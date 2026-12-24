@@ -8,7 +8,6 @@ from functools import partial, lru_cache
 from typing import TYPE_CHECKING
 
 from gllm.runtime.input_data import InputData
-from gllm.layers.vocab_parallel_embedding import ParallelLMHead
 from gllm.models.utils import _merge_multimodal_embeddings
 from gllm.models.weight_loader import (
     LoadContext,
@@ -30,7 +29,7 @@ from .qwen2_5_vl import (MultiModalEmbeddings, Qwen2_5_VLVideoEmbeddingInputs, Q
                          Qwen2_5_VisionRotaryEmbedding,
                          Qwen2_5_VLImageInputs, Qwen2_5_VLImagePixelInputs,
                          Qwen2_5_VLImageEmbeddingInputs, qwen_media_layout)
-from .qwen3 import Qwen3Model, Qwen3ForCausalLM
+from .qwen3 import Qwen3ForCausalLM
 
 
 if TYPE_CHECKING:
@@ -430,62 +429,13 @@ class Qwen3_VisionTransformer(nn.Module):
         )  # [seq_len, hidden_size * (1 + depth_of_deepstack)]
         return hidden_states
 
-class Qwen3LLMModel(Qwen3Model):
-    def forward(
-        self,
-        input_data: InputData,
-        hidden_states = None,
-        residual = None,
-        deepstack_input_embeds = None,
-    ):
-        if is_first_pp_rank() and hidden_states is None:
-            hidden_states = self.embed_tokens(input_data.get_tokens())
-            
-        for local_layer_idx, layer in enumerate(self.layers):
-            layer_idx = local_layer_idx + self.start_layer
-
-            hidden_states, residual = layer(
-                input_data,
-                hidden_states,
-                residual,
-            )
-
-            if deepstack_input_embeds is not None and layer_idx in range(
-                0, len(deepstack_input_embeds)
-            ):
-                hidden_states = (
-                    hidden_states
-                    + deepstack_input_embeds[f"deepstack_input_embeds_{layer_idx}"]
-                )
-
-        if not is_last_pp_rank():
-            return hidden_states, residual
-        hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
-
-
-class Qwen3LLMForCausalLM(Qwen3ForCausalLM):
-    def __init__(self, config):
-        super().__init__(config)
-
-        self.config = config
-        self.model = Qwen3LLMModel(config)
-
-        if is_last_pp_rank():
-            self.lm_head = ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-            )
-            if config.tie_word_embeddings:
-                self.lm_head.tie_weights(self.model.embed_tokens)
-
 class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
     # Prompts put a timestamp before each temporal frame group of a video, so
     # each group takes its own rotary positions (see the front end's ``mrope.rs``).
     mrope_per_frame_video = True
 
 
-    def __init__(self, config, language_model_type=Qwen3LLMForCausalLM):
+    def __init__(self, config, language_model_type=Qwen3ForCausalLM):
         super().__init__()
         # Read the vision tower's quant config from ``vision_config`` only.
         # The top-level ``config.quantization_config`` is *not* used as a

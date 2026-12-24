@@ -12,7 +12,8 @@ from gllm.runtime.device_page_table import DevicePageTables
 from gllm.runtime.input_kernels import RowField
 from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.mtp import MtpMixin
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
+from staged_steps import commit
 
 
 def _rows(prep, seqs, ctx_lens, anchors=None):
@@ -40,8 +41,8 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
     runner = MtpMixin()
     runner.speculative_num_draft_tokens = 3
     runner.model_max_length = 240000
-    seq = GenerationSequence(1, [10] * 239996, [], output_len=64)
-    seq.raw_prompt_len = 239990
+    seq = Request(1, [10] * 239996, [], output_len=64)
+    seq.prompt_len = 239990
     prep = MtpGpuPrep(
         max_bs=1, page_tables=DevicePageTables(4, 15000, torch.device("cuda")),
         bt_width=0, page_size=16, uses_mrope=False, device=torch.device("cuda"),
@@ -54,7 +55,7 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
     assert prep.pt_cols == 15000
     row = prep._d_rows[0, RowField.TABLE].item()
     assert prep.page_tables.table[row, -1].item() == 14999
-    seq.append(10)
+    commit(seq, 10)
     # This would reserve 15001 pages and crash the fixed-width copy. The
     # planner must now leave MTP before touching page or GPU metadata buffers.
     assert (len(seq) + 4 + 15) // 16 == 15001

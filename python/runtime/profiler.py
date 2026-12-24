@@ -118,8 +118,9 @@ class TorchProfilerMixin:
         self.profile_session_dir = None
         logger.info(f"Torch profiler stopped, trace saved to {trace_gz_path}")
 
-    def _apply_control_cmd(self, cmd_code: int, profile_session_dir=None):
-        if cmd_code == 1:
-            self._start_profiler(profile_session_dir=profile_session_dir)
-        elif cmd_code == 2:
+    def profile(self, session_dir) -> None:
+        """Trace into ``session_dir``, or stop with ``None``."""
+        if session_dir is None:
             self._stop_profiler()
+        else:
+            self._start_profiler(profile_session_dir=session_dir)

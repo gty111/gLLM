@@ -741,10 +741,10 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
     )
 
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
-    from gllm.runtime.cache_arena import CacheArena, select_physical_page_bytes
-    from staged_steps import RecordedInputData as InputData
-    from gllm.runtime.memory_manager import MemoryManager, Segment, SSMSegment
-    from gllm.runtime.sequence import GenerationSequence
+    from staged_steps import RecordedInputData as InputData, arena_for
+    from gllm.runtime.cache_segments import Segment, SSMSegment
+    from gllm.runtime.memory_manager import MemoryManager
+    from gllm._worker import Request
 
     torch.manual_seed(71)
     config = Qwen3_5TextConfig(
@@ -803,23 +803,22 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
         manager.k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
         manager.v_scale = manager.k_scale
         layouts = manager._cache_layouts()
-        grain = select_physical_page_bytes(layouts.values())
-        pages = arena_capacity * sum((layout.entry_bytes + grain - 1) // grain for layout in layouts.values())
-        arena = CacheArena(
-            torch.zeros(pages * grain, device="cuda", dtype=torch.uint8),
-            physical_page_bytes=grain,
+        arena, caches = arena_for(
+            list(layouts.values()),
+            arena_capacity * sum(layout.entry_bytes + 1024 for layout in layouts.values()),
+            device="cuda",
         )
         manager.cache_arena = arena
         manager.segment = Segment(
             model.num_kv_layers, 16, model.num_kv_heads, model.head_dim, False,
-            arena.register_cache(layouts["kv_cache"]),
+            caches["kv_cache"],
         )
         manager.ssm_segment = SSMSegment(
             model.ssm_cache_config,
-            state_cache=arena.register_cache(layouts["ssm_state"]),
-            snapshot_cache=arena.register_cache(layouts["ssm_snapshot"]),
+            state_cache=caches["ssm_state"],
+            snapshot_cache=caches["ssm_snapshot"],
         )
-        seq = GenerationSequence(1, list(tokens), [], output_len=8, temperature=0)
+        seq = Request(1, list(tokens), [], output_len=8, temperature=0)
         seq.page_table = take_pages(manager, (len(tokens) + 15) // 16)
         assert _record_state(manager, seq)
         seq.to_compute_token_num = len(tokens)
@@ -1049,14 +1048,14 @@ def test_target_taps_packed_batch_preserves_request_rows_and_storage(lengths):
 @torch.no_grad()
 def test_target_taps_packed_batch_matches_independent_hybrid_states(batch):
     from staged_steps import RecordedInputData as InputData
-    from gllm.runtime.sequence import GenerationSequence
+    from gllm._worker import Request
 
     model, _, make_input = _hybrid_target_fixture()
     token_rows = [tuple(range(1 + index, 4 + 2 * index)) for index in range(batch)]
     _, manager, first = make_input(token_rows[0])
     seqs = [first]
     for index, tokens in enumerate(token_rows[1:], start=2):
-        seq = GenerationSequence(index, list(tokens), [], output_len=8, temperature=0)
+        seq = Request(index, list(tokens), [], output_len=8, temperature=0)
         seq.page_table = take_pages(manager, 1)
         assert _record_state(manager, seq)
         seq.to_compute_token_num = len(tokens)

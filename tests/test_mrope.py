@@ -6,8 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from gllm.layers.rotary_embedding import MRotaryEmbedding
-from mm_reference import mrope_segments, span_positions
+from mm_reference import mrope_positions, mrope_segments, span_positions
 
 IMG, VID = 151655, 151656
 
@@ -37,8 +36,7 @@ def test_segments_match_full_prompt_positions(tps):
     rng = random.Random(int(tps * 10))
     for _ in range(300):
         tokens, images, videos = _prompt(rng)
-        ref, delta = MRotaryEmbedding.get_input_positions(
-            tokens, config, images or None, videos or None, None)
+        ref, delta = mrope_positions(tokens, config, images, videos)
         table, got_delta = mrope_segments(
             tokens, images, videos, image_token_id=IMG, video_token_id=VID,
             spatial_merge_size=2, tokens_per_second=tps)
@@ -107,11 +105,10 @@ def test_missing_placeholder_is_an_error():
 def test_request_carries_the_front_end_table():
     import msgspec
 
-    from gllm.distributed.wire import Input, Mrope, Request, decode_input
+    from frontend_wire import Input, Mrope, Request, decode_requests
 
     req = Request(7, [1, 9, 9, 9, 9, 2], [0], 4, 4, 64, False, 1.0, 1.0, 1, 1.0,
                   mrope=Mrope([1, 1, 2, 2, 0], -2))
     plain = Request(8, [1, 2], [0], 4, 4, 64, False, 1.0, 1.0, 1, 1.0)
-    seq, plain = decode_input(msgspec.msgpack.encode(Input([req, plain]))).schedule_lists
-    assert seq.mrope_table.tolist() == [[1, 1, 2, 2, 0]] and seq.mrope_delta == -2
-    assert getattr(plain, "mrope_table", None) is None
+    seq, plain = decode_requests(msgspec.msgpack.encode(Input([req, plain])))
+    assert seq.mrope == ([1, 1, 2, 2, 0], -2) and plain.mrope is None

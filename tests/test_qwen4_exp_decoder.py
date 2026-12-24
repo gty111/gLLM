@@ -17,11 +17,11 @@ from gllm.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
     parse_text_config,
 )
-from gllm.runtime.cache_arena import CacheArena
-from gllm.runtime.memory_manager import MemoryManager, Segment, SSMSegment
+from gllm.runtime.cache_segments import Segment, SSMSegment
+from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import LazySafetensors
-from gllm.runtime.sequence import GenerationSequence
-from staged_steps import return_blocks, take_blocks, take_pages
+from gllm._worker import Request
+from staged_steps import arena_for, commit, return_blocks, take_blocks, take_pages
 
 
 def stage(data, seqs, *, num_mtp_verify_rows=0, snapshots=None, snapshot_ends=None,
@@ -168,30 +168,29 @@ def make_inputs(model, speculative_num_draft_tokens=0):
     manager.speculative_num_draft_tokens = speculative_num_draft_tokens
     manager.requires_mrope_buffer = model.requires_mrope_buffer
     kv_layout = manager._kv_cache_layout()
-    arena = CacheArena(
-        torch.empty(kv_layout.entry_bytes * 512, dtype=torch.uint8, device="cuda"),
-        physical_page_bytes=kv_layout.entry_bytes,
+    _, caches = arena_for(
+        [kv_layout, *map(manager._ssm_cache_layout, ("ssm_state", "ssm_snapshot"))],
+        kv_layout.entry_bytes * 512, device="cuda", fill=torch.empty,
     )
-    kv = arena.register_cache(kv_layout)
     manager.segment = Segment(
         model.num_kv_layers,
         16,
         model.num_kv_heads,
         model.head_dim,
         False,
-        kv,
+        caches["kv_cache"],
         index_head_dim=model.index_head_dim,
     )
     manager.ssm_segment = SSMSegment(
         model.ssm_cache_config,
-        state_cache=arena.register_cache(manager._ssm_cache_layout("ssm_state")),
-        snapshot_cache=arena.register_cache(manager._ssm_cache_layout("ssm_snapshot")),
+        state_cache=caches["ssm_state"],
+        snapshot_cache=caches["ssm_snapshot"],
     )
     return manager, RecordedInputData(True, manager, max_seq_length=128, max_running_seqs=4)
 
 
 def make_request(manager, seq_id, tokens):
-    seq = GenerationSequence(seq_id, list(tokens), [], output_len=8)
+    seq = Request(seq_id, list(tokens), [], output_len=8)
     # The span this test stages next (the engine core keeps it in serving).
     seq.computed_token_num = 0
     seq.page_table = take_pages(manager, 4)
@@ -422,7 +421,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
     manager, data = make_inputs(model)
     decode = make_request(manager, 0, list(range(1, 9)))
     run_chunk(model, data, decode, 8)
-    decode.append(9)
+    commit(decode, 9)
     prefill = make_request(manager, 1, list(range(1, 49)))
     prefill.to_compute_token_num = 16
     data.stage_and_set_input([prefill])
@@ -456,7 +455,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
                 rtol=0.04,
             )
         decode.computed_token_num += 1
-        decode.append(10)
+        commit(decode, 10)
         prefill.computed_token_num += length
 
 

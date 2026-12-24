@@ -121,18 +121,6 @@ def test_padding_slot_writes_nothing():
     assert all(torch.equal(a, k) for a, (k, _) in zip(before, views))
 
 
-def _sampler_drafter():
-    from gllm.speculative.dspark_drafter import DSparkDrafter
-    from gllm.speculative.mtp import MtpMixin
-
-    runner = SimpleNamespace(_mtp_tie_overflow=torch.zeros((), device="cuda", dtype=torch.int64))
-    for name in ("_mtp_sparse_probs", "_mtp_probs_static", "_gumbel_argmax"):
-        setattr(runner, name, getattr(MtpMixin, name).__get__(runner))
-    drafter = DSparkDrafter(None, kv_base_layer=0, taps=None)
-    drafter.attach(runner)
-    return drafter
-
-
 @requires_cuda
 def test_propose_with_argmax_matches_greedy_proposals():
     from gllm.speculative.dspark_drafter import DSparkDrafter
@@ -153,35 +141,28 @@ def test_propose_with_argmax_matches_greedy_proposals():
 
 
 @requires_cuda
-@pytest.mark.parametrize("sparse", [True, False])
-def test_sampled_pick_records_the_distribution_it_draws_from(sparse):
-    """Every draw lies in q's support and ``drawn`` is q at the drawn token;
+def test_sampled_pick_records_the_distribution_it_draws_from():
+    """Every draw lies in q's support, at the position it was drawn for, and
     the empirical draw frequencies match q."""
+    from gllm.speculative.dspark_drafter import DSparkDrafter
+    from gllm.layers.sampling_kernels import ProposalDist
+    from mtp_reference import proposal_probs
+
     torch.manual_seed(0)
-    drafter = _sampler_drafter()
     vocab, rows = 128, 4096
-    logits = torch.randn(1, vocab, device="cuda").repeat(rows, 1) * 3
-    temps = torch.full((rows, 1), 0.8, device="cuda")
+    logits = torch.randn(2, vocab, device="cuda").to(torch.bfloat16)
+    temps = torch.full((rows,), 0.8, device="cuda")
     top_ks = torch.full((rows,), 8, dtype=torch.int32, device="cuda")
     top_ps = torch.full((rows,), 0.9, device="cuda")
-    record = []
-    if sparse:
-        pick = drafter._sparse_pick(temps, top_ks, top_ps, 72, record)
-    else:
-        dense = torch.empty((rows, 1, vocab), device="cuda")
-        pick = drafter._dense_pick(temps, top_ks, top_ps, dense)
-    tokens = pick(logits)
-    if sparse:
-        vals, idx, drawn = record[0]
-        column = (idx == tokens[:, None]).float().argmax(1)
-        assert torch.equal(idx.gather(1, column[:, None]).squeeze(1), tokens)
-        torch.testing.assert_close(drawn, vals.gather(1, column[:, None]).squeeze(1))
-        q = torch.zeros(vocab, device="cuda").scatter_(0, idx[0], vals[0])
-    else:
-        q = dense[0, 0]
-    assert (q[tokens] > 0).all()
-    empirical = torch.bincount(tokens, minlength=vocab).float() / rows
-    assert (empirical - q).abs().max() < 0.03
+    q = ProposalDist.zeros(rows, 2, vocab, torch.bfloat16, "cuda")
+    pick = DSparkDrafter._sampled_pick(q, temps, top_ks, top_ps)
+    tokens = torch.stack([pick(row.expand(rows, vocab)) for row in logits], dim=1)
+    assert (q.at(tokens) > 0).all()
+    for j in range(2):
+        expected = proposal_probs(q)[0, j]
+        assert 1 < int((expected > 0).sum()) <= 8
+        empirical = torch.bincount(tokens[:, j], minlength=vocab).float() / rows
+        assert (empirical - expected).abs().max() < 0.03
 
 
 def _tap_target(hidden_size, num_layers=3):

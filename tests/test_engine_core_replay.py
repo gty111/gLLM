@@ -59,6 +59,12 @@ def _check_oracle(trace, specs, *, aborted=()):
             assert got == want, spec.seq_id
 
 
+def _greedy(seq_id, prompt, finish, budget, ignore_eos=False):
+    from gllm._worker import Request
+
+    return Request(seq_id, prompt, finish, budget, ignore_eos=ignore_eos, temperature=0)
+
+
 class _HandoffDriver(RustDriver):
     """Keep the real staged plans, including the token IDs the runner receives."""
 
@@ -66,11 +72,11 @@ class _HandoffDriver(RustDriver):
         super().__init__(pages=pages, prefix=False, method=method, maxp=PAGE_SIZE)
         self.plans = []
 
-    def launch(self, data):
+    def launch(self, data, *args):
         from gllm.runtime.core_plan import Plan
 
         self.plans.append(Plan(data))
-        super().launch(data)
+        super().launch(data, *args)
 
     def track(self, spec):
         # Runner bookkeeping only. The two cores handle admission themselves.
@@ -79,9 +85,7 @@ class _HandoffDriver(RustDriver):
 
     def prefill(self, spec, *, finish=EOS, ignore_eos=False):
         self.track(spec)
-        self.core.add_pd_prefill(
-            spec.seq_id, spec.prompt, [finish], spec.output_len, ignore_eos,
-        )
+        self.core.add_pd_prefill(_greedy(spec.seq_id, spec.prompt, [finish], spec.output_len, ignore_eos))
 
     def transfer(self, ticket, dst, attempt=1):
         source, prompt = self.core.pd_export(ticket, attempt)
@@ -138,7 +142,7 @@ def test_pd_handoff_first_decode_uses_the_sample_once(length, budget, start, met
     dst.core.check()
     assert src.idle() and src.num_free_pages() == chunks
     assert not src.core.take_outputs() and src.core.pd_ready() is None
-    assert src.core.take_released() == [0]
+    assert src.core.take_released() == [(7, 0)]
     tokens, pending, computed, pages = dst.core.request_state(7)
     assert (tokens, pending, computed) == (spec.prompt + expected[:1], 0, length)
     assert len(pages) == length // PAGE_SIZE + 1
@@ -174,7 +178,7 @@ def test_pd_handoff_unsupported_core_cannot_claim_pages(config):
     other = RustDriver(**options)
     free = other.num_free_pages()
     with pytest.raises(RuntimeError, match="handoff requires"):
-        other.core.add_pd_prefill(7, [11], [], 2)
+        other.core.add_pd_prefill(_greedy(7, [11], [], 2))
 
     src = _HandoffDriver(1)
     src.prefill(Spec(7, [11], 2, 0))
@@ -206,7 +210,7 @@ def test_pd_handoff_media_cache_rejected_before_copy(state):
     with pytest.raises(RuntimeError, match="media cache"):
         core.pd_import(7, ([11, 12], [], 3, False, PAGE_SIZE), lambda *_: pytest.fail("copy started"))
     with pytest.raises(RuntimeError, match="media cache"):
-        core.add_pd_prefill(7, [11], [], 3)
+        core.add_pd_prefill(_greedy(7, [11], [], 3))
     assert core.idle() and not core.take_outputs() and core.num_live_requests() == 0
     if state == "pinned":
         assert core.media_slots() == 1
@@ -239,12 +243,12 @@ def test_pd_handoff_rejects_mixed_admission_and_restores_ordinary_admission():
     src, spec = _pd_source()
     ordinary = Spec(8, [13, 14], 2, 0)
     with pytest.raises(RuntimeError, match="dedicated core"):
-        src.core.add_request(8, ordinary.prompt, [], 2, False)
+        src.core.add_request(_greedy(8, ordinary.prompt, [], 2))
     src.tick([], [spec.seq_id])
     assert src.idle() and src.num_free_pages() == 2
     src.tick([ordinary], [])
     with pytest.raises(RuntimeError, match="idle core"):
-        src.core.add_pd_prefill(7, [11], [], 2)
+        src.core.add_pd_prefill(_greedy(7, [11], [], 2))
     for _ in range(4):
         src.tick([], [])
         if src.idle():
@@ -320,6 +324,9 @@ def test_pd_handoff_abort_and_reused_slot(in_flight):
     src.tick([], [])
     assert src.idle() and src.num_free_pages() == 1
     assert not src.trace.outputs
+    # The id is free again once the worker forgot it, as after every tick.
+    assert src.core.take_released() == [(7, 0)]
+    src.seq_of.pop(0)
     src.prefill(spec)
     src.tick([], [])
     src.tick([], [])
@@ -353,7 +360,7 @@ def test_pd_handoff_unfinished_copy_quarantines_destination():
     assert not dst.idle() and dst.num_free_pages() == 0 and not dst.plans
     assert not dst.core.take_outputs() and dst.core.pd_ready() is None
     with pytest.raises(RuntimeError, match="dedicated"):
-        dst.core.add_request(8, [13], [], 2, False)
+        dst.core.add_request(_greedy(8, [13], [], 2))
     with pytest.raises(RuntimeError, match="idle"):
         dst.core.pd_import(8, prompt, lambda *_: pytest.fail("reused uncertain pages"))
     dst.core.check()
@@ -380,7 +387,7 @@ def _pd_decode_process(manager, spec, mode):
         dst.core.register_mm(1, 1)
     if mode in ("conflict", "cancelled"):
         if mode == "conflict":
-            dst.core.add_request(7, [11], [], 2, False)
+            dst.core.add_request(_greedy(7, [11], [], 2))
         else:
             dst.core.add_aborts([7])
         with pytest.raises(RuntimeError, match="conflicting"):
@@ -409,31 +416,17 @@ def _pd_decode_process(manager, spec, mode):
         assert len(pages) == -(-n // size)
         return pages
 
-    def register(seq_id, prompt):
-        if mode == "unfinished":
-            return object()
-        for pos, token in enumerate(spec.prompt):
-            dst.gpu._write(reserved, pos, token)
-            if mode == "partial" and pos == PAGE_SIZE:
-                raise OSError("injected registration failure")
-
-    if mode == "unfinished":
-        from gllm.disagg.pd_manager import HandoffUnknown
-
-        with pytest.raises(HandoffUnknown):
-            manager.receive(dst.core, reserve, register=register)
-        assert dst.num_free_pages() == 0 and not dst.core.take_outputs()
-        return
-    committed = manager.receive(dst.core, reserve, register=register)
+    committed = manager.receive(dst.core, reserve)
     dst.core.check()
     if mode in ("size", "invalid", "media", "reserve_error"):
         assert not committed and manager.rejection_reason and not dst.core.take_outputs()
-    elif mode in ("short", "preflight", "partial"):
-        assert isinstance(manager.copy_error, OSError) == (mode == "partial")
+    elif mode in ("short", "preflight"):
         assert not committed and not dst.core.take_outputs() and not dst.plans
     else:
         assert committed and dst.num_free_pages() == capacity - (len(spec.prompt) // PAGE_SIZE + 1)
         dst.track(spec)
+        for pos, token in enumerate(spec.prompt):
+            dst.gpu._write(reserved, pos, token)
         for _ in range(spec.output_len + 2):
             dst.tick([], [])
             if dst.idle():
@@ -489,20 +482,20 @@ def test_pd_handoff_process_retry_then_commit():
     src, spec = _pd_source()
     ticket = src.core.pd_ready()
     before = src.core.request_state(7)
-    for mode in ("short", "size", "media", "reserve_error", "preflight", "partial"):
+    for mode in ("short", "size", "media", "reserve_error", "preflight"):
         assert not _pd_attempt(src, spec, mode)
         src.core.check()
         assert src.core.pd_ready() == ticket and src.core.request_state(7) == before
         assert src.num_free_pages() == 0 and not src.core.take_outputs()
     assert _pd_attempt(src, spec, "success")
     assert src.idle() and src.num_free_pages() == 2 and not src.core.take_outputs()
-    assert src.core.take_released() == [0]
+    assert src.core.take_released() == [(7, 0)]
 
 
 def test_pd_handoff_partial_tail_rollback_then_retry():
     src, spec = _pd_source(prompt_len=27)
     before = src.core.request_state(7)
-    assert not _pd_attempt(src, spec, "partial")
+    assert not _pd_attempt(src, spec, "preflight")
     assert src.core.request_state(7) == before and not src.core.take_outputs()
     assert _pd_attempt(src, spec, "success")
     assert src.idle() and src.num_free_pages() == 2
@@ -517,7 +510,7 @@ def test_pd_handoff_invalid_history_rejected_without_replay():
     assert src.idle() and not src.trace.outputs
 
 
-@pytest.mark.parametrize("mode", ["early_eof", "lost", "stale", "conflict", "cancelled", "unfinished"])
+@pytest.mark.parametrize("mode", ["early_eof", "lost", "stale", "conflict", "cancelled"])
 def test_pd_handoff_process_unknown_blocks_replay(mode):
     from gllm.disagg.pd_manager import HandoffUnknown
 
@@ -686,7 +679,7 @@ def test_pd_handoff_process_duplicate_and_mismatched_replies():
     src.core.pd_resolve(ticket, 2, True)
     with pytest.raises(RuntimeError, match="stale"):
         src.core.pd_resolve(ticket, 2, True)
-    assert src.num_free_pages() == 2 and src.core.take_released() == [0]
+    assert src.num_free_pages() == 2 and src.core.take_released() == [(7, 0)]
 
 
 @pytest.mark.parametrize("history,stops,budget,size", [
@@ -1263,7 +1256,7 @@ def test_host_buffers_collect_like_lists(spec_k):
     _check_oracle(traces[1], specs)
     assert traces[0].events == traces[1].events
     assert traces[0].packages == traces[1].packages
-    from gllm.distributed.wire import decode_output
+    from frontend_wire import decode_output
 
     sent = [lp for data in traces[1].packages for lp in (decode_output(data).logprobs or []) if lp]
     assert sent, "no sampled-token logprobs reached the front end"

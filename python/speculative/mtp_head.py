@@ -21,6 +21,7 @@ from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
 from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import apply_speculative_penalties
+from gllm.layers.sampling_kernels import ProposalDist
 
 
 
@@ -31,12 +32,12 @@ class MtpHeadDrafter(Drafter):
         # k-step chain.
         self.greedy_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
         self.sampled_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
-        # Top-k-sparse sampled steps; see ``_step_forward_sampled_sparse``.
-        self.sampled_sparse_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
-        self.penalty_graphs = {mode: {} for mode in ("greedy", "dense", "sparse")}
+        # The same for batches with a repetition penalty.
+        self.penalty_greedy_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
+        self.penalty_sampled_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
         self._capture_penalty = False
-        # Slot of ``_d_q*_steps`` the sampled step writes its q into; fixed
-        # per chain step at capture time.
+        # Position of ``_d_q`` the sampled step records its q at; fixed per
+        # chain step at capture time.
         self._q_slot = 0
         # Static buffers + the aliasing ``InputData``, built at capture time.
         self.input = None
@@ -45,35 +46,29 @@ class MtpHeadDrafter(Drafter):
         self.kv_runner = None
 
     # Pipeline interface
-    def has_graph(self, n, *, sampled, sparse):
-        if not self.runner._mtp_draft_graph:
-            return False
-        if not sampled:
-            graphs = self.greedy_graphs
-        else:
-            graphs = self.sampled_sparse_graphs if sparse else self.sampled_graphs
-        return any(b >= n for b in graphs)
+    def _graphs(self, *, sampled, penalized):
+        if penalized:
+            return self.penalty_sampled_graphs if sampled else self.penalty_greedy_graphs
+        return self.sampled_graphs if sampled else self.greedy_graphs
+
+    def has_graph(self, n, *, sampled):
+        graphs = self._graphs(sampled=sampled, penalized=False)
+        return self.runner._mtp_draft_graph and smallest_bucket(graphs, n) is not None
 
     def draft_step(self, request: DraftRequest) -> DraftResult:
         r, req = self.runner, request
-        if req.sampled:
-            # Prefer the captured Gumbel-max graph (all k draft forwards,
-            # sampling and TP token broadcasts in-graph); fall back to eager
-            # when graphs are off or the batch exceeds the max bucket. Both
-            # draw from q and keep the per-step q dist for accept.
-            graphs = self.sampled_sparse_graphs if req.sparse else self.sampled_graphs
-            if r._mtp_draft_graph and graphs and req.nd <= max(graphs):
-                return self._chain_graph(req)
-            drafts, q = self._chain_eager(
-                req.seqs, req.ctx_lens, req.x1, req.hidden, req.k, req.nd,
-                gen=req.gen, sparse=req.sparse,
-            )
-            return DraftResult(drafts=drafts, q=q)
-        if r._mtp_draft_graph and r.capture_sizes and req.nd <= max(r.capture_sizes):
-            return self._chain_graph(req)
-        return DraftResult(drafts=self._chain_eager(
+        # Prefer the captured graph (all k draft forwards, sampling and TP
+        # token broadcasts in-graph); fall back to eager when graphs are off
+        # or the batch exceeds the largest bucket.
+        graphs = self._graphs(sampled=req.sampled,
+                              penalized=getattr(r, "_mtp_penalties", None) is not None)
+        bucket = smallest_bucket(graphs, req.nd) if r._mtp_draft_graph else None
+        if bucket is not None:
+            return self._chain_graph(req, bucket, graphs[bucket])
+        return self._chain_eager(
             req.seqs, req.ctx_lens, req.x1, req.hidden, req.k, req.nd,
-        ))
+            gen=req.gen if req.sampled else None,
+        )
 
     # The head is a full-attention decoder layer that owns one KV layer
     # (``kv_layer_id == num_kv_layers``) of the SHARED paged arena and attends
@@ -260,8 +255,8 @@ class MtpHeadDrafter(Drafter):
     # Draft chains
     @torch.inference_mode()
     def _chain_eager(
-        self, decode_seqs, ctx_lens, x1, hidden, k, nd, gen=None, sparse=False
-    ):
+        self, decode_seqs, ctx_lens, x1, hidden, k, nd, gen=None
+    ) -> DraftResult:
         """Eager k-step MTP draft chain (fallback / graph-disabled path).
 
         One per-step D2H (``.tolist()``) instead of a ``.item()`` per token --
@@ -272,14 +267,11 @@ class MtpHeadDrafter(Drafter):
         ``sample_step`` closure below; the seq-state advance, ``prepare_input``,
         ``mtp.forward`` and penalty application are shared):
 
-        * **greedy** (``gen=None``): argmax. Returns ``drafts`` = per-seq
-          ``[d1..dk]`` (CPU ints).
+        * **greedy** (``gen=None``): argmax.
         * **sampled** (``gen`` given, rejection mode): draws each draft token
           from the per-seq transformed distribution ``q`` and records that ``q``
           so the accept step can compute ``min(1, p/q)`` and the residual
-          ``(p-q)+``. Returns ``(drafts, q)`` where ``q`` is an
-          :class:`MtpQDist` -- sparse (top-k support) when ``sparse``, dense
-          ``[nd, k, vocab]`` otherwise.
+          ``(p-q)+``.
         """
         r = self.runner
         mtp = r.model.mtp
@@ -288,47 +280,19 @@ class MtpHeadDrafter(Drafter):
         tok = torch.tensor(x1, device=dev, dtype=torch.int64)
         cur_hidden = hidden
         sampled = gen is not None
-        q_steps, qv_steps, qi_steps, qd_steps = [], [], [], []
-        q_all = None
+        q = None
         penalties = getattr(r, "_mtp_penalties", None)
         penalty_history = penalties.history.clone() if penalties is not None else None
 
         if not sampled:
             def sample_step(logits):
                 return logits.argmax(dim=-1).to(torch.int64)
-        elif sparse:
-            temps, top_ks, top_ps = r._mtp_sample_params(nd)
-            k_pad = r._mtp_kpad(nd)
+        else:
+            params = r._mtp_sample_params(nd)
+            q = ProposalDist.zeros(nd, k, r.memory_manager.vocab_size, hidden.dtype, dev)
 
             def sample_step(logits):
-                qv, qi = r._mtp_sparse_probs(logits, temps, top_ks, top_ps, k_pad)
-                col = torch.multinomial(qv, num_samples=1, generator=gen)
-                tok = qi.gather(1, col).squeeze(1).to(torch.int64)
-                tok = r._mtp_bcast_tp(tok)
-                # After the TP broadcast the drawn token may come from rank 0, so
-                # look its probability up by id rather than by column.
-                qd = (qv * (qi == tok.unsqueeze(1)).to(qv.dtype)).sum(dim=1)
-                qv_steps.append(qv)
-                qi_steps.append(qi)
-                qd_steps.append(qd)
-                return tok
-        else:
-            def sample_step(logits):
-                q = r._mtp_probs_from_logits(logits, nd)  # [nd, vocab]
-                tok = (
-                    torch.multinomial(q, num_samples=1, generator=gen)
-                    .squeeze(1)
-                    .to(torch.int64)
-                )
-                tok = r._mtp_bcast_tp(tok)
-                # Written step by step: stacking k per-step copies would hold
-                # q twice.
-                nonlocal q_all
-                if q_all is None:
-                    q_all = q.new_empty((nd, k, q.shape[-1]))
-                q_all[:, len(q_steps)].copy_(q)
-                q_steps.append(tok)
-                return tok
+                return r._mtp_bcast_tp(q.draw(j, logits, *params, generator=gen))
 
         # The draft rows read and write KV through the requests' own rows,
         # which the step's plan names, and cover its verify window.
@@ -361,18 +325,10 @@ class MtpHeadDrafter(Drafter):
             for i in range(nd):
                 drafts_cols[i].append(tok_cpu[i])
             cur_hidden = out_hidden
-        if not sampled:
-            return drafts_cols
-        if sparse:
-            return drafts_cols, r._q_sparse(
-                torch.stack(qv_steps, dim=1),
-                torch.stack(qi_steps, dim=1),
-                torch.stack(qd_steps, dim=1),
-            )
-        return drafts_cols, r._q_dense(q_all)
+        return DraftResult(drafts=drafts_cols, q=q)
 
     @torch.inference_mode()
-    def _chain_graph(self, req: DraftRequest) -> DraftResult:
+    def _chain_graph(self, req: DraftRequest, bucket: int, graph) -> DraftResult:
         """CUDA-graph k-step MTP draft chain.
 
         The captured graphs (:meth:`capture_graphs`) read static buffers:
@@ -385,55 +341,26 @@ class MtpHeadDrafter(Drafter):
         * **greedy**: one graph holds all k steps and their advances, so the
           chain is a single replay. The drafts stay on the device --
           materializing them here is a blocking D2H (~0.55 ms at nd=64).
-        * **sampled** (rejection mode): the Gumbel-max sampled draft
-          (top-k-sparse variant when ``sparse``), also one replay. Each step
-          writes its ``q`` into its own slot of the static ``_d_q*_steps``
-          buffers. Under TP each step broadcasts rank 0's drawn token inside
+        * **sampled** (rejection mode): also one replay. Each step records its
+          ``q`` at its own position of the static ``_d_q``. Under TP each step broadcasts rank 0's drawn token inside
           the graph, since the captured default-generator RNG is not
           guaranteed identical across ranks. The accept step consumes the
-          device drafts and an :class:`MtpQDist` without materializing CPU
+          device drafts and ``q`` without materializing CPU
           token lists.
 
         KV pages for the whole speculative window were pre-allocated once by
-        ``_mtp_decode``, so the page tables are frozen for this step. Falls
-        back to the eager chain when no captured bucket fits.
+        ``_mtp_decode``, so the page tables are frozen for this step.
         """
         r = self.runner
-        decode_seqs, ctx_lens, x1, hidden = req.seqs, req.ctx_lens, req.x1_tokens, req.hidden
-        k, nd, sampled, sparse = req.k, req.nd, req.sampled, req.sparse
-        dev = hidden.device
-
-        # Smallest captured bucket >= nd. ``sparse``: every request restricts
-        # top_k, so the batch can use the captured top-k-sparse draft step (one
-        # topk instead of a full-vocab softmax + two renorm passes per step).
+        decode_seqs, x1, hidden = req.seqs, req.x1_tokens, req.hidden
+        k, nd, sampled = req.k, req.nd, req.sampled
         penalties = getattr(r, "_mtp_penalties", None)
-        if not sampled:
-            graphs = self.greedy_graphs
-            if penalties is not None:
-                graphs = self.penalty_graphs["greedy"]
-        else:
-            graphs = self.sampled_sparse_graphs if sparse else self.sampled_graphs
-            if penalties is not None:
-                graphs = self.penalty_graphs["sparse" if sparse else "dense"]
-        bucket = smallest_bucket(graphs, nd)
-        if bucket is None:
-            # Fall back to eager if this batch size wasn't captured at init.
-            if not sampled:
-                return DraftResult(drafts=self._chain_eager(
-                    decode_seqs, ctx_lens, x1, hidden, k, nd
-                ))
-            gen = r._mtp_rng_step(dev)
-            drafts, q = self._chain_eager(
-                decode_seqs, ctx_lens, x1, hidden, k, nd, gen=gen, sparse=sparse
-            )
-            return DraftResult(drafts=drafts, q=q)
-        g = graphs[bucket]
         if penalties is not None:
             self._stage_penalties(penalties, nd, bucket)
 
         # Fill the static draft-input buffers IN PLACE for this step (the captured
         # graph reads these exact buffers). Padded rows [nd:bucket] are written
-        # as dummy rows by the GPU prep (no throwaway ``GenerationSequence`` objects).
+        # as dummy rows by the GPU prep (no throwaway records).
         gp = r._mtp_gpu_prep_batch(decode_seqs, x1, bucket)
         ForwardMetadataPlan.uniform_gpu(
             num_rows=bucket,
@@ -456,16 +383,11 @@ class MtpHeadDrafter(Drafter):
             # Copy the plan's sampling inputs, already on the device, into the
             # static buffers the graph reads.
             _temps, _top_ks, _top_ps = r._mtp_sample_params(nd)
-            self._d_temp[:nd, 0].copy_(_temps.squeeze(1))
+            self._d_temp[:nd].copy_(_temps)
             self._d_topk[:nd].copy_(_top_ks)
             self._d_topp[:nd].copy_(_top_ps)
-            if bucket > nd:  # padded rows: harmless greedy-ish params
+            if bucket > nd:  # padded rows: neutral, discarded parameters
                 self._d_temp[nd:bucket].fill_(1.0)
-                # ``top_k = 1`` (not ``vocab``): on the sparse path an
-                # unrestricted ``top_k`` clamps the tie threshold to the last
-                # column of the window, which always trips the tie-overflow
-                # counter. Padded rows' output is discarded, so pick the value
-                # that keeps the diagnostic meaningful.
                 self._d_topk[nd:bucket].fill_(1)
                 self._d_topp[nd:bucket].fill_(1.0)
 
@@ -473,21 +395,11 @@ class MtpHeadDrafter(Drafter):
         # replay drafts every position. Drafts stay on the device; reading
         # them here would wait for the chain and break launch-current /
         # collect-previous overlap before target verification.
-        g.replay()
+        graph.replay()
         drafts_gpu = self._d_drafts[:nd, :k]
-        if not sampled:
-            return DraftResult(drafts_gpu=drafts_gpu)
-        # Step j wrote its q into slot j; accept reads these views later on
-        # the same stream, before the next chain overwrites them.
-        if sparse:
-            q = r._q_sparse(
-                self._d_qv_steps[:nd, :k],
-                self._d_qi_steps[:nd, :k],
-                self._d_qd_steps[:nd, :k],
-            )
-        else:
-            q = r._q_dense(self._d_q_steps[:nd, :k])
-        return DraftResult(drafts_gpu=drafts_gpu, q=q)
+        # The accept reads q's views later on the same stream, before the next
+        # chain overwrites them.
+        return DraftResult(drafts_gpu=drafts_gpu, q=self._d_q.rows(0, nd, k) if sampled else None)
 
     def _chain_steps(self, bucket, k, step):
         """Run ``step(j)`` for the k draft positions, advancing the static
@@ -524,9 +436,9 @@ class MtpHeadDrafter(Drafter):
     def _chain_captured(self, bucket, forward):
         """k-step draft chain over the static buffers (captured as one graph).
 
-        A sampled ``forward`` writes its ``q`` into slot ``_q_slot`` of the
-        ``_d_q*_steps`` buffers; the slot is fixed per step at capture time,
-        so the replay leaves every step's ``q`` in place for accept.
+        A sampled ``forward`` records its ``q`` at position ``_q_slot`` of
+        ``_d_q``; the position is fixed per step at capture time, so the
+        replay leaves every step's ``q`` in place for accept.
         """
         def step(j):
             self._q_slot = j
@@ -567,20 +479,11 @@ class MtpHeadDrafter(Drafter):
         if r._mtp_can_sample:
             V = r.memory_manager.vocab_size
             S = r.speculative_num_draft_tokens
-            self._d_temp = torch.ones((B, 1), dtype=torch.float32, device=dev)
+            self._d_temp = torch.ones(B, dtype=torch.float32, device=dev)
             self._d_topk = torch.full((B,), V, dtype=torch.int32, device=dev)
             self._d_topp = torch.ones((B,), dtype=torch.float32, device=dev)
-            # Vocab-wide q is the only large buffer (B*k*vocab floats). The
-            # per-step loop it replaced allocated an [nd, k, vocab] q per chain.
-            self._d_q_steps = torch.zeros((B, S, V), dtype=torch.float32, device=dev)
-            # Sparse (top-k) draft distribution: ``k_pad``-wide values + token
-            # ids + the probability of the token actually drawn. Replaces the
-            # dense ``q`` for top_k-restricted batches; see
-            # ``_step_forward_sampled_sparse``. 1.5 MB vs 63 MB per slot.
-            kp = r._sparse_kpad_capture
-            self._d_qv_steps = torch.zeros((B, S, kp), dtype=torch.float32, device=dev)
-            self._d_qi_steps = torch.zeros((B, S, kp), dtype=torch.int64, device=dev)
-            self._d_qd_steps = torch.zeros((B, S), dtype=torch.float32, device=dev)
+            # The only large buffer: ``B * S`` vocabulary rows.
+            self._d_q = ProposalDist.zeros(B, S, V, dt, dev)
         self.input = InputData(
             max_running_seqs=r.max_running_seqs,
             max_seq_length=r.model_max_length,
@@ -612,7 +515,6 @@ class MtpHeadDrafter(Drafter):
                 r.capture_sizes, desc="Capturing MTP Draft Graphs", ncols=100
             )
         vocab = r.memory_manager.vocab_size
-        sparse_top_k = r._sparse_kpad_capture - r._SPARSE_TIE_MARGIN
         for bucket in iterator:
             seqs, rows = r.create_dummy_seqs(bucket)
             self._d_nd = bucket
@@ -643,36 +545,23 @@ class MtpHeadDrafter(Drafter):
             self.greedy_graphs[bucket] = capture_chain(self._step_forward)
 
             # Also capture the sampled (rejection) draft when enabled, so
-            # sampling requests get a graphed draft too (Gumbel-max, graph-safe).
+            # sampling requests get a graphed draft too.
+            steps = [(self._step_forward, self.penalty_greedy_graphs)]
             if r._mtp_can_sample:
                 self._d_temp[:bucket].fill_(1.0)
                 self._d_topk[:bucket].fill_(vocab)
                 self._d_topp[:bucket].fill_(1.0)
                 self.sampled_graphs[bucket] = capture_chain(self._step_forward_sampled)
-                # Sparse (top-k) sampled variant, used whenever every request in
-                # the batch restricts top_k (the common serving case). Captured
-                # separately because ``k_pad`` is baked in; the dense graph above
-                # stays as the fallback for unrestricted-top_k batches.
-                self._d_topk[:bucket].fill_(sparse_top_k)
-                self.sampled_sparse_graphs[bucket] = capture_chain(
-                    self._step_forward_sampled_sparse
-                )
-                self._d_topk[:bucket].fill_(vocab)
+                steps.append((self._step_forward_sampled, self.penalty_sampled_graphs))
 
             # Separate graphs leave neutral requests on the original fast path.
             # The penalized variants read fixed-address scratch masks, updated
             # entirely on-device between draft steps and reset per chain.
-            variants = [("greedy", self._step_forward)]
-            if r._mtp_can_sample:
-                variants += [("dense", self._step_forward_sampled),
-                             ("sparse", self._step_forward_sampled_sparse)]
             self._capture_penalty = True
             try:
-                for mode, forward in variants:
+                for forward, graphs in steps:
                     self._d_penalty_history[:bucket].fill_(1.0)
-                    if mode == "sparse":
-                        self._d_topk[:bucket].fill_(sparse_top_k)
-                    self.penalty_graphs[mode][bucket] = capture_chain(forward)
+                    graphs[bucket] = capture_chain(forward)
             finally:
                 self._capture_penalty = False
 
@@ -720,59 +609,17 @@ class MtpHeadDrafter(Drafter):
         """Sampled (rejection) MTP draft step over the static buffers.
 
         Like :meth:`_step_forward` but draws the draft token from the
-        temperature/top-k/top-p transformed distribution via Gumbel-max (graph-
-        safe) instead of argmax, and stashes that distribution ``q`` into
-        slot ``_q_slot`` of ``_d_q_steps`` (the accept step needs it for
-        ``min(1,p/q)`` + residual). The per-seq sampling params
-        (``_d_temp``/``_d_topk``/``_d_topp``) are static buffers filled before
-        each replay. RNG uses the default CUDA generator (advances across
-        replays); under TP, rank 0's drawn token is broadcast inside the graph
-        before it seeds the next step.
+        distribution of the static per-seq sampling params (``_d_temp`` /
+        ``_d_topk`` / ``_d_topp``, filled before each replay) and records that
+        ``q`` at position ``_q_slot`` of ``_d_q``: the accept step needs it for
+        ``min(1, p/q)`` and the residual.
         """
         r = self.runner
         nd = self._d_nd
         logits = self._head_step()
-        q = r._mtp_probs_static(
-            logits, self._d_temp[:nd], self._d_topk[:nd], self._d_topp[:nd]
-        )
-        self._d_q_steps[:nd, self._q_slot].copy_(q)
-        self._d_next_tok[:nd].copy_(r._gumbel_argmax(q))
-        # The Gumbel noise is not guaranteed identical across TP ranks; rank
-        # 0's draw wins before it seeds the next step (no-op without TP).
-        r._mtp_bcast_tp(self._d_next_tok[:nd])
-
-    @torch.inference_mode()
-    def _step_forward_sampled_sparse(self):
-        """Sparse (top-k) variant of :meth:`_step_forward_sampled`.
-
-        Same draw, but ``q`` is kept as its top-k support (``_d_qv_steps``
-        values / ``_d_qi_steps`` token ids, ``k_pad`` wide) instead of a dense
-        ``[B, vocab]`` row. Everything a rejection accept needs is preserved:
-        the drawn token's own probability (``_d_qd_steps``) and, for the residual ``(p-q)+``, q's values
-        at any token id -- which can only be nonzero inside this support.
-
-        Cost at 64 rows / 248k vocab: one ``topk`` + ``[B, k_pad]`` math (~0.2 ms)
-        versus a full-vocab softmax + two renorm passes (~1.5 ms), and the Gumbel
-        draw shrinks from ``[B, vocab]`` to ``[B, k_pad]``.
-        """
-        r = self.runner
-        nd = self._d_nd
-        logits = self._head_step()
-        qv, qi = r._mtp_sparse_probs(
-            logits,
-            self._d_temp[:nd],
-            self._d_topk[:nd],
-            self._d_topp[:nd],
-            r._sparse_kpad_capture,
-        )
-        slot = self._q_slot
-        self._d_qv_steps[:nd, slot].copy_(qv)
-        self._d_qi_steps[:nd, slot].copy_(qi)
-        # Gumbel-max over the support, then map the column back to a token id.
-        col = r._gumbel_argmax(qv).unsqueeze(1)
         tok = self._d_next_tok[:nd]
-        tok.copy_(qi.gather(1, col).squeeze(1))
-        # Rank 0's draw wins across TP (no-op without TP). The winning token
-        # may not be this rank's column, so look its probability up by id.
+        tok.copy_(self._d_q.draw(
+            self._q_slot, logits, self._d_temp[:nd], self._d_topk[:nd], self._d_topp[:nd]))
+        # The noise is not guaranteed identical across TP ranks; rank 0's draw
+        # wins before it seeds the next step (no-op without TP).
         r._mtp_bcast_tp(tok)
-        self._d_qd_steps[:nd, slot].copy_((qv * (qi == tok.unsqueeze(1))).sum(dim=1))

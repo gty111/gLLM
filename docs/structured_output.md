@@ -100,6 +100,18 @@ constrained, but these additional strict-shape requirements are not imposed.
   its existing behavior.
 - Compilers are cached per tokenizer/vocabulary/stop-token set; mutable matchers
   are request-local and never serialized over IPC.
+- Grammars compile on background threads (`Grammars`), because one schema can
+  take seconds. The rank that polls the front end admits a request only once
+  its grammar is ready, so other requests keep running; the request itself
+  waits, and an invalid schema is refused before it reaches the scheduler.
+  Every rank that samples (all TP ranks of the last stage) compiles its own
+  copy, started when the driver holds the request back; only the driver's
+  decides admission, so a slower rank may still wait for its copy at the first
+  sample. A recent schema is admitted at once.
+- The tokenizer and the usual compiler are built in the background once the
+  engine is ready, so startup does not wait for them. It takes 1-2 s, during
+  which other requests can run a little slower; a structured request that
+  arrives earlier waits for the rest of it.
 - After preemption, intermediate re-prefill samples are discarded. The final
   chunk restores grammar from committed output tokens, including on TP/PP
   followers, so scheduler copies cannot lose the request's grammar history.
@@ -122,8 +134,7 @@ constrained, but these additional strict-shape requirements are not imposed.
 - PP retains its existing in-flight microbatch depth, including mixed batches;
   it does not serialize structured requests. Qwen3.8-27B PP2 has passed the
   online mixed-concurrency suite. PP sampled-token broadcasts require `int64`
-  on both ends, so FlashInfer's `int32` random samples are normalized before
-  communication (greedy argmax already returns `int64`). PP uses full decode
+  on both ends, which random samples and greedy argmax both are. PP uses full decode
   graphs; the existing runner does not enable piecewise prefill graphs with PP.
 - MTP supports structured output, including greedy and rejection sampling.
   Target logits are grammar-masked at each speculative position before

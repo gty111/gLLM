@@ -9,10 +9,10 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use _offline_tokenizer::arena::MediaArena;
-use _offline_tokenizer::encoder::discovery::resolve_advertise_host;
-use _offline_tokenizer::encoder::service::{self, Config, Worker};
-use _offline_tokenizer::server;
+use gllm_frontend::arena::MediaArena;
+use gllm_disagg::discovery::resolve_advertise_host;
+use gllm_frontend::encoder::service::{self, Config, Worker};
+use gllm_frontend::server;
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use tokio::process::Command;
