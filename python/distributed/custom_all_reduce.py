@@ -431,6 +431,8 @@ def init_custom_allreduce(
     in that case callers should keep using NCCL.
     """
     global _CUSTOM_AR
+    if torch.version.hip is not None:
+        return None
     if _CUSTOM_AR is not None:
         return _CUSTOM_AR
     if os.environ.get("GLLM_DISABLE_CUSTOM_AR", "0") == "1":

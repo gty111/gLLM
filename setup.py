@@ -55,19 +55,9 @@ def read_readme() -> str:
     return ""
 
 
-def get_requirements() -> List[str]:
-    def _read_requirements(filename: str) -> List[str]:
-        with open(get_path(filename)) as f:
-            requirements = f.read().strip().split("\n")
-        resolved = []
-        for line in requirements:
-            if line.startswith("-r "):
-                resolved += _read_requirements(line.split()[1])
-            else:
-                resolved.append(line)
-        return resolved
-
-    return _read_requirements("requirements.txt")
+def get_requirements(filename: str) -> List[str]:
+    with open(get_path(filename)) as f:
+        return [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
 
 setup(
@@ -81,7 +71,11 @@ setup(
     packages=["gllm", *(f"gllm.{package}" for package in find_packages(where="python"))],
     package_dir={"gllm": "python"},
     python_requires=">=3.11",
-    install_requires=get_requirements(),
+    install_requires=get_requirements("requirements.txt"),
+    extras_require={
+        "cuda": get_requirements("requirements-cuda.txt"),
+        "rocm": get_requirements("requirements-rocm.txt"),
+    },
     package_data={
         "gllm": [
             "layers/moe/fused_moe_triton/configs/*.json",

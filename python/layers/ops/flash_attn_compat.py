@@ -5,6 +5,8 @@ module only dispatches to the final backend and never changes that decision at
 kernel-call time. It never loops over individual sequences.
 """
 
+from __future__ import annotations
+
 import itertools
 import math
 import os
@@ -15,10 +17,7 @@ from gllm.layers.ops.flashinfer_utils import ensure_ninja_on_path
 
 ensure_ninja_on_path()
 
-from flashinfer.prefill import (
-    BatchPrefillWithRaggedKVCacheWrapper,
-    trtllm_ragged_attention_deepseek,
-)
+
 
 try:
     from flash_attn.cute import flash_attn_varlen_func as _fa4_varlen_func
@@ -59,6 +58,8 @@ def _planned_wrapper(
     *,
     cu_seqlens_cpu: Optional[torch.Tensor] = None,
 ) -> BatchPrefillWithRaggedKVCacheWrapper:
+    from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
+
     wrapper = BatchPrefillWithRaggedKVCacheWrapper(
         _workspace(q.device), "NHD", backend="auto"
     )
@@ -209,6 +210,8 @@ def flash_attn_varlen_func(
     trtllm_dims = {(128, 128, 128), (192, 192, 128), (256, 256, 256)}
     if head_dims in trtllm_dims:
         seq_lens_k = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
+        from flashinfer.prefill import trtllm_ragged_attention_deepseek
+
         result = trtllm_ragged_attention_deepseek(
             query=q,
             key=k,

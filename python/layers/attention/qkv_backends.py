@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 # Shared validation list: ``gllm.runtime.model_runner`` syntax-checks the
 # configured name against this, ``create_qkv_attention_backend`` re-checks
 # the resolved one, and ``gllm.layers.attention.mla`` validates against it.
-QKV_ATTENTION_BACKENDS = ("fa4", "flashinfer", "fa3")
+QKV_ATTENTION_BACKENDS = ("fa4", "flashinfer", "fa3", "sdpa", "aiter")
 
 # Resolved absorbed-MLA decode backend names, also validated by
 # ``gllm.layers.attention.mla``.
@@ -59,6 +59,8 @@ class QKVAttentionBackend(ABC):
     """Interface shared by paged explicit-QKV attention implementations."""
 
     name: str
+    supports_decode_graph = True
+    requires_decode_graph_warmup = False
 
     def __init__(self, model_max_length: int, max_running_seqs: int):
         self.model_max_length = model_max_length
@@ -77,6 +79,14 @@ class QKVAttentionBackend(ABC):
         buffers without any scheduler/backend coupling.
         """
 
+    def prepare_decode_graph_metadata(
+        self,
+        input_data: "InputData",
+        plan: "ForwardMetadataPlan",
+    ) -> PagedAttentionMetadata:
+        """Prepare metadata for a decode graph's warmup or capture forward."""
+        return self.prepare_metadata(input_data, plan)
+
     @abstractmethod
     def forward(
         self,
@@ -92,6 +102,135 @@ class QKVAttentionBackend(ABC):
         ``out`` (shaped like ``q``) is a hint: a backend that can write into
         it does and returns it, others return a new tensor.
         """
+
+
+@dataclass
+class SDPAPagedAttentionMetadata:
+    block_table: torch.Tensor
+    query_starts: list[int]
+    context_lengths: list[int]
+
+
+class SDPAAttentionBackend(QKVAttentionBackend):
+    """Eager reference backend for paged attention on ROCm."""
+
+    name = "sdpa"
+    supports_decode_graph = False
+
+    def prepare_metadata(self, input_data, plan):
+        return SDPAPagedAttentionMetadata(
+            input_data.get_block_table(),
+            input_data.query_start_loc_cpu[:plan.batch_size + 1].tolist(),
+            input_data.row_ctx_cpu[:plan.batch_size].tolist(),
+        )
+
+    def forward(self, q, k_cache, v_cache, metadata, softmax_scale, out=None):
+        if out is None:
+            out = torch.empty_like(q)
+        page_size = k_cache.shape[1]
+        for row, context in enumerate(metadata.context_lengths):
+            start, end = metadata.query_starts[row:row + 2]
+            query_len = end - start
+            total_len = context + query_len
+            pages = (total_len + page_size - 1) // page_size
+            page_ids = metadata.block_table[row, :pages].long()
+            k = k_cache.index_select(0, page_ids).flatten(0, 1)[:total_len]
+            v = v_cache.index_select(0, page_ids).flatten(0, 1)[:total_len]
+            mask = None
+            if context and query_len > 1:
+                keys = torch.arange(total_len, device=q.device)
+                queries = torch.arange(context, total_len, device=q.device)
+                mask = keys[None, :] <= queries[:, None]
+            value = torch.nn.functional.scaled_dot_product_attention(
+                q[start:end].transpose(0, 1).unsqueeze(0),
+                k.transpose(0, 1).unsqueeze(0),
+                v.transpose(0, 1).unsqueeze(0),
+                attn_mask=mask,
+                is_causal=context == 0,
+                scale=softmax_scale,
+                enable_gqa=q.shape[1] != k.shape[1],
+            )
+            out[start:end].copy_(value.squeeze(0).transpose(0, 1))
+        return out
+
+
+@dataclass
+class AiterPagedAttentionMetadata(PagedAttentionMetadata):
+    max_seq_len: int
+
+
+class AiterAttentionBackend(QKVAttentionBackend):
+    """AITER unified attention over the arena's unshuffled K/V pages."""
+
+    name = "aiter"
+    requires_decode_graph_warmup = True
+
+    def __init__(self, model_max_length: int, max_running_seqs: int):
+        super().__init__(model_max_length, max_running_seqs)
+        try:
+            from aiter.ops.triton.attention.unified_attention import unified_attention
+        except (ImportError, OSError) as exc:
+            raise RuntimeError(
+                "The aiter attention backend requires a compatible AMD AITER installation"
+            ) from exc
+        self._unified_attention = unified_attention
+
+    def smoke_test(self, page_size, *, dtype, num_heads, num_kv_heads, head_dim):
+        # Exercise a mixed batch across a page boundary with the model's
+        # actual head geometry before selecting AITER automatically.
+        q = torch.zeros((3, num_heads, head_dim), dtype=dtype, device="cuda")
+        k = torch.zeros((4, page_size, num_kv_heads, head_dim), dtype=dtype, device=q.device)
+        v = torch.ones_like(k)
+        metadata = AiterPagedAttentionMetadata(
+            block_table=torch.tensor([[2, 0], [3, 1]], dtype=torch.int32, device=q.device),
+            seq_lens=torch.full((2,), page_size + 1, dtype=torch.int32, device=q.device),
+            query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32, device=q.device),
+            max_query_len=2,
+            batch_size=2,
+            max_seq_len=page_size + 1,
+        )
+        output = self.forward(q, k, v, metadata, head_dim ** -0.5)
+        torch.testing.assert_close(output, torch.ones_like(q))
+
+    def prepare_metadata(self, input_data, plan):
+        return AiterPagedAttentionMetadata(
+            block_table=input_data.get_block_table(),
+            seq_lens=input_data.get_seq_lens(),
+            query_start_loc=input_data.get_query_start_loc(),
+            max_query_len=plan.max_query_len,
+            batch_size=plan.batch_size,
+            max_seq_len=input_data.max_seq_len,
+        )
+
+    def prepare_decode_graph_metadata(self, input_data, plan):
+        metadata = self.prepare_metadata(input_data, plan)
+        # AITER sizes its split-KV launch on the host. Replay must cover
+        # every live context while reading the actual lengths on the device.
+        metadata.max_seq_len = self.model_max_length
+        return metadata
+
+    def forward(self, q, k_cache, v_cache, metadata, softmax_scale, out=None):
+        if out is None:
+            out = torch.empty_like(q)
+        self._unified_attention(
+            q=q,
+            k=k_cache,
+            v=v_cache,
+            out=out,
+            cu_seqlens_q=metadata.query_start_loc,
+            max_seqlen_q=metadata.max_query_len,
+            seqused_k=metadata.seq_lens,
+            max_seqlen_k=metadata.max_seq_len,
+            softmax_scale=softmax_scale,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=metadata.block_table,
+            softcap=0.0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+        )
+        return out
 
 
 class FA4AttentionBackend(QKVAttentionBackend):
@@ -552,27 +691,22 @@ def create_qkv_attention_backend(
     resolved = (resolved or "").lower()
     if resolved not in QKV_ATTENTION_BACKENDS:
         raise ValueError(
-            "attention_backend must already be resolved to 'fa4' or "
-            f"'flashinfer' or 'fa3', got {resolved!r}."
+            f"attention_backend must be one of {QKV_ATTENTION_BACKENDS}, got {resolved!r}."
         )
 
-    capability = torch.cuda.get_device_capability()
     backend_cls = {
         "fa4": FA4AttentionBackend,
         "flashinfer": FlashInferAttentionBackend,
         "fa3": FA3AttentionBackend,
+        "sdpa": SDPAAttentionBackend,
+        "aiter": AiterAttentionBackend,
     }[resolved]
     backend = backend_cls(model_max_length, max_running_seqs)
     # Construction is also used by startup probing and may be followed by a
     # real-kernel rejection plus fallback. Keep candidate attempts out of the
     # default INFO stream; ModelRunner emits one authoritative "Verified"
     # line after smoke testing has selected the runnable backend.
-    logger.debug(
-        "Probing QKV attention backend: %s (compute capability SM%d%d)",
-        resolved,
-        capability[0],
-        capability[1],
-    )
+    logger.debug("Probing QKV attention backend: %s (%s)", resolved, torch.cuda.get_device_name())
     return backend
 
 

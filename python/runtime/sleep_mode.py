@@ -1,6 +1,6 @@
 """GPU memory release/restore for an idle engine ("sleep mode").
 
-Allocations made inside :meth:`SleepAllocator.use_pool` are backed by CUDA
+Allocations made inside :meth:`SleepAllocator.use_pool` are backed by GPU
 virtual memory management (VMM): every allocation reserves a virtual address
 range and maps one physical handle into it. Sleeping unmaps and releases the
 physical handle but keeps the virtual reservation, so every tensor, view and
@@ -37,6 +37,8 @@ from typing import Dict, Iterable, Optional, Tuple
 import torch
 from logger import logger
 
+from gllm.runtime.virtual_memory import CudaVirtualMemory, HipVirtualMemory
+
 WEIGHTS_TAG = "weights"
 KV_CACHE_TAG = "kv_cache"
 ALL_TAGS: Tuple[str, ...] = (WEIGHTS_TAG, KV_CACHE_TAG)
@@ -55,24 +57,11 @@ def normalize_tags(tags: Optional[Iterable[str]]) -> Tuple[str, ...]:
     return tuple(sorted(tags))
 
 
-def _check(result):
-    """Unpack a ``cuda.bindings.driver`` result tuple, raising on error."""
-    from cuda.bindings import driver
-
-    err, *values = result
-    if err != driver.CUresult.CUDA_SUCCESS:
-        _, name = driver.cuGetErrorName(err)
-        raise RuntimeError(f"CUDA driver error: {name.decode() if name else err}")
-    if not values:
-        return None
-    return values[0] if len(values) == 1 else tuple(values)
-
-
 @dataclass
 class _Allocation:
     size: int  # mapped (granularity-aligned) size
     tag: str
-    handle: Optional[object]  # CUmemGenericAllocationHandle while mapped
+    handle: Optional[object]  # driver allocation handle while mapped
     host_offset: int = -1  # offset into the host backup buffer (weights)
     # Released for good by ``trim``: the segment holds no live tensor and its
     # pool is closed, so it is never mapped again.
@@ -96,43 +85,28 @@ class SleepAllocator:
     _instance: Optional["SleepAllocator"] = None
 
     @classmethod
-    def get(cls) -> "SleepAllocator":
+    def get(cls, *, enable_sleep: bool = False) -> "SleepAllocator":
         if cls._instance is None:
             cls._instance = cls()
+        if enable_sleep:
+            cls._instance._sleep_enabled = True
         return cls._instance
 
     def __init__(self):
-        from cuda.bindings import driver
-
-        self._driver = driver
         self.device = torch.cuda.current_device()
-        # Make sure the primary context exists and is current on this thread.
+        # Initialize the device context on the thread calling the driver.
         torch.cuda.init()
         torch.empty(1, device=f"cuda:{self.device}")
 
-        prop = driver.CUmemAllocationProp()
-        prop.type = driver.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
-        prop.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-        prop.location.id = self.device
-        self._prop = prop
-        self._granularity = int(
-            _check(
-                driver.cuMemGetAllocationGranularity(
-                    prop,
-                    driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-                )
-            )
-        )
-        access = driver.CUmemAccessDesc()
-        access.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-        access.location.id = self.device
-        access.flags = driver.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-        self._access = access
+        backend = HipVirtualMemory if torch.version.hip is not None else CudaVirtualMemory
+        self._driver = backend(self.device)
+        self._granularity = self._driver.granularity
 
         self._allocations: Dict[int, _Allocation] = {}
         self._current_tag: Optional[str] = None
         self._initial_cache_bytes: Optional[int] = None
         self._sleeping: set = set()
+        self._sleep_enabled = False
         # Pinned host backup for the ``weights`` tag, kept across cycles so a
         # second sleep does not pay cudaHostAlloc again.
         self._host_ptr: Optional[int] = None
@@ -154,25 +128,25 @@ class SleepAllocator:
     # ------------------------------------------------------------------
     def _map(self, ptr: int, size: int):
         driver = self._driver
-        handle = _check(driver.cuMemCreate(size, self._prop, 0))
+        handle = driver.create(size)
         try:
-            _check(driver.cuMemMap(ptr, size, 0, handle, 0))
+            driver.map(ptr, size, handle)
         except Exception:
-            _check(driver.cuMemRelease(handle))
+            driver.release(handle)
             raise
         try:
-            _check(driver.cuMemSetAccess(ptr, size, [self._access], 1))
+            driver.set_access(ptr, size)
         except Exception:
-            _check(driver.cuMemUnmap(ptr, size))
-            _check(driver.cuMemRelease(handle))
+            driver.unmap(ptr, size)
+            driver.release(handle)
             raise
         return handle
 
     def _unmap(self, ptr: int, alloc: _Allocation) -> None:
         driver = self._driver
-        _check(driver.cuMemUnmap(ptr, alloc.size))
-        _check(driver.cuMemRelease(alloc.handle))
-        alloc.handle = None
+        driver.unmap(ptr, alloc.size)
+        handle, alloc.handle = alloc.handle, None
+        driver.release(handle)
 
     def _malloc(self, size, device, stream):
         try:
@@ -183,14 +157,14 @@ class SleepAllocator:
                 raise RuntimeError(f"allocation into sleeping pool {tag!r}")
             g = self._granularity
             aligned = (int(size) + g - 1) // g * g
-            ptr = int(_check(self._driver.cuMemAddressReserve(aligned, g, 0, 0)))
+            ptr = self._driver.reserve(aligned)
             mapped = aligned
             if self._initial_cache_bytes is not None:
                 mapped = (self._initial_cache_bytes + g - 1) // g * g
             try:
                 handle = self._map(ptr, mapped)
             except Exception:
-                _check(self._driver.cuMemAddressFree(ptr, aligned))
+                self._driver.free_address(ptr, aligned)
                 raise
             self._allocations[ptr] = _Allocation(
                 mapped, tag, handle, reserved_size=aligned,
@@ -213,7 +187,7 @@ class SleepAllocator:
                 return
             if alloc.handle is not None:
                 self._unmap(int(ptr), alloc)
-            _check(self._driver.cuMemAddressFree(int(ptr), alloc.reserved_size))
+            self._driver.free_address(int(ptr), alloc.reserved_size)
         except Exception:
             logger.exception("sleep-mode free of 0x%x failed", ptr)
 
@@ -223,6 +197,10 @@ class SleepAllocator:
     @property
     def granularity(self) -> int:
         return self._granularity
+
+    @property
+    def credit_warmup_mapping_on_commit(self) -> bool:
+        return self._driver.credit_warmup_mapping_on_commit
 
     def reserve_cache(self, capacity: int, initial: int) -> torch.Tensor:
         """Create an arena backing whose unused virtual suffix is unmapped."""
@@ -239,39 +217,48 @@ class SleepAllocator:
                 self._initial_cache_bytes = None
 
     def extend_cache(self, backing: torch.Tensor, size: int) -> None:
-        """Commit the arena's final ``size`` bytes as ONE physical allocation.
+        """Commit the final size while preserving the backing tensor's address.
 
-        The warmup prefix is staged through host memory, its handle released,
-        and a single handle covering the whole commit mapped at the same
-        address, so tensors and captured graphs stay valid and peak device
-        memory never exceeds ``size``. One handle matters: an RDMA NIC cannot
-        register (``ibv_reg_dmabuf_mr`` fails with EINVAL) a range that spans
-        several VMM handles, and the transfer engine registers the arena as one
-        region.
+        Stage the warmup prefix through host memory, then remap the final
+        size in one physical allocation. DMA-BUF registration on CUDA
+        requires that the arena spans a single allocation handle.
         """
         ptr = backing.data_ptr()
         alloc = self._allocations[ptr]
         if not 0 < size <= backing.numel() or alloc.extended:
             raise ValueError("Expected one final cache commit within its reservation")
-        alloc.extended = True
         g = self._granularity
         final = (size + g - 1) // g * g
-        if final <= alloc.size:
+        initial = alloc.size
+        if final <= initial:
+            alloc.extended = True
             return
         driver = self._driver
         t0 = time.perf_counter()
         torch.cuda.synchronize()
-        staged = torch.empty(alloc.size, dtype=torch.uint8, pin_memory=True)
-        _check(driver.cuMemcpyDtoH(staged.data_ptr(), ptr, alloc.size))
+        staged = torch.empty(initial, dtype=torch.uint8, pin_memory=True)
+        driver.copy_to_host(staged.data_ptr(), ptr, initial)
         self._unmap(ptr, alloc)
-        alloc.handle = self._map(ptr, final)
-        _check(driver.cuMemcpyHtoD(ptr, staged.data_ptr(), alloc.size))
+        try:
+            alloc.handle = self._map(ptr, final)
+            alloc.size = final
+            driver.copy_to_device(ptr, staged.data_ptr(), initial)
+        except Exception:
+            if alloc.handle is not None:
+                self._unmap(ptr, alloc)
+            alloc.size = initial
+            try:
+                alloc.handle = self._map(ptr, initial)
+                driver.copy_to_device(ptr, staged.data_ptr(), initial)
+            except Exception:
+                logger.exception("Failed to restore the cache arena's warmup mapping")
+            raise
+        alloc.extended = True
         logger.info(
             "Cache arena committed as one %.2f GiB allocation "
             "(%.2f GiB warmup prefix restaged in %.3fs)",
-            final / (1 << 30), alloc.size / (1 << 30), time.perf_counter() - t0,
+            final / (1 << 30), initial / (1 << 30), time.perf_counter() - t0,
         )
-        alloc.size = final
 
     @contextlib.contextmanager
     def use_pool(self, tag: str):
@@ -338,11 +325,11 @@ class SleepAllocator:
         if size == 0 or (self._host_ptr is not None and self._host_size >= size):
             return
         if self._host_ptr is not None:
-            _check(self._driver.cuMemFreeHost(self._host_ptr))
+            self._driver.host_free(self._host_ptr)
             self._host_ptr = None
             self._host_size = 0
         t0 = time.perf_counter()
-        self._host_ptr = int(_check(self._driver.cuMemAllocHost(size)))
+        self._host_ptr = self._driver.host_alloc(size)
         self._host_size = size
         logger.info(
             "Sleep mode: pinned %.2f GiB host backup in %.2fs",
@@ -380,7 +367,7 @@ class SleepAllocator:
                 host = self._host_ptr
                 offset = 0
                 for ptr, alloc in items:
-                    _check(driver.cuMemcpyDtoH(host + offset, ptr, alloc.size))
+                    driver.copy_to_host(host + offset, ptr, alloc.size)
                     alloc.host_offset = offset
                     offset += alloc.size
             for ptr, alloc in items:
@@ -408,14 +395,10 @@ class SleepAllocator:
                 raise
             for ptr, alloc in items:
                 if tag in _BACKUP_TAGS:
-                    _check(
-                        driver.cuMemcpyHtoD(
-                            ptr, self._host_ptr + alloc.host_offset, alloc.size
-                        )
-                    )
+                    driver.copy_to_device(ptr, self._host_ptr + alloc.host_offset, alloc.size)
                 else:
                     # Discarded contents: start from a deterministic state.
-                    _check(driver.cuMemsetD8(ptr, 0, alloc.size))
+                    driver.zero(ptr, alloc.size)
             restored[tag] = sum(a.size for _, a in items)
             self._sleeping.discard(tag)
         torch.cuda.synchronize()
@@ -423,11 +406,9 @@ class SleepAllocator:
 
 
 def sleep_mode_enabled() -> bool:
-    """Sleep mode is on in this process once its allocator exists.
-
-    The model runner creates it (``SleepAllocator.get()``) before loading.
-    """
-    return SleepAllocator._instance is not None
+    """Whether the model runner enabled the tagged pools before loading weights."""
+    allocator = SleepAllocator._instance
+    return allocator is not None and allocator._sleep_enabled
 
 
 def memory_pool(tag: str):

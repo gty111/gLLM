@@ -1105,9 +1105,12 @@ class MemoryManager:
         candidate_slots = 0
         if free_mem >= headroom:
             budget = max(0, free_mem - headroom - (allocator.granularity - 1))
+            # CUDA returns the warmup allocation to the budget before remapping.
+            # On HIP, size the new mapping using free VRAM alone.
+            warmup_credit = self.num_pages if allocator.credit_warmup_mapping_on_commit else 0
             candidate_slots = min(
                 arena.backing.numel() // self._kv_slot_bytes,
-                self.num_pages + budget // self._kv_slot_bytes,
+                max(self.num_pages, warmup_credit + budget // self._kv_slot_bytes),
             )
         slots = self._common_slots(candidate_slots)
         size = slots * self._kv_slot_bytes

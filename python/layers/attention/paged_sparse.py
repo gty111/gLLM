@@ -5,7 +5,6 @@ import warnings
 import torch
 import triton
 import triton.language as tl
-from flashinfer import top_k_ragged_transform
 
 from gllm.layers.ops.fp8_e4m3 import E4M3_HALF_SCALE, e4m3_to_half
 
@@ -641,6 +640,8 @@ def _choose_blocks(
             max_seq_len=blocks, top_k=count, row_starts=offsets,
         )
     else:
+        from flashinfer import top_k_ragged_transform
+
         chosen = top_k_ragged_transform(
             scores,
             offsets,

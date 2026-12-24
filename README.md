@@ -66,15 +66,21 @@ gLLM is an efficient and versatile inference engine for distributed LLM serving.
 
 ## Installation
 
-- For development:
+Install from source with one GPU backend on Linux. The Rust frontend and
+engine core are built for both backends. Install the Rust toolchain, a C
+compiler, and the Python and OpenSSL development headers for your system.
+
+**NVIDIA (CUDA 13.0)**
+
 ```bash
-uv pip install -e .
+uv pip install --torch-backend cu130 \
+  --extra-index-url https://docs.sglang.ai/whl/cu130/ -e '.[cuda]'
 ```
 
-- For release:
-```bash
-uv pip install "git+https://github.com/gty111/gLLM.git"
-```
+**AMD (ROCm 10.2)**
+
+Single-node serving for unquantized dense text models is supported.
+See the [ROCm deployment guide](docs/rocm.md) for installation and runtime options.
 
 ## Quickstart
 
