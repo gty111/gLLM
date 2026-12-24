@@ -36,6 +36,7 @@ from gllm.layers.sampling_kernels import (
     accept_and_draw,
     cutoff_mass,
     draw_seeds,
+    scaled_softmax,
 )
 from gllm.speculative.drafter import DraftRequest
 from gllm.speculative.repetition_penalty import SpeculativeRepetitionPenalty
@@ -323,26 +324,6 @@ class MtpMixin:
         copy.set_row_ctx(ctx_lens)
         return copy, staging.upload(copy, torch.cuda.current_stream())
 
-    def _mtp_staged_sampling(self, nd: int):
-        """The staged sampling inputs of the ``nd`` verify rows, on the host
-        (``temps, top_ks`` arrays) and the device (``temps[nd, 1], top_ks,
-        top_ps`` in the target's dtypes).
-
-        The core packs what ordinary sampling reads: temperature (1 when at
-        most 1e-5), top-p, and top-k (1 for temperature 0, the vocabulary
-        size for -1)."""
-        plan, device = self._mtp_staged(nd)
-        n = plan.num_rows
-        host = plan.sampling
-        dtype = self.memory_manager.dtype
-        dev = device.sampling
-        return (
-            host[:nd].view(np.float32), host[2 * n:2 * n + nd],
-            dev[:nd].view(torch.float32).to(dtype).unsqueeze(1),
-            dev[2 * n:2 * n + nd],
-            dev[n:n + nd].view(torch.float32).to(dtype),
-        )
-
     def _mtp_any_sampled(self, nd: int) -> bool:
         """Whether a verify row samples (its top-k is not 1)."""
         plan = self._mtp_staged(nd)[0]
@@ -351,16 +332,14 @@ class MtpMixin:
 
     def _mtp_target_sampling(self, nd: int):
         """Target p's inputs: ``(temps, top_ks, top_ps)`` on the device, and
-        from the host whether a row is greedy and whether any row scales by
-        temperature (as :func:`~gllm.runtime.input_data.sample_flags`,
-        resolved once so chunking cannot change a row's transform)."""
-        host_temps, host_ks, temps, top_ks, top_ps = self._mtp_staged_sampling(nd)
-        return (temps, top_ks, top_ps, bool((host_ks == 1).any()),
-                bool((np.abs(host_temps - 1.0) > 1e-5).any()))
+        from the host whether a row is greedy."""
+        plan = self._mtp_staged(nd)[0]
+        n = plan.num_rows
+        return *self._mtp_sample_params(nd), bool((plan.sampling[2 * n:2 * n + nd] == 1).any())
 
     def _mtp_sample_params(self, nd: int):
-        """The draft's ``(temps[nd,1], top_ks[nd], top_ps[nd])`` for the
-        verify rows: views of the staged plan already on the device, as
+        """``(temps, top_ks, top_ps)`` (``[nd]`` each) of the verify
+        rows: views of the staged plan already on the device, as
         ordinary sampling reads them (temperature 1 when at most 1e-5, top-k
         1 for greedy rows and the vocabulary size for -1). A greedy row's
         draft therefore proposes its argmax, as an all-greedy batch's does.
@@ -369,7 +348,7 @@ class MtpMixin:
         n = plan.num_rows
         dev = device.sampling
         return (
-            dev[:nd].view(torch.float32).unsqueeze(1),
+            dev[:nd].view(torch.float32),
             dev[2 * n:2 * n + nd],
             dev[n:n + nd].view(torch.float32),
         )
@@ -406,11 +385,11 @@ class MtpMixin:
         dtype = self.model_loader.dtype
         rows = nd * (1 + k)
 
-        def params(n, *, param_dtype=torch.float32):
+        def params(n):
             return (
-                torch.ones((n, 1), dtype=param_dtype, device=dev),
+                torch.ones(n, device=dev),
                 torch.full((n,), vocab, dtype=torch.int32, device=dev),
-                torch.full((n,), 0.95, dtype=param_dtype, device=dev),
+                torch.full((n,), 0.95, device=dev),
             )
 
         q = None
@@ -431,7 +410,7 @@ class MtpMixin:
         v_logits = torch.zeros((rows, vocab), dtype=dtype, device=dev)
         if q is not None:
             self._mtp_target_accept(
-                v_logits, *params(rows, param_dtype=self.memory_manager.dtype),
+                v_logits, *params(rows),
                 torch.zeros((nd, k), dtype=torch.int64, device=dev), q,
                 torch.zeros((nd, k), device=dev), has_greedy=False,
             )
@@ -439,16 +418,16 @@ class MtpMixin:
         del q, v_logits
 
     # Planning allowance for the target accept, per element of a chunk's
-    # ``[rows, vocab]`` logits: the scaled logits and their probabilities,
-    # which the kernels read in place. This is not a measured allocator
-    # bound: arena profiling must exercise the same transforms. One complete request is the minimum block even if it exceeds
-    # this budget.
+    # ``[rows, vocab]`` logits: their probabilities, which the kernels read in
+    # place. This is not a measured allocator bound: arena profiling must
+    # exercise the same transforms. One complete request is the minimum block
+    # even if it exceeds this budget.
     _TARGET_P_CHUNK_BYTES = 512 << 20
-    _TARGET_P_BYTES_PER_ELEMENT = 4
+    _TARGET_P_BYTES_PER_ELEMENT = 2
 
     @staticmethod
     def _mtp_target_stats(
-        logits, temps, top_ks, top_ps, *, need_temperature=True, has_greedy=True,
+        logits, temps, top_ks, top_ps, *, has_greedy=True,
     ):
         """Target p of each row as ``(probs, cutoff, mass, greedy_ids)``.
 
@@ -456,21 +435,16 @@ class MtpMixin:
         probabilities, which stay in the softmax dtype until consumed. A
         greedy row's p is one-hot at its ``greedy_ids`` entry (-1 elsewhere).
         """
-        # Match ordinary sampling's in-place temperature rounding (in the
-        # logits dtype) without modifying verify logits shared by later
-        # consumers. A greedy row takes its argmax after that rounding, as in
-        # ordinary mixed batches: a BF16 scaling tie can change the token.
-        scaled = (torch.div(logits, temps, out=torch.empty_like(logits))
-                  if need_temperature else logits)
-        probs = scaled.softmax(-1)
-        greedy_ids = torch.where(top_ks == 1, scaled.argmax(-1), -1) if has_greedy else None
-        del scaled
+        # The argmax is that of the logits, as in ordinary sampling: scaling
+        # preserves it, and rounded probabilities could tie.
+        probs = scaled_softmax(logits, temps)
+        greedy_ids = torch.where(top_ks == 1, logits.argmax(-1), -1) if has_greedy else None
         cutoff, mass = cutoff_mass(probs, top_ks, top_ps)
         return probs, cutoff, mass, greedy_ids
 
     def _mtp_target_accept(
         self, logits, temps, top_ks, top_ps, drafts, q, u, *,
-        generator=None, need_temperature=True, has_greedy=True,
+        generator=None, has_greedy=True,
     ):
         """Rejection accept against the target distribution p.
 
@@ -492,7 +466,7 @@ class MtpMixin:
             rows = slice(a * width, b * width)
             probs, cutoff, mass, greedy_ids = self._mtp_target_stats(
                 logits[rows], temps[rows], top_ks[rows], top_ps[rows],
-                need_temperature=need_temperature, has_greedy=has_greedy,
+                has_greedy=has_greedy,
             )
             accept_and_draw(
                 probs, cutoff, mass, greedy_ids, drafts[a:b],
@@ -1121,11 +1095,10 @@ class MtpMixin:
         p_inputs = None
         if _use_rej:
             num_v = nd * (1 + kk)
-            (temps, top_ks, top_ps, target_has_greedy,
-             target_need_temperature) = self._mtp_target_sampling(nd)
+            temps, top_ks, top_ps, target_has_greedy = self._mtp_target_sampling(nd)
             rep = 1 + kk
             p_inputs = (
-                v_logits[:num_v], temps.repeat_interleave(rep, dim=0),
+                v_logits[:num_v], temps.repeat_interleave(rep),
                 top_ks.repeat_interleave(rep), top_ps.repeat_interleave(rep),
             )
 
@@ -1171,7 +1144,7 @@ class MtpMixin:
             u = torch.rand((nd, kk), generator=gen, device=dev)
             na_gpu, bonus_gpu = self._mtp_target_accept(
                 *p_inputs, d_gpu, q_dists, u, generator=gen,
-                need_temperature=target_need_temperature, has_greedy=target_has_greedy,
+                has_greedy=target_has_greedy,
             )
             # Rank zero's acceptance must win BEFORE gathering hidden state,
             # committing penalties or publishing the next GPU relay. Use the

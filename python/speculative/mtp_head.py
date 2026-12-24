@@ -383,7 +383,7 @@ class MtpHeadDrafter(Drafter):
             # Copy the plan's sampling inputs, already on the device, into the
             # static buffers the graph reads.
             _temps, _top_ks, _top_ps = r._mtp_sample_params(nd)
-            self._d_temp[:nd, 0].copy_(_temps.squeeze(1))
+            self._d_temp[:nd].copy_(_temps)
             self._d_topk[:nd].copy_(_top_ks)
             self._d_topp[:nd].copy_(_top_ps)
             if bucket > nd:  # padded rows: neutral, discarded parameters
@@ -479,7 +479,7 @@ class MtpHeadDrafter(Drafter):
         if r._mtp_can_sample:
             V = r.memory_manager.vocab_size
             S = r.speculative_num_draft_tokens
-            self._d_temp = torch.ones((B, 1), dtype=torch.float32, device=dev)
+            self._d_temp = torch.ones(B, dtype=torch.float32, device=dev)
             self._d_topk = torch.full((B,), V, dtype=torch.int32, device=dev)
             self._d_topp = torch.ones((B,), dtype=torch.float32, device=dev)
             # The only large buffer: ``B * S`` vocabulary rows.
