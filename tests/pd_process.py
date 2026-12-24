@@ -7,6 +7,14 @@ from threading import Timer
 from time import monotonic
 
 
+def context():
+    """Fresh processes that need not import the engine again: they fork from a
+    server that did, and has run nothing else."""
+    ctx = mp.get_context("forkserver")
+    ctx.set_forkserver_preload(["gllm.workers.pd_worker", "gllm.runtime.core_plan"])
+    return ctx
+
+
 @contextmanager
 def workers(*processes, close=()):
     """Reap every started worker, including on partial startup or a failed assertion."""
@@ -52,7 +60,7 @@ def decode_peer(target, *args):
     from gllm.disagg.pd_manager import PDManager
 
     source, dest = PDManager.pair()
-    child = mp.get_context("spawn").Process(target=target, args=(dest, *args))
+    child = context().Process(target=target, args=(dest, *args))
     deadline = monotonic() + 60
     with source.conn, workers(child, close=[dest.conn]):
         # Close the sole peer even if P is stuck inside send() or recv().

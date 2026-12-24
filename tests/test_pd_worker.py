@@ -109,7 +109,7 @@ def _drained(worker):
 
 
 def _decode_child(endpoint, prompt, mode):
-    # spawn starts a fresh interpreter, without the parent pytest fixtures.
+    # A process of its own, without the parent's pytest fixtures.
     with pytest.MonkeyPatch.context() as patch:
         _patch(patch)
         worker = _worker(3 if mode in ("short", "stall") else 5, dummy=2,

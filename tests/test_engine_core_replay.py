@@ -10,7 +10,6 @@ way every completed request must reproduce its greedy oracle, and every page
 must come back.
 """
 
-import multiprocessing
 import os
 import signal
 import struct
@@ -376,8 +375,7 @@ def _pd_source(prompt_len=32):
 
 
 def _pd_decode_process(manager, spec, mode):
-    # Build D in the child. No Python core, allocator or simulated GPU is
-    # inherited from P, even when the host defaults to fork.
+    # Build D in the child, which inherits nothing from P.
     capacity = 2 if mode == "short" else 3
     dst = _HandoffDriver(capacity)
     if mode == "early_eof":
@@ -593,9 +591,9 @@ def _blocked_decode(receiver, fault, stalled):
 @pytest.mark.parametrize("fault", ["header", "unread", "before_ack", "after_ack"])
 def test_pd_handoff_supervisor_reaps_stalled_workers(fault):
     from gllm.disagg.pd_manager import PDManager
-    from pd_process import wait_workers, workers
+    from pd_process import context, wait_workers, workers
 
-    ctx = multiprocessing.get_context("spawn")
+    ctx = context()
     stalled = ctx.Event()
     sender, receiver = PDManager.pair()
     source = ctx.Process(target=_blocked_source, args=(sender, fault))
@@ -615,9 +613,9 @@ def test_pd_handoff_supervisor_reaps_stalled_workers(fault):
 
 
 def test_pd_handoff_supervisor_stops_peer_on_worker_error():
-    from pd_process import wait_workers, workers
+    from pd_process import context, wait_workers, workers
 
-    ctx = multiprocessing.get_context("spawn")
+    ctx = context()
     source = ctx.Process(target=time.sleep, args=(60,))
     decode = ctx.Process(name="decode", target=sys.exit, args=(7,))
     with pytest.raises(AssertionError, match="decode"):
