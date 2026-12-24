@@ -6,8 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from gllm.layers.rotary_embedding import MRotaryEmbedding
-from mm_reference import mrope_segments, span_positions
+from mm_reference import mrope_positions, mrope_segments, span_positions
 
 IMG, VID = 151655, 151656
 
@@ -37,8 +36,7 @@ def test_segments_match_full_prompt_positions(tps):
     rng = random.Random(int(tps * 10))
     for _ in range(300):
         tokens, images, videos = _prompt(rng)
-        ref, delta = MRotaryEmbedding.get_input_positions(
-            tokens, config, images or None, videos or None, None)
+        ref, delta = mrope_positions(tokens, config, images, videos)
         table, got_delta = mrope_segments(
             tokens, images, videos, image_token_id=IMG, video_token_id=VID,
             spatial_merge_size=2, tokens_per_second=tps)

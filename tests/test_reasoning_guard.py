@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import gllm.structured_output as so
+from staged_rows import commit
 from gllm._worker import ReasoningGuard
 from gllm._worker import Request
 
@@ -90,7 +91,7 @@ def test_speculative_guard_forks_and_rewinds():
     assert logits[1, 256] == 0
     assert not backend.states[seq].guard.allows_eos
     # Commit 'a' and the closing tag; 'x' is the bonus, the next x1.
-    backend.commit_speculative(active, [[ord('a'), 258]], [ord('x')])
+    commit(backend, [seq], active, [[ord('a'), 258]], [ord('x')])
     backend.mask_speculative(torch.zeros(1, 259), [seq], [3], [[ord('x')]])
     assert backend.states[seq].guard.allows_eos
     # A shorter context rewinds to it (a discarded speculative suffix).

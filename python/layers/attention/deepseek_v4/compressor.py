@@ -20,22 +20,6 @@ class CompressorState:
     score: torch.Tensor
 
 
-def make_compressor_state(
-    batch_size: int,
-    ratio: int,
-    head_dim: int,
-    *,
-    device: torch.device | str,
-) -> CompressorState:
-    overlap = ratio == 4
-    coff = 1 + overlap
-    shape = (batch_size, coff * ratio, coff * head_dim)
-    return CompressorState(
-        kv=torch.zeros(shape, device=device, dtype=torch.float32),
-        score=torch.full(shape, -torch.inf, device=device, dtype=torch.float32),
-    )
-
-
 def _validate_inputs(
     kv: torch.Tensor, score: torch.Tensor, ape: torch.Tensor, ratio: int
 ) -> tuple[int, int, int, bool]:
@@ -365,5 +349,4 @@ __all__ = [
     "DeepseekV4Compressor",
     "compress_decode_batch",
     "compress_prefill_continue_batch",
-    "make_compressor_state",
 ]

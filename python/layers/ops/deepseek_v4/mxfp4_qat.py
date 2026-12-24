@@ -14,7 +14,7 @@ Bit-exact with the reference -- same fp32 arithmetic, same thresholds, same
 LUT; ``tests/test_deepseek_v4_indexer.py`` pins it.
 
 The indexer rotates q and k with a normalized Hadamard transform before this
-quantization. The same kernel can apply it first: a fp32 butterfly over the
+quantization, and the same kernel applies it first: a fp32 butterfly over the
 row, scaled, then rounded to bf16 as the unfused transform's output would be.
 """
 
@@ -72,7 +72,7 @@ def _mxfp4_fake_quant(x, BLOCK: tl.constexpr, GROUP: tl.constexpr):
 
 
 @triton.jit
-def _mxfp4_fake_quant_kernel(
+def _hadamard_mxfp4_kernel(
     x_ptr,
     out_ptr,
     n_rows,
@@ -80,8 +80,6 @@ def _mxfp4_fake_quant_kernel(
     GROUP: tl.constexpr,
     BLOCK: tl.constexpr,   # row_width padded to a power of two
     LOG_BLOCK: tl.constexpr,
-    ROTATE: tl.constexpr,  # apply the normalized Hadamard transform first
-    QUANTIZE: tl.constexpr,
     SCALE: tl.constexpr,   # the transform's normalization, row_width**-0.5
 ):
     row = tl.program_id(0)
@@ -91,23 +89,22 @@ def _mxfp4_fake_quant_kernel(
     offs = tl.arange(0, BLOCK)
     mask = offs < row_width
     x = tl.load(x_ptr + row * row_width + offs, mask=mask, other=0.0).to(tl.float32)
-    if ROTATE:
-        # Round to bf16 as the standalone transform's output is.
-        x = _hadamard(x, BLOCK, LOG_BLOCK, SCALE).to(tl.bfloat16).to(tl.float32)
-    if QUANTIZE:
-        x = _mxfp4_fake_quant(x, BLOCK, GROUP)
+    # The transform's output is bf16 by definition, so round between the two.
+    x = _hadamard(x, BLOCK, LOG_BLOCK, SCALE).to(tl.bfloat16).to(tl.float32)
+    x = _mxfp4_fake_quant(x, BLOCK, GROUP)
     tl.store(out_ptr + row * row_width + offs, x, mask=mask)
 
 
-def _launch(
-    x: torch.Tensor, group_size: int, rotate: bool, quantize: bool
+def hadamard_mxfp4_fake_quantize_fused(
+    x: torch.Tensor, group_size: int = 32
 ) -> torch.Tensor:
+    """Normalized Hadamard transform of each bf16 row, then MXFP4 fake-quant."""
     shape = x.shape
     width = shape[-1]
     flat = x.reshape(-1, width)
     out = torch.empty_like(flat)
     block = triton.next_power_of_2(width)
-    _mxfp4_fake_quant_kernel[(flat.shape[0],)](
+    _hadamard_mxfp4_kernel[(flat.shape[0],)](
         flat,
         out,
         flat.shape[0],
@@ -115,35 +112,10 @@ def _launch(
         GROUP=group_size,
         BLOCK=block,
         LOG_BLOCK=block.bit_length() - 1,
-        ROTATE=rotate,
-        QUANTIZE=quantize,
         SCALE=width**-0.5,
         num_warps=4,
     )
     return out.reshape(shape)
 
 
-def mxfp4_fake_quantize_fused(
-    x: torch.Tensor, group_size: int = 32
-) -> torch.Tensor:
-    """Drop-in fused replacement for the reference ``mxfp4_fake_quantize``."""
-    return _launch(x, group_size, rotate=False, quantize=True)
-
-
-def normalized_hadamard_fused(x: torch.Tensor) -> torch.Tensor:
-    """Normalized Hadamard transform of each bf16 row (power-of-two width)."""
-    return _launch(x, 32, rotate=True, quantize=False)
-
-
-def hadamard_mxfp4_fake_quantize_fused(
-    x: torch.Tensor, group_size: int = 32
-) -> torch.Tensor:
-    """``mxfp4_fake_quantize_fused(normalized_hadamard_fused(x))`` in one pass."""
-    return _launch(x, group_size, rotate=True, quantize=True)
-
-
-__all__ = [
-    "hadamard_mxfp4_fake_quantize_fused",
-    "mxfp4_fake_quantize_fused",
-    "normalized_hadamard_fused",
-]
+__all__ = ["hadamard_mxfp4_fake_quantize_fused"]

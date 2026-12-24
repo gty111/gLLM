@@ -1,4 +1,6 @@
 """Staged rows for tests that describe a step through request records."""
+from types import SimpleNamespace
+
 import numpy as np
 import torch
 
@@ -42,3 +44,12 @@ def structured_rows(seqs):
 def structured_mask(backend, logits, seqs):
     """``StructuredSampler.mask`` over the records' current spans."""
     return backend.mask(logits, seqs, *structured_rows(seqs))
+
+
+def commit(backend, seqs, active, consumed, bonuses):
+    """Commit a verify: each row accepted ``consumed`` and emitted its bonus."""
+    done = SimpleNamespace(
+        read=lambda: (None, [c[1:] + [b] for c, b in zip(consumed, bonuses)]),
+        consumed_inputs=lambda: [c[0] for c in consumed])
+    backend.record_speculative(active, done)
+    backend.finish_speculative(seqs, done)

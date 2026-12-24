@@ -532,15 +532,6 @@ class StructuredSampler:
         xgr.apply_token_bitmask_inplace(logits, mask.to(logits.device, non_blocking=logits.is_cuda))
         return active
 
-    def commit_speculative(self, active, consumed, bonuses):
-        for row, state in active:
-            for token in consumed[row]:
-                state.accept(token)
-                state.history.append(token)
-            # The bonus is emitted but not consumed yet: the same pending
-            # convention as plain sampling, so either kind of step follows.
-            state.pending = torch.tensor(bonuses[row], dtype=torch.int64)
-
     def mask(self, logits, seqs, ends, samples):
         prepared = self.prepare(seqs, ends, samples, logits.shape[-1], logits.device)
         return self.apply(logits, prepared)

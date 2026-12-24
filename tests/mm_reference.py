@@ -20,6 +20,95 @@ def mrope_segments(tokens, images, videos, **spec):
     return np.array(table, dtype=np.int64).reshape(-1, 5), delta
 
 
+def mrope_positions(input_tokens, hf_config, image_grid_thw, video_grid_thw):
+    """``([3, n], delta)``: the rotary positions of a whole prompt, item by item
+    as the Qwen-VL reference processor lays them out."""
+    image_token_id = hf_config.image_token_id
+    video_token_id = hf_config.video_token_id
+    spatial_merge_size = hf_config.vision_config.spatial_merge_size
+    tokens_per_second = getattr(hf_config.vision_config, "tokens_per_second", 1.0)
+
+    image_nums, video_nums = len(image_grid_thw), len(video_grid_thw)
+    llm_pos_ids_list = []
+    st = 0
+    remain_images, remain_videos = image_nums, video_nums
+
+    image_index, video_index = 0, 0
+    for _ in range(image_nums + video_nums):
+        seconds = 0.0
+        if image_token_id in input_tokens and remain_images > 0:
+            ed_image = input_tokens.index(image_token_id, st)
+        else:
+            ed_image = len(input_tokens) + 1
+        if video_token_id in input_tokens and remain_videos > 0:
+            ed_video = input_tokens.index(video_token_id, st)
+        else:
+            ed_video = len(input_tokens) + 1
+        if ed_image < ed_video:
+            t, h, w = image_grid_thw[image_index]
+            image_index += 1
+            remain_images -= 1
+            ed = ed_image
+        else:
+            t, h, w = video_grid_thw[video_index]
+            seconds = 1.0
+            video_index += 1
+            remain_videos -= 1
+            ed = ed_video
+
+        llm_grid_t, llm_grid_h, llm_grid_w = (
+            t,
+            h // spatial_merge_size,
+            w // spatial_merge_size,
+        )
+        text_len = ed - st
+
+        st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
+        llm_pos_ids_list.append(
+            torch.arange(text_len, device="cpu").view(1, -1).expand(3, -1) + st_idx
+        )
+
+        t_index = (
+            (
+                torch.arange(llm_grid_t, device="cpu")
+                .view(-1, 1)
+                .expand(-1, llm_grid_h * llm_grid_w)
+                * seconds
+                * tokens_per_second
+            )
+            .long()
+            .flatten()
+        )
+
+        h_index = (
+            torch.arange(llm_grid_h, device="cpu")
+            .view(1, -1, 1)
+            .expand(llm_grid_t, -1, llm_grid_w)
+            .flatten()
+        )
+        w_index = (
+            torch.arange(llm_grid_w, device="cpu")
+            .view(1, 1, -1)
+            .expand(llm_grid_t, llm_grid_h, -1)
+            .flatten()
+        )
+        llm_pos_ids_list.append(
+            torch.stack([t_index, h_index, w_index]) + text_len + st_idx
+        )
+        st = ed + llm_grid_t * llm_grid_h * llm_grid_w
+
+    if st < len(input_tokens):
+        st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
+        text_len = len(input_tokens) - st
+        llm_pos_ids_list.append(
+            torch.arange(text_len, device="cpu").view(1, -1).expand(3, -1) + st_idx
+        )
+
+    llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
+    mrope_position_delta = (llm_positions.max() + 1 - len(input_tokens)).item()
+    return llm_positions, mrope_position_delta
+
+
 def span_positions(table: np.ndarray, start: int, end: int, *,
                    tokens_per_second: float = 1.0) -> np.ndarray:
     """``[3, end - start]`` rotary positions of tokens ``[start, end)`` from

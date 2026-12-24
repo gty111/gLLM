@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import gllm.structured_output as so
-from staged_rows import staged, structured_mask, structured_rows
+from staged_rows import commit, staged, structured_mask, structured_rows
 from frontend_wire import records
 from gllm.layers.sampler import Sampler
 from gllm._worker import Request
@@ -251,7 +251,7 @@ def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
     assert logits[0, ord('"')] == 0
     assert torch.isfinite(logits[1:]).all()  # unreachable, no all-inf softmax
     assert backend.states[a].history == []
-    backend.commit_speculative(active, [[ord('{')]], [ord('"')])
+    commit(backend, [a], active, [[ord('{')]], [ord('"')])
     assert backend.states[a].history == [ord('{')]
     # Next relay consumes the bonus once and sees only committed history.
     logits = torch.zeros(3, 131)
@@ -259,7 +259,7 @@ def test_speculative_rejected_suffix_does_not_advance_grammar(backend):
         logits, [a], [2], [[ord('"'), ord('x'), ord('"')]])
     assert logits[0, ord('x')] == 0
     assert logits[2, ord(':')] == 0
-    backend.commit_speculative(active, [[ord('"'), ord('x'), ord('"')]], [ord(':')])
+    commit(backend, [a], active, [[ord('"'), ord('x'), ord('"')]], [ord(':')])
     assert backend.states[a].history == list(map(ord, '{"x"'))
     # Relay-to-plain handoff stages ':' as the next uncached token.
     a.computed_token_num = 5
@@ -276,7 +276,7 @@ def test_speculative_thinking_boundary_eos_and_preemption(backend):
     assert torch.isneginf(logits[0, 128])
     assert logits[1, ord('7')] == 0 and torch.isneginf(logits[1, ord('x')])
     assert logits[2, 128] == 0
-    backend.commit_speculative(active, [[ord('a'), 130, ord('7')]], [128])
+    commit(backend, [a], active, [[ord('a'), 130, ord('7')]], [128])
     # A preempted context can rewind beyond the end-thinking boundary.
     backend.mask_speculative(torch.zeros(1, 131), [a], [1], [[ord('b')]])
     assert backend.states[a].history == [] and backend.states[a].thinking
@@ -292,7 +292,7 @@ def test_speculative_mixed_rows_and_prior_plain_pending(backend):
     assert torch.isfinite(logits[:2]).all()
     assert logits[2, 128] == 0
     assert torch.isneginf(logits[3, ord('x')])
-    backend.commit_speculative(active, [[0], [ord('2'), 128]], [0, 128])
+    commit(backend, [plain, a], active, [[0], [ord('2'), 128]], [0, 128])
     assert backend.states[a].history == [ord('1'), ord('2'), 128]
 
 
@@ -302,7 +302,7 @@ def test_grammar_valid_but_target_rejected_draft_does_not_leak(backend):
     active = backend.mask_speculative(logits, [a], [1], [list(map(ord, '"ad'))])
     assert logits[1, ord('b')] == logits[1, ord('d')] == 0
     # Target chooses b, not grammar-valid d. Only quote+a were accepted.
-    backend.commit_speculative(active, [list(map(ord, '"a'))], [ord('b')])
+    commit(backend, [a], active, [list(map(ord, '"a'))], [ord('b')])
     logits = torch.zeros(1, 131)
     backend.mask_speculative(logits, [a], [3], [[ord('b')]])
     assert logits[0, ord('c')] == 0

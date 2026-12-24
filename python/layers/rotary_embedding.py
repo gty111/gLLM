@@ -647,25 +647,6 @@ def apply_rotary_emb_dispatch(
     return apply_rotary_emb(x, cos, sin, interleaved=not is_neox_style)
 
 
-def apply_interleaved_rope(x: torch.Tensor, mrope_section: list[int]) -> torch.Tensor:
-    """Interleave the per-axis (T/H/W) cos/sin halves into the layout expected
-    by interleaved MRoPE.
-
-    Input  ``x``: ``(3, num_tokens, half_rotary_dim)`` — dim 0 is T/H/W.
-    Output      ``(num_tokens, half_rotary_dim)`` where pair ``3*k`` comes
-                from T, ``3*k+1`` from H, ``3*k+2`` from W, padded with T
-                once a section is exhausted.
-
-    Mirrors :func:`sglang.srt.layers.rotary_embedding.mrope.apply_interleaved_rope`
-    so a checkpoint trained with ``mrope_interleaved=True`` (Qwen3.5,
-    Qwen3-VL "interleaved" variant) lands on the right per-pair frequency.
-    """
-    x_t = x[0].clone()
-    x_t[..., 1 : mrope_section[1] * 3 : 3] = x[1, ..., 1 : mrope_section[1] * 3 : 3]
-    x_t[..., 2 : mrope_section[2] * 3 : 3] = x[2, ..., 2 : mrope_section[2] * 3 : 3]
-    return x_t
-
-
 class MRotaryEmbedding(RotaryEmbedding):
     """Rotary Embedding with Multimodal Sections.
 
@@ -677,9 +658,9 @@ class MRotaryEmbedding(RotaryEmbedding):
       contiguously along the half-rotary-dim axis, and the Triton kernel
       :func:`triton_mrope` masks per section.
     * ``mrope_interleaved=True`` — Qwen3.5's layout. The per-axis cos/sin
-      arrays are interleaved every 3rd position via :func:`apply_interleaved_rope`
+      arrays are interleaved every 3rd position
       so that pair ``k`` reads from ``T`` if ``k % 3 == 0``, ``H`` if
-      ``k % 3 == 1``, ``W`` if ``k % 3 == 2``. After ``apply_interleaved_rope``
+      ``k % 3 == 1``, ``W`` if ``k % 3 == 2``. After that
       we fall through to the vanilla 2-D RoPE kernel — exactly the same code
       path sglang takes.
 
@@ -807,147 +788,3 @@ class MRotaryEmbedding(RotaryEmbedding):
         key_rot = apply_rotary_emb_dispatch(key_rot, cos, sin, self.is_neox_style)
         key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
         return query, key
-
-    @classmethod
-    def get_input_positions(
-        cls,
-        input_tokens: list[int],
-        hf_config,
-        image_grid_thw: Optional[Union[list[list[int]], torch.Tensor]],
-        video_grid_thw: Optional[Union[list[list[int]], torch.Tensor]],
-        second_per_grid_ts: Optional[list[float]],
-        context_len: int = 0,
-        seq_len: Optional[int] = None,
-    ) -> tuple[list[list[int]], int]:
-        """Get mrope input positions and delta value."""
-
-        image_grid_thw = [] if image_grid_thw is None else image_grid_thw
-        video_grid_thw = [] if video_grid_thw is None else video_grid_thw
-        second_per_grid_ts = [] if second_per_grid_ts is None else second_per_grid_ts
-
-        llm_positions, mrope_position_delta = cls._vl_get_input_positions_tensor(
-            input_tokens=input_tokens,
-            hf_config=hf_config,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
-            second_per_grid_ts=second_per_grid_ts,
-            context_len=context_len,
-            seq_len=seq_len,
-        )
-
-        return llm_positions, mrope_position_delta
-
-    @classmethod
-    def _vl_get_input_positions_tensor(
-        cls,
-        input_tokens: list[int],
-        hf_config,
-        image_grid_thw: Union[list[list[int]], torch.Tensor],
-        video_grid_thw: Union[list[list[int]], torch.Tensor],
-        second_per_grid_ts: list[float],
-        context_len: int = 0,
-        seq_len: Optional[int] = None,
-    ) -> tuple[torch.Tensor, int]:
-        """Get mrope input positions and delta value."""
-
-        image_token_id = hf_config.image_token_id
-        video_token_id = hf_config.video_token_id
-        spatial_merge_size = hf_config.vision_config.spatial_merge_size
-        tokens_per_second = getattr(hf_config.vision_config, "tokens_per_second", 1.0)
-
-        # Count multimodal chunks from processor outputs instead of vision token
-        # occurrences. For Qwen3-VL, one video can expand to multiple video tokens,
-        # while video_grid_thw still has one entry per video.
-        image_nums = int(image_grid_thw.shape[0]) if isinstance(image_grid_thw, torch.Tensor) else len(image_grid_thw)
-        video_nums = int(video_grid_thw.shape[0]) if isinstance(video_grid_thw, torch.Tensor) else len(video_grid_thw)
-        llm_pos_ids_list: list = []
-
-        st = 0
-        remain_images, remain_videos = image_nums, video_nums
-
-        image_index, video_index = 0, 0
-        for _ in range(image_nums + video_nums):
-            video_second_per_grid_t = 0.0
-            if image_token_id in input_tokens and remain_images > 0:
-                ed_image = input_tokens.index(image_token_id, st)
-            else:
-                ed_image = len(input_tokens) + 1
-            if video_token_id in input_tokens and remain_videos > 0:
-                ed_video = input_tokens.index(video_token_id, st)
-            else:
-                ed_video = len(input_tokens) + 1
-            if ed_image < ed_video:
-                t, h, w = (
-                    image_grid_thw[image_index][0],
-                    image_grid_thw[image_index][1],
-                    image_grid_thw[image_index][2],
-                )
-                image_index += 1
-                remain_images -= 1
-                ed = ed_image
-            else:
-                t, h, w = (
-                    video_grid_thw[video_index][0],
-                    video_grid_thw[video_index][1],
-                    video_grid_thw[video_index][2],
-                )
-                video_second_per_grid_t = 1.0
-                if second_per_grid_ts:
-                    video_second_per_grid_t = second_per_grid_ts[video_index]
-                video_index += 1
-                remain_videos -= 1
-                ed = ed_video
-
-            llm_grid_t, llm_grid_h, llm_grid_w = (
-                t,
-                h // spatial_merge_size,
-                w // spatial_merge_size,
-            )
-            text_len = ed - st
-
-            st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
-            llm_pos_ids_list.append(
-                torch.arange(text_len, device="cpu").view(1, -1).expand(3, -1) + st_idx
-            )
-
-            t_index = (
-                (
-                    torch.arange(llm_grid_t, device="cpu")
-                    .view(-1, 1)
-                    .expand(-1, llm_grid_h * llm_grid_w)
-                    * video_second_per_grid_t
-                    * tokens_per_second
-                )
-                .long()
-                .flatten()
-            )
-
-            h_index = (
-                torch.arange(llm_grid_h, device="cpu")
-                .view(1, -1, 1)
-                .expand(llm_grid_t, -1, llm_grid_w)
-                .flatten()
-            )
-            w_index = (
-                torch.arange(llm_grid_w, device="cpu")
-                .view(1, 1, -1)
-                .expand(llm_grid_t, llm_grid_h, -1)
-                .flatten()
-            )
-            llm_pos_ids_list.append(
-                torch.stack([t_index, h_index, w_index]) + text_len + st_idx
-            )
-            st = ed + llm_grid_t * llm_grid_h * llm_grid_w
-
-        if st < len(input_tokens):
-            st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
-            text_len = len(input_tokens) - st
-            llm_pos_ids_list.append(
-                torch.arange(text_len, device="cpu").view(1, -1).expand(3, -1) + st_idx
-            )
-
-        llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
-        mrope_position_delta = (llm_positions.max() + 1 - len(input_tokens)).item()
-        llm_positions = llm_positions[:, context_len:seq_len]
-
-        return llm_positions, mrope_position_delta
