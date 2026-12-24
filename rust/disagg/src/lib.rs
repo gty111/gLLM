@@ -7,6 +7,7 @@
 
 pub mod coordinator;
 pub mod discovery;
+pub mod net;
 pub mod paging;
 pub mod registry;
 pub mod wire;

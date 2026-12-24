@@ -9,6 +9,7 @@ use pyo3::types::PyBytes;
 
 use gllm_disagg::coordinator::*;
 use gllm_disagg::discovery::Change;
+use gllm_disagg::net::{Net, check_ranks, lm_payload};
 use gllm_disagg::paging::{Paged, copy_pieces};
 use gllm_disagg::wire::{Key, MmItemMeta};
 use gllm_protocol::MropeSpec;
