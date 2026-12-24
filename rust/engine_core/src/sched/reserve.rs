@@ -1,8 +1,9 @@
 //! How many pages and rows a step may take: what running requests still
 //! need is held back from new prompts.
 
-use super::Core;
 use std::collections::BTreeSet;
+
+use super::Core;
 
 const NEW_TOKEN_RATIO_DECAY: f64 = 0.002;
 

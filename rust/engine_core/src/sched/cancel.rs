@@ -1,8 +1,10 @@
 //! Client aborts and requests that failed.
 
-use super::{Core, Release, Row, Runner};
-use gllm_protocol::Output;
 use std::collections::BTreeSet;
+
+use gllm_protocol::Output;
+
+use super::{Core, Release, Row, Runner};
 use crate::Result;
 
 impl Core {

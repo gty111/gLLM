@@ -1,12 +1,14 @@
 //! The request table: adding requests, what the worker asks about them, and
 //! giving back everything one owns.
 
+use std::collections::VecDeque;
+
+use gllm_protocol::{LogprobRow, Output, PromptLogprob};
+
 use super::{Core, Release};
 use crate::mm_rows::{self, MmRowsConfig};
 use crate::plan::Collected;
 use crate::request::{Extras, Request};
-use gllm_protocol::{LogprobRow, Output, PromptLogprob};
-use std::collections::VecDeque;
 use crate::{bail, Result};
 
 impl Core {

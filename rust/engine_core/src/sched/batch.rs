@@ -1,11 +1,12 @@
 //! Choosing the rows of the next step.
 
+use std::collections::BTreeSet;
+
 use super::{Batch, Core, Row, Runner};
+use crate::Result;
 use crate::config::ScheduleMethod;
 use crate::kv::MediaClaim;
 use crate::request::Request;
-use std::collections::BTreeSet;
-use crate::Result;
 
 // Don't add a forward to save less than one default snapshot interval
 // of replay on a later request. The actual checkpoint grid is unchanged.

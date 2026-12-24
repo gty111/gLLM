@@ -1,7 +1,6 @@
 //! Taking pages back when the cache runs out.
 
 use super::{Core, Runner};
-
 use crate::Result;
 
 /// How much one preemption raises the share of each request's remaining

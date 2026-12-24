@@ -1,9 +1,10 @@
 //! Turning a batch into a [`BatchPlan`] and handing it to the runner.
 
+use std::collections::BTreeSet;
+
 use super::{Batch, Core, Deferred, Launched, Row, Runner};
 use crate::mm_rows::{self, RowRef};
 use crate::plan::BatchPlan;
-use std::collections::BTreeSet;
 use crate::{bail, Result};
 
 impl Core {

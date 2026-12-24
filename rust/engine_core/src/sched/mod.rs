@@ -4,15 +4,16 @@
 //! Decisions reproduce, step for step, the Python scheduler this core
 //! replaced; the replay tests hold its recorded traces.
 
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use gllm_protocol::Output;
+
 use crate::config::Config;
 use crate::kv::KvCache;
 use crate::mm_rows::MmRowsConfig;
-use gllm_protocol::Output;
-
 use crate::plan::{BatchPlan, Collected};
 use crate::request::Request;
 use crate::{bail, Result};
-use std::collections::{BTreeSet, HashMap, VecDeque};
 
 mod batch;
 mod cancel;

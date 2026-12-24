@@ -1,9 +1,10 @@
 //! Committing the output of launched steps, and waiting for those in
 //! flight.
 
+use gllm_protocol::Output;
+
 use super::{Core, Launched, Release, Row, Runner};
 use crate::request::Request;
-use gllm_protocol::Output;
 use crate::{bail, Result};
 
 /// Make state block `col`, which holds the request's committed state after

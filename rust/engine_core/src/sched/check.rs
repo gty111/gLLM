@@ -1,8 +1,9 @@
 //! Structural invariants of the core, for tests that drive it step by step.
 
+use std::collections::BTreeSet;
+
 use super::Core;
 use crate::{bail, Result};
-use std::collections::BTreeSet;
 
 impl Core {
     /// Check the request table, the queues, the device page-table rows and

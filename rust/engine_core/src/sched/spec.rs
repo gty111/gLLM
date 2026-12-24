@@ -1,7 +1,6 @@
 //! Speculative steps: when to take one, and draft acceptance.
 
 use super::{Core, Launched, Runner};
-
 use crate::Result;
 
 /// Draft acceptance of collected verify rows.
