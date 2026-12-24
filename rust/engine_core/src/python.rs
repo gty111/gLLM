@@ -3,10 +3,12 @@
 use crate::config::{Config, ScheduleMethod, StateConfig, StateKind};
 use crate::mm_rows::{MediaLayout, MmRowsConfig};
 use crate::request::Extras;
-use crate::plan::{BatchPlan, Collected, LogprobRow, PromptLogprob};
+use gllm_protocol::{LogprobRow, Output, PromptLogprob};
+
+use crate::plan::{BatchPlan, Collected};
 use crate::sched::{Core, Runner};
 use crate::EngineError;
-use crate::python_wire::WireRequest;
+use crate::python_request::WireRequest;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
@@ -338,7 +340,7 @@ impl EngineCore {
         let r = &req.req;
         let (pos, item, row) = placeholders.unwrap_or_default();
         let extras = Extras {
-            hash_prompt: r.hash_token_ids.clone(),
+            hash_prompt: r.hash_token_ids.as_ref().map(|ids| ids.iter().map(|&t| i64::from(t)).collect()),
             logprobs: r.logprobs.map_or(-1, |n| n as i32),
             prompt_logprobs: r.prompt_logprobs.map_or(-1, |n| n as i32),
             sampling: self.sampling(r.seq_id, r.temperature, r.top_p, req.top_k())?,
@@ -352,7 +354,7 @@ impl EngineCore {
         };
         self.core
             .add_request(
-                r.seq_id, r.token_ids.clone(), r.finish_tokens.clone(), r.output_len as usize,
+                r.seq_id, core_tokens(&r.token_ids), core_tokens(&r.finish_tokens), r.output_len as usize,
                 r.ignore_eos, extras,
             )
             .map_err(err)
@@ -438,22 +440,17 @@ impl EngineCore {
 
     /// `[(seq_ids, tokens, free_ids, errors), ...]` since the last call.
     #[allow(clippy::type_complexity)]
-    fn take_outputs(&mut self) -> Vec<(Vec<u64>, Vec<Vec<i32>>, Vec<u64>, Vec<(u64, String)>)> {
+    fn take_outputs(&mut self) -> Vec<(Vec<u64>, Vec<Vec<u32>>, Vec<u64>, Vec<(u64, String)>)> {
         self.core
             .take_outputs()
             .into_iter()
-            .map(|o| (o.seq_ids, o.tokens, o.free_ids, o.errors))
+            .map(|o| (o.seq_ids, o.tokens, o.finished, o.errors.into_iter().collect()))
             .collect()
     }
 
-    /// Outputs since the last call, one `(bytes, free_ids)` per package:
-    /// the front-end message and the requests it retires.
-    fn take_output_packages<'py>(&mut self, py: Python<'py>) -> Vec<(Bound<'py, PyBytes>, Vec<u64>)> {
-        self.core
-            .take_outputs()
-            .into_iter()
-            .map(|o| (PyBytes::new(py, &crate::wire::encode_output(&o)), o.free_ids))
-            .collect()
+    /// Outputs since the last call, each as its front-end message.
+    fn take_output_packages<'py>(&mut self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
+        self.core.take_outputs().iter().map(|o| PyBytes::new(py, &o.encode())).collect()
     }
 
     /// Forget the prefix cache and cached media items (their memory is about
@@ -521,22 +518,33 @@ impl EngineCore {
     }
 }
 
-/// The front-end message for one package, as the core encodes it.
+/// The front-end message of a worker's own answer: requests the core never
+/// saw that are `finished`, their `(seq_id, code, message)` errors, and the
+/// acknowledgement of a memory command (a JSON object).
 #[pyfunction]
-#[pyo3(signature = (seq_ids, tokens, free_ids, errors, logprobs=Vec::new(), prompt_logprobs=Vec::new()))]
-fn encode_output<'py>(
+#[pyo3(signature = (finished=Vec::new(), errors=Vec::new(), control_ack=None))]
+fn encode_reply<'py>(
     py: Python<'py>,
-    seq_ids: Vec<u64>,
-    tokens: Vec<Vec<i32>>,
-    free_ids: Vec<u64>,
-    errors: Vec<(u64, String)>,
-    logprobs: Vec<Option<LogprobRow>>,
-    prompt_logprobs: Vec<(u64, Vec<PromptLogprob>)>,
-) -> Bound<'py, PyBytes> {
-    let out = crate::plan::Output {
-        seq_ids, tokens, free_ids, errors, logprobs, prompt_logprobs, ..Default::default()
-    };
-    PyBytes::new(py, &crate::wire::encode_output(&out))
+    finished: Vec<u64>,
+    errors: Vec<(u64, String, String)>,
+    control_ack: Option<&str>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let mut out = Output { finished, ..Default::default() };
+    for (seq_id, code, message) in errors {
+        out.finished.push(seq_id);
+        out.error_codes.insert(seq_id, code);
+        out.errors.insert(seq_id, message);
+    }
+    out.control_ack = control_ack
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| PyValueError::new_err(format!("control ack: {e}")))?;
+    Ok(PyBytes::new(py, &out.encode()))
+}
+
+/// Front-end token ids as the core holds them.
+fn core_tokens(ids: &[u32]) -> Vec<i32> {
+    ids.iter().map(|&t| t as i32).collect()
 }
 
 #[pymodule]
@@ -550,9 +558,10 @@ fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crate::python_staging::mla_context_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(crate::python_staging::pack_sampling, m)?)?;
     m.add_function(wrap_pyfunction!(crate::python_staging::sampling_params, m)?)?;
-    m.add_function(wrap_pyfunction!(encode_output, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_reply, m)?)?;
     m.add_class::<WireRequest>()?;
     m.add_class::<crate::python_weights::Checkpoint>()?;
-    m.add_function(wrap_pyfunction!(crate::python_wire::decode_input, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_request::decode_input, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_request::encode_registers, m)?)?;
     Ok(())
 }

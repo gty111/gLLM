@@ -1326,10 +1326,9 @@ dependencies = [
 name = "gllm-engine-core"
 version = "0.0.7"
 dependencies = [
+ "gllm-protocol",
  "pyo3",
- "rmp-serde",
  "serde",
- "serde_bytes",
  "serde_json",
 ]
 
@@ -1346,6 +1345,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
+ "gllm-protocol",
  "icu_properties",
  "indexmap 2.13.0",
  "libc",
@@ -1373,6 +1373,16 @@ dependencies = [
  "vllm-text",
  "vllm-tokenizer",
  "zeromq",
+]
+
+[[package]]
+name = "gllm-protocol"
+version = "0.0.7"
+dependencies = [
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "serde_json",
 ]
 
 [[package]]

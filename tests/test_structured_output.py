@@ -209,9 +209,10 @@ def test_reasoning_cannot_finish_before_answer(backend):
 def _follower(s):
     """A later stage's record of ``s``, as the worker builds it."""
     from gllm._engine_core import Followers
+    from frontend_wire import encode_registers
     from gllm.distributed import wire
 
-    (follower,) = Followers().register(wire.encode_registers([s]))
+    (follower,) = Followers().register(encode_registers([s]))
     follower.structured_output = wire.structured_output(follower.structured)
     return follower
 

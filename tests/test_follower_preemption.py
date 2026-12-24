@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 
+from frontend_wire import encode_registers
 from gllm._engine_core import FollowerSeq, Followers
-from gllm.distributed import wire
 from gllm.runtime.sequence import GenerationSequence
 
 pytestmark = pytest.mark.core
@@ -14,7 +14,7 @@ def _words(*xs):
 
 
 def _register(*seqs):
-    return wire.encode_registers(seqs)
+    return encode_registers(seqs)
 
 
 def test_follower_keeps_the_prompt_only_for_the_penalty():

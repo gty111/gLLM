@@ -45,7 +45,7 @@ import numpy as np
 import torch
 from logger import logger
 
-from gllm._engine_core import EngineCore, WireRequest
+from gllm._engine_core import EngineCore, WireRequest, encode_registers
 from gllm.distributed import wire
 from gllm.distributed.parallel_state import (
     get_pp_size,
@@ -442,9 +442,7 @@ class CoreWorker(Worker):
         # One package per collected step, one entry per request in it: the
         # frontend retires a finished request at its first entry and drops any
         # later one in the same package.
-        packages = []
-        for data, _ in self.core.take_output_packages():
-            packages.append(data)
+        packages = self.core.take_output_packages()
         for seq_id in self._released:
             self._waiting.pop(seq_id, None)
         self._released.clear()
@@ -455,7 +453,7 @@ class CoreWorker(Worker):
             self.model_runner.free_follower_state(seq_id)
         if self._polls_frontend():
             for data in packages:
-                self.comm.send_output_bytes(data)
+                self.comm.send_output(data)
         if self.log and self._polls_frontend() and time.time() - self._log_time > 1:
             self._log_stats()
 
@@ -621,7 +619,7 @@ class CoreWorker(Worker):
         frees, self._follower_frees = self._follower_frees, []
         payload = wire.StagePayload(
             plan=plan.words.tobytes(),
-            registers=wire.encode_registers(
+            registers=encode_registers(
                 [self._waiting[seq_id] for _, seq_id in plan["admitted"]]),
             frees=frees,
             dp_counts=dp_counts,

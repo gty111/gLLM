@@ -13,7 +13,7 @@ use serde_json::Value;
 use vllm_chat::{ChatLlm, LoadModelBackendsOptions};
 
 use crate::backend::{grid_rows, merge_media};
-use crate::wire::Tensor;
+use gllm_protocol::Tensor;
 
 /// One preprocessed item.
 #[derive(Debug)]

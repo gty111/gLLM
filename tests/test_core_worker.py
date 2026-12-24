@@ -26,8 +26,7 @@ from engine_core_sim import (  # noqa: E402
 )
 
 from gllm.distributed import wire  # noqa: E402
-from gllm.distributed.comm import IPCPackage  # noqa: E402
-from gllm.distributed.wire import decode_input, decode_output, encode_input  # noqa: E402
+from frontend_wire import decode_output, records  # noqa: E402
 from gllm.runtime.sequence import GenerationSequence  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
@@ -582,8 +581,7 @@ def _pipeline(monkeypatch, pages, hybrid):
         w.disagg_config = None
         w.rank = 0 if stage == 0 else 1
         w.sent = []
-        w.comm = SimpleNamespace(send_output=w.sent.append,
-                             send_output_bytes=lambda d, s=w.sent: s.append(decode_output(d)), send_schedule_payload=pipe.send,
+        w.comm = SimpleNamespace(send_output=lambda d, s=w.sent: s.append(decode_output(d)), send_schedule_payload=pipe.send,
                                  recv_schedule_payload=pipe.recv,
                                  wait_for_schedule_payload=lambda timeout_ms: None)
         w._init_role_state()
@@ -601,8 +599,7 @@ def _worker(pages, hybrid=False, spec_k=0):
     w.disagg_config = None
     w.rank = 0
     w.sent = []
-    w.comm = SimpleNamespace(send_output=w.sent.append,
-                             send_output_bytes=lambda d, s=w.sent: s.append(decode_output(d)),
+    w.comm = SimpleNamespace(send_output=lambda d, s=w.sent: s.append(decode_output(d)),
                              wait_for_input=lambda timeout_ms: False)
     w._init_role_state()
     w.model_runner.future_map = _LastTokens()
@@ -611,7 +608,7 @@ def _worker(pages, hybrid=False, spec_k=0):
 
 def _wire(seqs):
     """The requests as the driver receives them from the front end."""
-    return decode_input(encode_input(IPCPackage(seqs))).schedule_lists
+    return records(seqs)
 
 
 def _run(w, specs):
@@ -713,13 +710,13 @@ def _check(w, specs, aborts):
     outputs, freed, errors = {}, set(), {}
     for pkg in w.sent:
         # One entry per request and package, like the frontend expects.
-        assert len(set(pkg.act_schedule_ids)) == len(pkg.act_schedule_ids)
-        for sid, tok in zip(pkg.act_schedule_ids, pkg.next_tokens):
+        assert len(set(pkg.seq_ids)) == len(pkg.seq_ids)
+        for sid, tok in zip(pkg.seq_ids, pkg.tokens):
             if sid in freed:
                 continue  # the frontend dropped it at retirement
             outputs.setdefault(sid, []).extend(tok if isinstance(tok, list) else [tok])
-        freed.update(pkg.free_ids)
-        errors.update(pkg.request_errors)
+        freed.update(pkg.finished)
+        errors.update(pkg.errors)
     for s in specs:
         assert s.seq_id in freed
         if s.seq_id in errors:

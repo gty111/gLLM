@@ -27,14 +27,16 @@ use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use gllm_protocol::media::media_id;
+use gllm_protocol::mrope::{self, MropeSpec};
+use gllm_protocol::{Control, Input, MediaItem, Output, PromptLogprob, Request, Structured, Tensor};
+
 use crate::arena::{MediaArena, Range};
 use crate::launcher::Launcher;
-use crate::mrope::{self, MropeSpec};
 use crate::sleep::{MemoryCommand, SleepCtl};
 
 /// How long a request waits for room in a full media arena.
 const MEDIA_WAIT: Duration = Duration::from_secs(30);
-use crate::wire::{self, Control, Input, Output};
 
 /// Upper bound for one sleep/wake round trip.
 const MEMORY_CMD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -162,7 +164,7 @@ type OutputTx = mpsc::UnboundedSender<vllm_llm::Result<GenerateOutput>>;
 enum Cmd {
     Submit {
         ranges: Vec<Range>,
-        request: Box<wire::Request>,
+        request: Box<Request>,
         external_id: String,
         prompt: Arc<[u32]>,
         stop_eos: Option<u32>,
@@ -170,7 +172,7 @@ enum Cmd {
         out: OutputTx,
     },
     /// The caller dropped its stream before the end.
-    Drop { seq_id: u32 },
+    Drop { seq_id: u64 },
     Abort { external_ids: Vec<String> },
     Control { control: Control, reply: oneshot::Sender<Vec<serde_json::Value>> },
     /// Swap the request sockets: none while the workers are stopped (sleep
@@ -196,14 +198,14 @@ pub struct GllmLlm {
 /// (e.g. the encoder-disaggregation coordinator) may outlive a request by a
 /// few steps, so an id must not come back right after it is freed.
 struct IdPool {
-    free: VecDeque<u32>,
-    next: u32,
+    free: VecDeque<u64>,
+    next: u64,
 }
 
 impl IdPool {
-    const LIMIT: u32 = 100_000;
+    const LIMIT: u64 = 100_000;
 
-    fn allocate(&mut self) -> Option<u32> {
+    fn allocate(&mut self) -> Option<u64> {
         if self.next < Self::LIMIT {
             self.next += 1;
             return Some(self.next - 1);
@@ -300,7 +302,7 @@ impl GllmLlm {
         self.handle.clone()
     }
 
-    fn lower(&self, request: &GenerateRequest, seq_id: u32) -> vllm_llm::Result<(wire::Request, Option<u32>)> {
+    fn lower(&self, request: &GenerateRequest, seq_id: u64) -> vllm_llm::Result<(Request, Option<u32>)> {
         let sp = &request.sampling_params;
         let unsupported = |field: &'static str| Err(vllm_llm::Error::Unsupported { field });
         if sp.min_p != 0.0 {
@@ -359,18 +361,18 @@ impl GllmLlm {
         };
         let prompt_len = request.prompt_token_ids.len() as u32;
         Ok((
-            wire::Request {
+            Request {
                 seq_id,
                 token_ids: request.prompt_token_ids.clone(),
                 finish_tokens,
-                output_len: sp.max_tokens,
-                requested_output_len: Some(sp.max_tokens),
-                model_max_length: self.info.max_model_len.max(prompt_len + sp.max_tokens),
+                output_len: sp.max_tokens.into(),
+                requested_output_len: Some(sp.max_tokens.into()),
+                model_max_length: self.info.max_model_len.max(prompt_len + sp.max_tokens).into(),
                 ignore_eos: false,
-                temperature: sp.temperature,
-                top_p: sp.top_p,
-                top_k: sp.top_k as i32,
-                repetition_penalty: sp.repetition_penalty,
+                temperature: sp.temperature.into(),
+                top_p: sp.top_p.into(),
+                top_k: i64::from(sp.top_k as i32),
+                repetition_penalty: sp.repetition_penalty.into(),
                 logprobs,
                 prompt_logprobs,
                 structured,
@@ -385,7 +387,7 @@ impl GllmLlm {
     }
 
     /// Put the request's media tensors into the arena (or inline without one).
-    async fn stage_media(&self, request: &GenerateRequest, out: &mut wire::Request) -> vllm_llm::Result<Vec<Range>> {
+    async fn stage_media(&self, request: &GenerateRequest, out: &mut Request) -> vllm_llm::Result<Vec<Range>> {
         let Some(features) = &request.mm_features else { return Ok(Vec::new()) };
         let (items, merged) = merge_media(features)?;
         if let Some(spec) = &self.mrope {
@@ -430,7 +432,7 @@ impl GllmLlm {
         constraint: &StructuredOutputConstraint,
         prompt: &[u32],
         reasoning_ended: Option<bool>,
-    ) -> vllm_llm::Result<wire::Structured> {
+    ) -> vllm_llm::Result<Structured> {
         let (schema, tag) = match constraint {
             StructuredOutputConstraint::Json(value) => (Some(value.to_string()), None),
             StructuredOutputConstraint::JsonObject => (Some(r#"{"type": "object"}"#.to_owned()), None),
@@ -445,7 +447,7 @@ impl GllmLlm {
                 return Err(vllm_llm::Error::Unsupported { field: "structured_outputs.grammar" });
             }
         };
-        let mut spec = wire::Structured {
+        let mut spec = Structured {
             schema,
             tag,
             think_start: None,
@@ -570,7 +572,7 @@ impl Llm for GllmLlm {
 /// Output stream that aborts its request when dropped before the end.
 struct GuardedStream {
     inner: futures::stream::BoxStream<'static, vllm_llm::Result<GenerateOutput>>,
-    seq_id: u32,
+    seq_id: u64,
     cmd: mpsc::UnboundedSender<Cmd>,
     finished: bool,
 }
@@ -621,8 +623,8 @@ struct Actor {
     pushes: Vec<zeromq::PushSocket>,
     pull: zeromq::PullSocket,
     ids: Arc<std::sync::Mutex<IdPool>>,
-    requests: HashMap<u32, InFlight>,
-    by_external: HashMap<String, Vec<u32>>,
+    requests: HashMap<u64, InFlight>,
+    by_external: HashMap<String, Vec<u64>>,
     next_dp: usize,
     /// Waiters for sleep/wake acks: (reply, acks still expected, acks so far).
     pending_acks: VecDeque<(oneshot::Sender<Vec<serde_json::Value>>, usize, Vec<serde_json::Value>)>,
@@ -721,7 +723,7 @@ impl Actor {
             }
             Cmd::Drop { seq_id } => self.abort_seq(seq_id, inputs),
             Cmd::Abort { external_ids } => {
-                let seq_ids: Vec<u32> = if external_ids.is_empty() {
+                let seq_ids: Vec<u64> = if external_ids.is_empty() {
                     self.requests.keys().copied().collect()
                 } else {
                     external_ids.iter().filter_map(|id| self.by_external.get(id)).flatten().copied().collect()
@@ -747,7 +749,7 @@ impl Actor {
 
     /// Abort everywhere: a seq lives on one replica, and the others ignore
     /// unknown ids. The worker answers with the seq in `finished`.
-    fn abort_seq(&mut self, seq_id: u32, inputs: &mut [Input]) {
+    fn abort_seq(&mut self, seq_id: u64, inputs: &mut [Input]) {
         if let Some(req) = self.requests.get_mut(&seq_id)
             && !req.aborted
         {
@@ -775,18 +777,17 @@ impl Actor {
             seq_ids, tokens, logprobs, mut prompt_logprobs, finished, mut errors, mut error_codes, mut prompt_cache,
             mut prompts, ..
         } = output;
-        let mut error = |seq_id: u32| errors.remove(&seq_id).map(|m| (error_codes.remove(&seq_id), m));
-        let mut finished_set: std::collections::HashSet<u32> = finished.iter().copied().collect();
+        let mut error = |seq_id: u64| errors.remove(&seq_id).map(|m| (error_codes.remove(&seq_id), m));
+        let mut finished_set: std::collections::HashSet<u64> = finished.iter().copied().collect();
         let mut logprobs = logprobs.into_iter();
         for (seq_id, tokens) in seq_ids.into_iter().zip(tokens) {
             let row = logprobs.next().flatten();
             let Some(req) = self.requests.get_mut(&seq_id) else { continue };
-            let tokens = tokens.into_vec();
             req.last_token = tokens.last().copied().or(req.last_token);
             let mut out = new_output(&req.external_id, tokens);
             if let Some((cached, created)) = prompt_cache.remove(&seq_id) {
                 out.prompt_cache_usage =
-                    PromptCacheUsage { cached_token_count: cached, cache_creation_token_count: created };
+                    PromptCacheUsage { cached_token_count: cached as usize, cache_creation_token_count: created as usize };
             }
             if let Some(expanded) = prompts.remove(&seq_id)
                 && req.prompt.is_some()
@@ -839,7 +840,7 @@ impl Actor {
         }
     }
 
-    fn finish_reason(&self, seq_id: u32, error: Option<(Option<String>, String)>) -> FinishReason {
+    fn finish_reason(&self, seq_id: u64, error: Option<(Option<String>, String)>) -> FinishReason {
         let req = &self.requests[&seq_id];
         if let Some((code, message)) = error {
             return FinishReason::Error(Some(Box::new(RequestError {
@@ -858,7 +859,7 @@ impl Actor {
         }
     }
 
-    fn send(&mut self, seq_id: u32, out: GenerateOutput) {
+    fn send(&mut self, seq_id: u64, out: GenerateOutput) {
         if let Some(req) = self.requests.get_mut(&seq_id)
             && let Some(tx) = &req.out
             && tx.send(Ok(out)).is_err()
@@ -867,7 +868,7 @@ impl Actor {
         }
     }
 
-    fn retire(&mut self, seq_id: u32) {
+    fn retire(&mut self, seq_id: u64) {
         if let Some(req) = self.requests.remove(&seq_id) {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             if let Some(arena) = &self.arena {
@@ -890,7 +891,7 @@ impl Actor {
 /// encoders of a disaggregated LM node.
 pub const DISAGG_ITEMS_KEY: &str = "gllm_disagg_items";
 
-fn disagg_items(extra: Option<&HashMap<String, serde_json::Value>>) -> vllm_llm::Result<Option<Vec<wire::MediaItem>>> {
+fn disagg_items(extra: Option<&HashMap<String, serde_json::Value>>) -> vllm_llm::Result<Option<Vec<MediaItem>>> {
     let Some(items) = extra.and_then(|e| e.get(DISAGG_ITEMS_KEY)) else { return Ok(None) };
     let invalid = || vllm_llm::Error::InvalidMultimodalInput { message: "malformed media references".into() };
     let items = items
@@ -898,7 +899,7 @@ fn disagg_items(extra: Option<&HashMap<String, serde_json::Value>>) -> vllm_llm:
         .ok_or_else(invalid)?
         .iter()
         .map(|pair| match (pair[0].as_str(), pair[1].as_str()) {
-            (Some(m @ ("image" | "video")), Some(r)) => Ok(wire::MediaItem { modality: m.into(), reference: Some(r.into()), tensors: None, hash: None }),
+            (Some(m @ ("image" | "video")), Some(r)) => Ok(MediaItem { modality: m.into(), reference: Some(r.into()), tensors: None, hash: None }),
             _ => Err(invalid()),
         })
         .collect::<vllm_llm::Result<Vec<_>>>()?;
@@ -908,7 +909,7 @@ fn disagg_items(extra: Option<&HashMap<String, serde_json::Value>>) -> vllm_llm:
 /// Media items in prompt order, and their tensors merged per name: batched
 /// fields stack one row per item, flat fields concatenate along dim 0.
 /// A merged tensor (without data yet) and its per-item byte chunks.
-pub(crate) type MergedTensor = (wire::Tensor, Vec<bytes::Bytes>);
+pub(crate) type MergedTensor = (Tensor, Vec<bytes::Bytes>);
 
 /// Digest of one media item's processor outputs: every tensor's name, dtype,
 /// shape and bytes, in name order. Two prompts share prefix-cache pages and
@@ -944,14 +945,10 @@ fn media_hash(data: &MmKwargsItem) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// High-id base of the prefix-cache ids that stand for media items, above
-/// any vocabulary id; the low 30 bits come from the item's digest.
-const MEDIA_ID_BASE: u32 = 1 << 30;
-
 /// The prompt as the prefix cache keys it: each item's embedded positions
 /// (its placeholder range, narrowed by `is_embed`) carry an id derived from
 /// the item's digest, so prompts that differ only in their media diverge.
-fn hash_token_ids(prompt: &[u32], features: &MmFeatures, items: &[wire::MediaItem]) -> Vec<u32> {
+fn hash_token_ids(prompt: &[u32], features: &MmFeatures, items: &[MediaItem]) -> Vec<u32> {
     let mut out = prompt.to_vec();
     for (feature, item) in features.iter().zip(items) {
         let Some(hash) = &item.hash else { continue };
@@ -960,12 +957,6 @@ fn hash_token_ids(prompt: &[u32], features: &MmFeatures, items: &[wire::MediaIte
         splice_media_id(&mut out, range.offset, range.length, mask.map(|m| &m[..]), hash);
     }
     out
-}
-
-/// The id an item's placeholders take in the prefix-cache key: a flag bit
-/// above any vocabulary id, and 30 bits of the item's digest.
-pub(crate) fn media_id(hash: &[u8]) -> u32 {
-    MEDIA_ID_BASE | (u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) & (MEDIA_ID_BASE - 1))
 }
 
 fn splice_media_id(out: &mut [u32], offset: usize, length: usize, mask: Option<&[u8]>, hash: &[u8]) {
@@ -996,7 +987,7 @@ pub(crate) fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result
     Ok(values.as_chunks::<3>().0.to_vec())
 }
 
-pub(crate) fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::MediaItem>, Vec<MergedTensor>)> {
+pub(crate) fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<MediaItem>, Vec<MergedTensor>)> {
     let invalid = |message: String| vllm_llm::Error::InvalidMultimodalInput { message };
     let mut items = Vec::with_capacity(features.len());
     let mut merged: Vec<MergedTensor> = Vec::new();
@@ -1007,7 +998,7 @@ pub(crate) fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::
             MmModality::Audio => return Err(vllm_llm::Error::Unsupported { field: "audio inputs" }),
         };
         let data = feature.data.as_ref().ok_or_else(|| invalid("media item without data".into()))?;
-        items.push(wire::MediaItem {
+        items.push(MediaItem {
             modality: modality.into(),
             reference: None,
             tensors: None,
@@ -1036,7 +1027,7 @@ pub(crate) fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<wire::
                 None => {
                     let merged_shape = if batched { std::iter::once(1).chain(shape).collect() } else { shape };
                     merged.push((
-                        wire::Tensor { name: name.clone(), dtype: t.dtype.as_str().to_owned(), shape: merged_shape,
+                        Tensor { name: name.clone(), dtype: t.dtype.as_str().to_owned(), shape: merged_shape,
                                        batched, data: Vec::new(), offset: None },
                         vec![bytes],
                     ));
@@ -1067,19 +1058,19 @@ fn new_output(request_id: &str, token_ids: Vec<u32>) -> GenerateOutput {
 }
 
 /// The sampled token first (with its rank), then the top alternatives.
-fn position(token: u32, logprob: f32, top_ids: &[u32], top_vals: &[f32]) -> PositionLogprobs {
+fn position(token: u32, logprob: f64, top_ids: &[u32], top_vals: &[f64]) -> PositionLogprobs {
     let rank = top_ids.iter().position(|&t| t == token).map_or(top_ids.len() + 1, |i| i + 1) as u32;
     let mut entries = Vec::with_capacity(top_ids.len() + 1);
-    entries.push(TokenLogprob { token_id: token, logprob, rank });
+    entries.push(TokenLogprob { token_id: token, logprob: logprob as f32, rank });
     for (i, (&token_id, &logprob)) in top_ids.iter().zip(top_vals).enumerate() {
-        entries.push(TokenLogprob { token_id, logprob, rank: i as u32 + 1 });
+        entries.push(TokenLogprob { token_id, logprob: logprob as f32, rank: i as u32 + 1 });
     }
     PositionLogprobs { entries }
 }
 
 /// Workers keep one entry per prompt position (the first is always empty);
 /// the response lists positions 1.. only.
-fn prompt_logprobs_for_response(raw: Vec<Option<wire::PromptLogprob>>) -> Logprobs {
+fn prompt_logprobs_for_response(raw: Vec<PromptLogprob>) -> Logprobs {
     let positions = raw
         .into_iter()
         .skip(1)
@@ -1094,6 +1085,8 @@ fn prompt_logprobs_for_response(raw: Vec<Option<wire::PromptLogprob>>) -> Logpro
 
 #[cfg(test)]
 mod media_key_tests {
+    use gllm_protocol::media::MEDIA_ID_BASE;
+
     use super::*;
 
     #[test]

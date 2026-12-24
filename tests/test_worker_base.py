@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 import gllm.workers.worker as worker_mod
+import frontend_wire
+from frontend_wire import encode_input
 from gllm.distributed import wire
 from gllm.distributed.comm import IPCPackage
 from gllm.runtime.sequence import GenerationSequence
@@ -120,11 +122,7 @@ def _seq(seq_id):
 
 
 def _frame(seqs=(), aborts=(), control=None, log=None):
-    pkg = IPCPackage(list(seqs))
-    pkg.abort_ids = list(aborts)
-    pkg.control_cmd = control
-    pkg.log = log
-    return wire.encode_input(pkg)
+    return encode_input(seqs, aborts, control, log)
 
 
 def test_recv_ipc_package_non_poller_applies_the_drivers_fan_out(monkeypatch):
@@ -164,16 +162,16 @@ def test_recv_ipc_package_poller_aggregates_and_translates(monkeypatch):
 
 def _media_frame(seq_id, offset):
     """A front-end frame with one image whose pixels sit in the arena."""
-    request = wire.Request(
+    request = frontend_wire.Request(
         seq_id, [1, 126, 126, 2], [0], 4, None, 16, False, 0.0, 1.0, 0, 1.0,
-        media=[wire.MediaItem("image")],
+        media=[frontend_wire.MediaItem("image")],
         media_tensors=[
-            wire.Tensor("pixel_values", "float32", [2, 3], False, b"", offset),
-            wire.Tensor("image_grid_thw", "int64", [1, 3], False,
+            frontend_wire.Tensor("pixel_values", "float32", [2, 3], False, b"", offset),
+            frontend_wire.Tensor("image_grid_thw", "int64", [1, 3], False,
                         bytes(memoryview(array("q", [1, 1, 2])).cast("B"))),
         ],
     )
-    return wire.encode_raw(wire.Input([request]))
+    return wire.encode_raw(frontend_wire.Input([request]))
 
 
 def test_tp_fan_out_sends_arena_media_to_peers_on_other_nodes(monkeypatch):
@@ -207,11 +205,11 @@ def _disagg_runner():
 
 def _disagg_frame(*seq_ids):
     reqs = [
-        wire.Request(seq_id, [1, 126, 2], [0], 4, None, 16, False, 0.0, 1.0, 0, 1.0,
-                     disagg_items=[wire.MediaItem("image", "http://img")])
+        frontend_wire.Request(seq_id, [1, 126, 2], [0], 4, None, 16, False, 0.0, 1.0, 0, 1.0,
+                     disagg_items=[frontend_wire.MediaItem("image", "http://img")])
         for seq_id in seq_ids
     ]
-    return wire.encode_raw(wire.Input(reqs))
+    return wire.encode_raw(frontend_wire.Input(reqs))
 
 
 def test_tp_peer_rebuilds_disagg_admissions_from_the_wire(monkeypatch):

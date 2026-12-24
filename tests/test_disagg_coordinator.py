@@ -18,9 +18,8 @@ import pytest
 import torch
 import zmq
 
+from frontend_wire import records
 from gllm.disagg import protocol
-from gllm.distributed import wire
-from gllm.distributed.comm import IPCPackage
 from gllm.disagg.lm_manager import DisaggCoordinator
 from gllm.runtime.sequence import GenerationSequence
 from gllm.transfer.nixl_transfer import RemoteRegion
@@ -163,7 +162,7 @@ def _seq(seq_id, tokens, items):
     seq = GenerationSequence(seq_id, list(tokens), [99], 64 - len(tokens))
     seq.requested_output_len, seq.model_max_length = None, 64
     seq.mm_items = items
-    return wire.decode_input(wire.encode_input(IPCPackage([seq]))).schedule_lists[0]
+    return records([seq])[0]
 
 
 def test_image_request_from_job_to_admission(lm):

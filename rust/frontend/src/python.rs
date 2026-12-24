@@ -100,8 +100,8 @@ fn mrope_segments(
     tokens_per_second: f64,
     per_frame_video: bool,
 ) -> PyResult<(Vec<i64>, i64)> {
-    let spec = crate::mrope::MropeSpec { image_token_id, video_token_id, spatial_merge_size, tokens_per_second, per_frame_video };
-    let m = crate::mrope::segments(&tokens, &images, &videos, &spec).map_err(value_error)?;
+    let spec = gllm_protocol::mrope::MropeSpec { image_token_id, video_token_id, spatial_merge_size, tokens_per_second, per_frame_video };
+    let m = gllm_protocol::mrope::segments(&tokens, &images, &videos, &spec).map_err(value_error)?;
     Ok((m.table, m.delta))
 }
 

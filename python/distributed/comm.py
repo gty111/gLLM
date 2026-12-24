@@ -16,15 +16,16 @@ from gllm.distributed.parallel_state import (
     recv_obj_list,
     send_obj_list,
 )
-from gllm.runtime.sequence import GenerationSequence
 from gllm.utils import make_pull_random, make_socket
 
 _SHUTDOWN = object()  # sentinel pushed onto a sender queue to drain it
 
 
 class IPCPackage:
-    def __init__(self, schedule_lists: List[GenerationSequence]):
-        # front-end => worker
+    """What the driver worker received from the front end in one iteration,
+    with its decisions on it."""
+
+    def __init__(self, schedule_lists: list):
         self.log = True
         self.schedule_lists = schedule_lists
         self.abort_ids = []  # seq_ids to abort
@@ -52,27 +53,6 @@ class IPCPackage:
         # input so every PP=0 TP rank admits / advances disagg seqs in the same
         # iteration. ``None`` on every non-disagg iteration / the monolith.
         self.disagg_events = None
-        # worker => front-end
-        self.free_ids = []  # seq_ids to free
-        self.request_errors = {}  # terminal per-request capacity errors
-        # Error code per ``request_errors`` entry; absent means capacity.
-        self.request_error_codes = {}
-        # seq_id -> (cached, newly cached) prompt tokens, with the first token.
-        self.prompt_cache = {}
-        self.act_schedule_ids = []
-        self.next_tokens = []
-        # Per-token logprobs aligned with ``next_tokens`` (one entry per acted
-        # seq). Each entry is ``(sampled_logprob, top_ids, top_vals)`` or
-        # ``None`` when the seq did not request logprobs. Empty on the common
-        # (no-logprobs) path so it adds nothing to the encoded payload.
-        self.logprobs = []
-        # Prompt-token logprobs, keyed by seq_id, sent once when a seq finishes
-        # prefill. Each value is a list
-        # (per prompt position: ``None`` or ``(token_id, logprob, ids, vals)``).
-        self.prompt_logprobs = {}
-        # Sleep-mode command result (dict) from a column driver; ``None`` on
-        # every ordinary output package.
-        self.control_ack = None
 
     def is_input_empty(self) -> bool:
         """True iff this package carries no front-end => worker work.
@@ -306,11 +286,8 @@ class zmqComm:
         """Block for the last stage's next :meth:`send_logprobs`."""
         return wire.decode_stage_logprobs(self.token_socket.recv(copy=False).buffer)
 
-    def send_output(self, output):
-        self.output_socket.send(wire.encode_output(output), copy=False)
-
-    def send_output_bytes(self, data: bytes):
-        """An output message already encoded (see ``wire.encode_output``)."""
+    def send_output(self, data: bytes):
+        """Send an output message the engine core encoded."""
         self.output_socket.send(data, copy=False)
 
     def _get_sender(self, socket: "zmq.Socket") -> "queue.SimpleQueue":

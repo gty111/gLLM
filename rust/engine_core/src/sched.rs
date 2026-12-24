@@ -7,7 +7,9 @@
 use crate::config::{Config, ScheduleMethod};
 use crate::kv::{KvCache, MediaClaim};
 use crate::mm_rows::{self, MmRowsConfig, RowRef};
-use crate::plan::{BatchPlan, Collected, LogprobRow, Output, PromptLogprob};
+use gllm_protocol::{LogprobRow, Output, PromptLogprob};
+
+use crate::plan::{BatchPlan, Collected};
 use crate::request::{Extras, Request};
 use crate::{bail, Result};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -208,6 +210,11 @@ fn output_prefix_length(tokens: &[i32], remaining: usize, finish: &[i32], ignore
             return i + 1;
         }
     count
+}
+
+/// Committed tokens as the front end reads them.
+fn wire_tokens(tokens: Vec<i32>) -> Vec<u32> {
+    tokens.into_iter().map(|t| t as u32).collect()
 }
 
 /// Record a prefix lookup's outcome for the request's usage report: the
@@ -496,7 +503,7 @@ impl Core {
     /// Stop scheduling `r` and report it finished.
     fn retire(&mut self, r: u32, out: &mut Output, release: Release<'_>) -> Result<()> {
         let seq_id = self.rq(r).seq_id;
-        out.free_ids.push(seq_id);
+        out.finished.push(seq_id);
         self.follower_frees.push(seq_id);
         self.rq_mut(r).retired = true;
         Self::remove_from(&mut self.decode, r);
@@ -620,9 +627,9 @@ impl Core {
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.push_row(d.seq_id, vec![tok], extras);
-                out.push_prompt_cache(d.seq_id, cache);
-                out.push_prompt(d.seq_id, prompt);
+                out.push_row(d.seq_id, wire_tokens(vec![tok]), extras);
+                out.prompt_cache.extend(cache.map(|usage| (d.seq_id, usage)));
+                out.prompts.extend(prompt.map(|tokens| (d.seq_id, wire_tokens(tokens))));
                 if eos || at_max {
                     self.retire(d.req, &mut out, Release::NextLaunch)?;
                 }
@@ -702,9 +709,9 @@ impl Core {
             self.reqs[d.req as usize] = Some(req);
             res?;
             if computed_prompt {
-                out.push_row(d.seq_id, row[..kept].to_vec(), extras);
-                out.push_prompt_cache(d.seq_id, cache);
-                out.push_prompt(d.seq_id, prompt);
+                out.push_row(d.seq_id, wire_tokens(row[..kept].to_vec()), extras);
+                out.prompt_cache.extend(cache.map(|usage| (d.seq_id, usage)));
+                out.prompts.extend(prompt.map(|tokens| (d.seq_id, wire_tokens(tokens))));
             }
             if finished {
                 let release = match defer.as_deref_mut() {
@@ -835,16 +842,16 @@ impl Core {
 
     fn scheduler_check_aborts(&mut self) -> Result<()> {
         let mut out = Output {
-            errors: std::mem::take(&mut self.pending_errors),
+            errors: std::mem::take(&mut self.pending_errors).into_iter().collect(),
             ..Default::default()
         };
-        for (id, _) in &out.errors {
-            out.free_ids.push(*id);
+        for id in out.errors.keys() {
+            out.finished.push(*id);
             self.abort_ids.remove(id);
         }
         self.sweep_aborts(false, &mut out)?;
         self.sweep_aborts(true, &mut out)?;
-        if !out.free_ids.is_empty() {
+        if !out.finished.is_empty() {
             self.outbox.push(out);
         }
         Ok(())

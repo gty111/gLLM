@@ -28,7 +28,7 @@ fn one() -> f64 {
 
 /// A prompt's segment table, flattened row-major, and the rotary offset of
 /// the positions after the prompt.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Mrope {
     pub table: Vec<i64>,
     pub delta: i64,

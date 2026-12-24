@@ -9,6 +9,7 @@ the ranks of a stage stay in lockstep; later pipeline stages follow the
 plans their column's first-stage rank sends them.
 """
 
+import json
 import logging
 import os
 import sys
@@ -20,6 +21,7 @@ import torch
 import torch.distributed as dist
 from logger import logger
 
+from gllm._engine_core import encode_reply
 from gllm.distributed import wire
 from gllm.distributed.comm import IPCPackage, zmqComm
 from gllm.distributed.parallel_state import (
@@ -652,17 +654,12 @@ class Worker(TorchProfilerMixin):
         if dropped:
             cum.abort_ids = [seq_id for seq_id in cum.abort_ids if seq_id not in dropped]
             if self._polls_frontend():
-                pkg = IPCPackage([])
-                pkg.free_ids = dropped
-                self.comm.send_output(pkg)
+                self.comm.send_output(encode_reply(finished=dropped))
 
     def _send_request_errors(self, errors) -> None:
         """Answer requests no scheduler will see: ``seq_id -> (code, message)``."""
-        pkg = IPCPackage([])
-        pkg.free_ids = list(errors)
-        pkg.request_errors = {seq_id: msg for seq_id, (_, msg) in errors.items()}
-        pkg.request_error_codes = {seq_id: code for seq_id, (code, _) in errors.items()}
-        self.comm.send_output(pkg)
+        self.comm.send_output(encode_reply(
+            errors=[(seq_id, code, message) for seq_id, (code, message) in errors.items()]))
 
     def _translate_control_cmd(self, control_cmd):
         """rank-0-only string -> (code, data) translation for broadcast."""
@@ -770,9 +767,7 @@ class Worker(TorchProfilerMixin):
         ack = self._run_memory_cmd(code, tags)
         self._sync_memory_cmd(ack)
         if self._polls_frontend():
-            pkg = IPCPackage([])
-            pkg.control_ack = ack
-            self.comm.send_output(pkg)
+            self.comm.send_output(encode_reply(control_ack=json.dumps(ack)))
 
     def _run_memory_cmd(self, code: int, tags) -> dict:
         """Release (sleep) or restore (wake) this rank's tagged GPU memory."""

@@ -1000,14 +1000,13 @@ class RustDriver:
         if self.host_buffers is None:
             outputs = self.core.take_outputs()
         else:
-            from gllm.distributed.wire import decode_output
+            from frontend_wire import decode_output
 
             outputs = []
-            for data, _ in self.core.take_output_packages():
+            for data in self.core.take_output_packages():
                 self.trace.packages.append(bytes(data))
                 pkg = decode_output(data)
-                outputs.append((pkg.act_schedule_ids, pkg.next_tokens, pkg.free_ids,
-                                list((pkg.request_errors or {}).items())))
+                outputs.append((pkg.seq_ids, pkg.tokens, pkg.finished, list(pkg.errors.items())))
         for seq_ids, tokens, free_ids, errors in outputs:
             self.trace.record(seq_ids, tokens, free_ids, dict(errors))
         # A request is dropped once, and only if no plan ever admitted it.

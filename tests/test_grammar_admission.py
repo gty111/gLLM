@@ -8,8 +8,7 @@ import pytest
 
 import gllm.structured_output as so
 import gllm.workers.worker as worker_mod
-from gllm.distributed import wire
-from gllm.distributed.comm import IPCPackage
+from frontend_wire import decode_output, encode_input
 from gllm.runtime.sequence import GenerationSequence
 from gllm.workers.worker import COMPILE_GRAMMAR_CMD, Worker
 
@@ -53,10 +52,7 @@ def _seq(seq_id, schema=None):
 
 
 def _frame(*seqs, aborts=()):
-    pkg = IPCPackage(list(seqs))
-    pkg.abort_ids = list(aborts)
-    pkg.log = None
-    return wire.encode_input(pkg)
+    return encode_input(seqs, aborts, log=None)
 
 
 def _rank(monkeypatch, polls, tp_rank, pp_size=1):
@@ -72,7 +68,7 @@ def _rank(monkeypatch, polls, tp_rank, pp_size=1):
     worker.inbox = []
     worker.comm = SimpleNamespace(
         recv_input_frame=lambda: worker.inbox.pop(0) if worker.inbox else None,
-        send_output=worker.sent.append,
+        send_output=lambda data: worker.sent.append(decode_output(data)),
         broadcast_control_cmd=lambda code, data: worker.staged.append((code, data)),
     )
     worker._polls_frontend = lambda: polls
@@ -113,9 +109,9 @@ def test_other_requests_run_while_a_grammar_compiles(driver, slow):
 def test_bad_constraints_are_refused(driver, slow):
     slow.release.set()
     driver.inbox = [_frame(_seq(1, '{"type":"bad"}'), _seq(2, '{"title":"broken"}'), _seq(3))]
-    _until(driver, lambda: sum(len(p.free_ids) for p in driver.sent) == 2)
+    _until(driver, lambda: sum(len(p.finished) for p in driver.sent) == 2)
     assert driver.admitted == [3] and not driver._compiling
-    codes = {k: v for p in driver.sent for k, v in p.request_error_codes.items()}
+    codes = {k: v for p in driver.sent for k, v in p.error_codes.items()}
     assert codes == {1: "invalid_request", 2: "invalid_request"}
 
 
@@ -124,7 +120,7 @@ def test_abort_of_a_held_request_is_answered(driver, slow):
     driver.recv_ipc_package()
     driver.inbox = [_frame(aborts=[1, 9])]
     driver.recv_ipc_package()
-    assert [p.free_ids for p in driver.sent] == [[1]]
+    assert [p.finished for p in driver.sent] == [[1]]
     assert driver.aborted == [9] and not driver._compiling
     slow.release.set()
     driver.recv_ipc_package()
@@ -158,7 +154,7 @@ def test_tp_peer_admits_in_the_drivers_order(monkeypatch, slow, pp_size):
     while driver._compiling and time.monotonic() < deadline:
         step()
     assert driver.admitted == [2, 1]
-    assert [sorted(p.free_ids) for p in driver.sent] == [[4], [3]] and peer.sent == []
+    assert [sorted(p.finished) for p in driver.sent] == [[4], [3]] and peer.sent == []
     # Later stages hear of each held request in time to compile alongside.
     expected = [] if pp_size == 1 else [
         (COMPILE_GRAMMAR_CMD, [schema, None, [0]])

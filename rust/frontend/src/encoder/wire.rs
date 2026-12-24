@@ -131,7 +131,7 @@ pub enum Command {
         num_tokens: u64,
         grid: Vec<i64>,
         content_hash: ByteBuf,
-        tensors: Vec<crate::wire::Tensor>,
+        tensors: Vec<gllm_protocol::Tensor>,
         token: u64,
     },
     /// Tell the LM the job failed (it re-dispatches).

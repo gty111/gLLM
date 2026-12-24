@@ -6,8 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from gllm.distributed.comm import IPCPackage
-from gllm.distributed.wire import decode_input, encode_input
+from frontend_wire import records
 from gllm.layers import sampler as sampler_module
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sequence import GenerationSequence
@@ -26,7 +25,7 @@ def make_seq(tokens, requested=None, context=262144):
 
 def received(tokens, requested=None, context=262144):
     """A request as the worker receives it from the front end."""
-    return decode_input(encode_input(IPCPackage([make_seq(tokens, requested, context)]))).schedule_lists[0]
+    return records([make_seq(tokens, requested, context)])[0]
 
 
 def test_default_budget_survives_cache_progress_and_preemption():

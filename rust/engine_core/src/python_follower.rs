@@ -13,8 +13,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
-use crate::python_wire::structured_tuple;
-use crate::wire_in::{Register, Structured, decode_registers};
+use gllm_protocol::{Register, Structured};
+
+use crate::python_request::structured_tuple;
 
 /// A later stage's record of one request: every field of a
 /// `GenerationSequence` the sampler, the repetition-penalty mask and prompt
@@ -27,7 +28,7 @@ pub struct FollowerSeq {
     #[pyo3(get)]
     prompt_len: usize,
     #[pyo3(get)]
-    finish_tokens: Vec<i64>,
+    finish_tokens: Vec<u32>,
     #[pyo3(get)]
     ignore_eos: bool,
     #[pyo3(get)]
@@ -48,7 +49,7 @@ pub struct FollowerSeq {
     structured_output: Py<PyAny>,
     structured: Option<Structured>,
     #[pyo3(get)]
-    token_ids: Option<Vec<i64>>,
+    token_ids: Option<Vec<u32>>,
     /// The request slot it holds, while admitted.
     #[pyo3(get, set, name = "_req")]
     req: Option<u32>,
@@ -138,7 +139,7 @@ impl Followers {
 
     /// Keep the records of msgpack-encoded `Register`s; returns them.
     fn register(&mut self, py: Python<'_>, registers: &[u8]) -> PyResult<Vec<Py<FollowerSeq>>> {
-        decode_registers(registers)
+        Register::decode_all(registers)
             .map_err(PyValueError::new_err)?
             .into_iter()
             .map(|reg| {

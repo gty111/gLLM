@@ -28,8 +28,8 @@ use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 
 use super::discovery::{self, Change};
 use super::wire::{Key, MmItemMeta};
-use crate::backend::media_id;
-use crate::mrope::{self, Mrope, MropeSpec};
+use gllm_protocol::media::media_id;
+use gllm_protocol::mrope::{self, Mrope, MropeSpec};
 
 /// Encoder jobs dispatched but not finished (bounds the encoders' queues).
 const MAX_INFLIGHT_ITEMS: usize = 32;

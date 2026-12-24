@@ -107,7 +107,7 @@ def test_missing_placeholder_is_an_error():
 def test_request_carries_the_front_end_table():
     import msgspec
 
-    from gllm.distributed.wire import Input, Mrope, Request, decode_input
+    from frontend_wire import Input, Mrope, Request, decode_input
 
     req = Request(7, [1, 9, 9, 9, 9, 2], [0], 4, 4, 64, False, 1.0, 1.0, 1, 1.0,
                   mrope=Mrope([1, 1, 2, 2, 0], -2))

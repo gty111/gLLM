@@ -12,7 +12,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
 
-use crate::wire_in::{self, MediaItem, Tensor};
+use gllm_protocol::{Input, MediaItem, Register, Request, Structured, Tensor};
 
 /// One decoded request, the worker's record of it until it finishes.
 ///
@@ -23,7 +23,7 @@ use crate::wire_in::{self, MediaItem, Tensor};
 /// `output_len`) and set `hash_token_ids`. Other attributes go to the instance dict.
 #[pyclass(module = "gllm._engine_core", dict, weakref)]
 pub struct WireRequest {
-    pub(crate) req: wire_in::Request,
+    pub(crate) req: Request,
     #[pyo3(get, set)]
     prompt_len: usize,
     #[pyo3(get, set)]
@@ -39,7 +39,7 @@ pub struct WireRequest {
 }
 
 impl WireRequest {
-    fn new(py: Python<'_>, req: wire_in::Request) -> Self {
+    fn new(py: Python<'_>, req: Request) -> Self {
         let n = req.token_ids.len();
         WireRequest {
             req,
@@ -100,57 +100,14 @@ impl WireRequest {
         self.req.seq_id
     }
 
-    /// Rebuild a pickled record (see `__getnewargs__`).
-    #[new]
-    fn py_new(py: Python<'_>, data: &[u8]) -> PyResult<Self> {
-        Ok(Self::new(py, wire_in::Request::decode(data).map_err(PyValueError::new_err)?))
-    }
-
-    fn __getnewargs__<'py>(&self, py: Python<'py>) -> (Bound<'py, PyBytes>,) {
-        (PyBytes::new(py, &self.req.encode()),)
-    }
-
-    fn __getstate__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-        let py = slf.py();
-        let dict = slf.getattr("__dict__")?;
-        let me = slf.borrow();
-        (
-            me.prompt_len,
-            me.raw_prompt_len,
-            me.structured_output.clone_ref(py),
-            me.mm_contents.clone_ref(py),
-            me.mm_items.clone_ref(py),
-            dict,
-        )
-            .into_pyobject(py)
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn __setstate__(
-        slf: &Bound<'_, Self>,
-        state: (usize, usize, Py<PyAny>, Py<PyAny>, Py<PyAny>, Bound<'_, PyAny>),
-    ) -> PyResult<()> {
-        let (prompt_len, raw_prompt_len, structured_output, mm_contents, mm_items, dict) = state;
-        {
-            let mut me = slf.borrow_mut();
-            me.prompt_len = prompt_len;
-            me.raw_prompt_len = raw_prompt_len;
-            me.structured_output = structured_output;
-            me.mm_contents = mm_contents;
-            me.mm_items = mm_items;
-        }
-        slf.getattr("__dict__")?.call_method1("update", (dict,))?;
-        Ok(())
-    }
-
     /// The prompt, as a new list on every read.
     #[getter]
-    fn token_ids(&self) -> Vec<i32> {
+    fn token_ids(&self) -> Vec<u32> {
         self.req.token_ids.clone()
     }
 
     #[setter]
-    fn set_token_ids(&mut self, ids: Vec<i32>) {
+    fn set_token_ids(&mut self, ids: Vec<u32>) {
         self.req.token_ids = ids;
     }
 
@@ -159,7 +116,7 @@ impl WireRequest {
     }
 
     #[getter]
-    fn finish_tokens(&self) -> Vec<i32> {
+    fn finish_tokens(&self) -> Vec<u32> {
         self.req.finish_tokens.clone()
     }
 
@@ -232,12 +189,12 @@ impl WireRequest {
 
     /// The prompt as the prefix cache keys it, when it differs (media).
     #[getter]
-    fn hash_token_ids(&self) -> Option<Vec<i64>> {
+    fn hash_token_ids(&self) -> Option<Vec<u32>> {
         self.req.hash_token_ids.clone()
     }
 
     #[setter]
-    fn set_hash_token_ids(&mut self, ids: Option<Vec<i64>>) {
+    fn set_hash_token_ids(&mut self, ids: Option<Vec<u32>>) {
         self.req.hash_token_ids = ids;
     }
 
@@ -297,7 +254,7 @@ pub fn decode_input(
     // (decoding runs no Python code and copies everything it keeps), so the
     // bytes cannot change or go away under it.
     let bytes = unsafe { std::slice::from_raw_parts(cells.as_ptr().cast::<u8>(), cells.len()) };
-    let msg = wire_in::decode_input(bytes).map_err(PyValueError::new_err)?;
+    let msg = Input::decode(bytes).map_err(PyValueError::new_err)?;
     drop(buf);
     let requests = msg
         .requests
@@ -307,11 +264,36 @@ pub fn decode_input(
     Ok((requests, msg.aborts, msg.control.map(|c| (c.cmd, c.tags)), msg.log))
 }
 
+/// The registrations of admitted requests, for the later pipeline stages;
+/// empty without any.
+#[pyfunction]
+pub fn encode_registers<'py>(py: Python<'py>, reqs: Vec<PyRef<'py, WireRequest>>) -> Bound<'py, PyBytes> {
+    let regs: Vec<Register> = reqs
+        .iter()
+        .map(|r| Register {
+            seq_id: r.req.seq_id,
+            prompt_token_ids: r.req.token_ids[..r.prompt_len].to_vec(),
+            prompt_len: r.prompt_len,
+            finish_tokens: r.req.finish_tokens.clone(),
+            ignore_eos: r.req.ignore_eos,
+            output_len: r.req.output_len as usize,
+            temperature: r.req.temperature,
+            top_p: r.req.top_p,
+            top_k: r.top_k(),
+            repetition_penalty: r.req.repetition_penalty,
+            raw_prompt_len: r.raw_prompt_len,
+            keep_prompt: r.req.repetition_penalty != 1.0,
+            structured: r.req.structured.clone(),
+        })
+        .collect();
+    PyBytes::new(py, &if regs.is_empty() { Vec::new() } else { Register::encode_all(&regs) })
+}
+
 /// An output constraint as `(schema, tag, think_start, think_end, thinking,
 /// allow_think_start, prefix_tail)`.
 pub(crate) fn structured_tuple<'py>(
     py: Python<'py>,
-    s: Option<&crate::wire_in::Structured>,
+    s: Option<&Structured>,
 ) -> PyResult<Option<Bound<'py, PyTuple>>> {
     s.map(|s| {
         (
