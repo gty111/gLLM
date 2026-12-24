@@ -295,13 +295,19 @@ class CoreWorker(Worker):
     # ---- dedicated single-request offline prefill/decode ----------------
 
     def _pd_cache(self):
+        from gllm.transfer.pd_connector import checkpoint_id
+
         mr = self.model_runner
         mm = mr.memory_manager
         if (self._dp or self._pipelined or get_world_size() != 1 or mr.mtp_enabled or mr.enable_prefix_caching
                 or mr.use_mm or self._state_segment is not None or mm.use_mla
                 or mm.segment.index_head_dim or getattr(mr, "dspark_enabled", False)):
             raise ValueError("PD handoff requires a dedicated plain GQA worker")
-        return mm.segment, (str(mr.model_path), mm.dtype)
+        if mr.model_loader.load_format != "auto":
+            raise ValueError("PD requires checkpoint weights, not dummy loading")
+        if not hasattr(self, "_pd_checkpoint"):
+            self._pd_checkpoint = checkpoint_id(mr)
+        return mm.segment, (self._pd_checkpoint, mm.dtype)
 
     def _check_pd_budget(self, prompt_len: int, output_len: int) -> None:
         # The wire budget is already resolved, but each worker has its own limit.
@@ -338,7 +344,7 @@ class CoreWorker(Worker):
         ticket = self.core.pd_ready()
         if ticket is None:
             raise RuntimeError("no retryable prefill")
-        committed = manager.transfer(self.core, ticket, pack)
+        committed = manager.transfer(self.core, ticket, pack, checkpoint=self._pd_checkpoint)
         self._publish()  # drain the released P slot only after ACK
         return committed
 
@@ -352,9 +358,13 @@ class CoreWorker(Worker):
 
         unpack = partial(unpack_prompt_kv, *self._pd_cache())
 
+        def validate(prompt):
+            if prompt.checkpoint != self._pd_checkpoint:
+                raise ValueError("incompatible model checkpoint")
+            self._check_pd_budget(prompt.prompt_len, prompt.output_len)
+
         def register(seq_id, prompt):
             limit = self.model_runner.model_max_length
-            self._check_pd_budget(prompt.prompt_len, prompt.output_len)
             # Rust stages y1 as the first decode input. The runner record
             # describes the original prompt, just as in ordinary admission.
             request = Request(
@@ -365,7 +375,7 @@ class CoreWorker(Worker):
             )
             self._waiting[seq_id] = WireRequest(encode_raw(request))
 
-        committed = manager.receive(self.core, unpack, register=register)
+        committed = manager.receive(self.core, unpack, validate=validate, register=register)
         if committed:
             self._publish()  # publish y1 once, before any decode step
             while not self.core.idle():

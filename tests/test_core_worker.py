@@ -791,6 +791,9 @@ def _pd_worker(pages, *, model_path="checkpoint", dummy=0):
     runner = _Runner(pages)
     runner.enable_prefix_caching = False
     runner.model_path = model_path
+    runner.model_loader = SimpleNamespace(load_format="auto")
+    runner.model = torch.nn.Linear(1, 1, bias=False, dtype=torch.bfloat16)
+    runner.model.load_state_dict({"weight": torch.tensor([[1.]])})
     runner.dummy = dummy
     mm = runner.memory_manager
     mm.dummy_page = dummy
@@ -831,8 +834,10 @@ def _pd_worker_child(endpoint, prompt, mode):
         patch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
         path = "other" if mode == "mismatch" else "checkpoint"
         worker = _pd_worker(3 if mode in ("short", "stall") else 5, model_path=path, dummy=2)
+        if mode == "weights":
+            worker.model_runner.model.load_state_dict({"weight": torch.tensor([[2.]])})
         if mode == "context":
-            worker.model_runner.model_max_length = len(prompt)
+            worker.model_runner.model_max_length = len(prompt) + 1
         if mode == "unknown":
             from gllm.disagg.pd_manager import HandoffUnknown
             from gllm.transfer import pd_connector
@@ -877,10 +882,10 @@ def _pd_worker_child(endpoint, prompt, mode):
         else:
             assert accepted is (None if mode == "terminal" else False)
             assert not worker.sent and not worker.model_runner.forwards
-            if mode == "mismatch":
-                assert "incompatible model" in str(endpoint.copy_error)
+            if mode in ("mismatch", "weights"):
+                assert "incompatible model" in endpoint.rejection_reason
             if mode == "context":
-                assert "context window" in str(endpoint.copy_error)
+                assert "context window" in endpoint.rejection_reason
 
 
 def _pd_worker_attempt(worker, seq, prompt, mode):
@@ -919,6 +924,8 @@ def test_pd_handoff_worker_rejected_admission_preserves_source(monkeypatch):
 
 @pytest.mark.core
 def test_pd_handoff_worker_retry_and_decode(monkeypatch):
+    from gllm.transfer import pd_connector
+
     monkeypatch.setattr(core_worker, "InputData", _InputData)
     worker = _pd_worker(4)
     prompt = list(range(11, 43))
@@ -926,8 +933,11 @@ def test_pd_handoff_worker_retry_and_decode(monkeypatch):
     assert not _pd_worker_attempt(worker, seq, prompt, "short")
     ticket = worker.core.pd_ready()
     assert ticket is not None and worker.core.num_free_pages() == 1
-    assert not _pd_worker_attempt(worker, None, prompt, "mismatch")
-    assert not _pd_worker_attempt(worker, None, prompt, "context")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pd_connector, "pack_prompt_kv", lambda *_: pytest.fail("unexpected reserved"))
+        for mode in ("weights", "context", "mismatch"):
+            assert not _pd_worker_attempt(worker, None, prompt, mode)
     assert worker.core.pd_ready() == ticket and worker._waiting == {7: seq}
     assert _pd_worker_attempt(worker, None, prompt, "commit")
     assert not worker.sent and len(worker.model_runner.forwards) == 1
@@ -973,6 +983,30 @@ def test_pd_handoff_worker_rejects_media(external):
                   [(42, 1, 1, 2)], ([1], [0], [0]), [(1, 2)], None)
     with pytest.raises(ValueError, match="greedy"):
         worker.run_pd_prefill(None, seq)
+    _pd_drained(worker)
+
+
+def test_pd_handoff_checkpoint_roundtrip(tmp_path, monkeypatch):
+    path = tmp_path / "weights.pt"
+    source = _pd_worker(4)
+    target = _pd_worker(4)
+    torch.save(source.model_runner.model.state_dict(), path)
+    target.model_runner.model.load_state_dict(torch.load(path, weights_only=True))
+    identity = source._pd_cache()[1]
+    assert target._pd_cache()[1] == identity
+
+    monkeypatch.setattr(source.model_runner.model, "state_dict", lambda: pytest.fail("rehash"))
+    assert source._pd_cache()[1] == identity
+
+
+def test_pd_handoff_worker_rejects_dummy_before_using_pipe():
+    worker = _pd_worker(4)
+    worker.model_runner.model_loader.load_format = "dummy"
+    seq, = _wire([GenerationSequence(7, [11], [], 3, temperature=0)])
+    with pytest.raises(ValueError, match="dummy"):
+        worker.run_pd_prefill(None, seq)
+    with pytest.raises(ValueError, match="dummy"):
+        worker.run_pd_decode(None)
     _pd_drained(worker)
 
 
@@ -1043,7 +1077,7 @@ def test_pd_handoff_worker_uncertain_copy_is_not_retryable(monkeypatch):
 
 
 @pytest.mark.parametrize("invalid", [{"tp_size": 2}, {"enable_prefix_caching": True},
-                                     {"speculative_backend": "mtp"}])
+                                     {"speculative_backend": "mtp"}, {"load_format": "dummy"}])
 def test_pd_handoff_worker_offline_config_guard(invalid):
     from gllm.disagg.pd_manager import build_pd_worker
     from gllm.runtime.config import EngineConfig

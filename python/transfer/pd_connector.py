@@ -1,6 +1,7 @@
 """Synchronous prompt KV snapshots for Rust-owned GQA pages."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 from math import prod
 from typing import Optional, Sequence
 
@@ -8,6 +9,22 @@ import torch
 
 from gllm.disagg.pd_manager import HandoffUnknown
 from gllm.runtime.memory_manager import Segment
+
+
+def checkpoint_id(runner) -> str:
+    """Fingerprint loaded state once per immutable offline worker, not the files on disk."""
+    state = runner.model.state_dict()
+    if not state:
+        raise ValueError("PD requires loaded model weights")
+    digest = sha256()
+    digest.update(repr((str(runner.model_path), runner.memory_manager.dtype)).encode())
+    for name, tensor in sorted(state.items()):
+        digest.update(repr((name, tuple(tensor.shape), tensor.dtype)).encode())
+        # Bound host staging even for a large BF16 embedding table.
+        raw = tensor.reshape(-1).contiguous().view(torch.uint8)
+        for chunk in raw.split(8 << 20):
+            digest.update(chunk.cpu().numpy())
+    return digest.hexdigest()
 
 
 @dataclass

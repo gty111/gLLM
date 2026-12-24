@@ -22,6 +22,7 @@ class Prompt(NamedTuple):
     output_len: int
     ignore_eos: bool
     page_size: int
+    checkpoint: Optional[str] = None
 
     @property
     def prompt_len(self) -> int:
@@ -97,7 +98,7 @@ class PDManager:
             raise ValueError("unexpected handoff reply")
         return True
 
-    def transfer(self, core, ticket, pack) -> bool:
+    def transfer(self, core, ticket, pack, *, checkpoint: Optional[str] = None) -> bool:
         """True confirms ownership, not output delivery. False leaves P in charge.
 
         Inspect rejection_reason or copy_error before deciding on a fresh attempt.
@@ -106,7 +107,7 @@ class PDManager:
             attempt = uuid4().int
             pages, metadata = core.pd_export(ticket, attempt)
             try:
-                committed = self._send_prompt((ticket, attempt), Prompt(*metadata), pages, pack)
+                committed = self._send_prompt((ticket, attempt), Prompt(*metadata, checkpoint), pages, pack)
                 core.pd_resolve(ticket, attempt, committed)
                 return committed
             except Exception as exc:
@@ -119,7 +120,7 @@ class PDManager:
         with self._take_endpoint():
             self.conn.send((None, None))
 
-    def receive(self, core, unpack, *, register=None) -> Optional[bool]:
+    def receive(self, core, unpack, *, validate=None, register=None) -> Optional[bool]:
         """D: reserve first, publish only after unpack completes synchronously."""
         with self._take_endpoint():
             key, prompt = self._recv()
@@ -128,6 +129,13 @@ class PDManager:
             ticket, _ = key
 
             def copy(pages, n, size, capacity):
+                # Rust has checked conflicts. A refusal here releases its private
+                # reservation before the peer sees a reply. No writes can have started.
+                if validate is not None:
+                    try:
+                        validate(prompt)
+                    except ValueError as exc:
+                        raise HandoffRejected(str(exc)) from exc
                 self.conn.send((key, "reserved"))
                 received, kind, payload = self._recv()
                 if received != key or kind not in ("cancel", "data"):
@@ -148,9 +156,9 @@ class PDManager:
                     raise _CopyFailed from exc
 
             try:
-                committed = core.pd_import(ticket[0], prompt, copy)
+                # Only the pipe carries the checkpoint identity.
+                committed = core.pd_import(ticket[0], prompt[:-1], copy)
             except HandoffRejected as exc:
-                # Rust's admission checks ran before allocation or the callback.
                 self.rejection_reason = str(exc)
                 self.conn.send((key, "rejected", self.rejection_reason))
                 return False
@@ -178,6 +186,8 @@ def build_pd_worker(config, emit):
     Call on each side before starting the handoff timeout. The caller owns
     process lifetime and collects ordinary encoded output packages via emit.
     """
+    if config.load_format != "auto":
+        raise ValueError("offline PD requires checkpoint weights, not dummy loading")
     if (config.tp_size, config.pp_size, config.dp_size) != (1, 1, 1) or (
         config.enable_prefix_caching or config.disagg_config is not None
         or config.mtp_enabled or config.speculative_backend != "none"
