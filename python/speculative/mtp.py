@@ -31,7 +31,7 @@ from gllm.runtime.input_data import InputData, RowLayout
 from gllm.runtime.input_kernels import RowField
 from gllm.runtime.sequence import GenerationSequence
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
-from gllm.speculative.sampling_kernels import (
+from gllm.layers.sampling_kernels import (
     ProposalDist,
     accept_and_draw,
     cutoff_mass,

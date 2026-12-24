@@ -928,6 +928,9 @@ class ModelRunner(
         else:
             with self.flashinfer_autotune():
                 self.profile_run()
+        if is_last_pp_rank():
+            self.sampler.warm_up(self.memory_manager.vocab_size, self.model_loader.dtype,
+                                 self.output_hidden_states.device)
         # The runtime headroom the rest of the arena must leave: one eager
         # forward at the peak shape (a batch the graphs cannot take falls back
         # to it) with a speculative step's tensors, measured on its own. The

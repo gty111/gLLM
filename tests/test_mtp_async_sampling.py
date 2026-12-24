@@ -13,13 +13,15 @@ from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.relay import DraftSeeds
-from gllm.speculative.sampling_kernels import (
+from gllm.layers.sampling_kernels import (
     ProposalDist,
+    _cutoff_draw,
     _cutoff_mass_torch,
     cutoff_mass,
     cutoff_mass_draw,
     draw,
     draw_seeds,
+    sample,
 )
 from mtp_reference import (
     assert_drawn,
@@ -397,7 +399,8 @@ def test_target_temperature_gate_matches_real_ordinary_entry(
         captured.append(weights.clone())
         return weights.argmax(-1, keepdim=True)
     monkeypatch.setattr(torch, "multinomial", sample)
-    monkeypatch.setattr(sampler_module, "top_k_top_p_sampling_from_probs", None)
+    monkeypatch.setattr(sampler_module, "_fused_top_k_top_p_sample",
+                        sampler_module._top_k_top_p_torch)
     ordinary = sampler_module.Sampler()
     tokens = ordinary.forward_gpu(logits.clone(), data)
     expected = captured[0].clone()
@@ -600,6 +603,53 @@ def test_joint_draw_follows_the_kept_probabilities(dtype, top_k, top_p, shape):
     counts = torch.zeros(vocab, device="cuda")
     for _ in range(repeats):
         tokens = cutoff_mass_draw(batch, ks, ps, draw_seeds(rows, "cuda", generator))[2]
+        counts += torch.bincount(tokens, minlength=vocab)
+    cutoff, mass = _cutoff_mass_torch(probs[None], ks[:1], ps[:1])
+    expected = torch.where(probs >= cutoff, probs.float(), 0.) / mass * rows * repeats
+    support = expected > 0
+    assert counts[~support].sum() == 0
+    chi2 = float(((counts - expected)[support] ** 2 / expected[support]).sum())
+    freedom = int(support.sum()) - 1
+    assert abs(chi2 - freedom) < 5 * (2 * freedom) ** .5
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("sharpness", [1., 4., 12., 40.])
+@pytest.mark.parametrize("top_k,top_p", [(20, 1.), (1000, 1.), (39000, 1.), (300, .999), (-1, 1.)])
+def test_early_stop_draws_the_token_of_the_full_search(dtype, sharpness, top_k, top_p):
+    """Ending the search for a cutoff early never changes the draw: both forms
+    of the kernel agree token by token on the same seeds."""
+    rows, vocab = 4096, 40001
+    generator = torch.Generator("cuda").manual_seed(17)
+    probs = (torch.randn(rows, vocab, device="cuda", generator=generator)
+             * sharpness).to(dtype).softmax(-1)
+    ks = torch.full((rows,), top_k, dtype=torch.int32, device="cuda")
+    ps = torch.full((rows,), top_p, device="cuda")
+    for _ in range(4):
+        seeds = draw_seeds(rows, "cuda", generator)
+        full = cutoff_mass_draw(probs, ks, ps, seeds)[2]
+        assert torch.equal(_cutoff_draw(probs, ks, ps, seeds, (0, 0)), full)
+
+
+@cuda
+@pytest.mark.parametrize("top_k,top_p", [(-1, 1.), (300, 1.), (300, .9)])
+def test_ordinary_sampling_follows_the_kept_probabilities(top_k, top_p):
+    """Chi-square of the draws keyed by the host: rows of a step and steps
+    are independent."""
+    rows, vocab, repeats = 4096, 5000, 128
+    generator = torch.Generator("cuda").manual_seed(11)
+    weights = torch.arange(1, vocab + 1, device="cuda").float().pow(-1.)
+    weights = weights[torch.randperm(vocab, device="cuda", generator=generator)]
+    probs = (weights / weights.sum()).bfloat16()
+    batch = probs.expand(rows, vocab).contiguous()
+    ks = torch.full((rows,), top_k, dtype=torch.int32, device="cuda")
+    ps = torch.full((rows,), top_p, device="cuda", dtype=torch.bfloat16)
+    torch.manual_seed(23)
+    counts = torch.zeros(vocab, device="cuda")
+    for _ in range(repeats):
+        tokens = sample(batch, ks, ps)
+        assert tokens.dtype == torch.int64
         counts += torch.bincount(tokens, minlength=vocab)
     cutoff, mass = _cutoff_mass_torch(probs[None], ks[:1], ps[:1])
     expected = torch.where(probs >= cutoff, probs.float(), 0.) / mass * rows * repeats

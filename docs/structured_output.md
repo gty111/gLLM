@@ -134,8 +134,7 @@ constrained, but these additional strict-shape requirements are not imposed.
 - PP retains its existing in-flight microbatch depth, including mixed batches;
   it does not serialize structured requests. Qwen3.8-27B PP2 has passed the
   online mixed-concurrency suite. PP sampled-token broadcasts require `int64`
-  on both ends, so FlashInfer's `int32` random samples are normalized before
-  communication (greedy argmax already returns `int64`). PP uses full decode
+  on both ends, which random samples and greedy argmax both are. PP uses full decode
   graphs; the existing runner does not enable piecewise prefill graphs with PP.
 - MTP supports structured output, including greedy and rejection sampling.
   Target logits are grammar-masked at each speculative position before

@@ -1,4 +1,4 @@
-"""Fused kernels of speculative sampling.
+"""Fused kernels of sampling, ordinary and speculative.
 
 A sampling distribution keeps the most probable tokens under the joint
 top-k / top-p rule, whole tie groups included, so two numbers describe it:
@@ -20,8 +20,8 @@ _ROW_BLOCK = 4096
 # bfloat16 has 128 values per octave, so 2048 bins reach down to 2**-16 and
 # 4096 to 2**-32, below which even a 400k vocabulary holds less than 1e-4 of
 # the mass. Fewer bins make a pass cheaper, which is what counts over the many
-# rows of an accept; a draft step has few rows and waits for its slowest one,
-# so its passes are made to suffice.
+# rows of an accept; a draw has few rows and waits for its slowest one, so its
+# passes are made to suffice.
 _BINS = 2048
 _DRAW_BINS = 4096
 _HIST_BLOCK = 8192
@@ -136,15 +136,23 @@ def _nth_equal(base, value, nth, VOCAB, BLOCK: tl.constexpr):
     return token
 
 
-@triton.jit
-def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, cutoff, mass, tokens, VOCAB,
+@triton.jit(do_not_specialize=["seed0", "seed1"],
+            do_not_specialize_on_alignment=["top_ks", "top_ps"])
+def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, seed0, seed1, cutoff, mass,
+                        tokens, VOCAB,
                         ONE: tl.constexpr, BF16: tl.constexpr, BINS: tl.constexpr,
-                        BLOCK: tl.constexpr):
+                        BLOCK: tl.constexpr, STATS: tl.constexpr):
     """:func:`_cutoff_kernel` and a token drawn from what each row keeps.
 
     The draw inverts the running mass of the same histogram, which gives a
     value, and then takes any of the tokens that share it: two random numbers
-    a row. The first pass nearly always settles both."""
+    a row. The first pass nearly always settles both, but for a large top-k
+    whose last tokens hold next to nothing. Without ``STATS`` only the token
+    is wanted, and a pass ends the search once the mass still below it could
+    not change the drawn value.
+
+    A row's random numbers come from its entry of ``seeds``, or without them
+    from its counters under the key ``seed0``, ``seed1``."""
     row = tl.program_id(0).to(tl.int64)
     base = bits + row * stride
     k = tl.load(top_ks + row)
@@ -153,9 +161,13 @@ def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, cutoff, mass, token
     limit_p = (p > 0) & (p < 1)
     k = tl.where(limit_k, k, VOCAB + 1)
     p = tl.where(limit_p, p, float("inf"))
-    seed = tl.load(seeds + row)
     words = tl.arange(0, 2)
-    uniforms = _uniform(_uniform_bits(words, seed.to(tl.int32), (seed >> 32).to(tl.int32)))
+    if seeds is not None:
+        seed = tl.load(seeds + row)
+        random = _uniform_bits(words, seed.to(tl.int32), (seed >> 32).to(tl.int32))
+    else:
+        random = _uniform_bits(2 * tl.program_id(0) + words, seed0, seed1)
+    uniforms = _uniform(random)
     u = _pick(uniforms, words, 0)
 
     bins = tl.arange(0, BINS)
@@ -196,6 +208,16 @@ def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, cutoff, mass, token
             else:
                 kept = tl.sum(row_sum, 0)
                 state = 1
+            if not STATS:
+                if (state == 0) & (u * end >= above):
+                    # The kept mass lies between what is counted and the whole
+                    # row's, widened by the rounding of the two sums.
+                    most = tl.maximum(tl.sum(row_sum, 0), end) * 1.00001
+                    low = tl.min(tl.where((totals >= u * end) & (hist > 0), bins, BINS), 0)
+                    high = tl.min(tl.where((totals >= u * most) & (hist > 0), bins, BINS), 0)
+                    if (low == high) & (high < BINS):
+                        kept = end
+                        state = 1
             if (state == 1) & (u * kept < above):
                 restart = 1  # The drawn value lies in an earlier pass.
         if restart == 1:
@@ -204,10 +226,10 @@ def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, cutoff, mass, token
         else:
             # The rarest value so far stands in where rounding puts the target
             # past the end.
-            low = tl.max(tl.where(hist > 0, bins, -1), 0)
-            if low >= 0:
-                value = top - low
-                ties = _pick(hist, bins, low)
+            rarest = tl.max(tl.where(hist > 0, bins, -1), 0)
+            if rarest >= 0:
+                value = top - rarest
+                ties = _pick(hist, bins, rarest)
             if state == 1:
                 hit = tl.min(tl.where((totals >= u * kept) & (hist > 0), bins, BINS), 0)
                 if hit < BINS:
@@ -219,8 +241,9 @@ def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, cutoff, mass, token
             top -= BINS
             above = end
     nth = tl.minimum((_pick(uniforms, words, 1) * ties.to(tl.float32)).to(tl.int32) + 1, ties)
-    tl.store(cutoff + row, cut)
-    tl.store(mass + row, kept)
+    if STATS:
+        tl.store(cutoff + row, cut)
+        tl.store(mass + row, kept)
     tl.store(tokens + row, _nth_equal(base, value, nth, VOCAB, BLOCK).to(tl.int64))
 
 
@@ -354,15 +377,30 @@ def cutoff_mass_draw(probs, top_ks, top_ps, seeds):
     if not probs.is_cuda or probs.dtype not in _ONE:
         cutoff, mass = _cutoff_mass_torch(probs, top_ks, top_ps)
         return cutoff, mass, draw(probs, cutoff, seeds)
-    rows, vocab = probs.shape
-    cutoff = torch.empty(rows, dtype=torch.float32, device=probs.device)
+    cutoff = torch.empty(probs.shape[0], dtype=torch.float32, device=probs.device)
     mass = torch.empty_like(cutoff)
-    tokens = torch.empty_like(seeds)
+    return cutoff, mass, _cutoff_draw(probs, top_ks, top_ps, seeds, (0, 0), cutoff, mass)
+
+
+def _cutoff_draw(probs, top_ks, top_ps, seeds, key, cutoff=None, mass=None):
+    rows, vocab = probs.shape
+    tokens = torch.empty(rows, dtype=torch.int64, device=probs.device)
     _cutoff_draw_kernel[(rows,)](
-        probs.view(torch.int16), probs.stride(0), top_ks, top_ps, seeds, cutoff, mass, tokens,
-        vocab, ONE=_ONE[probs.dtype], BF16=probs.dtype == torch.bfloat16, BINS=_DRAW_BINS,
-        BLOCK=_HIST_BLOCK)
-    return cutoff, mass, tokens
+        probs.view(torch.int16), probs.stride(0), top_ks, top_ps, seeds, *key, cutoff, mass,
+        tokens, vocab, ONE=_ONE[probs.dtype], BF16=probs.dtype == torch.bfloat16,
+        BINS=_DRAW_BINS, BLOCK=_HIST_BLOCK, STATS=cutoff is not None)
+    return tokens
+
+
+def sample(probs, top_ks, top_ps):
+    """One token ``[rows]`` per row of ``probs`` under its joint top-k / top-p
+    limits. The key comes from the host's default generator, so a CUDA graph
+    must not capture this: every replay would draw alike."""
+    if not probs.is_cuda or probs.dtype not in _ONE:
+        return cutoff_mass_draw(
+            probs, top_ks, top_ps, draw_seeds(probs.shape[0], probs.device))[2]
+    key = torch.randint(0, 2 ** 31 - 1, (2,)).tolist()
+    return _cutoff_draw(probs, top_ks, top_ps, None, key)
 
 
 def _unit_stride(x: torch.Tensor) -> torch.Tensor:

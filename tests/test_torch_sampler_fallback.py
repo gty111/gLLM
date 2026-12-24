@@ -15,8 +15,7 @@ pytestmark = pytest.mark.core
 
 
 @pytest.mark.parametrize("device", ["cpu"])
-def test_torch_fallback_returns_original_token_ids(monkeypatch, device):
-    monkeypatch.setattr(sampler, "top_k_top_p_sampling_from_probs", None)
+def test_torch_fallback_returns_original_token_ids(device):
     probs = torch.tensor([[0.1, 0.7, 0.2], [0.6, 0.1, 0.3]], device=device)
     result = sampler._fused_top_k_top_p_sample(
         probs, torch.tensor([1, 1], device=device), torch.tensor([1.0, 1.0], device=device)
@@ -57,7 +56,6 @@ def test_torch_fallback_joint_probabilities(
 
     # Inspect the actual distribution, independently of random draw variance.
     monkeypatch.setattr(torch, "multinomial", sample)
-    monkeypatch.setattr(sampler, "top_k_top_p_sampling_from_probs", None)
     probs = torch.tensor([probabilities], device=device, dtype=torch.float32)
     result = sampler._fused_top_k_top_p_sample(
         probs, torch.tensor([k], device=device), torch.tensor([p], device=device),
@@ -68,27 +66,6 @@ def test_torch_fallback_joint_probabilities(
     assert torch.equal(captured[0] > 0, reference > 0)
     assert result.dtype == torch.int64
     assert result.item() == reference.argmax(dim=-1).item()
-
-
-@pytest.mark.parametrize("device", ["cpu"])
-def test_fused_sampling_preserves_flashinfer_delegation(monkeypatch, device):
-    from gllm.layers import sampler
-
-    calls = []
-    def native(probs, top_ks, top_ps, *, filter_apply_order):
-        calls.append((probs, top_ks, top_ps, filter_apply_order))
-        return torch.tensor([1], device=device, dtype=torch.int32)
-
-    monkeypatch.setattr(sampler, "top_k_top_p_sampling_from_probs", native)
-    probs = torch.tensor([[0.25, 0.75]], device=device)
-    ks = torch.tensor([2], device=device)
-    ps = torch.tensor([0.9], device=device)
-    result = sampler._fused_top_k_top_p_sample(probs, ks, ps)
-    assert len(calls) == 1 and calls[0][3] == "joint"
-    torch.testing.assert_close(calls[0][0], probs)
-    torch.testing.assert_close(calls[0][1], ks.to(torch.int32))
-    torch.testing.assert_close(calls[0][2], ps)
-    assert result.dtype == torch.int64 and result.tolist() == [1]
 
 
 def _target_reference(logits, temperature, k, p):
@@ -142,7 +119,7 @@ def test_speculative_target_retains_ties_beyond_proposal_window():
 
 
 def test_proposal_probabilities_follow_token_ids_and_positions():
-    from gllm.speculative.sampling_kernels import ProposalDist
+    from gllm.layers.sampling_kernels import ProposalDist
 
     probs = torch.tensor([
         [[.7, .3, 0., 0., 0.], [.1, 0., .4, .5, 0.]],
@@ -184,7 +161,6 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
         captured.append(weights.clone())
         return weights.argmax(-1, keepdim=True)
     monkeypatch.setattr(torch, "multinomial", sample)
-    monkeypatch.setattr(sampler, "top_k_top_p_sampling_from_probs", None)
     ordinary = sampler.Sampler()
     tokens = ordinary.forward_gpu(logits.clone(), data)
     expected = captured[0]
@@ -203,7 +179,7 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
 @pytest.mark.parametrize("width", [1, 3])
 def test_target_chunking_preserves_batch_temperature_gate(chunk_requests, width):
     from gllm.speculative.mtp import MtpMixin
-    from gllm.speculative.sampling_kernels import ProposalDist
+    from gllm.layers.sampling_kernels import ProposalDist
 
     runner = MtpMixin()
     vocab = 4
@@ -230,7 +206,7 @@ def test_target_chunking_preserves_batch_temperature_gate(chunk_requests, width)
 
 
 @pytest.mark.parametrize("sampled_peer", [False, True])
-def test_target_bf16_mixed_greedy_scaling_tie_matches_ordinary(monkeypatch, sampled_peer):
+def test_target_bf16_mixed_greedy_scaling_tie_matches_ordinary(sampled_peer):
     from types import SimpleNamespace
     seqs = [SimpleNamespace(temperature=.6, top_k=1, top_p=1.),
             SimpleNamespace(temperature=1., top_k=2 if sampled_peer else 1, top_p=1.)]
@@ -239,7 +215,6 @@ def test_target_bf16_mixed_greedy_scaling_tie_matches_ordinary(monkeypatch, samp
                            temperature=torch.tensor([.6, 1.], dtype=torch.bfloat16),
                            top_k=torch.tensor([s.top_k for s in seqs]),
                            top_p=torch.ones(2, dtype=torch.bfloat16))
-    monkeypatch.setattr(sampler, "top_k_top_p_sampling_from_probs", None)
     ordinary = sampler.Sampler()
     tokens = ordinary.forward_gpu(logits.clone(), data)
     flags = data.sample_flags
@@ -297,7 +272,7 @@ def test_target_routing_reads_staged_parameters():
 @pytest.mark.parametrize("k,chunk_requests", [(0, 1), (1, 1), (3, 3)])
 def test_target_accept_draws_from_the_residual_in_every_chunk(k, chunk_requests):
     from gllm.speculative.mtp import MtpMixin
-    from gllm.speculative.sampling_kernels import ProposalDist
+    from gllm.layers.sampling_kernels import ProposalDist
 
     runner = MtpMixin()
     n, width, vocab = 3, k+1, 4

@@ -21,7 +21,7 @@ from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
 from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import apply_speculative_penalties
-from gllm.speculative.sampling_kernels import ProposalDist
+from gllm.layers.sampling_kernels import ProposalDist
 
 
 

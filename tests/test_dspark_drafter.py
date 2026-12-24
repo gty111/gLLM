@@ -145,7 +145,7 @@ def test_sampled_pick_records_the_distribution_it_draws_from():
     """Every draw lies in q's support, at the position it was drawn for, and
     the empirical draw frequencies match q."""
     from gllm.speculative.dspark_drafter import DSparkDrafter
-    from gllm.speculative.sampling_kernels import ProposalDist
+    from gllm.layers.sampling_kernels import ProposalDist
     from mtp_reference import proposal_probs
 
     torch.manual_seed(0)

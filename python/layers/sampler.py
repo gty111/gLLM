@@ -1,13 +1,9 @@
 import numpy as np
 import torch
 
-try:
-    from flashinfer.sampling import top_k_top_p_sampling_from_probs
-except (ImportError, OSError):  # FlashInfer is unavailable on ROCm.
-    top_k_top_p_sampling_from_probs = None
-
 from gllm.runtime.input_data import InputData
 from gllm.layers.repetition_penalty import apply_scaling_penalties
+from gllm.layers.sampling_kernels import sample
 
 
 def _joint_top_k_top_p_probs(
@@ -46,7 +42,7 @@ def _top_k_top_p_torch(
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
 ) -> torch.Tensor:
-    """Apply joint top-k/top-p filtering and sample without FlashInfer."""
+    """Apply joint top-k/top-p filtering and sample with PyTorch."""
     filtered = _joint_top_k_top_p_probs(probs, top_ks, top_ps)
     return torch.multinomial(filtered, 1).squeeze(1)
 
@@ -56,15 +52,10 @@ def _fused_top_k_top_p_sample(
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
 ) -> torch.Tensor:
-    """Use FlashInfer when available, otherwise sample with PyTorch."""
-    if top_k_top_p_sampling_from_probs is None:
+    """One int64 token per row, in one kernel on NVIDIA GPUs."""
+    if not probs.is_cuda or torch.version.hip:
         return _top_k_top_p_torch(probs, top_ks, top_ps)
-    return top_k_top_p_sampling_from_probs(
-        probs.float().contiguous(),
-        top_ks.to(torch.int32),
-        top_ps,
-        filter_apply_order="joint",
-    ).to(torch.int64)  # Same wire dtype as argmax and the PP FutureMap receiver.
+    return sample(probs, top_ks.to(torch.int32), top_ps)
 
 
 class Sampler:
@@ -77,6 +68,15 @@ class Sampler:
         # request, so a step finds its grammar rows without its records.
         self._structured_reqs = np.zeros(0, dtype=bool)
         self._num_structured = 0
+
+    @staticmethod
+    def warm_up(vocab: int, dtype: torch.dtype, device) -> None:
+        """Compile the sampling kernel, so that no request waits for it."""
+        _fused_top_k_top_p_sample(
+            torch.full((1, vocab), 1 / vocab, dtype=dtype, device=device),
+            torch.full((1,), -1, dtype=torch.int32, device=device),
+            torch.ones(1, dtype=dtype, device=device),
+        )
 
     def bind(self, req: int, seq) -> None:
         """``seq`` now holds the core's request slot ``req``."""

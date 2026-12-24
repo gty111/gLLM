@@ -20,7 +20,7 @@ from typing import Any, List, Optional
 
 import torch
 
-from gllm.speculative.sampling_kernels import ProposalDist
+from gllm.layers.sampling_kernels import ProposalDist
 
 
 @dataclass

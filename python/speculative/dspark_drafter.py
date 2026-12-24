@@ -20,7 +20,7 @@ import torch
 
 from gllm.runtime.input_kernels import RowField
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
-from gllm.speculative.sampling_kernels import ProposalDist
+from gllm.layers.sampling_kernels import ProposalDist
 
 
 class DSparkDrafter(Drafter):

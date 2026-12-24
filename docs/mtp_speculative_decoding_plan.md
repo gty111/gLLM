@@ -722,7 +722,7 @@ could continue past the stop token). It now ships `committed[:kept]`.
 > the target accept now share one form of a distribution (the unfiltered
 > probabilities, a cutoff and the kept mass), found by an exact histogram
 > kernel and drawn from by a fused Gumbel-max kernel, for every sampling
-> setting; see `python/speculative/sampling_kernels.py`.
+> setting; see `python/layers/sampling_kernels.py`.
 
 With the per-seq loop gone, what remained was the *distribution transform*
 itself. Measured at this vocab (248k) on H200: `softmax -> top_k_renorm ->
