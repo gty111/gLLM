@@ -334,7 +334,7 @@ class _State:
         self.guard = None
         if self.tokenizer is not None and (self.ctx is None or (
                 self.spec.tag is not None and (self.spec.thinking or self.spec.allow_think_start))):
-            from gllm._offline_tokenizer import ReasoningGuard
+            from gllm._worker import ReasoningGuard
 
             self.guard = ReasoningGuard(
                 self.tokenizer, prefilled=self.spec.thinking, prefix=self.spec.prefix_tail,

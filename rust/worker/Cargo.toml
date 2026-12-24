@@ -1,0 +1,21 @@
+[package]
+name = "gllm-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The Python extension of the gLLM workers (`gllm._worker`)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+gllm-disagg.workspace = true
+gllm-engine-core.workspace = true
+gllm-protocol.workspace = true
+anyhow.workspace = true
+icu_properties = "2.1.2"
+pyo3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing-subscriber.workspace = true

@@ -3,7 +3,7 @@ import numpy as np
 import torch
 
 from gllm.runtime.core_plan import DeviceStep, Plan
-from gllm._engine_core import encode_host_rows, pack_sampling as _pack
+from gllm._worker import encode_host_rows, pack_sampling as _pack
 from gllm.runtime.input_data import InputData, RowLayout, sample_flags
 
 

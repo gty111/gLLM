@@ -5,8 +5,8 @@ field order, so the encoder service need not be Python. They are tiny -- the
 bulk payload (the visual embedding tensor) never travels the control plane;
 it goes GPU->GPU over NIXL (:mod:`gllm.transfer.nixl_transfer`).
 
-Both ends of the job and meta channels are Rust now (the LM coordinator and
-the encoder service, ``rust/frontend/src/encoder``); the encoder's Python GPU
+Both ends of the job and meta channels are Rust (the LM coordinator in
+``rust/disagg``, the encoder service in ``rust/frontend/src/encoder``); the encoder's Python GPU
 worker decodes the jobs the LM sent (:class:`EncoderJob`) and signals over
 NIXL with the notifications below. The job channel (LM -> encoder) carries a
 tagged union, ``[tag, field, ...]`` with tag ``"job"``, ``"target"`` or

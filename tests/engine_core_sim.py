@@ -582,7 +582,7 @@ class RustDriver:
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
                  state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8,
                  logprobs=(), mm_rows_per_slot=None, remote_media=False, host_buffers=None):
-        from gllm._engine_core import EngineCore
+        from gllm._worker import EngineCore
 
         hybrid = {}
         if state is not None:

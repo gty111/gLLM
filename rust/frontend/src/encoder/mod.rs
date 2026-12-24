@@ -1,11 +1,5 @@
-//! Encoder disaggregation control planes: the encoder service (a process
-//! driving one Python GPU worker), the LM side's coordinator, and the
-//! discovery registry both find each other through.
+//! The encoder service of encoder disaggregation: a process driving one
+//! Python GPU worker. Its media preprocessing is the front end's.
 
-pub mod coordinator;
-pub mod paging;
-pub mod discovery;
 pub mod prep;
-pub mod registry;
 pub mod service;
-pub mod wire;

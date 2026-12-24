@@ -3,7 +3,7 @@
 The control plane (discovery, the LM job channel, media preprocessing,
 duplicate jobs) runs in the Rust ``gllm-encoder`` process, which starts this
 worker and drives it over two local ZMQ sockets (msgpack arrays, tag first;
-mirrored in ``rust/frontend/src/encoder/wire.rs``):
+mirrored in ``rust/disagg/src/wire.rs``):
 
     commands  connect(identity, metas) | disconnect(identity)
               encode(job, num_tokens, grid, hash, tensors, token)
@@ -37,7 +37,7 @@ import torch
 import zmq
 from logger import logger
 
-from gllm._offline_tokenizer import nixl_write_pieces
+from gllm._worker import nixl_write_pieces
 from gllm.disagg import protocol
 from gllm.disagg.paging import num_pages, rows_per_page
 from gllm.disagg.protocol import emb_fail_notif, emb_notif, emb_partial_notif

@@ -320,7 +320,7 @@ class DisaggCoordinator:
         )
 
     def setup(self) -> None:
-        from gllm._offline_tokenizer import DisaggControl
+        from gllm._worker import DisaggControl
 
         # Publishes this LM and watches the encoders in the background: text
         # requests serve at once, mm requests queue until an encoder connects.

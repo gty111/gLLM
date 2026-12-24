@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import gllm.structured_output as so
-from gllm._offline_tokenizer import ReasoningGuard
+from gllm._worker import ReasoningGuard
 from gllm.runtime.sequence import GenerationSequence
 
 pytestmark = pytest.mark.core

@@ -1,5 +1,5 @@
 //! The worker's decode of a front-end input message
-//! (`gllm._engine_core.decode_input`).
+//! (`gllm._worker.decode_input`).
 //!
 //! A request decodes into a [`WireRequest`]: its prompt and settings stay
 //! here, and the engine core admits it straight from the record
@@ -21,7 +21,7 @@ use gllm_protocol::{Input, MediaItem, Register, Request, Structured, Tensor};
 /// request with media, the prepared `mm_contents`; the media preparation
 /// may replace the prompt (`token_ids`, `prompt_len`, `raw_prompt_len`,
 /// `output_len`) and set `hash_token_ids`. Other attributes go to the instance dict.
-#[pyclass(module = "gllm._engine_core", dict, weakref)]
+#[pyclass(module = "gllm._worker", dict, weakref)]
 pub struct WireRequest {
     pub(crate) req: Request,
     #[pyo3(get, set)]
@@ -309,3 +309,24 @@ pub(crate) fn structured_tuple<'py>(
     })
     .transpose()
 }
+
+/// The front end's multimodal rotary segment table (flattened) and offset,
+/// for checking against the worker's.
+#[pyfunction]
+#[pyo3(signature = (tokens, images, videos, *, image_token_id, video_token_id, spatial_merge_size, tokens_per_second=1.0, per_frame_video=false))]
+#[allow(clippy::too_many_arguments)]
+pub fn mrope_segments(
+    tokens: Vec<u32>,
+    images: Vec<[i64; 3]>,
+    videos: Vec<[i64; 3]>,
+    image_token_id: u32,
+    video_token_id: u32,
+    spatial_merge_size: i64,
+    tokens_per_second: f64,
+    per_frame_video: bool,
+) -> PyResult<(Vec<i64>, i64)> {
+    let spec = gllm_protocol::mrope::MropeSpec { image_token_id, video_token_id, spatial_merge_size, tokens_per_second, per_frame_video };
+    let m = gllm_protocol::mrope::segments(&tokens, &images, &videos, &spec).map_err(PyValueError::new_err)?;
+    Ok((m.table, m.delta))
+}
+

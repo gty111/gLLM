@@ -1,4 +1,4 @@
-//! A later pipeline stage's request records (`gllm._engine_core.Followers`).
+//! A later pipeline stage's request records (`gllm._worker.Followers`).
 //!
 //! The first stage's engine core admits a request to a slot and ships its
 //! immutable fields once (a msgpack [`Register`]); the plans then name it by
@@ -15,13 +15,13 @@ use pyo3::types::{PyList, PyTuple};
 
 use gllm_protocol::{Register, Structured};
 
-use crate::python_request::structured_tuple;
+use crate::request::structured_tuple;
 
 /// A later stage's record of one request: every field of a
 /// `GenerationSequence` the sampler, the repetition-penalty mask and prompt
 /// logprobs read there. `token_ids` is the prompt when the stage seeds a
 /// repetition-penalty mask from it, else `None`.
-#[pyclass(module = "gllm._engine_core", dict, weakref)]
+#[pyclass(module = "gllm._worker", dict, weakref)]
 pub struct FollowerSeq {
     #[pyo3(get)]
     seq_id: u64,
@@ -104,7 +104,7 @@ fn slot(x: i64, what: &str) -> PyResult<usize> {
 
 /// A later stage's records by request id, and which one each request slot
 /// holds.
-#[pyclass(module = "gllm._engine_core", unsendable)]
+#[pyclass(module = "gllm._worker", unsendable)]
 #[derive(Default)]
 pub struct Followers {
     records: HashMap<u64, Py<FollowerSeq>>,

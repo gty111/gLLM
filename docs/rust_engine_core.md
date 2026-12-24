@@ -355,7 +355,7 @@ The core schedules every model family the engine serves.
 
 ## Checkpoint loading
 
-`weights.rs` reads safetensors shards for the loaders in `python/models`. It
+`rust/worker/src/weights.rs` reads safetensors shards for the loaders in `python/models`. It
 packs the tensors into windows of about 256 MB in file order, this rank's
 layers and experts apart from the rest, and fills a buffer with a window using
 parallel reads. `python/runtime/checkpoint.py` copies windows to the GPU

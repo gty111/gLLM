@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import msgspec
 
-from gllm._engine_core import encode_registers as _encode_registers
+from gllm._worker import encode_registers as _encode_registers
 from gllm.distributed.wire import decode_input
 
 

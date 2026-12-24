@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from frontend_wire import encode_registers
-from gllm._engine_core import FollowerSeq, Followers
+from gllm._worker import FollowerSeq, Followers
 from gllm.runtime.sequence import GenerationSequence
 
 pytestmark = pytest.mark.core

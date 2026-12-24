@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::{EngineError, Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 /// Start of each tensor in its window: enough for any dtype.
 const ALIGN: usize = 64;
@@ -73,8 +73,8 @@ fn index_after(name: &str, field: &str) -> Option<usize> {
     parts.next()?.parse().ok()
 }
 
-fn io(path: &Path, e: impl std::fmt::Display) -> EngineError {
-    EngineError(format!("{}: {e}", path.display()))
+fn io(path: &Path, e: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("{}: {e}", path.display())
 }
 
 /// The tensors of one shard, with file-absolute positions.
@@ -266,7 +266,7 @@ impl Checkpoint {
         }
         let workers = threads.clamp(1, jobs.len().max(1));
         let queue = Mutex::new(jobs.into_iter());
-        let failed: Mutex<Option<EngineError>> = Mutex::new(None);
+        let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let work = || {
             loop {
                 // Small tensors are taken a few at a time.
@@ -405,7 +405,7 @@ mod tests {
         let dir = Dir::new("index");
         let shards = [dir.shard("a", &[("w", bytes(1, 9))]), dir.shard("b", &[("w", bytes(2, 9))])];
         let err = Checkpoint::open(&shards, None, 100, Share::default()).unwrap_err();
-        assert!(err.0.contains("Duplicate tensor key"), "{err}");
+        assert!(err.to_string().contains("Duplicate tensor key"), "{err}");
         let c = Checkpoint::open(&shards, Some(&[("w".into(), 1)]), 100, Share::default()).unwrap();
         assert_eq!(tensor(&c, "w", 100), bytes(2, 9));
     }
@@ -417,6 +417,6 @@ mod tests {
         let full = std::fs::read(&path).unwrap();
         std::fs::write(&path, &full[..full.len() - 1]).unwrap();
         let err = Checkpoint::open(&[path], None, 100, Share::default()).unwrap_err();
-        assert!(err.0.contains("truncated"), "{err}");
+        assert!(err.to_string().contains("truncated"), "{err}");
     }
 }

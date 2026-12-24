@@ -13,7 +13,7 @@ from gllm.runtime.core_plan import (MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, 
 def mrope_segments(tokens, images, videos, **spec):
     """``(table, delta)``: the prompt's rotary segment table, ``[items,
     5]``, and offset, as the Rust front end computes them."""
-    from gllm._offline_tokenizer import mrope_segments as native
+    from gllm._worker import mrope_segments as native
 
     table, delta = native(list(tokens), [list(map(int, g)) for g in images],
                           [list(map(int, g)) for g in videos], **spec)

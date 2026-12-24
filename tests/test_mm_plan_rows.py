@@ -131,7 +131,7 @@ class _Runner:
 @pytest.mark.parametrize("seed", range(6))
 @pytest.mark.parametrize("mrope,mtp", [(True, True), (True, False), (False, False)])
 def test_plan_media_rows_match_the_reference(seed, mrope, mtp):
-    from gllm._engine_core import EngineCore
+    from gllm._worker import EngineCore
 
     rng = random.Random(seed)
     tps = rng.choice([1.0, 2.0, 0.5])
@@ -173,7 +173,7 @@ def test_plan_media_rows_match_the_reference(seed, mrope, mtp):
 
 
 def test_layout_must_match_the_items():
-    from gllm._engine_core import EngineCore
+    from gllm._worker import EngineCore
 
     core = EngineCore(
         page_size=PAGE, num_pages=16, prefix_cache=False, maxd=2, maxp=16,

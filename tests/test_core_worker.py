@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-pytest.importorskip("gllm._engine_core")
+pytest.importorskip("gllm._worker")
 
 from engine_core_sim import (  # noqa: E402
     EOS, PAGE_SIZE, S0, draft, fold, fold_all, model, oracle, repeat_workload, workload,

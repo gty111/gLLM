@@ -5,7 +5,7 @@ import pytest
 
 import frontend_wire
 from frontend_wire import decode_output, encode_input, records
-from gllm._engine_core import encode_registers, encode_reply
+from gllm._worker import encode_registers, encode_reply
 from gllm.distributed import wire
 from gllm.runtime.sequence import GenerationSequence
 from gllm.structured_output import StructuredOutput
@@ -185,7 +185,7 @@ def test_media_arrive_keyed_by_the_front_end():
 def test_stage_payload_roundtrip():
     """The first stage's message to a later one is msgpack, plan bytes and
     registrations included; sleep tags come back as a list."""
-    from gllm._engine_core import Followers
+    from gllm._worker import Followers
 
     seq = GenerationSequence(4, [1, 2, 3, 9], [0], 8, repetition_penalty=1.1)
     (record,) = records([seq])

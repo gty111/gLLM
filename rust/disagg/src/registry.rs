@@ -179,10 +179,10 @@ mod tests {
         let (stop_tx, stop) = watch::channel(false);
         let addr = endpoint.clone();
         let server = tokio::spawn(async move { serve(sock, &addr, stop).await });
-        crate::encoder::discovery::publish(&endpoint, "encoder", "e1", json!({"x": 1})).await.unwrap();
-        let mut changes = crate::encoder::discovery::watch(&endpoint, "encoder");
+        crate::discovery::publish(&endpoint, "encoder", "e1", json!({"x": 1})).await.unwrap();
+        let mut changes = crate::discovery::watch(&endpoint, "encoder");
         let change = tokio::time::timeout(Duration::from_secs(5), changes.recv()).await.unwrap().unwrap();
-        assert!(matches!(change, crate::encoder::discovery::Change::Add { ref identity, .. } if identity == "e1"));
+        assert!(matches!(change, crate::discovery::Change::Add { ref identity, .. } if identity == "e1"));
         stop_tx.send(true).unwrap();
         server.await.unwrap().unwrap();
     }

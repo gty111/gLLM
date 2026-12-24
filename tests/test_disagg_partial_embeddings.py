@@ -7,7 +7,7 @@ from gllm.disagg.protocol import emb_fail_notif, emb_notif, emb_partial_notif
 
 
 def test_notifs_match_what_the_coordinator_parses():
-    # Parsed by rust/frontend/src/encoder/coordinator.rs (apply_notif).
+    # Parsed by rust/disagg/src/coordinator.rs (apply_notif).
     assert emb_notif(7, 1) == b"emb:7:1"
     assert emb_partial_notif(7, 1, 4096) == b"embp:7:1:4096"
     assert emb_fail_notif(7, 1) == b"embf:7:1"

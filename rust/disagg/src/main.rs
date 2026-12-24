@@ -1,12 +1,12 @@
 //! `gllm-discovery`: the discovery registry of encoder disaggregation as a
 //! process of its own (no Python). Every LM node and `gllm-encoder` points at
-//! it with `--discovery-endpoint HOST:PORT`; see `encoder::registry`.
+//! it with `--discovery-endpoint HOST:PORT`; see `gllm_disagg::registry`.
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::sync::watch;
 
-use _offline_tokenizer::encoder::{discovery, registry};
+use gllm_disagg::{discovery, registry};
 
 #[derive(Debug, Parser)]
 #[command(name = "gllm-discovery", about = "gLLM discovery registry (encoder disaggregation)")]

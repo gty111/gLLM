@@ -24,9 +24,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 
-use super::discovery::{self, Change};
+use gllm_disagg::discovery::{self, Change};
 use super::prep::{MediaPrep, Prepared};
-use super::wire::{Command, Event, Job, JobMessage, Key, MmItemMeta};
+use gllm_disagg::wire::{Command, Event, Job, JobMessage, Key, MmItemMeta};
 use crate::arena::{MediaArena, Range};
 
 /// Jobs that arrive before the LM is known wait this long for it.

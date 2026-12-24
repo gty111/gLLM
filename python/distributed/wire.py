@@ -3,7 +3,7 @@
 The front end and the driver worker of each DP replica exchange messages
 over ZMQ, whose format the Rust crate ``gllm-protocol`` defines. The engine
 core decodes the input message into one record per request
-(``gllm._engine_core.WireRequest``) and admits each from it; this module
+(``gllm._worker.WireRequest``) and admits each from it; this module
 prepares a record's output constraint and media. The messages between
 pipeline stages are defined here.
 
@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import msgspec
 
-from gllm._engine_core import decode_input as _decode_input
+from gllm._worker import decode_input as _decode_input
 
 
 def mrope_table(flat):

@@ -15,20 +15,7 @@ pub mod plan;
 pub mod request;
 pub mod sampling;
 pub mod sched;
-pub mod weights;
 
-#[cfg(feature = "python")]
-mod python;
-#[cfg(feature = "python")]
-mod python_arena;
-#[cfg(feature = "python")]
-mod python_follower;
-#[cfg(feature = "python")]
-mod python_request;
-#[cfg(feature = "python")]
-mod python_staging;
-#[cfg(feature = "python")]
-mod python_weights;
 
 /// A broken invariant or an impossible request; never a normal outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]

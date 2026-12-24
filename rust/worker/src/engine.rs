@@ -1,14 +1,14 @@
-//! Python bindings: `gllm._engine_core.EngineCore`.
+//! Python bindings: `gllm._worker.EngineCore`.
 
-use crate::config::{Config, ScheduleMethod, StateConfig, StateKind};
-use crate::mm_rows::{MediaLayout, MmRowsConfig};
-use crate::request::Extras;
+use gllm_engine_core::config::{Config, ScheduleMethod, StateConfig, StateKind};
+use gllm_engine_core::mm_rows::{MediaLayout, MmRowsConfig};
+use gllm_engine_core::request::Extras;
 use gllm_protocol::{LogprobRow, Output, PromptLogprob};
 
-use crate::plan::{BatchPlan, Collected};
-use crate::sched::{Core, Runner};
-use crate::EngineError;
-use crate::python_request::WireRequest;
+use gllm_engine_core::plan::{BatchPlan, Collected};
+use gllm_engine_core::sched::{Core, Runner};
+use gllm_engine_core::EngineError;
+use crate::request::WireRequest;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
@@ -119,7 +119,7 @@ fn err(e: EngineError) -> PyErr {
     PyRuntimeError::new_err(e.0)
 }
 
-#[pyclass(module = "gllm._engine_core", unsendable)]
+#[pyclass(module = "gllm._worker", unsendable)]
 pub struct EngineCore {
     core: Core,
     /// Top-k of a request that bounds none.
@@ -136,7 +136,7 @@ struct PyRunner<'a, 'py> {
 }
 
 impl PyRunner<'_, '_> {
-    fn call<T>(&mut self, r: PyResult<T>, what: &str) -> crate::Result<T> {
+    fn call<T>(&mut self, r: PyResult<T>, what: &str) -> gllm_engine_core::Result<T> {
         r.map_err(|e| {
             self.failure.get_or_insert(e);
             EngineError(format!("runner.{what} failed"))
@@ -145,7 +145,7 @@ impl PyRunner<'_, '_> {
 }
 
 impl Runner for PyRunner<'_, '_> {
-    fn launch(&mut self, plan: &BatchPlan) -> crate::Result<()> {
+    fn launch(&mut self, plan: &BatchPlan) -> gllm_engine_core::Result<()> {
         let data = PyBytes::new(self.obj.py(), &plan.encode());
         let r = self.obj.call_method1("launch", (data,));
         self.call(r, "launch").map(|_| ())
@@ -154,7 +154,7 @@ impl Runner for PyRunner<'_, '_> {
     /// The runner returns its rows (see [`token_rows`]). With logprobs it
     /// returns `(rows, logprobs, prompt)`: logprobs as [`logprob_rows`]
     /// reads them, and `[(row, prompt logprobs), ...]`.
-    fn collect(&mut self, step: u64) -> crate::Result<Collected> {
+    fn collect(&mut self, step: u64) -> gllm_engine_core::Result<Collected> {
         let r = self.obj.call_method1("collect", (step,)).and_then(|v| {
             let parts = match v.cast::<PyTuple>() {
                 Ok(t) if !is_grid(t) => t,
@@ -175,14 +175,14 @@ impl Runner for PyRunner<'_, '_> {
         self.call(r, "collect")
     }
 
-    fn speculate(&mut self, seq_ids: &[u64], reqs: &[u32], ctx: &[usize]) -> crate::Result<bool> {
+    fn speculate(&mut self, seq_ids: &[u64], reqs: &[u32], ctx: &[usize]) -> gllm_engine_core::Result<bool> {
         let r = self.obj
             .call_method1("speculate", (seq_ids.to_vec(), reqs.to_vec(), ctx.to_vec()))
             .and_then(|v| v.extract());
         self.call(r, "speculate")
     }
 
-    fn can_chain(&mut self, seq_ids: &[u64], top_ks: &[i32]) -> crate::Result<bool> {
+    fn can_chain(&mut self, seq_ids: &[u64], top_ks: &[i32]) -> gllm_engine_core::Result<bool> {
         let r = self.obj
             .call_method1("can_chain", (seq_ids.to_vec(), top_ks.to_vec()))
             .and_then(|v| v.extract());
@@ -192,7 +192,7 @@ impl Runner for PyRunner<'_, '_> {
 
 fn with_runner(
     runner: &Bound<'_, PyAny>,
-    f: impl FnOnce(&mut dyn Runner) -> crate::Result<()>,
+    f: impl FnOnce(&mut dyn Runner) -> gllm_engine_core::Result<()>,
 ) -> PyResult<()> {
     let mut rn = PyRunner { obj: runner, failure: None };
     let result = f(&mut rn);
@@ -207,7 +207,7 @@ impl EngineCore {
     /// A request's resolved sampling settings, rejecting a top-k that keeps
     /// no token.
     fn sampling(&self, seq_id: u64, temperature: f64, top_p: f64, top_k: i64) -> PyResult<(f32, f32, i32)> {
-        let sampling = crate::sampling::resolve(temperature, top_p, top_k, self.vocab_size);
+        let sampling = gllm_engine_core::sampling::resolve(temperature, top_p, top_k, self.vocab_size);
         if sampling.2 < 1 {
             return Err(PyValueError::new_err(format!(
                 "request {seq_id}: top-k {top_k} with a vocabulary of {}", self.vocab_size)));
@@ -523,7 +523,7 @@ impl EngineCore {
 /// acknowledgement of a memory command (a JSON object).
 #[pyfunction]
 #[pyo3(signature = (finished=Vec::new(), errors=Vec::new(), control_ack=None))]
-fn encode_reply<'py>(
+pub fn encode_reply<'py>(
     py: Python<'py>,
     finished: Vec<u64>,
     errors: Vec<(u64, String, String)>,
@@ -545,23 +545,4 @@ fn encode_reply<'py>(
 /// Front-end token ids as the core holds them.
 fn core_tokens(ids: &[u32]) -> Vec<i32> {
     ids.iter().map(|&t| t as i32).collect()
-}
-
-#[pymodule]
-fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<EngineCore>()?;
-    m.add_class::<crate::python_arena::ArenaCore>()?;
-    m.add_class::<crate::python_arena::MediaStaging>()?;
-    m.add_class::<crate::python_follower::Followers>()?;
-    m.add_class::<crate::python_follower::FollowerSeq>()?;
-    m.add_function(wrap_pyfunction!(crate::python_staging::encode_host_rows, m)?)?;
-    m.add_function(wrap_pyfunction!(crate::python_staging::mla_context_chunks, m)?)?;
-    m.add_function(wrap_pyfunction!(crate::python_staging::pack_sampling, m)?)?;
-    m.add_function(wrap_pyfunction!(crate::python_staging::sampling_params, m)?)?;
-    m.add_function(wrap_pyfunction!(encode_reply, m)?)?;
-    m.add_class::<WireRequest>()?;
-    m.add_class::<crate::python_weights::Checkpoint>()?;
-    m.add_function(wrap_pyfunction!(crate::python_request::decode_input, m)?)?;
-    m.add_function(wrap_pyfunction!(crate::python_request::encode_registers, m)?)?;
-    Ok(())
 }

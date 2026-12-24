@@ -42,7 +42,7 @@ def test_default_budget_survives_cache_progress_and_preemption():
 
 def _disagg_admit(seq, image_tokens, output_len):
     """Admit ``seq`` (skeleton ``[1, image, 2]``) as the control plane
-    (rust/frontend/src/encoder/coordinator.rs) hands it over once its image's
+    (rust/disagg/src/coordinator.rs) hands it over once its image's
     meta says ``image_tokens`` rows."""
     from gllm.disagg.lm_manager import admit_seq
     from mm_reference import mrope_segments

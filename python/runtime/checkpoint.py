@@ -6,7 +6,7 @@ from typing import Dict, Iterable, Optional, Tuple
 
 import torch
 
-from gllm._engine_core import Checkpoint
+from gllm._worker import Checkpoint
 
 _WINDOW_BYTES = 256 << 20
 # Windows kept on the device: a layer's tensors span a few, and loaders visit

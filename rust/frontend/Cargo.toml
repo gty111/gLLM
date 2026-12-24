@@ -14,16 +14,12 @@ path = "src/main.rs"
 name = "gllm-encoder"
 path = "src/encoder_main.rs"
 
-[[bin]]
-name = "gllm-discovery"
-path = "src/discovery_main.rs"
-
 [lib]
-name = "_offline_tokenizer"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-python = ["dep:icu_properties", "dep:pyo3"]
+# The offline engine's Python extension, `gllm._frontend`.
+python = ["dep:pyo3"]
 
 [dependencies]
 # Protocol-agnostic layers of vLLM's Rust front end (chat templates, tokenizer,
@@ -35,23 +31,24 @@ vllm-llm = { git = "https://github.com/vllm-project/vllm", rev = "937ab3837e9b19
 vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", rev = "937ab3837e9b19af5e79681c800e3c2edd3920e5" }
 vllm-engine-core-client = { git = "https://github.com/vllm-project/vllm", rev = "937ab3837e9b19af5e79681c800e3c2edd3920e5" }
 
-anyhow = "1.0.100"
+anyhow.workspace = true
 async-trait = "0.1.89"
 axum = "0.8.8"
-clap = { version = "4.5.38", features = ["derive", "env"] }
+clap.workspace = true
 futures = "0.3.31"
+gllm-disagg.workspace = true
 gllm-protocol.workspace = true
 rmp-serde.workspace = true
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = { version = "1.0.145", features = ["preserve_order"] }
-tokio = { version = "1.47.1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "process", "signal", "io-util"] }
+tokio.workspace = true
 tokio-stream = "0.1"
 tokio-util = { version = "0.7.18", features = ["rt"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 async-stream = "0.3"
 libc = "0.2.177"
-base64 = "0.22"
+base64.workspace = true
 regex = "1"
 reqwest = { version = "0.12.8", default-features = false, features = ["native-tls"] }
 bytes = "1.12.0"
@@ -59,12 +56,11 @@ memmap2 = "0.9"
 serde_bytes.workspace = true
 blake3 = "1.8"
 sha2 = "0.10"
-indexmap = "2"
+indexmap.workspace = true
 libloading = "0.8"
 thiserror = "2.0.16"
 uuid = { version = "1.22.0", features = ["v4"] }
-zeromq = { git = "https://github.com/zeromq/zmq.rs", rev = "67dcba97559ebe8e8206dab753710d8b9cb07591", default-features = false, features = ["tokio-runtime", "all-transport"] }
+zeromq.workspace = true
 # Image decode + vision processors for the encoder service (the rev vllm-chat pins).
 llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be275375580718c57067d5ad5e66fc49", default-features = false }
 pyo3 = { workspace = true, optional = true }
-icu_properties = { version = "2.1.2", optional = true }

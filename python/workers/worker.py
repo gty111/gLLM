@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 from logger import logger
 
-from gllm._engine_core import encode_reply
+from gllm._worker import encode_reply
 from gllm.distributed import wire
 from gllm.distributed.comm import IPCPackage, zmqComm
 from gllm.distributed.parallel_state import (
@@ -443,7 +443,7 @@ class Worker(TorchProfilerMixin):
         stage admitted, in the engine core's ``Followers`` table."""
         if is_first_pp_rank():
             return
-        from gllm._engine_core import Followers
+        from gllm._worker import Followers
 
         self.followers = Followers()
 

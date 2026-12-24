@@ -7,7 +7,7 @@ import torch
 
 from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
 from gllm.runtime.input_kernels import RowField, derive_token_metadata
-from gllm._engine_core import encode_host_rows, mla_context_chunks
+from gllm._worker import encode_host_rows, mla_context_chunks
 from gllm.runtime.core_plan import DeviceStep, shared_host_plan_staging
 from gllm.runtime.device_page_table import shared_device_page_tables
 from gllm.runtime.memory_manager import MemoryManager

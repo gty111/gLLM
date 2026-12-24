@@ -1,5 +1,5 @@
 //! Steps the runner builds on the host, and the rows' sampling settings
-//! read off its records (`gllm._engine_core.encode_host_rows`,
+//! read off its records (`gllm._worker.encode_host_rows`,
 //! `pack_sampling` and `sampling_params`); the context chunks of MLA
 //! prefill rows (`mla_context_chunks`).
 
@@ -7,9 +7,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes};
 
-use crate::mla;
-use crate::plan::HostRows;
-use crate::sampling;
+use gllm_engine_core::mla;
+use gllm_engine_core::plan::HostRows;
+use gllm_engine_core::sampling;
 
 /// `(temperature, top_p, top_k)` of a record, resolved (see
 /// [`sampling::resolve`]).

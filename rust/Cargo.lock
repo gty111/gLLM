@@ -1323,13 +1323,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "gllm-disagg"
+version = "0.0.7"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "gllm-protocol",
+ "indexmap 2.13.0",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeromq",
+]
+
+[[package]]
 name = "gllm-engine-core"
 version = "0.0.7"
 dependencies = [
  "gllm-protocol",
- "pyo3",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1345,8 +1361,8 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
+ "gllm-disagg",
  "gllm-protocol",
- "icu_properties",
  "indexmap 2.13.0",
  "libc",
  "libloading",
@@ -1383,6 +1399,21 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+]
+
+[[package]]
+name = "gllm-worker"
+version = "0.0.7"
+dependencies = [
+ "anyhow",
+ "gllm-disagg",
+ "gllm-engine-core",
+ "gllm-protocol",
+ "icu_properties",
+ "pyo3",
+ "serde",
+ "serde_json",
+ "tracing-subscriber",
 ]
 
 [[package]]

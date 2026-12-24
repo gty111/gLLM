@@ -1,10 +1,10 @@
-//! Python bindings for the cache-arena metadata in [`crate::arena`]:
-//! `gllm._engine_core.ArenaCore`.
-use crate::arena::ArenaError;
+//! Python bindings for the cache-arena metadata in [`gllm_engine_core::arena`]:
+//! `gllm._worker.ArenaCore`.
+use gllm_engine_core::arena::ArenaError;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
-pub(crate) fn py_err(e: ArenaError) -> PyErr {
+fn py_err(e: ArenaError) -> PyErr {
     match e {
         ArenaError::Index(m) => PyIndexError::new_err(m),
         ArenaError::Runtime(m) => PyRuntimeError::new_err(m),
@@ -13,20 +13,20 @@ pub(crate) fn py_err(e: ArenaError) -> PyErr {
 }
 
 /// Wraps a core result as a Python one.
-pub(crate) fn py<T>(r: crate::arena::Result<T>) -> PyResult<T> {
+pub(crate) fn py<T>(r: gllm_engine_core::arena::Result<T>) -> PyResult<T> {
     r.map_err(py_err)
 }
 
-#[pyclass(name = "ArenaCore", module = "gllm._engine_core")]
+#[pyclass(name = "ArenaCore", module = "gllm._worker")]
 pub struct ArenaCore {
-    inner: crate::arena::ArenaCore,
+    inner: gllm_engine_core::arena::ArenaCore,
 }
 
 #[pymethods]
 impl ArenaCore {
     #[new]
     fn new(pages: usize) -> PyResult<Self> {
-        Ok(Self { inner: py(crate::arena::ArenaCore::new(pages))? })
+        Ok(Self { inner: py(gllm_engine_core::arena::ArenaCore::new(pages))? })
     }
     fn register(&mut self, span: usize, high: bool) -> PyResult<usize> {
         py(self.inner.register(span, high))
@@ -107,23 +107,23 @@ impl ArenaCore {
     }
 }
 
-fn engine(e: crate::EngineError) -> PyErr {
+fn engine(e: gllm_engine_core::EngineError) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
 
 /// The encoder's staging pages, finished items cached by content key
-/// ([`crate::media_slots::MediaStaging`]):
-/// `gllm._engine_core.MediaStaging`.
-#[pyclass(name = "MediaStaging", module = "gllm._engine_core")]
+/// ([`gllm_engine_core::media_slots::MediaStaging`]):
+/// `gllm._worker.MediaStaging`.
+#[pyclass(name = "MediaStaging", module = "gllm._worker")]
 pub struct MediaStaging {
-    inner: crate::media_slots::MediaStaging,
+    inner: gllm_engine_core::media_slots::MediaStaging,
 }
 
 #[pymethods]
 impl MediaStaging {
     #[new]
     fn new(pages: usize) -> PyResult<Self> {
-        Ok(Self { inner: crate::media_slots::MediaStaging::new(pages).map_err(engine)? })
+        Ok(Self { inner: gllm_engine_core::media_slots::MediaStaging::new(pages).map_err(engine)? })
     }
     fn alloc(&mut self, count: usize) -> PyResult<Option<Vec<usize>>> {
         self.inner.alloc(count).map_err(engine)

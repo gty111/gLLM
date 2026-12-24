@@ -4,7 +4,7 @@ registry, an encoder that is a pair of pyzmq sockets, and a fake NIXL
 endpoint.
 
 The state machine itself is unit-tested in
-rust/frontend/src/encoder/coordinator.rs."""
+rust/disagg/src/coordinator.rs."""
 
 import base64
 import json
@@ -58,7 +58,7 @@ class _Event:
 
 
 class _Registry:
-    """A stand-in for ``gllm-discovery`` (tested in rust/frontend/src/encoder/
+    """A stand-in for ``gllm-discovery`` (tested in rust/disagg/src/
     registry.rs): members never expire."""
 
     def __init__(self, ctx, endpoint):

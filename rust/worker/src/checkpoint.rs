@@ -1,4 +1,4 @@
-//! Python bindings for [`crate::weights`]: `gllm._engine_core.Checkpoint`.
+//! Python bindings for [`crate::weights`]: `gllm._worker.Checkpoint`.
 use std::path::PathBuf;
 
 use pyo3::buffer::PyBuffer;
@@ -7,11 +7,11 @@ use pyo3::prelude::*;
 
 use crate::weights::{self, Share};
 
-fn err(e: crate::EngineError) -> PyErr {
-    PyValueError::new_err(e.0)
+fn err(e: anyhow::Error) -> PyErr {
+    PyValueError::new_err(e.to_string())
 }
 
-#[pyclass(name = "Checkpoint", module = "gllm._engine_core", frozen)]
+#[pyclass(name = "Checkpoint", module = "gllm._worker", frozen)]
 pub struct Checkpoint {
     inner: weights::Checkpoint,
 }

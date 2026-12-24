@@ -6,15 +6,5 @@ rust-version.workspace = true
 license.workspace = true
 description = "Request lifecycle, scheduling and cache-page ownership for the gLLM engine"
 
-[lib]
-name = "_engine_core"
-crate-type = ["rlib", "cdylib"]
-
-[features]
-python = ["dep:pyo3"]
-
 [dependencies]
-pyo3 = { workspace = true, optional = true }
 gllm-protocol.workspace = true
-serde.workspace = true
-serde_json.workspace = true

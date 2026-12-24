@@ -7,7 +7,7 @@ import torch
 
 from gllm.layers import sampling_kernels as kernels
 from gllm.layers.sampler import Sampler
-from gllm._engine_core import sampling_params
+from gllm._worker import sampling_params
 from gllm.speculative import mtp as mtp_module
 from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter

@@ -1,6 +1,6 @@
 """Worker driven by the Rust engine core.
 
-The core (``gllm._engine_core.EngineCore``) owns request queues, cache pages
+The core (``gllm._worker.EngineCore``) owns request queues, cache pages
 and the launch/collect cadence of overlap scheduling. Each ``tick`` it calls
 back into this worker, which acts as its runner:
 
@@ -20,7 +20,7 @@ device for its successor, and scatters each row's last committed token into
 ``LastTokens`` on the device for a plain step that may follow.
 
 Runner records are the decoded front-end requests
-(``gllm._engine_core.WireRequest``), left as admitted: they hold what the model needs per request (prompt, sampling
+(``gllm._worker.WireRequest``), left as admitted: they hold what the model needs per request (prompt, sampling
 parameters, structured-output and logprob settings). Everything that
 changes per step (staged input, prompt logprobs targets, where a grammar
 or the repetition penalty stands) follows the plan or the device.
@@ -45,7 +45,7 @@ import numpy as np
 import torch
 from logger import logger
 
-from gllm._engine_core import EngineCore, WireRequest, encode_registers
+from gllm._worker import EngineCore, WireRequest, encode_registers
 from gllm.distributed import wire
 from gllm.distributed.parallel_state import (
     get_pp_size,

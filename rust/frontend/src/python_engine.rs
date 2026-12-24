@@ -20,7 +20,7 @@ fn runtime_error(error: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
 }
 
-#[pyclass(frozen, module = "gllm._offline_tokenizer")]
+#[pyclass(frozen, module = "gllm._frontend")]
 pub struct Engine {
     runtime: tokio::runtime::Runtime,
     state: Arc<AppState>,
@@ -152,4 +152,9 @@ impl Engine {
     fn shutdown(&self, py: Python<'_>) {
         py.detach(|| self.runtime.block_on(self.launcher.stop()));
     }
+}
+
+#[pymodule]
+fn _frontend(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Engine>()
 }

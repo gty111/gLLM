@@ -179,7 +179,7 @@ class _CoreRunner:
     page-table row holds."""
 
     def __init__(self, idata, rows):
-        from gllm._engine_core import EngineCore
+        from gllm._worker import EngineCore
 
         self.idata = idata
         self.core = EngineCore(
