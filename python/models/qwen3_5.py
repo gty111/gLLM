@@ -1595,8 +1595,10 @@ class Qwen3_5Model(nn.Module):
                 deepstack_input_embeds is not None
                 and f"deepstack_input_embeds_{global_idx}" in deepstack_input_embeds
             ):
-                hidden_states = (
-                    hidden_states
+                # Into the residual: the hidden states may still be a per-rank
+                # partial, which the coming all-reduce would add up.
+                residual = (
+                    residual
                     + deepstack_input_embeds[f"deepstack_input_embeds_{global_idx}"]
                 )
 
