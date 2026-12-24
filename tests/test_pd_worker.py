@@ -17,6 +17,7 @@ from gllm.disagg.pd_manager import PDManager
 from gllm.runtime.cache_segments import Segment
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.memory_manager import MemoryManager
+from gllm.transfer.pd_connector import compatibility_id
 from gllm.workers import core_worker
 from gllm.workers.pd_worker import PDWorker, build_pd_worker
 from pd_process import FakeAgent, decode_peer, fake_nixl
@@ -55,23 +56,25 @@ class _TensorKV:
         return token
 
 
-def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", weight=1.):
+def _segment(pages, page_size=PAGE_SIZE):
+    layout = MemoryManager(
+        0.9, num_layers=2, dtype=torch.float32, page_size=page_size,
+        kv_head_num=2, kv_head_dim=8, vocab_size=1000,
+    )._kv_cache_layout()
+    _, caches = arena_for([layout], pages * layout.entry_bytes)
+    return Segment(2, page_size, 2, 8, False, caches[layout.name])
+
+
+def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto"):
     runner = sim._Runner(pages)
     runner.enable_prefix_caching = False
     runner.model_path = model_path
     runner.model_loader = SimpleNamespace(load_format=load_format)
-    runner.model = torch.nn.Linear(1, 1, bias=False, dtype=torch.bfloat16)
-    runner.model.load_state_dict({"weight": torch.tensor([[weight]])})
     runner.dummy = dummy
     mm = runner.memory_manager
     mm.dummy_page = dummy
     mm.dtype, mm.use_mla = torch.float32, False
-    layout = MemoryManager(
-        0.9, num_layers=2, dtype=mm.dtype, page_size=PAGE_SIZE,
-        kv_head_num=2, kv_head_dim=8, vocab_size=mm.vocab_size,
-    )._kv_cache_layout()
-    _, caches = arena_for([layout], pages * layout.entry_bytes)
-    mm.segment = Segment(2, PAGE_SIZE, 2, 8, False, caches[layout.name])
+    mm.segment = _segment(pages)
     runner.kv = _TensorKV(mm.segment)
     w = PDWorker.__new__(PDWorker)
     w.model_runner, w.schedule_method = runner, "chunked_prefill"
@@ -110,7 +113,7 @@ def _decode_child(endpoint, prompt, mode):
     with pytest.MonkeyPatch.context() as patch:
         _patch(patch)
         worker = _worker(3 if mode in ("short", "stall") else 5, dummy=2,
-                         model_path="a mirror", weight=2. if mode == "weights" else 1.)
+                         model_path="other" if mode == "model" else "checkpoint")
         if mode == "context":
             worker.model_runner.model_max_length = len(prompt) + 1
         if mode == "unknown":
@@ -148,7 +151,7 @@ def _decode_child(endpoint, prompt, mode):
         else:
             assert accepted is (None if mode == "terminal" else False)
             assert not worker.sent and not worker.model_runner.forwards
-            if mode == "weights":
+            if mode == "model":
                 assert "incompatible model" in endpoint.rejection_reason
             if mode == "context":
                 assert "context window" in endpoint.rejection_reason
@@ -195,10 +198,9 @@ def test_retry_and_decode(monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(worker.connector, "write", lambda *_: pytest.fail("unexpected reservation"))
-        for mode in ("weights", "context"):
+        for mode in ("model", "context"):
             assert not _attempt(worker, None, prompt, mode)
     assert worker.core.pd_ready() == ticket and worker.core.num_records() == 1
-    # The same weights from another path.
     assert _attempt(worker, None, prompt, "commit")
     assert not worker.sent and len(worker.model_runner.forwards) == 1
     assert worker.model_runner.freed == [7] and req.slot is None
@@ -260,9 +262,21 @@ def test_rejects_unsupported_requests(req):
     _drained(worker)
 
 
-def test_checkpoint_id_depends_on_the_weights_only():
-    a, b, c = _worker(4), _worker(4, model_path="a mirror"), _worker(4, weight=2.)
-    assert a.checkpoint == b.checkpoint != c.checkpoint
+def test_compatibility_id(tmp_path):
+    """The model, however its directory is spelled, its dtype and KV layout."""
+    model, link = tmp_path / "model", tmp_path / "link"
+    model.mkdir()
+    link.symlink_to(model)
+    worker = _worker(4, model_path=str(model))
+    assert worker.compatibility == _worker(4, model_path=f"{link}/").compatibility
+    assert worker.compatibility != _worker(4, model_path="other").compatibility
+    runner = worker.model_runner
+    runner.memory_manager.dtype = torch.float16
+    assert compatibility_id(runner) != worker.compatibility
+    runner.memory_manager.dtype = torch.float32
+    assert compatibility_id(runner) == worker.compatibility
+    runner.memory_manager.segment = _segment(4, page_size=2 * PAGE_SIZE)
+    assert compatibility_id(runner) != worker.compatibility
 
 
 def test_rejects_dummy_weights_at_start():

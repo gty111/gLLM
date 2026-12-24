@@ -11,7 +11,7 @@ from typing import Callable, Optional
 from gllm.disagg.pd_manager import PDManager
 from gllm.distributed.comm import Links
 from gllm.distributed.parallel_state import get_world_size
-from gllm.transfer.pd_connector import PDConnector, checkpoint_id
+from gllm.transfer.pd_connector import PDConnector, compatibility_id
 from gllm.workers.core_worker import CoreWorker
 
 
@@ -37,7 +37,7 @@ class PDWorker(CoreWorker):
         if mr.model_loader.load_format != "auto":
             raise ValueError("PD requires checkpoint weights, not dummy loading")
         self.connector = PDConnector(mm.segment)
-        self.checkpoint = checkpoint_id(mr)
+        self.compatibility = compatibility_id(mr)
 
     def _publish(self) -> None:
         """Hand out what the last tick left: releases, then the output."""
@@ -77,7 +77,7 @@ class PDWorker(CoreWorker):
         ticket = self.core.pd_ready()
         if ticket is None:
             raise RuntimeError("no retryable prefill")
-        committed = manager.transfer(self.core, ticket, self.connector.write, checkpoint=self.checkpoint)
+        committed = manager.transfer(self.core, ticket, self.connector.write, compatibility=self.compatibility)
         self._publish()  # P's slot, released only by the ACK
         return committed
 
@@ -89,8 +89,8 @@ class PDWorker(CoreWorker):
         must not trigger a replay.
         """
         def validate(prompt):
-            if prompt.checkpoint != self.checkpoint:
-                raise ValueError("incompatible model checkpoint")
+            if prompt.compatibility != self.compatibility:
+                raise ValueError("incompatible model or KV layout")
             self._check_budget(prompt.prompt_len, prompt.output_len)
 
         committed = manager.receive(self.core, self.connector.reserve, validate=validate)

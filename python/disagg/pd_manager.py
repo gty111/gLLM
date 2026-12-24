@@ -22,7 +22,7 @@ class Prompt(NamedTuple):
     output_len: int
     ignore_eos: bool
     page_size: int
-    checkpoint: Optional[str] = None
+    compatibility: Optional[str] = None
 
     @property
     def prompt_len(self) -> int:
@@ -99,7 +99,7 @@ class PDManager:
             raise ValueError("unexpected handoff reply")
         return True
 
-    def transfer(self, core, ticket, write, *, checkpoint: Optional[str] = None) -> bool:
+    def transfer(self, core, ticket, write, *, compatibility: Optional[str] = None) -> bool:
         """True confirms ownership, not output delivery. False leaves P in charge.
 
         Inspect rejection_reason or copy_error before deciding on a fresh attempt.
@@ -108,7 +108,7 @@ class PDManager:
             attempt = uuid4().int
             pages, metadata = core.pd_export(ticket, attempt)
             try:
-                committed = self._send_prompt((ticket, attempt), Prompt(*metadata, checkpoint), pages, write)
+                committed = self._send_prompt((ticket, attempt), Prompt(*metadata, compatibility), pages, write)
                 core.pd_resolve(ticket, attempt, committed)
                 return committed
             except Exception as exc:
@@ -159,7 +159,7 @@ class PDManager:
                     raise _Cancelled
 
             try:
-                # Only the pipe carries the checkpoint identity.
+                # Only the pipe carries the compatibility id.
                 committed = core.pd_import(ticket[0], prompt[:-1], copy)
             except HandoffRejected as exc:
                 self.rejection_reason = str(exc)

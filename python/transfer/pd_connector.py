@@ -1,5 +1,6 @@
 """NIXL writes for Rust-owned GQA pages."""
 
+import os
 from dataclasses import dataclass
 from hashlib import sha256
 from uuid import uuid4
@@ -11,21 +12,19 @@ from gllm.runtime.cache_segments import Segment
 from gllm.transfer.nixl_transfer import NixlEndpoint, RemoteRegion
 
 
-def checkpoint_id(runner) -> str:
-    """Fingerprint the loaded weights, wherever they were loaded from: KV is
-    only valid for the very weights that computed it."""
-    state = runner.model.state_dict()
-    if not state:
-        raise ValueError("PD requires loaded model weights")
-    digest = sha256()
-    digest.update(repr(runner.memory_manager.dtype).encode())
-    for name, tensor in sorted(state.items()):
-        digest.update(repr((name, tuple(tensor.shape), tensor.dtype)).encode())
-        # Bound host staging even for a large BF16 embedding table.
-        raw = tensor.reshape(-1).contiguous().view(torch.uint8)
-        for chunk in raw.split(8 << 20):
-            digest.update(chunk.cpu().numpy())
-    return digest.hexdigest()
+def compatibility_id(runner) -> str:
+    """Hash what decides whether a peer can use this worker's KV: the model,
+    its dtype and the KV layout (layers, heads, page size, cache dtype).
+
+    The weights are named, not read: hashing them would cost every start a
+    pass over the checkpoint. Different weights under one name go unnoticed.
+    """
+    model = str(runner.model_path)
+    if os.path.isdir(model):
+        model = os.path.realpath(model)
+    mm = runner.memory_manager
+    factors = (model, str(mm.dtype), mm.segment.cache.layout.tensors)
+    return sha256(repr(factors).encode()).hexdigest()
 
 
 @dataclass
