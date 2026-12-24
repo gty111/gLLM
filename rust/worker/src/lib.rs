@@ -43,7 +43,7 @@ fn _worker(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<later_stage::LaterStage>()?;
     m.add_class::<ports::PyPull>()?;
     m.add_class::<ports::PyPush>()?;
-    m.add_class::<arena::ArenaCore>()?;
+    m.add_class::<arena::ArenaGrid>()?;
     m.add_class::<arena::MediaStaging>()?;
     m.add_class::<record::Request>()?;
     m.add_function(wrap_pyfunction!(record::mrope_segments, m)?)?;

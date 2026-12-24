@@ -17,11 +17,10 @@ from gllm.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
     parse_text_config,
 )
-from gllm.runtime.cache_arena import CacheArena
 from gllm.runtime.memory_manager import MemoryManager, Segment, SSMSegment
 from gllm.runtime.model_loader import LazySafetensors
 from gllm._worker import Request
-from staged_steps import commit, return_blocks, take_blocks, take_pages
+from staged_steps import arena_for, commit, return_blocks, take_blocks, take_pages
 
 
 def stage(data, seqs, *, num_mtp_verify_rows=0, snapshots=None, snapshot_ends=None,
@@ -168,24 +167,23 @@ def make_inputs(model, speculative_num_draft_tokens=0):
     manager.speculative_num_draft_tokens = speculative_num_draft_tokens
     manager.requires_mrope_buffer = model.requires_mrope_buffer
     kv_layout = manager._kv_cache_layout()
-    arena = CacheArena(
-        torch.empty(kv_layout.entry_bytes * 512, dtype=torch.uint8, device="cuda"),
-        physical_page_bytes=kv_layout.entry_bytes,
+    _, caches = arena_for(
+        [kv_layout, *map(manager._ssm_cache_layout, ("ssm_state", "ssm_snapshot"))],
+        kv_layout.entry_bytes * 512, device="cuda", fill=torch.empty,
     )
-    kv = arena.register_cache(kv_layout)
     manager.segment = Segment(
         model.num_kv_layers,
         16,
         model.num_kv_heads,
         model.head_dim,
         False,
-        kv,
+        caches["kv_cache"],
         index_head_dim=model.index_head_dim,
     )
     manager.ssm_segment = SSMSegment(
         model.ssm_cache_config,
-        state_cache=arena.register_cache(manager._ssm_cache_layout("ssm_state")),
-        snapshot_cache=arena.register_cache(manager._ssm_cache_layout("ssm_snapshot")),
+        state_cache=caches["ssm_state"],
+        snapshot_cache=caches["ssm_snapshot"],
     )
     return manager, RecordedInputData(True, manager, max_seq_length=128, max_running_seqs=4)
 

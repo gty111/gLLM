@@ -91,7 +91,7 @@ class MmMixin:
             return arena.cache(MM_EMBED)
         width = self.mm_row_width()
         dtype = self.model_loader.dtype
-        rows = rows_per_page(arena.physical_page_bytes, width, dtype)
+        rows = rows_per_page(arena.grid.page_bytes, width, dtype)
         cache = arena.register_cache(embed_layout(MM_EMBED, width, dtype, rows))
         self._mm_pool = cache.tensor("rows")
         self._mm_rows_per_slot = rows

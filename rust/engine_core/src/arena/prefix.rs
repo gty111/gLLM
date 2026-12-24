@@ -188,7 +188,6 @@ impl PrefixCore {
         }
         let (released, cached, discarded) = self.release(pages)?;
         if released.is_empty() {
-            arena.changed.clear();
             return Ok(());
         }
         arena.discard_cached(group, discarded)?;

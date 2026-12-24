@@ -1,5 +1,4 @@
-//! Python bindings for the cache-arena metadata in [`gllm_engine_core::arena`]:
-//! `gllm._worker.ArenaCore`.
+//! Python bindings for the cache-arena metadata in the engine core.
 use gllm_engine_core::arena::ArenaError;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -17,93 +16,57 @@ pub(crate) fn py<T>(r: gllm_engine_core::arena::Result<T>) -> PyResult<T> {
     r.map_err(py_err)
 }
 
-#[pyclass(name = "ArenaCore", module = "gllm._worker")]
-pub struct ArenaCore {
-    inner: gllm_engine_core::arena::ArenaCore,
+/// How the cache arena is divided into physical pages and slots
+/// ([`gllm_engine_core::arena::ArenaGrid`]): `gllm._worker.ArenaGrid`.
+#[pyclass(name = "ArenaGrid", module = "gllm._worker")]
+pub struct ArenaGrid {
+    inner: gllm_engine_core::arena::ArenaGrid,
 }
 
 #[pymethods]
-impl ArenaCore {
+impl ArenaGrid {
+    /// `ranks`: every rank's caches as `(name, entry bytes)`, the KV cache
+    /// first and the working recurrent state, if any, second.
     #[new]
-    fn new(pages: usize) -> PyResult<Self> {
-        Ok(Self { inner: py(gllm_engine_core::arena::ArenaCore::new(pages))? })
+    fn new(ranks: Vec<Vec<(String, usize)>>, rank: usize, alignment: usize) -> PyResult<Self> {
+        Ok(Self { inner: py(gllm_engine_core::arena::ArenaGrid::new(&ranks, rank, alignment))? })
     }
-    fn register(&mut self, span: usize, high: bool) -> PyResult<usize> {
-        py(self.inner.register(span, high))
+    fn add(&mut self, name: &str, entry_bytes: usize) -> PyResult<()> {
+        py(self.inner.add(name, entry_bytes))
     }
-    #[pyo3(signature=(id, count, slot=None, retain=false))]
-    fn allocate(
-        &mut self,
-        id: usize,
-        count: usize,
-        slot: Option<usize>,
-        retain: bool,
-    ) -> PyResult<Option<Vec<usize>>> {
-        py(self.inner.allocate(id, count, slot, retain))
+    fn __contains__(&self, name: &str) -> bool {
+        self.inner.contains(name)
     }
-    fn retain_many(&mut self, id: usize, slots: Vec<usize>) -> PyResult<Option<Vec<usize>>> {
-        py(self.inner.retain_many(id, slots))
+    #[getter]
+    fn page_bytes(&self) -> usize {
+        self.inner.page_bytes()
     }
-    fn free(&mut self, id: usize, slots: Vec<usize>) -> PyResult<()> {
-        py(self.inner.free(id, slots))
+    #[getter]
+    fn pages(&self) -> usize {
+        self.inner.pages()
     }
-    fn mark_cached(&mut self, id: usize, slots: Vec<usize>) -> PyResult<()> {
-        py(self.inner.mark_cached(id, slots))
+    #[setter]
+    fn set_pages(&mut self, pages: usize) {
+        self.inner.set_pages(pages);
     }
-    fn discard_cached(&mut self, id: usize, slots: Vec<usize>) -> PyResult<()> {
-        py(self.inner.discard_cached(id, slots))
+    fn span(&self, name: &str) -> PyResult<usize> {
+        py(self.inner.span(name))
     }
-    fn invalidate_claimed(
-        &mut self,
-        id: usize,
-        callbacks: Vec<bool>,
-        preserve: bool,
-    ) -> PyResult<Vec<(usize, usize)>> {
-        py(self.inner.invalidate_claimed(id, callbacks, preserve))
+    fn slot_bytes(&self, name: &str) -> PyResult<usize> {
+        py(self.inner.slot_bytes(name))
     }
-    // Determine stale views while the new owner is already pinned. Python
-    // invokes policy callbacks after this method returns (no Rust borrow held).
-    fn invalidate(
-        &mut self,
-        id: usize,
-        slots: Vec<usize>,
-        callbacks: Vec<bool>,
-        preserve: bool,
-    ) -> PyResult<Vec<(usize, usize)>> {
-        py(self.inner.invalidate(id, slots, callbacks, preserve))
+    fn slots(&self, name: &str) -> PyResult<usize> {
+        py(self.inner.slots(name))
     }
-    fn counts(&self, id: usize) -> PyResult<(usize, usize)> {
-        py(self.inner.counts(id))
+    #[getter]
+    fn dummy_page(&self) -> usize {
+        self.inner.dummy_page()
     }
-    fn status(&self) -> (usize, u64) {
-        self.inner.status()
+    fn warmup_slots(&self, kv_pages: usize, state_blocks: usize) -> usize {
+        self.inner.warmup_slots(kv_pages, state_blocks)
     }
-    fn is_free(&self, id: usize, s: usize) -> PyResult<bool> {
-        py(self.inner.is_free(id, s))
-    }
-    fn slots(&self, id: usize, kind: &str) -> PyResult<Vec<usize>> {
-        py(self.inner.slots(id, kind))
-    }
-    fn occupancy(&self, id: usize) -> PyResult<Vec<usize>> {
-        py(self.inner.occupancy(id))
-    }
-    fn priorities(&self, id: usize) -> PyResult<Vec<u64>> {
-        py(self.inner.priorities(id))
-    }
-    fn heap(&self, id: usize) -> PyResult<Vec<(u64, i64)>> {
-        py(self.inner.heap(id))
-    }
-    fn ages(&self) -> Vec<u64> {
-        self.inner.ages()
-    }
-    fn ranges(&self) -> Vec<(usize, usize, usize, usize)> {
-        self.inner.ranges()
-    }
-    fn changed_ranges(&self) -> Vec<(usize, usize)> {
-        self.inner.changed_ranges()
-    }
-    fn claimed_slots(&self) -> Vec<usize> {
-        self.inner.claimed_slots()
+    fn request_kv_pages(&self, state_blocks: usize) -> PyResult<Option<usize>> {
+        py(self.inner.request_kv_pages(state_blocks))
     }
 }
 

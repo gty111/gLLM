@@ -1,18 +1,24 @@
 # Native cache arena metadata
 
-The arena uses one Rust allocator for ordinary and prefix-retained cache slots.
-Rust owns physical occupancy, group slot indexes, retention ages and allocation
-priority. Rust also owns the prefix hash index, per-request incremental hash
-chains, KV reference counts, snapshot slot assignments, publication flags,
-restore pins and snapshot LRU. Python only coordinates tensor resets/copies
-and invokes the allocator; it does not maintain shadow ownership tables. The
-extension handles CPU metadata and does not access tensors or synchronize CUDA.
+One Rust allocator (`ArenaCore` in `rust/engine_core/src/arena`), inside the
+engine core, hands out ordinary and prefix-retained cache slots. It owns
+physical occupancy, slot indexes, retention ages and allocation priority; next
+to it the core keeps the prefix hash index, per-request incremental hash
+chains, KV reference counts, snapshot slots and media slots. Python allocates
+the GPU memory, builds the tensor views and resets or copies the slots a plan
+names. It has no allocator.
+
+What the two sides share is the slot grid (`arena::ArenaGrid`, in Python
+`gllm._worker.ArenaGrid`): the physical page size, the pages a slot of each
+cache spans, the page and state block that back padding rows, and how much one
+request can use.
 
 Before any prefix is retained, an ordered bitset selects free slots. The first
 `mark_cached` call switches the same allocator to age-aware heaps. Uncached
 slots remain the first allocation candidates, followed by older retained slots;
-`prefer_high` still controls the slot-order tie break. Releasing a request is
-synchronous: all ownership and candidate indexes are updated before returning.
+ties go to the lowest KV page, and to the highest slot of any other cache.
+Releasing a request is synchronous: all ownership and candidate indexes are
+updated before returning.
 
 ## Build
 
@@ -51,21 +57,11 @@ The mirror is a host setting and is not hardcoded into the package build.
 
 ## Checks
 
-The arena always uses the Rust extension. Import fails immediately when the
-extension is missing or incompatible; there is no backend selection setting.
-The Python adapter exposes batch operations and policy callbacks without
-maintaining a second ownership map.
-
 ```sh
-pytest -q \
-  tests/test_cache_arena.py tests/test_native_cache_arena.py \
-  tests/test_memory_manager_arena.py tests/test_cache_capacity.py \
-  tests/test_prefix_cache_reuse.py tests/test_cache_arena_granularity.py
+cargo test --manifest-path rust/Cargo.toml -p gllm-engine-core arena
+pytest -q tests/test_cache_arena_granularity.py \
+  tests/test_memory_manager_arena.py tests/test_cache_capacity.py
 ```
-
-Native cache-type properties such as `free_slots`, `live_slots` and
-`retained_slots` return diagnostic snapshots. Use allocator batch operations to
-change ownership; mutating a snapshot does not update the allocator.
 
 ## Physical page granularity
 
@@ -82,11 +78,12 @@ draft entries occupy five. Each group retains its own logical page IDs and
 fixed tensor strides. The grain is computed once at initialization and remains
 fixed for the lifetime of the arena, including later cache registrations.
 
-Across ranks, initialization agrees on logical target KV slot capacity rather
-than physical page count: different PP-local layouts can choose different
-physical grains. Allocation is rounded down to a whole number of target slots,
-so the backing allocation stays within each rank's budget. This is startup-only
-CPU layout arithmetic; it adds no device synchronization to request processing.
+Pipeline stages hold different layers, so their entries differ in size. They
+exchange the sizes at startup and agree on one grid, where a cache spans the
+same number of pages on every rank and each rank picks its own page size; a
+slot id then names the same pages everywhere. All ranks also agree on the
+number of target KV slots. This is startup-only CPU arithmetic; it adds no
+device synchronization to request processing.
 
 ## Prefix cache metadata
 
@@ -94,11 +91,5 @@ The prefix index lives in the Rust engine core (`rust/engine_core`), next to
 the allocator in its `arena` module (`arena::PrefixCore`): lookup and arena retain run in
 one native operation, hit pages are pinned before any recurrent state or
 snapshot is allocated, and a page enters the index only once a launched step
-wrote its last slot. Python holds no prefix metadata; the `gllm._worker.ArenaCore` class
-exposes only the arena allocator. Hash keys follow the multimodal
-content-derived ids in `Request.hash_token_ids`.
-
-```sh
-pytest -q tests/test_prefix_cache_reuse.py tests/test_ssm_snapshot_publication.py
-cargo test --manifest-path rust/Cargo.toml -p gllm-engine-core
-```
+wrote its last slot. Python holds no prefix metadata. Hash keys follow the
+multimodal content-derived ids in `Request.hash_token_ids`.

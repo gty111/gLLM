@@ -35,7 +35,7 @@ runner asks for it.
 | Request queues (waiting, decoding, in flight) | Rust core |
 | Token history used for stop rules and prefix hashing | Rust core |
 | `computed`, `prompt_len`, output budget, finish tokens | Rust core |
-| KV page tables, prefix retention, page hash chains | Rust core (its `arena` module, which the runner also uses as `ArenaCore`) |
+| KV page tables, prefix retention, page hash chains | Rust core (its `arena` module; the runner's tensor views share its slot grid, `ArenaGrid`) |
 | Device page tables, sampling buffers, CUDA graphs | Python runner |
 | Logprobs, prompt logprobs, structured-output grammar state | Python runner (sidecars keyed by `req`) |
 

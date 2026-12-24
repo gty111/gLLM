@@ -73,7 +73,7 @@ class DisaggReceiver:
         arena = self.mr.memory_manager.cache_arena
         cache = self.mr.mm_attach_arena()
         self.rows_per_page = self.mr._mm_rows_per_slot
-        self.page_stride = cache.cache_type.pages_per_slot * arena.physical_page_bytes
+        self.page_stride = cache.slot_bytes
         self.num_pages = cache.num_slots
         # Only the mapped prefix: the arena reserves more address range than
         # it backs with memory.

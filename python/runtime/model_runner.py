@@ -914,7 +914,7 @@ class ModelRunner(
         warmup_pages = 1 + sum(-(-len(ids) // self.page_size) for ids in prefill_ids)
         if self._full_cuda_graph_on:
             warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
-        self.memory_manager.init(reserve_dummy_page=True, warmup_kv_pages=warmup_pages)
+        self.memory_manager.init(warmup_kv_pages=warmup_pages)
         lookahead = self.speculative_num_draft_tokens if self.mtp_enabled else 0
         if isinstance(self._drafter, DSparkDrafter):
             self._drafter.bind_kv(self.memory_manager.segment)

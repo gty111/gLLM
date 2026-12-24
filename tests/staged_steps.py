@@ -2,6 +2,7 @@
 import numpy as np
 import torch
 
+from gllm.runtime.cache_arena import CacheArena, page_grid
 from gllm.runtime.core_plan import DeviceStep, Plan
 from gllm._worker import encode_host_rows, pack_sampling as _pack
 from gllm.runtime.input_data import InputData, RowLayout, sample_flags
@@ -123,32 +124,70 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
 
 # ---- cache ownership the engine core holds in serving -------------------
 
+def _held_pages(arena) -> set:
+    """Physical pages of ``arena`` that tests hold; those of the padding
+    state block are never handed out."""
+    if not hasattr(arena, "test_held_pages"):
+        arena.test_held_pages = set(range(arena.grid.dummy_page * arena.grid.span("kv_cache")))
+    return arena.test_held_pages
+
+
+def _slot_pages(cache, slot: int) -> range:
+    span = cache.arena.grid.span(cache.name)
+    return range(slot * span, (slot + 1) * span)
+
+
+def _take(cache, n: int) -> list:
+    """The first ``n`` free slots: KV pages from the bottom of the arena,
+    everything else from the top, as in serving."""
+    held = _held_pages(cache.arena)
+    order = range(cache.num_slots)
+    slots = [s for s in (order if cache.name == "kv_cache" else reversed(order))
+             if held.isdisjoint(_slot_pages(cache, s))][:n]
+    assert len(slots) == n, f"no {n} free {cache.name} slots"
+    for s in slots:
+        held.update(_slot_pages(cache, s))
+    return slots
+
+
+def _give_back(cache, slots) -> None:
+    held = _held_pages(cache.arena)
+    for s in slots:
+        pages = set(_slot_pages(cache, int(s)))
+        assert pages <= held, f"{cache.name} slot {s} is not held"
+        held -= pages
+
+
 def take_pages(manager, n: int) -> list:
     """Claim ``n`` KV pages of ``manager`` or a segment (the engine core's
     job in serving)."""
-    segment = getattr(manager, "segment", manager)
-    return [segment.id_allocator.allocate() for _ in range(n)]
+    return _take(getattr(manager, "segment", manager).cache, n)
 
 
 def return_pages(manager, pages) -> None:
-    segment = getattr(manager, "segment", manager)
-    for p in pages:
-        segment.id_allocator.free(int(p))
+    _give_back(getattr(manager, "segment", manager).cache, pages)
 
 
 def take_blocks(segment, n: int, *, snapshot: bool = False) -> list:
     """Claim and reset ``n`` recurrent-state blocks (or snapshot blocks)."""
-    kind = segment.snapshot_arena_type if snapshot else segment.arena_type
-    blocks = segment.cache_arena.allocator.allocate(kind, n)
-    assert blocks is not None, f"no {n} free {kind} blocks"
+    blocks = _take(segment.snapshot_cache if snapshot else segment.cache, n)
     segment.reset_blocks(blocks)
     return blocks
 
 
 def return_blocks(segment, blocks, *, snapshot: bool = False) -> None:
-    kind = segment.snapshot_arena_type if snapshot else segment.arena_type
     # Slot 0 is the padding sentinel and never handed back.
     blocks = [b for b in blocks if b is not None and b != 0]
     if blocks:
         segment.reset_blocks(blocks)
-        segment.cache_arena.allocator.free(kind, blocks)
+        _give_back(segment.snapshot_cache if snapshot else segment.cache, blocks)
+
+
+def arena_for(layouts, size: int, *, device="cpu", fill=torch.zeros):
+    """``(arena, caches by name)`` of at least ``size`` bytes, rounded up to
+    whole KV slots."""
+    grid = page_grid(layouts)
+    slot = grid.slot_bytes(layouts[0].name)
+    arena = CacheArena(
+        fill(-(-size // slot) * slot, dtype=torch.uint8, device=device), grid)
+    return arena, {layout.name: arena.register_cache(layout) for layout in layouts}

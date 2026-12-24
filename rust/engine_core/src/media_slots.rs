@@ -174,7 +174,7 @@ impl MediaStaging {
                 None => return Ok(None),
             }
         }
-        Ok(self.arena.allocate(self.group, count, None, false)?)
+        Ok(self.arena.allocate(self.group, count, None)?)
     }
 
     pub fn free(&mut self, pages: Vec<usize>) -> Result<()> {

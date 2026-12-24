@@ -30,7 +30,7 @@ from engine_core_sim import (  # noqa: E402
 )
 
 from frontend_wire import decode_output, encode_input  # noqa: E402
-from gllm._worker import Pull, Push, Request  # noqa: E402
+from gllm._worker import ArenaGrid, Pull, Push, Request  # noqa: E402
 from gllm.distributed.comm import Links  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
@@ -207,12 +207,11 @@ class _Runner:
         self.model = SimpleNamespace()
         self.kv = {}
         self.dummy = 0 if not hybrid else pages - 1
-        arena = SimpleNamespace(
-            physical_page_bytes=64,
-            allocator=SimpleNamespace(num_physical_pages=pages),
-            # A state block spans three arena pages, as in the replay tests.
-            cache=lambda name: SimpleNamespace(slot_bytes=64 if name == "kv_cache" else 192),
-        )
+        # A state block spans three arena pages, as in the replay tests.
+        caches = [("kv_cache", 1024)] + ([("ssm_state", 3072)] if hybrid else [])
+        grid = ArenaGrid([caches], 0, 16)
+        grid.pages = pages
+        arena = SimpleNamespace(grid=grid)
         self.ssm = _StateSegment() if hybrid else None
         self.memory_manager = SimpleNamespace(
             cache_arena=arena, num_pages=pages, page_size=PAGE_SIZE, dummy_page=self.dummy,

@@ -126,9 +126,8 @@ class CoreWorker(Worker):
         mr = self.model_runner
         if not mr.use_mm:
             return
-        arena = mr.memory_manager.cache_arena
         cache = mr.mm_attach_arena()
-        self.core.register_mm(cache.slot_bytes // arena.physical_page_bytes,
+        self.core.register_mm(cache.arena.grid.span(cache.name),
                               mr._mm_rows_per_slot, self._disagg_recv is not None)
         self.core.set_mm_rows(*mr.mm_rows_config())
 
@@ -138,7 +137,6 @@ class CoreWorker(Worker):
         Recurrent state shares the arena; its blocks are ids into the
         runner's state tensors, reset and restored as the plan says.
         """
-        arena = mm.cache_arena
         hybrid = {}
         self._state_segment = None
         ssm = mm.ssm_segment is not None
@@ -155,11 +153,10 @@ class CoreWorker(Worker):
             torch.distributed.all_gather_object(alignments, alignment)
             alignment = lcm(*alignments) if all(alignments) else 0
         if ssm or mm.dsv4_state_segment is not None:
-            state_cache = arena.cache("ssm_state" if ssm else "dsv4_state")
             self._state_segment = mm.ssm_segment if ssm else mm.dsv4_state_segment
             hybrid = dict(
                 state_kind="ssm" if ssm else "compressor",
-                state_span=state_cache.slot_bytes // arena.physical_page_bytes,
+                state_span=mm.cache_arena.grid.span("ssm_state" if ssm else "dsv4_state"),
                 snapshot_stride=mm.ssm_snapshot_stride,
                 snapshot_alignment=alignment,
             )
@@ -175,9 +172,7 @@ class CoreWorker(Worker):
             return
         mr = self.model_runner
         mm = mr.memory_manager
-        arena = mm.cache_arena
-        kv_cache = arena.cache("kv_cache")
-        kv_span = kv_cache.slot_bytes // arena.physical_page_bytes
+        grid = mm.cache_arena.grid
         self._num_kv_pages = mm.num_pages
         reserved = [mm.dummy_page] if mm.dummy_page is not None else []
         hybrid = self._init_state(mm)
@@ -190,8 +185,8 @@ class CoreWorker(Worker):
         self.core = EngineCore(
             vocab_size=mm.vocab_size,
             page_size=mm.page_size,
-            num_pages=arena.allocator.num_physical_pages,
-            kv_span=kv_span,
+            num_pages=grid.pages,
+            kv_span=grid.span("kv_cache"),
             reserved_pages=reserved,
             prefix_cache=bool(mr.enable_prefix_caching),
             maxd=mr.maxd,
