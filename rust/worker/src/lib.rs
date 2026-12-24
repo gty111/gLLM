@@ -12,7 +12,7 @@ mod follower;
 mod literals;
 mod reasoning;
 mod reasoning_guard;
-mod request;
+mod record;
 mod staging;
 mod weights;
 
@@ -24,12 +24,11 @@ fn _worker(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(engine::encode_reply, m)?)?;
     m.add_class::<arena::ArenaCore>()?;
     m.add_class::<arena::MediaStaging>()?;
-    m.add_class::<request::WireRequest>()?;
-    m.add_function(wrap_pyfunction!(request::decode_input, m)?)?;
-    m.add_function(wrap_pyfunction!(request::encode_registers, m)?)?;
-    m.add_function(wrap_pyfunction!(request::mrope_segments, m)?)?;
+    m.add_class::<record::Request>()?;
+    m.add_function(wrap_pyfunction!(record::decode_input, m)?)?;
+    m.add_function(wrap_pyfunction!(record::encode_registers, m)?)?;
+    m.add_function(wrap_pyfunction!(record::mrope_segments, m)?)?;
     m.add_class::<follower::Followers>()?;
-    m.add_class::<follower::FollowerSeq>()?;
     m.add_function(wrap_pyfunction!(staging::encode_host_rows, m)?)?;
     m.add_function(wrap_pyfunction!(staging::mla_context_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(staging::pack_sampling, m)?)?;

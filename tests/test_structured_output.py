@@ -9,7 +9,7 @@ import torch
 import gllm.structured_output as so
 from staged_rows import staged, structured_mask, structured_rows
 from gllm.layers.sampler import Sampler
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from staged_steps import sample_rows
 
 pytestmark = pytest.mark.core
@@ -19,14 +19,6 @@ SCHEMA = {
     "required": ["answer"], "additionalProperties": False,
 }
 
-
-
-def _preempt(s):
-    """The record as a preemption leaves it: the whole history is
-    prefilled again from scratch."""
-    s.computed_token_num = s.to_compute_token_num = 0
-    s.to_compute_tokens = None
-    s.prompt_len = len(s.token_ids)
 
 def fmt(schema=SCHEMA, strict=True):
     return {"type": "json_schema", "json_schema": {
@@ -47,9 +39,9 @@ def backend(monkeypatch):
     return so.StructuredSampler(so.Grammars(lambda: None, 131))
 
 
-def seq(spec=None, seq_id=0):
-    s = GenerationSequence(seq_id, [1], [128], 128,
-                           structured_output=spec or so.StructuredOutput(so.normalize_format(fmt())))
+def seq(spec=None, seq_id=0, **kw):
+    s = Request(seq_id, [1], [128], 128, **kw,
+                structured_output=spec or so.StructuredOutput(so.normalize_format(fmt())))
     s.computed_token_num = 0
     s.to_compute_token_num = 1
     return s
@@ -136,7 +128,7 @@ def test_async_feedback_waits_previous_copy_event(backend):
 
 def test_chunked_prefill_and_preemption(backend):
     a = seq()
-    a.raw_prompt_len = a.prompt_len = 3
+    a.prompt_len = 3
     active = structured_mask(backend, torch.zeros(1, 131), [a])
     assert not active and not backend.states
     a.computed_token_num = 2
@@ -167,8 +159,7 @@ def test_request_lifetime_and_id_reuse(backend):
 
 
 def test_sampler_greedy_cannot_bypass_mask(backend):
-    a = seq()
-    a.top_k = 1
+    a = seq(temperature=0.0)
     sampler = Sampler()
     sampler._structured = backend
     sampler.bind(0, a)
@@ -185,7 +176,7 @@ def test_sampler_greedy_cannot_bypass_mask(backend):
 
 def test_reprefill_feedback_does_not_replace_previous_committed_token(backend):
     a = seq()
-    a.raw_prompt_len = a.prompt_len = 3
+    a.prompt_len = 3
     a.computed_token_num = 2
     tokens = emit(backend, [a], [ord('{')])
     backend.stage_feedback(tokens)
@@ -248,9 +239,8 @@ def test_schema_subset_is_actually_enforced(backend, schema, text):
 
 def test_no_grammar_gpu_work_for_ordinary_requests(monkeypatch):
     sampler = Sampler()
-    a = seq()
+    a = seq(temperature=0.0)
     a.structured_output = None
-    a.top_k = 1
     monkeypatch.setattr(so.StructuredSampler, "__init__", lambda *a: pytest.fail("ordinary request initialized grammar"))
     sampler.bind(0, a)
     result = sampler.forward_gpu(torch.tensor([[0., 1.]]),
@@ -350,7 +340,6 @@ def test_async_mask_uses_acceptance_not_scheduler_placeholders(backend):
     # x1 '"' consumed, draft 'a' accepted, bonus 'b' emitted.
     pending, calls = completion([[2, ord('"'), ord('a'), ord('b'), -1]])
     backend.record_speculative(active, pending)
-    a.token_ids.extend([-1, -1, -1])  # optimistic, not authoritative
     logits = torch.zeros(2, 131)
     next_active = backend.mask_speculative(logits, [a], [3], [[ord('b'), ord('c')]])
     assert backend.states[a].history == list(map(ord, '"a'))
@@ -415,13 +404,13 @@ def test_reprefill_keeps_grammar_on_the_same_record(backend, follower, chunk_end
         assert current.token_ids is None
     # The plan's rows; a later stage's record carries no progress.
     span = SimpleNamespace(computed_token_num=0, to_compute_token_num=1,
-                           prompt_len=current.raw_prompt_len)
+                           prompt_len=current.prompt_len)
     prefix = ([ord('x'), 130] if thinking else []) + list(map(ord, '{"answer":'))
     for token in prefix:
         emit(backend, [current], [token], [span])
     # Preempted: the plan prefills the prompt and the committed outputs
     # again; only its final chunk samples.
-    total = current.raw_prompt_len + len(prefix)
+    total = current.prompt_len + len(prefix)
     span.prompt_len = total
     span.computed_token_num, span.to_compute_token_num = 0, chunk_end
     assert backend.mask(torch.zeros(1, 131), [current], *structured_rows([span])) == []
@@ -466,12 +455,12 @@ def test_reprefill_same_object_discards_uncommitted_feedback(backend):
     prefix = list(map(ord, '{"answer":1'))
     for token in prefix:
         emit(backend, [s], [token])
-        s.token_ids.append(token)
     emit(backend, [s], [ord('2')])  # overlap sample not committed by scheduler
     previous_state = backend.states[s]
-    _preempt(s)
-    s.to_compute_token_num = s.prompt_len
-    emit(backend, [s], [ord('}')])
+    # Preempted: the whole committed history is prefilled again.
+    total = s.prompt_len + len(prefix)
+    span = SimpleNamespace(computed_token_num=0, to_compute_token_num=total, prompt_len=total)
+    emit(backend, [s], [ord('}')], [span])
     assert backend.states[s] is previous_state
     assert previous_state.history == prefix
 

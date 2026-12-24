@@ -20,8 +20,8 @@ from gllm.models.qwen4_exp import (
 from gllm.runtime.cache_arena import CacheArena
 from gllm.runtime.memory_manager import MemoryManager, Segment, SSMSegment
 from gllm.runtime.model_loader import LazySafetensors
-from gllm.runtime.sequence import GenerationSequence
-from staged_steps import return_blocks, take_blocks, take_pages
+from gllm._worker import Request
+from staged_steps import commit, return_blocks, take_blocks, take_pages
 
 
 def stage(data, seqs, *, num_mtp_verify_rows=0, snapshots=None, snapshot_ends=None,
@@ -191,7 +191,7 @@ def make_inputs(model, speculative_num_draft_tokens=0):
 
 
 def make_request(manager, seq_id, tokens):
-    seq = GenerationSequence(seq_id, list(tokens), [], output_len=8)
+    seq = Request(seq_id, list(tokens), [], output_len=8)
     # The span this test stages next (the engine core keeps it in serving).
     seq.computed_token_num = 0
     seq.page_table = take_pages(manager, 4)
@@ -422,7 +422,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
     manager, data = make_inputs(model)
     decode = make_request(manager, 0, list(range(1, 9)))
     run_chunk(model, data, decode, 8)
-    decode.append(9)
+    commit(decode, 9)
     prefill = make_request(manager, 1, list(range(1, 49)))
     prefill.to_compute_token_num = 16
     data.stage_and_set_input([prefill])
@@ -456,7 +456,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
                 rtol=0.04,
             )
         decode.computed_token_num += 1
-        decode.append(10)
+        commit(decode, 10)
         prefill.computed_token_num += length
 
 

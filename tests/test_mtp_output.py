@@ -4,14 +4,14 @@ import numpy as np
 import pytest
 import torch
 
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.runtime.input_kernels import ROW_W, RowField
 from gllm.speculative.mtp import MtpMixin
 from gllm.speculative.relay import DraftSeeds
 
 
 def _decode_seq(seq_id=1, output_len=32):
-    seq = GenerationSequence(
+    seq = Request(
         seq_id,
         [10, 11, 12],
         [99],
@@ -19,10 +19,10 @@ def _decode_seq(seq_id=1, output_len=32):
         temperature=0,
         top_k=1,
     )
-    seq.raw_prompt_len = seq.prompt_len = 2
+    seq.prompt_len = 2
     seq.computed_token_num = 2
     seq.to_compute_token_num = 1
-    seq._core_req = seq_id
+    seq.slot = seq_id
     return seq
 
 
@@ -52,8 +52,8 @@ def test_mtp_window_respects_context_but_not_output_budget(limit, length, output
     runner = _boundary_runner(limit)
     seq = _decode_seq(output_len=output_len)
     seq.token_ids = [10] * length
-    runner._mtp_seeds.record([seq._core_req], [length - 1], torch.zeros(1, 4))
-    assert runner.mtp_begin_iter(1, seq_ids=[seq.seq_id], reqs=[seq._core_req], ctx=[length - 1]) is expected
+    runner._mtp_seeds.record([seq.slot], [length - 1], torch.zeros(1, 4))
+    assert runner.mtp_begin_iter(1, seq_ids=[seq.seq_id], reqs=[seq.slot], ctx=[length - 1]) is expected
     # Execution must agree with the iteration decision.
     assert runner.mtp_speculate_batch(1) is expected
 
@@ -68,17 +68,17 @@ def test_stale_draft_seed_is_never_a_relay_hit():
     runner = _relay_runner()
     seq = _decode_seq(1)
     ctx = len(seq.token_ids) - 1
-    assert not runner.mtp_relay_ready([seq.seq_id], [seq._core_req], [ctx])
-    runner._mtp_seeds.record([seq._core_req], [ctx], torch.zeros(1, 4))
-    assert runner.mtp_relay_ready([seq.seq_id], [seq._core_req], [ctx])
+    assert not runner.mtp_relay_ready([seq.seq_id], [seq.slot], [ctx])
+    runner._mtp_seeds.record([seq.slot], [ctx], torch.zeros(1, 4))
+    assert runner.mtp_relay_ready([seq.seq_id], [seq.slot], [ctx])
     # A later step (plain or speculative) moved the request on without
     # refreshing this seed: it now describes an already-consumed position.
-    assert not runner.mtp_relay_ready([seq.seq_id], [seq._core_req], [ctx + 1])
-    assert not runner.mtp_begin_iter(1, seq_ids=[seq.seq_id], reqs=[seq._core_req], ctx=[ctx + 1])
+    assert not runner.mtp_relay_ready([seq.seq_id], [seq.slot], [ctx + 1])
+    assert not runner.mtp_begin_iter(1, seq_ids=[seq.seq_id], reqs=[seq.slot], ctx=[ctx + 1])
     rows = np.zeros((1, ROW_W), dtype=np.int64)
     rows[0, RowField.CTX] = ctx + 1
     # The staged plan names the row's request slot and context.
-    plan = SimpleNamespace(meta=rows, view=lambda name: np.array([seq._core_req]))
+    plan = SimpleNamespace(meta=rows, view=lambda name: np.array([seq.slot]))
     runner._mtp_staged = lambda nd: (plan, None)
     with pytest.raises(RuntimeError, match="draft seeds"):
         runner._mtp_step_inputs([seq])

@@ -17,7 +17,7 @@ from gllm.runtime.cache_arena import (
     layout_alignment,
     select_physical_page_bytes,
 )
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.runtime.sleep_mode import KV_CACHE_TAG, SleepAllocator
 from gllm.runtime.state_reset import slot_bytes, zero_slots
 from gllm.utils import async_tensor_h2d, get_dtype_bytes
@@ -1449,7 +1449,7 @@ class MemoryManager:
             owner[:have] = self._rep_owner
         self._rep_owner = owner
 
-    def build_repetition_penalty_mask(self, seqs: List[GenerationSequence], seq_ids, rows,
+    def build_repetition_penalty_mask(self, seqs: List[Request], seq_ids, rows,
                                       penalties):
         """Return a ``[batch, vocab]`` scaling-penalty mask, or ``None``.
 
@@ -1478,7 +1478,7 @@ class MemoryManager:
             owner[row] = seq_id
             seq = seqs[i]
             reset_rows.append(row)
-            prompt = [token for token in seq.token_ids if token >= 0]
+            prompt = seq.token_ids
             new_rows.extend([row] * len(prompt))
             new_tokens.extend(prompt)
             new_pens.extend([float(penalties[i])] * len(prompt))

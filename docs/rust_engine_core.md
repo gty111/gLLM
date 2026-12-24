@@ -314,8 +314,8 @@ cohorts, and a step collected `pp_size + 2` launches after it.
 
 Stage 0 forwards each plan to the same TP rank of every later stage in a
 msgpack `StagePayload` (`python/distributed/wire.py`), with a msgpack
-`Register` for each request the plan admits, so later stages keep their
-`FollowerSeq` mirror (decoded by the core's `Followers`).
+`Register` for each request the plan admits, from which later stages keep
+their own `Request` record (in `Followers`).
 The payload's row inputs are the plan's (`-(req + 1)` for a device row), and
 it also carries the plan's `req` column, its state commands and its snapshot
 blocks: every stage runs the state commands on its own layers and writes the
@@ -374,12 +374,11 @@ the core's runner: each loop iteration it hands frontend admissions and
 aborts to the core, calls `EngineCore.tick(worker)`, and forwards the core's
 outputs to the frontend as `IPCPackage`s.
 
-- `launch(plan)` applies the plan's deltas to per-request runner records
-  (the frontend's `GenerationSequence`, kept for sampling parameters,
-  repetition-penalty rows, grammar state and prompt logprobs), overwrites
-  their progress fields from the row columns, and launches the step through
-  the existing input builder and `run_batch_async`. Progress fields on those
-  records never decide anything.
+- `launch(plan, released, admitted, rows, encodes)` launches the step
+  through the input builder and `run_batch_async`. The core keeps each
+  request's `Request` record (`rust/worker/src/record.rs`: sampling
+  parameters, prompt, output constraint) and hands the runner the records
+  the plan names; they carry no progress.
 - `last_token[req]` is `LastTokens`, a device array that takes the place of
   the runner's future map: a `device_input` row stages `-(req + 1)` as its
   first input, the forward resolves it from the array, and the sampler

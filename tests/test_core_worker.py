@@ -27,7 +27,7 @@ from engine_core_sim import (  # noqa: E402
 
 from gllm.distributed import wire  # noqa: E402
 from frontend_wire import decode_output, records  # noqa: E402
-from gllm.runtime.sequence import GenerationSequence  # noqa: E402
+from gllm._worker import Request  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
 from gllm.workers.core_worker import CoreWorker  # noqa: E402
@@ -310,7 +310,7 @@ class _Runner:
         plan = self._mtp_staged_step[0]
         staged_ctx = plan.view("ctx").tolist()
         for i, seq in enumerate(decode):
-            req = seq._core_req
+            req = seq.slot
             if self.live is not None and seq.seq_id in self.live:
                 x1 = self.dev_last[req]
             else:
@@ -341,10 +341,10 @@ class _Runner:
         self.input_data = SimpleNamespace(seqs=prefill, ssm_snapshot_write_slot_per_seq_cpu=None)
         _stage_rows(prefill, plan, first=len(decode))
         for seq in prefill:
-            rows.append([self._run_row(seq, seq._core_req, scatter=False)])
+            rows.append([self._run_row(seq, seq.slot, scatter=False)])
         live = decode + [s for s in prefill if _SAMPLES[s.seq_id]]
         self.live = {s.seq_id for s in live}
-        self.live_reqs = [s._core_req for s in live]
+        self.live_reqs = [s.slot for s in live]
         # The plan names each row's request.
         assert plan.view("seq").tolist() == [s.seq_id for s in decode + prefill]
         ids = tuple(s.seq_id for s in decode)
@@ -356,8 +356,8 @@ class _Runner:
         assert tuple(s.seq_id for s in seqs) == tuple(seq_ids) == completion.seq_ids
         if materialize_state:
             for seq in materialize_seqs:
-                if seq.seq_id in self.live and seq._core_req is not None:
-                    self.relay[seq.seq_id] = self.dev_ctx[seq._core_req]
+                if seq.seq_id in self.live and seq.slot is not None:
+                    self.relay[seq.seq_id] = self.dev_ctx[seq.slot]
             self.live = None
         return completion.rows
 
@@ -421,7 +421,7 @@ class _Runner:
         return tok
 
     def create_dummy_seqs(self, size):
-        seqs = [GenerationSequence(i, [1, 2], [], output_len=1) for i in range(size)]
+        seqs = [Request(i, [1, 2], [], output_len=1) for i in range(size)]
         return seqs, ([1] * size, [[2]] * size)
 
     def run_batch_async(self, dp_padded_size=None):
@@ -619,7 +619,7 @@ def _run(w, specs):
         new = []
         while arrivals and arrivals[0].arrive <= tick:
             s = arrivals.popleft()
-            new.append(GenerationSequence(s.seq_id, list(s.prompt), [EOS], s.output_len,
+            new.append(Request(s.seq_id, list(s.prompt), [EOS], s.output_len,
                                           temperature=0))
         if new:
             w.scheduler.add_new_requests(_wire(new))
@@ -701,7 +701,7 @@ def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
     follower = pipe.follower
     assert follower.model_runner.steps > 0 and not pipe.payloads
     # Every release reached the later stage.
-    assert follower.followers.active_count() == 0
+    assert len(follower.followers) == 0
     if hybrid and seed < 0:
         assert follower.model_runner.ssm.restores > 0
 
@@ -728,12 +728,12 @@ def _check(w, specs, aborts):
         else:
             assert got == want, s.seq_id
     # Every request record is dropped once its slot is released.
-    assert not w._waiting and not w._by_req
+    assert w.core.num_records() == 0
     # Sleep mode discards the arena: a later identical prompt must not hit.
     assert w._ready_for_memory_cmd()
     assert w.core.drop_cached_contents() > 0
     _, hits = w.core.cache_stats
-    w.scheduler.add_new_requests(_wire([GenerationSequence(999, list(specs[0].prompt), [EOS], 4,
+    w.scheduler.add_new_requests(_wire([Request(999, list(specs[0].prompt), [EOS], 4,
                                                            temperature=0)]))
     while not w.core.idle() or w._launched or w.core.num_live_requests():
         w.core.tick(w)

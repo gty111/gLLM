@@ -6,7 +6,7 @@ import torch
 
 import gllm.structured_output as so
 from staged_rows import structured_mask
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 
 pytestmark = pytest.mark.core
 
@@ -41,7 +41,7 @@ def backend(monkeypatch, byte_compiler):
 
 
 def sequence(schema):
-    seq = GenerationSequence(0, [1], [256], 256,
+    seq = Request(0, [1], [256], 256,
                              structured_output=so.StructuredOutput(so.normalize_format(fmt(schema))))
     seq.computed_token_num = 0
     seq.to_compute_token_num = 1

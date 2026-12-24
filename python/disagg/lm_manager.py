@@ -222,10 +222,7 @@ def admit_seq(mr: ModelRunner, seq, token_ids, hash_token_ids, output_len, items
     seq.token_ids = list(token_ids)
     seq.hash_token_ids = list(hash_token_ids)
     seq.output_len = int(output_len)
-    # The expansion redefines the prompt: its raw length and the prefill
-    # boundary move together.
-    seq.raw_prompt_len = seq.prompt_len = len(seq.token_ids)
-    seq._media = PromptMedia.from_core(len(seq.token_ids), items, placeholders)
+    seq._media = PromptMedia.from_core(seq.prompt_len, items, placeholders)
     seq._remote_spans = [tuple(span) for span in spans]
     # The core receives the offset at admission.
     if mr.uses_mrope:

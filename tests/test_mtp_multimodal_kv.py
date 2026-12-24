@@ -4,13 +4,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from mm_slots import media_of, place
 from staged_rows import staged
 
 
 def image_seq(sid=2):
-    seq = GenerationSequence(sid, [10, 126, 126, 126, 20, 127, 127, 30], [],
+    seq = Request(sid, [10, 126, 126, 126, 20, 127, 127, 30], [],
                              output_len=16, mm_contents={'image': ['unused']})
     return seq
 
@@ -68,7 +68,7 @@ def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
     media = image_seq()
     media.computed_token_num, media.to_compute_token_num = 2, 2
     _, features = install_visual(runner, media)
-    decode = GenerationSequence(1, [1, 2, 3], [], output_len=8)
+    decode = Request(1, [1, 2, 3], [], output_len=8)
     decode.prompt_len = decode.computed_token_num = 2
     decode.to_compute_token_num = 1
     runner.mm_prepare_inputs([decode, media], **staged([decode, media], 1, runner=runner))

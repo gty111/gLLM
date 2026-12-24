@@ -7,6 +7,14 @@ from gllm._worker import encode_host_rows, pack_sampling as _pack
 from gllm.runtime.input_data import InputData, RowLayout, sample_flags
 
 
+def commit(seq, token):
+    """Append an output token to a test's record, which stands for the
+    engine core's history too (a worker's records keep only the prompt)."""
+    prompt_len = seq.prompt_len
+    seq.token_ids = seq.token_ids + [token]
+    seq.prompt_len = prompt_len
+
+
 def pack_sampling(seqs, vocab_size):
     """``int32 [5, n]``: the rows' settings as the engine core packs a
     host-built step's."""
@@ -109,7 +117,7 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
     plan = Plan(None, words)
     # The rows' requests, as the engine core names them.
     plan.view("seq")[:] = [getattr(s, "seq_id", 0) for s in seqs]
-    plan.view("req")[:] = [getattr(s, "_core_req", None) or 0 for s in seqs]
+    plan.view("req")[:] = [getattr(s, "slot", None) or 0 for s in seqs]
     return plan, DeviceStep(plan, torch.from_numpy(plan.words.copy()).to(device))
 
 

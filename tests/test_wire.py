@@ -7,21 +7,19 @@ import frontend_wire
 from frontend_wire import decode_output, encode_input, records
 from gllm._worker import encode_registers, encode_reply
 from gllm.distributed import wire
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.structured_output import StructuredOutput
 
 pytestmark = pytest.mark.core
 
 
 def _seq(**kw):
-    seq = GenerationSequence(
-        7, [1, 2, 3], [151645, 151643], 32, False, 0.7, 0.8, 20, 1.05,
-        kw.get("mm_contents"), True, 3, True, 2,
+    seq = Request(
+        7, [1, 2, 3], [151645, 151643], 32, temperature=0.7, top_p=0.8, top_k=20,
+        repetition_penalty=1.05, logprobs=3, prompt_logprobs=2,
         structured_output=kw.get("structured_output"),
     )
     seq.mm_items = kw.get("mm_items")
-    seq.requested_output_len = 32
-    seq.model_max_length = 4096
     return seq
 
 
@@ -30,7 +28,7 @@ _FIELDS = (
     "top_p", "top_k", "repetition_penalty", "mm_contents", "logprobs_enabled",
     "num_top_logprobs", "prompt_logprobs_enabled", "num_prompt_logprobs",
     "structured_output", "mm_items", "requested_output_len", "model_max_length",
-    "raw_prompt_len", "prompt_len",
+    "prompt_len",
 )
 
 
@@ -49,12 +47,12 @@ def test_request_roundtrip_keeps_every_field(kw):
 
 
 def test_greedy_requests_still_normalize_top_k():
-    seq = GenerationSequence(1, [1], [2], 4, temperature=0.0, top_k=50)
+    seq = Request(1, [1], [2], 4, temperature=0.0, top_k=50)
     assert records([seq])[0].top_k == 1
 
 
 def test_no_top_k_limit_is_minus_one():
-    seq = GenerationSequence(1, [1], [2], 4, temperature=0.7, top_k=-1)
+    seq = Request(1, [1], [2], 4, temperature=0.7, top_k=-1)
     raw = msgspec.msgpack.decode(encode_input([seq]))
     raw[0][0][9] = 0  # a front end may send 0 for "no limit"
     assert wire.decode_input(msgspec.msgpack.encode(raw)).schedule_lists[0].top_k == -1
@@ -187,9 +185,8 @@ def test_stage_payload_roundtrip():
     registrations included; sleep tags come back as a list."""
     from gllm._worker import Followers
 
-    seq = GenerationSequence(4, [1, 2, 3, 9], [0], 8, repetition_penalty=1.1)
+    seq = Request(4, [1, 2, 3, 9], [0], 8, repetition_penalty=1.1)
     (record,) = records([seq])
-    record.prompt_len = 3
     payload = wire.StagePayload(
         plan=b"\x01\x02", registers=encode_registers([record]), frees=[2, 5],
         control_cmd=3, control_data=("kv_cache",), dp_counts=[4, 0], dp_padded_size=8)
@@ -197,8 +194,8 @@ def test_stage_payload_roundtrip():
     assert (got.plan, got.frees, got.control_cmd, got.control_data) == (b"\x01\x02", [2, 5], 3, ["kv_cache"])
     assert (got.dp_counts, got.dp_padded_size, got.dp_dummy_size) == ([4, 0], 8, 0)
     (rec,) = Followers().register(got.registers)
-    assert (rec.seq_id, rec.prompt_len, rec.output_len, rec.finish_tokens) == (4, 3, 8, [0])
-    assert rec.token_ids == [1, 2, 3]  # the prompt, for the penalty mask
+    assert (rec.seq_id, rec.prompt_len, rec.finish_tokens) == (4, 4, [0])
+    assert rec.token_ids == [1, 2, 3, 9]  # the prompt, for the penalty mask
     assert rec.structured is None and rec.structured_output is None
     assert wire.StagePayload().is_empty() and encode_registers([]) == b""
     assert not wire.decode_stage_payload(wire.encode_raw(wire.StagePayload(frees=[1]))).is_empty()

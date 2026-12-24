@@ -53,7 +53,7 @@ pub struct MediaItem {
     pub hash: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Request {
     pub seq_id: u64,
     pub token_ids: Vec<u32>,

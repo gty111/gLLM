@@ -8,7 +8,7 @@ import torch
 from mtp_reference import proposal_probs
 from gllm.layers.repetition_penalty import apply_scaling_penalties
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.repetition_penalty import (
     SpeculativeRepetitionPenalty, apply_speculative_penalties,
@@ -80,26 +80,22 @@ def _manager(vocab=64, capacity=2):
 @pytest.mark.parametrize('accepted', [0, 1, 3])
 def test_only_accepted_prefix_survives_async_placeholders_and_slot_reuse(accepted):
     manager = _manager()
-    seq = GenerationSequence(1, [2, 7, 7], [], output_len=16, repetition_penalty=1.05)
+    seq = Request(1, [2, 7, 7], [], output_len=16, repetition_penalty=1.05)
     # The engine core's pool row for the request.
     row = np.array([3])
     state = SpeculativeRepetitionPenalty.prepare(manager, [seq], _ids(seq), row, _penalties(seq))
     candidates = torch.tensor([[13, 17, 17, 23]], device='cuda')
     count = torch.tensor([accepted], device='cuda')
     state.commit(candidates, count)
-    # The successor can start before CPU finalization; placeholders must not
-    # become vocabulary indices or cause accepted GPU tokens to be forgotten.
-    seq.token_ids.extend([-1, -2, -3, -4])
+    # The successor can start before CPU finalization: the accepted tokens
+    # are known only to the device.
     successor = SpeculativeRepetitionPenalty.prepare(manager, [seq], _ids(seq), row, _penalties(seq))
     expected = torch.ones_like(successor.history)
     ids = [2, 7] + [13, 17, 17, 23][:accepted+1]
     expected[0, ids] = state.values[0]
     torch.testing.assert_close(successor.history, expected, rtol=0, atol=0)
-    seq.token_ids[3:] = [13, 17, 17, 23][:accepted+1]
-    compacted = SpeculativeRepetitionPenalty.prepare(manager, [seq], _ids(seq), row, _penalties(seq))
-    torch.testing.assert_close(compacted.history, expected, rtol=0, atol=0)
     # The core passes the row to a later request once this one is released.
-    replacement = GenerationSequence(2, [31], [], output_len=16, repetition_penalty=0.8)
+    replacement = Request(2, [31], [], output_len=16, repetition_penalty=0.8)
     reused = SpeculativeRepetitionPenalty.prepare(manager, [replacement], _ids(replacement), row, _penalties(replacement))
     expected.fill_(1)
     expected[0, 31] = reused.values[0]

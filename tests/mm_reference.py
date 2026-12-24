@@ -79,7 +79,7 @@ def media_rows(seqs, rows, num_decodes: int, *, placeholders: List[int], mrope: 
                rows_per_slot: int, encodes: bool = False,
                ready: Optional[Dict[int, int]] = None):
     """``(MmRows, positions)`` of a step's ``rows`` (a ``StagedRows``) over
-    ``seqs``; ``reads`` maps a request slot (``seq._core_req``) to the
+    ``seqs``; ``reads`` maps a request slot (``seq.slot``) to the
     slots of each of its items, ``ready`` a disaggregated request's id to
     the prompt prefix its encoder supplied. ``(None, None)`` when the
     runner embeds every token from its id."""
@@ -122,7 +122,7 @@ def media_rows(seqs, rows, num_decodes: int, *, placeholders: List[int], mrope: 
         first = int(before[min(start, n)])
         count = int(before[min(end, n)]) - first
         visual.append(count)
-        held = reads.get(getattr(seq, "_core_req", None))
+        held = reads.get(getattr(seq, "slot", None))
         s, o = paged(media, held, first, count, rows_per_slot)
         slot.append(s)
         off.append(o)

@@ -7,7 +7,7 @@ import torch
 
 import gllm.structured_output as so
 from gllm._worker import ReasoningGuard
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 
 pytestmark = pytest.mark.core
 
@@ -83,7 +83,7 @@ def test_speculative_guard_forks_and_rewinds():
     tok = ByteTokenizer()
     backend = so.StructuredSampler(so.Grammars(lambda: tok, 259))
     spec = so.StructuredOutput(None, 257, 258, True)
-    seq = GenerationSequence(0, [1], [256], 64, structured_output=spec)
+    seq = Request(0, [1], [256], 64, structured_output=spec)
     logits = torch.zeros(3, 259)
     active = backend.mask_speculative(logits, [seq], [1], [[ord('a'), 258, ord('x')]])
     assert torch.isneginf(logits[0, 256])

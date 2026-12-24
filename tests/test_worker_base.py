@@ -11,7 +11,7 @@ import frontend_wire
 from frontend_wire import encode_input
 from gllm.distributed import wire
 from gllm.distributed.comm import IPCPackage
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.workers.worker import (
     Worker,
     _merge_inputs,
@@ -118,7 +118,7 @@ class _Frame:
 
 
 def _seq(seq_id):
-    return GenerationSequence(seq_id, [1, 2, 3], [0], 8, temperature=0)
+    return Request(seq_id, [1, 2, 3], [0], 8, temperature=0)
 
 
 def _frame(seqs=(), aborts=(), control=None, log=None):
@@ -252,8 +252,8 @@ def test_tp_peer_rebuilds_disagg_admissions_from_the_wire(monkeypatch):
     peer.recv_ipc_package()  # TP0's events
     (seq,) = admitted
     assert sorted(peer._disagg_pending) == [11]
-    for name in ("seq_id", "token_ids", "hash_token_ids", "raw_prompt_len",
-                 "prompt_len", "output_len", "mrope_delta", "mm_items", "mm_contents"):
+    for name in ("seq_id", "token_ids", "hash_token_ids", "prompt_len",
+                 "output_len", "mrope_delta", "mm_items", "mm_contents"):
         assert getattr(seq, name) == getattr(tp0_seq, name), name
     assert seq.mrope_table.tolist() == tp0_seq.mrope_table.tolist()
     assert seq._remote_spans == tp0_seq._remote_spans == [(1, 5)]

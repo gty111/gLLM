@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
@@ -24,9 +24,9 @@ def _manager(vocab=64, capacity=4):
 @cuda
 def test_resolved_tokens_update_pool_and_mask_without_host_sync():
     manager = _manager()
-    a = GenerationSequence(1, [3], [], output_len=16, repetition_penalty=1.05)
-    neutral = GenerationSequence(2, [5], [], output_len=16, repetition_penalty=1.0)
-    b = GenerationSequence(3, [9], [], output_len=16, repetition_penalty=0.8)
+    a = Request(1, [3], [], output_len=16, repetition_penalty=1.05)
+    neutral = Request(2, [5], [], output_len=16, repetition_penalty=1.0)
+    b = Request(3, [9], [], output_len=16, repetition_penalty=0.8)
     seqs = [a, neutral, b]
     # Pool rows as the engine core hands them out: none without a penalty.
     rows = np.array([1, 0, 2])

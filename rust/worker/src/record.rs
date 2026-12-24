@@ -1,33 +1,35 @@
-//! The worker's decode of a front-end input message
-//! (`gllm._worker.decode_input`).
+//! The worker's record of a request (`gllm._worker.Request`) and the table
+//! that holds them.
 //!
-//! A request decodes into a [`WireRequest`]: its prompt and settings stay
-//! here, and the engine core admits it straight from the record
-//! (`EngineCore.add_wire_request`). The worker reads the same attributes
-//! off it as off a `GenerationSequence`, and prepares a request's media in
-//! Python (tensors in the media arena, processors) onto it.
+//! A first-stage rank decodes the record from the front end's message; a
+//! later pipeline stage from the first stage's [`Register`]. Records stay as
+//! admitted: progress lives in the engine core. The plans name a request by
+//! the slot it holds, and [`Records`] resolves those.
+
+use std::collections::HashMap;
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
 
-use gllm_protocol::{Input, MediaItem, Register, Request, Structured, Tensor};
+use gllm_protocol::{Input, MediaItem, Register, Structured, Tensor};
 
-/// One decoded request, the worker's record of it until it finishes.
+/// One request, from its arrival to its release.
 ///
-/// The prompt and settings live here. The worker sets the compiled output
-/// constraint (`structured_output`, from the raw `structured`) and, for a
-/// request with media, the prepared `mm_contents`; the media preparation
-/// may replace the prompt (`token_ids`, `prompt_len`, `raw_prompt_len`,
-/// `output_len`) and set `hash_token_ids`. Other attributes go to the instance dict.
+/// The worker sets the compiled output constraint (`structured_output`, from
+/// the raw `structured`) and, for a request with media, the prepared
+/// `mm_contents`. An admission that expands the prompt replaces `token_ids`
+/// (`prompt_len` follows), `hash_token_ids` and `output_len`. Other
+/// attributes go to the instance dict.
 #[pyclass(module = "gllm._worker", dict, weakref)]
-pub struct WireRequest {
-    pub(crate) req: Request,
+pub struct Request {
+    pub(crate) req: gllm_protocol::Request,
+    /// Tokens of the prompt, also where a later stage does not keep them.
     #[pyo3(get, set)]
-    prompt_len: usize,
-    #[pyo3(get, set)]
-    raw_prompt_len: usize,
+    pub(crate) prompt_len: usize,
+    /// Whether `req.token_ids` holds the prompt.
+    has_prompt: bool,
     #[pyo3(get, set)]
     structured_output: Py<PyAny>,
     #[pyo3(get, set)]
@@ -36,18 +38,55 @@ pub struct WireRequest {
     /// prepares, else `None`.
     #[pyo3(get, set)]
     mm_items: Py<PyAny>,
+    /// The request slot it holds in the engine core, while it holds one.
+    #[pyo3(get, set)]
+    slot: Option<u32>,
 }
 
-impl WireRequest {
-    fn new(py: Python<'_>, req: Request) -> Self {
-        let n = req.token_ids.len();
-        WireRequest {
+impl Request {
+    pub(crate) fn new(py: Python<'_>, req: gllm_protocol::Request) -> Self {
+        Request {
+            prompt_len: req.token_ids.len(),
+            has_prompt: true,
             req,
-            prompt_len: n,
-            raw_prompt_len: n,
             structured_output: py.None(),
             mm_contents: py.None(),
             mm_items: py.None(),
+            slot: None,
+        }
+    }
+
+    /// A later stage's record. It keeps the prompt only to seed a
+    /// repetition-penalty mask.
+    pub(crate) fn from_register(py: Python<'_>, reg: Register) -> Self {
+        let mut record = Request::new(py, gllm_protocol::Request {
+            seq_id: reg.seq_id,
+            token_ids: reg.prompt.unwrap_or_default(),
+            finish_tokens: reg.finish_tokens,
+            temperature: reg.temperature,
+            top_p: reg.top_p,
+            top_k: reg.top_k,
+            repetition_penalty: reg.repetition_penalty,
+            structured: reg.structured,
+            ..Default::default()
+        });
+        record.has_prompt = record.req.token_ids.len() == reg.prompt_len;
+        record.prompt_len = reg.prompt_len;
+        record
+    }
+
+    fn register(&self) -> Register {
+        let r = &self.req;
+        Register {
+            seq_id: r.seq_id,
+            prompt_len: self.prompt_len,
+            prompt: (r.repetition_penalty != 1.0).then(|| r.token_ids.clone()),
+            finish_tokens: r.finish_tokens.clone(),
+            temperature: r.temperature,
+            top_p: r.top_p,
+            top_k: r.top_k,
+            repetition_penalty: r.repetition_penalty,
+            structured: r.structured.clone(),
         }
     }
 
@@ -94,20 +133,54 @@ fn items<'py>(py: Python<'py>, items: &Option<Vec<MediaItem>>) -> PyResult<Optio
 }
 
 #[pymethods]
-impl WireRequest {
+impl Request {
+    /// A request of the worker's own (warm-up, profiling, tests).
+    #[new]
+    #[pyo3(signature = (seq_id, token_ids, finish_tokens=Vec::new(), output_len=1, *, ignore_eos=false,
+        temperature=0.6, top_p=0.9, top_k=10, repetition_penalty=1.0, logprobs=None,
+        prompt_logprobs=None, structured_output=None, mm_contents=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn py_new(
+        py: Python<'_>,
+        seq_id: u64,
+        token_ids: Vec<u32>,
+        finish_tokens: Vec<u32>,
+        output_len: u64,
+        ignore_eos: bool,
+        temperature: f64,
+        top_p: f64,
+        top_k: i64,
+        repetition_penalty: f64,
+        logprobs: Option<u32>,
+        prompt_logprobs: Option<u32>,
+        structured_output: Option<Py<PyAny>>,
+        mm_contents: Option<Py<PyAny>>,
+    ) -> Self {
+        let mut record = Request::new(py, gllm_protocol::Request {
+            seq_id, token_ids, finish_tokens, output_len, ignore_eos, temperature, top_p, top_k,
+            repetition_penalty, logprobs, prompt_logprobs, ..Default::default()
+        });
+        record.structured_output = structured_output.unwrap_or_else(|| py.None());
+        record.mm_contents = mm_contents.unwrap_or_else(|| py.None());
+        record
+    }
+
     #[getter]
     fn seq_id(&self) -> u64 {
         self.req.seq_id
     }
 
-    /// The prompt, as a new list on every read.
+    /// The prompt, as a new list on every read; `None` on a later stage
+    /// that does not keep it.
     #[getter]
-    fn token_ids(&self) -> Vec<u32> {
-        self.req.token_ids.clone()
+    fn token_ids(&self) -> Option<Vec<u32>> {
+        self.has_prompt.then(|| self.req.token_ids.clone())
     }
 
     #[setter]
     fn set_token_ids(&mut self, ids: Vec<u32>) {
+        self.prompt_len = ids.len();
+        self.has_prompt = true;
         self.req.token_ids = ids;
     }
 
@@ -242,7 +315,7 @@ impl WireRequest {
 pub fn decode_input(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-) -> PyResult<(Vec<Py<WireRequest>>, Vec<u64>, Option<(String, Option<Vec<String>>)>, Option<bool>)> {
+) -> PyResult<(Vec<Py<Request>>, Vec<u64>, Option<(String, Option<Vec<String>>)>, Option<bool>)> {
     // Any contiguous byte buffer (bytes, a zmq frame, a memoryview) is read
     // in place.
     let buf = PyBuffer::<u8>::get(data)?;
@@ -259,7 +332,7 @@ pub fn decode_input(
     let requests = msg
         .requests
         .into_iter()
-        .map(|req| Py::new(py, WireRequest::new(py, req)))
+        .map(|req| Py::new(py, Request::new(py, req)))
         .collect::<PyResult<Vec<_>>>()?;
     Ok((requests, msg.aborts, msg.control.map(|c| (c.cmd, c.tags)), msg.log))
 }
@@ -267,25 +340,8 @@ pub fn decode_input(
 /// The registrations of admitted requests, for the later pipeline stages;
 /// empty without any.
 #[pyfunction]
-pub fn encode_registers<'py>(py: Python<'py>, reqs: Vec<PyRef<'py, WireRequest>>) -> Bound<'py, PyBytes> {
-    let regs: Vec<Register> = reqs
-        .iter()
-        .map(|r| Register {
-            seq_id: r.req.seq_id,
-            prompt_token_ids: r.req.token_ids[..r.prompt_len].to_vec(),
-            prompt_len: r.prompt_len,
-            finish_tokens: r.req.finish_tokens.clone(),
-            ignore_eos: r.req.ignore_eos,
-            output_len: r.req.output_len as usize,
-            temperature: r.req.temperature,
-            top_p: r.req.top_p,
-            top_k: r.top_k(),
-            repetition_penalty: r.req.repetition_penalty,
-            raw_prompt_len: r.raw_prompt_len,
-            keep_prompt: r.req.repetition_penalty != 1.0,
-            structured: r.req.structured.clone(),
-        })
-        .collect();
+pub fn encode_registers<'py>(py: Python<'py>, reqs: Vec<PyRef<'py, Request>>) -> Bound<'py, PyBytes> {
+    let regs: Vec<Register> = reqs.iter().map(|r| r.register()).collect();
     PyBytes::new(py, &if regs.is_empty() { Vec::new() } else { Register::encode_all(&regs) })
 }
 
@@ -308,6 +364,67 @@ pub(crate) fn structured_tuple<'py>(
             .into_pyobject(py)
     })
     .transpose()
+}
+
+/// The live requests by id, and which one each request slot holds.
+#[derive(Default)]
+pub(crate) struct Records {
+    by_seq: HashMap<u64, Py<Request>>,
+    slots: Vec<Option<u64>>,
+}
+
+impl Records {
+    pub(crate) fn len(&self) -> usize {
+        self.by_seq.len()
+    }
+
+    /// Keep a request waiting for its slot.
+    pub(crate) fn insert(&mut self, seq_id: u64, record: Py<Request>) {
+        self.by_seq.insert(seq_id, record);
+    }
+
+    /// `seq_id`, inserted before, now holds `slot`.
+    pub(crate) fn admit(&mut self, py: Python<'_>, slot: u32, seq_id: u64) -> PyResult<Py<Request>> {
+        let record = self
+            .by_seq
+            .get(&seq_id)
+            .ok_or_else(|| PyValueError::new_err(format!("plan admits unknown request {seq_id}")))?;
+        record.borrow_mut(py).slot = Some(slot);
+        let at = slot as usize;
+        if self.slots.len() <= at {
+            self.slots.resize(at + 1, None);
+        }
+        self.slots[at] = Some(seq_id);
+        Ok(record.clone_ref(py))
+    }
+
+    pub(crate) fn at(&self, py: Python<'_>, slot: u32) -> PyResult<Py<Request>> {
+        self.holder(slot)
+            .and_then(|seq_id| self.by_seq.get(&seq_id))
+            .map(|r| r.clone_ref(py))
+            .ok_or_else(|| PyValueError::new_err(format!("plan names empty slot {slot}")))
+    }
+
+    fn holder(&self, slot: u32) -> Option<u64> {
+        self.slots.get(slot as usize).copied().flatten()
+    }
+
+    /// Forget the request holding `slot`; returns its id.
+    pub(crate) fn release(&mut self, py: Python<'_>, slot: u32) -> PyResult<u64> {
+        let seq_id = self
+            .holder(slot)
+            .ok_or_else(|| PyValueError::new_err(format!("plan releases empty slot {slot}")))?;
+        self.forget(py, seq_id);
+        Ok(seq_id)
+    }
+
+    /// Forget `seq_id`; returns the slot it held, if any.
+    pub(crate) fn forget(&mut self, py: Python<'_>, seq_id: u64) -> Option<u32> {
+        // A step in flight may still hold the record: it then sees no slot.
+        let slot = self.by_seq.remove(&seq_id)?.borrow_mut(py).slot.take()?;
+        self.slots[slot as usize] = None;
+        Some(slot)
+    }
 }
 
 /// The front end's multimodal rotary segment table (flattened) and offset,

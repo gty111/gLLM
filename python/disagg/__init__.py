@@ -11,7 +11,7 @@ This package wires the Encoder node (vision-only ViT,
 
 Phase 3b holds each request until *all* its items' meta + embeddings have
 landed, then hands a fully-formed (expanded token_ids, grids, embeddings)
-GenerationSequence to the scheduler -- so the existing monolith prefill path runs
+Request to the scheduler -- so the existing monolith prefill path runs
 unchanged and the result is byte-identical with the monolith. Intra-request
 encode/prefill overlap (two-layer gating) is layered on in Phase 6.
 """

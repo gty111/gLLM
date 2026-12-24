@@ -29,7 +29,7 @@ from gllm.runtime.core_plan import shared_host_plan_staging
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData, RowLayout
 from gllm.runtime.input_kernels import RowField
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
 from gllm.layers.sampling_kernels import (
     ProposalDist,
@@ -190,7 +190,7 @@ class MtpMixin:
         index = async_tensor_h2d(last.tolist(), torch.int64, hidden.device, True)
         self._mtp_seeds.record(reqs[rows].tolist(), ends.tolist(), hidden.index_select(0, index))
 
-    def prepare_input_mtp(self, seqs: List[GenerationSequence]) -> None:
+    def prepare_input_mtp(self, seqs: List[Request]) -> None:
         """Minimal prep for a fused MTP step: batch bookkeeping only.
 
         Sets just what ``step_once_mtp_async``'s gate and ``_mtp_decode`` read
@@ -485,7 +485,7 @@ class MtpMixin:
         shape the captured graph expects.
         """
         seqs = [
-            GenerationSequence(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
+            Request(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
             for i in range(nd)
         ]
         return seqs, ([ctx] * nd, [[1] * qlen] * nd)
@@ -1321,11 +1321,11 @@ class MtpMixin:
                 )
             # A request released since keeps no seed: its slot may be reused.
             keep = [i for i, seq_id in enumerate(state.seq_ids)
-                    if by_id[seq_id]._core_req is not None]
+                    if by_id[seq_id].slot is not None]
             if keep:
                 index = async_tensor_h2d(keep, torch.int64, relay_hidden.device, True)
                 self._mtp_seeds.record(
-                    [by_id[state.seq_ids[i]]._core_req for i in keep],
+                    [by_id[state.seq_ids[i]].slot for i in keep],
                     [int(contexts[i]) for i in keep], relay_hidden.index_select(0, index))
             # The GPU state resumes from the block of each request's last
             # consumed token; the engine core makes that block the first one

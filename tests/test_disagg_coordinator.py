@@ -18,10 +18,9 @@ import pytest
 import torch
 import zmq
 
-from frontend_wire import records
+import frontend_wire
 from gllm.disagg import protocol
 from gllm.disagg.lm_manager import DisaggCoordinator
-from gllm.runtime.sequence import GenerationSequence
 from gllm.transfer.nixl_transfer import RemoteRegion
 
 IMAGE, VIDEO = 126, 127
@@ -155,14 +154,14 @@ def lm(monkeypatch):
     yield SimpleNamespace(coord=coord, nixl=nixl, meta=meta, publish_encoder=publish_encoder,
                           lm_members=lm_members, poll_until=poll_until, job_msgs=job_msgs)
     server.close()
+    ctx.destroy(linger=0)  # a failed test's sockets must not block the exit
 
 
 def _seq(seq_id, tokens, items):
     """The request as the driver decodes it from the front end."""
-    seq = GenerationSequence(seq_id, list(tokens), [99], 64 - len(tokens))
-    seq.requested_output_len, seq.model_max_length = None, 64
-    seq.mm_items = items
-    return records([seq])[0]
+    return frontend_wire.received(frontend_wire.Request(
+        seq_id, list(tokens), [99], 64 - len(tokens), None, 64, False, 0.6, 0.9, 10, 1.0,
+        disagg_items=[frontend_wire.MediaItem(modality, ref) for modality, ref in items]))
 
 
 def test_image_request_from_job_to_admission(lm):

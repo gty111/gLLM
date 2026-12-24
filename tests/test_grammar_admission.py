@@ -9,7 +9,7 @@ import pytest
 import gllm.structured_output as so
 import gllm.workers.worker as worker_mod
 from frontend_wire import decode_output, encode_input
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.workers.worker import COMPILE_GRAMMAR_CMD, Worker
 
 pytestmark = pytest.mark.core
@@ -48,7 +48,7 @@ def slow(monkeypatch):
 
 def _seq(seq_id, schema=None):
     spec = so.StructuredOutput(schema) if schema else None
-    return GenerationSequence(seq_id, [1, 2, 3], [0], 8, temperature=0, structured_output=spec)
+    return Request(seq_id, [1, 2, 3], [0], 8, temperature=0, structured_output=spec)
 
 
 def _frame(*seqs, aborts=()):

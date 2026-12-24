@@ -12,8 +12,8 @@ import pytest
 
 def _make_seq(seq_id, num_tokens, output=(999,), output_len=16):
     """A prompt of deterministic token ids waiting to be scheduled."""
-    from gllm.runtime.sequence import GenerationSequence
-    return GenerationSequence(
+    from gllm._worker import Request
+    return Request(
         seq_id, list(range(num_tokens)), list(output), output_len=output_len
     )
 

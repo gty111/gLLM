@@ -27,7 +27,7 @@ from gllm.distributed.parallel_state import (
     is_dp_attn,
     set_dp_forward_counts,
 )
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 
 
 class CudaGraphMixin:
@@ -219,8 +219,7 @@ class CudaGraphMixin:
         stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullcontext()
         with stream_ctx:
             for bucket in iterator:
-                seq_id = -(1_000_000 + bucket)
-                seq = GenerationSequence(seq_id, [1] * bucket, [], output_len=1)
+                seq = Request(1_000_000 + bucket, [1] * bucket, [], output_len=1)
                 # Dynamic Attention/SSM boundaries are not executed while
                 # capturing, so graph-resident regions only need a correctly
                 # shaped activation. Skip token embedding, multimodal prep,

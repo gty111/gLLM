@@ -10,7 +10,7 @@ import torch
 
 from gllm.runtime.core_plan import Plan
 from gllm.runtime.input_data import StagedRows
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from mm_reference import assert_media_rows_equal, media_rows, mrope_segments
 from mm_slots import remote_media
 
@@ -51,8 +51,8 @@ def _requests(rng, n, tps):
                 heads.append((list(tokens), list(spans), list(keys),
                               {k: list(v) for k, v in grids.items()}))
         tokens += [rng.randint(3, 100) for _ in range(rng.randint(1, 8))]
-        seq = GenerationSequence(sid, tokens, [], output_len=rng.randint(1, 6))
-        seq._core_req = None
+        seq = Request(sid, tokens, [], output_len=rng.randint(1, 6))
+        seq.slot = None
         seq._media = None
         if spans:
             mask = torch.isin(torch.tensor(tokens), torch.tensor([IMG, VID]))
@@ -78,13 +78,13 @@ class _Runner:
         # Prefill limits, as a disaggregated encoder's progress sets them.
         self.limits = {}
 
-    def launch(self, data):
+    def launch(self, data, *_):
         plan = Plan(data)
         for r in plan["released"]:
             self.by_req.pop(r, None)
         for r, sid in plan["admitted"]:
             self.by_req[r] = self.seqs[sid]
-            self.seqs[sid]._core_req = r
+            self.seqs[sid].slot = r
         for r, idx, slots in plan.mm_alloc():
             self.slots[self.by_req[r]._media.keys[idx]] = slots
         seqs = [self.by_req[r] for r in plan["req"]]
@@ -100,7 +100,7 @@ class _Runner:
         reads = {}
         for seq in seqs[nd:]:
             if seq._media is not None:
-                reads[seq._core_req] = [self.slots.get(k, []) for k in seq._media.keys]
+                reads[seq.slot] = [self.slots.get(k, []) for k in seq._media.keys]
         want, positions = media_rows(
             seqs, rows, nd, placeholders=[IMG, VID], mrope=self.mrope,
             tokens_per_second=self.tps, mtp=self.mtp, reads=reads, rows_per_slot=PER_SLOT,
@@ -151,7 +151,7 @@ def test_plan_media_rows_match_the_reference(seed, mrope, mtp):
             layout = {} if media is None else dict(
                 media=media.core_items(), placeholders=media.core_placeholders(),
                 segments=np.asarray(seq.mrope_table).ravel().tolist() if mrope else [])
-            core.add_request(seq.seq_id, seq.token_ids, [2], seq.output_len, True,
+            core.add_request(Request(seq.seq_id, seq.token_ids, [2], seq.output_len, ignore_eos=True),
                              mrope_delta=int(getattr(seq, "mrope_delta", 0)) if mrope else 0,
                              **layout)
             if media is not None and rng.random() < 0.6:
@@ -183,10 +183,10 @@ def test_layout_must_match_the_items():
     core.register_mm(1, PER_SLOT)
     media = [(5, 2, 1, 3)]
     with pytest.raises(Exception, match="media layout"):
-        core.add_request(1, [1, IMG, IMG, 4], [2], 1, True, media=media,
+        core.add_request(Request(1, [1, IMG, IMG, 4], [2], ignore_eos=True), media=media,
                          placeholders=([1, 2], [0, 0], [0, 2]))
     with pytest.raises(Exception, match="media layout"):
-        core.add_request(2, [1, IMG, IMG, 4], [2], 1, True, media=media,
+        core.add_request(Request(2, [1, IMG, IMG, 4], [2], ignore_eos=True), media=media,
                          placeholders=([2, 1], [0, 0], [0, 1]))
-    core.add_request(3, [1, IMG, IMG, 4], [2], 1, True, media=media,
+    core.add_request(Request(3, [1, IMG, IMG, 4], [2], ignore_eos=True), media=media,
                      placeholders=([1, 2], [0, 0], [0, 1]))

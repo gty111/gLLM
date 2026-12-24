@@ -360,7 +360,7 @@ class MtpHeadDrafter(Drafter):
 
         # Fill the static draft-input buffers IN PLACE for this step (the captured
         # graph reads these exact buffers). Padded rows [nd:bucket] are written
-        # as dummy rows by the GPU prep (no throwaway ``GenerationSequence`` objects).
+        # as dummy rows by the GPU prep (no throwaway records).
         gp = r._mtp_gpu_prep_batch(decode_seqs, x1, bucket)
         ForwardMetadataPlan.uniform_gpu(
             num_rows=bucket,

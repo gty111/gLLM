@@ -4,9 +4,9 @@ The core (``gllm._worker.EngineCore``) owns request queues, cache pages
 and the launch/collect cadence of overlap scheduling. Each ``tick`` it calls
 back into this worker, which acts as its runner:
 
-* ``launch(plan)`` applies the plan's deltas (admitted requests, page-table
-  growth, released slots) to per-request runner records and enqueues the step
-  on the forward stream;
+* ``launch(plan, ...)`` applies the plan's deltas (admitted and released
+  requests, page-table growth) to the runner's per-slot state and enqueues the
+  step on the forward stream;
 * ``collect(step)`` waits for a launched step's sampled tokens and returns
   them per row;
 * ``speculate(seq_ids)`` and ``can_chain(seq_ids)`` answer the runner-side
@@ -19,10 +19,10 @@ the step's ``req`` column. A speculative step keeps its acceptance on the
 device for its successor, and scatters each row's last committed token into
 ``LastTokens`` on the device for a plain step that may follow.
 
-Runner records are the decoded front-end requests
-(``gllm._worker.WireRequest``), left as admitted: they hold what the model needs per request (prompt, sampling
-parameters, structured-output and logprob settings). Everything that
-changes per step (staged input, prompt logprobs targets, where a grammar
+Each request has one record (``gllm._worker.Request``), decoded from the front
+end's message and kept by the core until its release; ``launch`` gets the
+records of the plan's rows. They stay as admitted; everything that changes per
+step (staged input, prompt logprobs targets, where a grammar
 or the repetition penalty stands) follows the plan or the device.
 
 Every PP-0 TP rank runs its own core on the same inputs, so the ranks of a
@@ -39,13 +39,13 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from math import lcm
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 import numpy as np
 import torch
 from logger import logger
 
-from gllm._worker import EngineCore, WireRequest, encode_registers
+from gllm._worker import EngineCore, encode_registers
 from gllm.distributed import wire
 from gllm.distributed.parallel_state import (
     get_pp_size,
@@ -234,10 +234,6 @@ class CoreWorker(Worker):
         mr.future_map = LastTokens(
             mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
         )
-        self._waiting: Dict[int, WireRequest] = {}
-        self._by_req: Dict[int, WireRequest] = {}
-        # Released since the last publish.
-        self._released: List[int] = []
         self._launched: deque = deque()
         # Pinned and device copies of the plans in flight.
         self._staging = PlanStaging(mr.forward_stream.device)
@@ -278,15 +274,13 @@ class CoreWorker(Worker):
     # ---- frontend -------------------------------------------------------
 
     def admit(self, reqs) -> None:
-        """Admit decoded front-end requests (``WireRequest`` records)."""
+        """Admit decoded front-end requests (``Request`` records)."""
         mr = self.model_runner
         for req in reqs:
-            self._waiting[req.seq_id] = req
             # Content-derived ids for the prefix cache, so prompts that differ
             # only in their images never share pages.
             mr._mm_precompute_hash(req)
-            # The core reads the prompt and settings off the record itself.
-            self.core.add_wire_request(
+            self.core.add_request(
                 req,
                 mrope_delta=int(getattr(req, "mrope_delta", 0) or 0),
                 media=self._media_items(req),
@@ -443,12 +437,8 @@ class CoreWorker(Worker):
         # frontend retires a finished request at its first entry and drops any
         # later one in the same package.
         packages = self.core.take_output_packages()
-        for seq_id in self._released:
-            self._waiting.pop(seq_id, None)
-        self._released.clear()
         # Requests the core forgot before any plan admitted them.
         for seq_id in self.core.take_dropped():
-            del self._waiting[seq_id]
             # Embeddings received for it, if any.
             self.model_runner.free_follower_state(seq_id)
         if self._polls_frontend():
@@ -499,39 +489,30 @@ class CoreWorker(Worker):
 
     # ---- runner protocol (called by EngineCore.tick) ---------------------
 
-    def _release(self, reqs, between_plans: bool = False) -> None:
+    def _release(self, released, between_plans: bool = False) -> None:
         mr = self.model_runner
-        for req in reqs:
-            seq = self._by_req.pop(req)
-            # Outputs of the same tick may still name it; dropped on publish.
-            self._released.append(seq.seq_id)
+        for seq_id, slot in released:
             if between_plans and self._pipelined:
                 # A plan's own releases reach the later stages with it.
-                self._follower_frees.append(seq.seq_id)
-            mr.free_follower_state(seq.seq_id, req)
+                self._follower_frees.append(seq_id)
+            mr.free_follower_state(seq_id, slot)
             if self._disagg_coord is not None:
-                self._disagg_coord.forget(seq.seq_id)
-            # A speculative completion materializes no state for it.
-            seq._core_req = None
+                self._disagg_coord.forget(seq_id)
 
-    def _apply(self, plan) -> None:
-        self._release(plan["released"])
+    def _apply(self, plan, released, admitted, encodes) -> None:
+        self._release(released)
         mr = self.model_runner
-        for req, seq_id in plan["admitted"]:
-            seq = self._waiting[seq_id]
-            seq._core_req = req
-            self._by_req[req] = seq
-            mr.sampler.bind(req, seq)
+        for slot, seq in admitted:
+            mr.sampler.bind(slot, seq)
             if mr.mtp_enabled:
-                mr._mtp_seeds.admit(req)
+                mr._mtp_seeds.admit(slot)
         # In order before the forward: zero released media slots, apply the
         # state ops, then (in the multimodal prep) encode the named items
         # and read every prefill row's media from the slots the plan names.
         if plan.view("mm_zero").shape[0]:
             mr.mm_zero_slots(plan.view("mm_zero").tolist())
-        if plan.view("mm_alloc").shape[0]:
-            by_req = self._by_req
-            mr._mm_encodes = [(by_req[req], idx, slots) for req, idx, slots in plan.mm_alloc()]
+        if encodes:
+            mr._mm_encodes = encodes
         if plan.view("state_ops").shape[0]:
             self._run_state_ops(plan["state_ops"])
 
@@ -556,22 +537,19 @@ class CoreWorker(Worker):
             if resets:
                 seg.reset_blocks(resets)
 
-    def launch(self, data) -> None:
+    def launch(self, data, released, admitted, seqs, encodes) -> None:
+        """Run a plan: ``released`` requests as ``(seq_id, slot)``,
+        ``admitted`` ones as ``(slot, record)``, each row's record, and the
+        media items to encode as ``(record, item, slots)``."""
         plan = self._staging.load(data)
-        self._apply(plan)
-        reqs = plan.view("req").tolist()
-        if not reqs:
+        self._apply(plan, released, admitted, encodes)
+        if not seqs:
             raise RuntimeError(f"engine core launched empty step {plan.step}")
         num_decode = plan.num_decode
-        width = plan.decode_width
-        speculative = width > 1
-        by_req = self._by_req
-        seqs = [by_req[req] for req in reqs]
-        # The staged input carries every row; the records stay as admitted.
-        if speculative:
+        if plan.decode_width > 1:
             entry = self._launch_speculative(plan, seqs, num_decode)
         else:
-            entry = self._launch_plain(plan, seqs, num_decode, reqs)
+            entry = self._launch_plain(plan, seqs, num_decode, admitted)
         self._launched.append(entry)
 
     def _upload(self, plan) -> DeviceStep:
@@ -586,7 +564,7 @@ class CoreWorker(Worker):
                 self._page_tables.apply_device_writes(step.writes)
         return step
 
-    def _launch_plain(self, plan, seqs, num_decode, reqs) -> _Launched:
+    def _launch_plain(self, plan, seqs, num_decode, admitted) -> _Launched:
         mr = self.model_runner
         if mr.mtp_enabled:
             # Clears the speculation decision the core may have asked for.
@@ -603,10 +581,10 @@ class CoreWorker(Worker):
             self._retire_dummies(mr.overlap_depth)
         step = self._upload(plan)
         input_data.cal_input_staged(seqs, plan, step, num_decodes=num_decode)
-        mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
+        mr.future_map.set_rows_device(plan.view("req").tolist(), step.slots, mr.forward_stream)
         mr.prepare_input_cpu(input_data)
         if self._pipelined:
-            self._send_plan(plan, counts, padded)
+            self._send_plan(plan, admitted, counts, padded)
         mr.prepare_input_gpu()
         copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, counts, padded)
         return _Launched(
@@ -614,13 +592,12 @@ class CoreWorker(Worker):
             plan.view("samples").tolist(), *self._row_logprobs(plan), input_data,
         )
 
-    def _send_plan(self, plan, dp_counts=None, dp_padded_size=None) -> None:
+    def _send_plan(self, plan, admitted, dp_counts=None, dp_padded_size=None) -> None:
         """Forward the step to the later pipeline stages."""
         frees, self._follower_frees = self._follower_frees, []
         payload = wire.StagePayload(
             plan=plan.words.tobytes(),
-            registers=encode_registers(
-                [self._waiting[seq_id] for _, seq_id in plan["admitted"]]),
+            registers=encode_registers([seq for _, seq in admitted]),
             frees=frees,
             dp_counts=dp_counts,
             dp_padded_size=dp_padded_size,
@@ -803,8 +780,7 @@ class CoreWorker(Worker):
         return self._follow(plan, payload), plan, payload
 
     def _drop(self, seq_id: int) -> None:
-        _, req = self.followers.evict(seq_id)
-        self.model_runner.free_follower_state(seq_id, req)
+        self.model_runner.free_follower_state(seq_id, self.followers.evict(seq_id))
 
     def _follow(self, plan, payload) -> list:
         """The plan's deltas, applied to this stage's records as ``_apply``
@@ -820,7 +796,7 @@ class CoreWorker(Worker):
             mr.free_follower_state(seq_id, req)
         for req, seq in admitted:
             spec = seq.structured
-            if spec is not None and seq.structured_output is None:
+            if spec is not None:
                 seq.structured_output = wire.structured_output(spec)
                 if is_last_pp_rank():
                     mr.grammars.request(seq)

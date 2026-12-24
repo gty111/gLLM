@@ -118,7 +118,7 @@ _output_decoder = msgspec.msgpack.Decoder(Output)
 
 
 def request_from_seq(seq) -> Request:
-    """The message of a ``GenerationSequence``."""
+    """The message that makes the worker's record ``seq``."""
     so = seq.structured_output
     structured = None
     if so is not None:
@@ -126,14 +126,13 @@ def request_from_seq(seq) -> Request:
             so.schema, so.tag, so.think_start, so.think_end, so.thinking,
             so.allow_think_start, list(so.prefix_tail),
         )
-    mm_items = getattr(seq, "mm_items", None)
     return Request(
         seq_id=seq.seq_id,
         token_ids=list(seq.token_ids),
         finish_tokens=list(seq.finish_tokens),
         output_len=seq.output_len,
-        requested_output_len=getattr(seq, "requested_output_len", None),
-        model_max_length=getattr(seq, "model_max_length", 0),
+        requested_output_len=seq.requested_output_len,
+        model_max_length=seq.model_max_length,
         ignore_eos=seq.ignore_eos,
         temperature=seq.temperature,
         top_p=seq.top_p,
@@ -143,7 +142,7 @@ def request_from_seq(seq) -> Request:
         prompt_logprobs=seq.num_prompt_logprobs if seq.prompt_logprobs_enabled else None,
         structured=structured,
         disagg_items=(
-            [MediaItem(modality, ref) for modality, ref in mm_items] if mm_items else None
+            [MediaItem(modality, ref) for modality, ref in seq.mm_items] if seq.mm_items else None
         ),
     )
 
@@ -155,6 +154,11 @@ def encode_input(seqs=(), aborts=(), control=None, log=True) -> bytes:
     elif control is not None:
         control = Control(control)
     return _encoder.encode(Input([request_from_seq(seq) for seq in seqs], list(aborts), control, log))
+
+
+def received(req: Request):
+    """The worker's record of one request message."""
+    return decode_input(_encoder.encode(Input([req]))).schedule_lists[0]
 
 
 def records(seqs) -> list:

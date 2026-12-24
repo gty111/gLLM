@@ -96,7 +96,7 @@ one native operation, hit pages are pinned before any recurrent state or
 snapshot is allocated, and a page enters the index only once a launched step
 wrote its last slot. Python holds no prefix metadata; the `gllm._worker.ArenaCore` class
 exposes only the arena allocator. Hash keys follow the multimodal
-content-derived ids in `GenerationSequence.hash_token_ids`.
+content-derived ids in `Request.hash_token_ids`.
 
 ```sh
 pytest -q tests/test_prefix_cache_reuse.py tests/test_ssm_snapshot_publication.py

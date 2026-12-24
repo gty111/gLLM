@@ -84,7 +84,7 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     runner = MtpMixin()
     n, k, vocab, hidden = 3, 3, 8, 2
     seqs = [SimpleNamespace(
-        seq_id=i, _core_req=i, token_ids=[4, 5], computed_token_num=1,
+        seq_id=i, slot=i, token_ids=[4, 5], computed_token_num=1,
         to_compute_token_num=1, to_compute_tokens=[5], temperature=1.0,
         top_k=top_k, top_p=1.0, repetition_penalty=1.05,
     ) for i in range(n)]

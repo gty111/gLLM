@@ -6,38 +6,20 @@ import numpy as np
 import pytest
 import torch
 
-from frontend_wire import records
+import frontend_wire
 from gllm.layers import sampler as sampler_module
 from gllm.runtime.input_data import InputData
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from staged_steps import sample_rows
 
 pytestmark = pytest.mark.core
 
 
-def make_seq(tokens, requested=None, context=262144):
-    output_len = requested if requested is not None else context - len(tokens)
-    seq = GenerationSequence(1, list(tokens), [99], output_len)
-    seq.requested_output_len = requested
-    seq.model_max_length = context
-    return seq
-
-
 def received(tokens, requested=None, context=262144):
     """A request as the worker receives it from the front end."""
-    return records([make_seq(tokens, requested, context)])[0]
-
-
-def test_default_budget_survives_cache_progress_and_preemption():
-    seq = make_seq([1, 2, 3, 4], context=8)
-    seq.computed_token_num = 3  # Prefix hits must not enlarge the budget.
-    assert seq.output_len == 4
-    seq.append(10)
-    # A preemption prefills the outputs again: the boundary moves, the
-    # original prompt and the budget do not.
-    seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
-    assert seq.raw_prompt_len == 4
-    assert seq.output_len == 4
+    output_len = requested if requested is not None else context - len(tokens)
+    return frontend_wire.received(frontend_wire.Request(
+        1, list(tokens), [99], output_len, requested, context, False, 0.6, 0.9, 10, 1.0))
 
 
 def _disagg_admit(seq, image_tokens, output_len):
@@ -63,7 +45,7 @@ def test_disagg_admission_takes_the_control_planes_record():
     assert _disagg_admit(seq, 4, 2) is seq
     assert seq.token_ids == [1, 126, 126, 126, 126, 2]
     assert seq.hash_token_ids == [1] + [1 << 30 | 5] * 4 + [2]
-    assert seq.raw_prompt_len == seq.prompt_len == 6 and seq.output_len == 2
+    assert seq.prompt_len == 6 and seq.output_len == 2
     # The image is a 2x2 grid at offset 1; text after it resumes at 3.
     assert seq.mrope_table.tolist() == [[1, 1, 2, 2, 0]] and seq.mrope_delta == -2
     assert seq._media.core_items() == [(5, 4, 1, 5)]
@@ -74,7 +56,7 @@ def test_disagg_admission_takes_the_control_planes_record():
 
 @pytest.mark.parametrize("device", ["cpu"])
 def test_zero_temperature_uses_argmax_without_sampling(monkeypatch, device):
-    seq = GenerationSequence(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0.95)
+    seq = Request(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0.95)
     assert seq.top_k == 1
     data = SimpleNamespace(seqs=[seq], **sample_rows([seq]))
     logits = torch.tensor([[2.0, 5.0, 1.0]], device=device)
@@ -93,8 +75,8 @@ def test_zero_temperature_uses_argmax_without_sampling(monkeypatch, device):
 @pytest.mark.parametrize("device", ["cpu"])
 def test_mixed_batch_keeps_zero_temperature_rows_greedy(monkeypatch, device):
     seqs = [
-        GenerationSequence(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0),
-        GenerationSequence(2, [1], [], output_len=4, temperature=0.5, top_k=3, top_p=0.7),
+        Request(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0),
+        Request(2, [1], [], output_len=4, temperature=0.5, top_k=3, top_p=0.7),
     ]
     data = SimpleNamespace(
         seqs=seqs, **sample_rows(seqs),

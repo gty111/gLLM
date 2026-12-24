@@ -8,7 +8,7 @@ use gllm_protocol::{LogprobRow, Output, PromptLogprob};
 use gllm_engine_core::plan::{BatchPlan, Collected};
 use gllm_engine_core::sched::{Core, Runner};
 use gllm_engine_core::EngineError;
-use crate::request::WireRequest;
+use crate::record::{Records, Request};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
@@ -122,16 +122,17 @@ fn err(e: EngineError) -> PyErr {
 #[pyclass(module = "gllm._worker", unsendable)]
 pub struct EngineCore {
     core: Core,
+    records: Records,
     /// Top-k of a request that bounds none.
     vocab_size: i32,
 }
 
-/// A `Runner` backed by a Python object with `launch(plan)` (the plan's
-/// [`BatchPlan::encode`] bytes),
-/// `collect(step)`, `speculate(seq_ids, reqs, ctx)` and `can_chain(seq_ids, top_ks)`. The
+/// A `Runner` backed by a Python object with `launch(plan, released,
+/// admitted, rows, encodes)` (see [`Runner::launch`]), `collect(step)`, `speculate(seq_ids, reqs, ctx)` and `can_chain(seq_ids, top_ks)`. The
 /// first Python error is kept and re-raised once the core returns.
 struct PyRunner<'a, 'py> {
     obj: &'a Bound<'py, PyAny>,
+    records: &'a mut Records,
     failure: Option<PyErr>,
 }
 
@@ -145,9 +146,16 @@ impl PyRunner<'_, '_> {
 }
 
 impl Runner for PyRunner<'_, '_> {
+    /// The runner gets the plan's [`BatchPlan::encode`] bytes and what its
+    /// slots mean: `(request id, slot)` of each released request, `(slot,
+    /// record)` of each admitted one, each row's record, and `(record, item,
+    /// media slots)` of each media item to encode.
     fn launch(&mut self, plan: &BatchPlan) -> gllm_engine_core::Result<()> {
-        let data = PyBytes::new(self.obj.py(), &plan.encode());
-        let r = self.obj.call_method1("launch", (data,));
+        let py = self.obj.py();
+        let r = resolve(py, self.records, plan).and_then(|(released, admitted, rows, encodes)| {
+            let data = PyBytes::new(py, &plan.encode());
+            self.obj.call_method1("launch", (data, released, admitted, rows, encodes))
+        });
         self.call(r, "launch").map(|_| ())
     }
 
@@ -190,11 +198,33 @@ impl Runner for PyRunner<'_, '_> {
     }
 }
 
+type Resolved = (
+    Vec<(u64, u32)>,
+    Vec<(u32, Py<Request>)>,
+    Vec<Py<Request>>,
+    Vec<(Py<Request>, u32, Vec<u32>)>,
+);
+
+/// Apply a plan's releases and admissions to the records, and name its rows.
+fn resolve(py: Python<'_>, records: &mut Records, plan: &BatchPlan) -> PyResult<Resolved> {
+    let released = plan.released.iter().map(|&r| Ok((records.release(py, r)?, r))).collect::<PyResult<_>>()?;
+    let admitted =
+        plan.admitted.iter().map(|&(r, seq_id)| Ok((r, records.admit(py, r, seq_id)?))).collect::<PyResult<_>>()?;
+    let rows = plan.req.iter().map(|&r| records.at(py, r)).collect::<PyResult<_>>()?;
+    let encodes = plan
+        .mm_alloc
+        .iter()
+        .map(|(r, item, slots)| Ok((records.at(py, *r)?, *item, slots.clone())))
+        .collect::<PyResult<_>>()?;
+    Ok((released, admitted, rows, encodes))
+}
+
 fn with_runner(
     runner: &Bound<'_, PyAny>,
+    records: &mut Records,
     f: impl FnOnce(&mut dyn Runner) -> gllm_engine_core::Result<()>,
 ) -> PyResult<()> {
-    let mut rn = PyRunner { obj: runner, failure: None };
+    let mut rn = PyRunner { obj: runner, records, failure: None };
     let result = f(&mut rn);
     match (result, rn.failure) {
         (_, Some(e)) => Err(e),
@@ -284,59 +314,28 @@ impl EngineCore {
             collect_lag,
             table_rows,
         };
-        Ok(Self { core: Core::new(cfg).map_err(err)?, vocab_size })
+        Ok(Self { core: Core::new(cfg).map_err(err)?, records: Records::default(), vocab_size })
     }
 
-    #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
-        *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, temperature=0.0, top_p=1.0, top_k=-1, repetition_penalty=1.0, mrope_delta=0, media=Vec::new(),
-        placeholders=None, segments=Vec::new(), report_prompt=false, remote_spans=Vec::new()))]
+    /// Admit a request. The core reads its prompt and settings off the
+    /// record, which it keeps until the request's release. One with media
+    /// passes its layout: the items as `(content key, rows, first
+    /// placeholder, last + 1)`, each placeholder's position, item and row,
+    /// and the rotary segment table. Prefill waits for the items at
+    /// `remote_spans`, which an outside encoder fills.
+    #[pyo3(signature = (record, *, mrope_delta=0, media=Vec::new(), placeholders=None, segments=Vec::new(), remote_spans=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
-        seq_id: u64,
-        tokens: Vec<i32>,
-        finish_tokens: Vec<i32>,
-        output_len: usize,
-        ignore_eos: bool,
-        hash_prompt: Option<Vec<i64>>,
-        logprobs: i32,
-        prompt_logprobs: i32,
-        temperature: f64,
-        top_p: f64,
-        top_k: i64,
-        repetition_penalty: f32,
-        mrope_delta: i64,
-        media: Vec<(u64, usize, usize, usize)>,
-        placeholders: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
-        segments: Vec<i64>,
-        report_prompt: bool,
-        remote_spans: Vec<(usize, usize)>,
-    ) -> PyResult<()> {
-        let sampling = self.sampling(seq_id, temperature, top_p, top_k)?;
-        let (pos, item, row) = placeholders.unwrap_or_default();
-        let layout = MediaLayout { pos, item, row, segments };
-        let extras = Extras {
-            hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, media, layout,
-            report_prompt, remote_spans,
-        };
-        self.core
-            .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
-            .map_err(err)
-    }
-
-    /// Admit a decoded front-end request straight from its record: no Python
-    /// copy of its prompt. A request with media passes its prepared layout
-    /// as `add_request` takes it.
-    #[pyo3(signature = (req, *, mrope_delta=0, media=Vec::new(), placeholders=None, segments=Vec::new(), remote_spans=Vec::new()))]
-    fn add_wire_request(
-        &mut self,
-        req: PyRef<'_, WireRequest>,
+        py: Python<'_>,
+        record: Py<Request>,
         mrope_delta: i64,
         media: Vec<(u64, usize, usize, usize)>,
         placeholders: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
         segments: Vec<i64>,
         remote_spans: Vec<(usize, usize)>,
     ) -> PyResult<()> {
+        let req = record.borrow(py);
         let r = &req.req;
         let (pos, item, row) = placeholders.unwrap_or_default();
         let extras = Extras {
@@ -357,7 +356,11 @@ impl EngineCore {
                 r.seq_id, core_tokens(&r.token_ids), core_tokens(&r.finish_tokens), r.output_len as usize,
                 r.ignore_eos, extras,
             )
-            .map_err(err)
+            .map_err(err)?;
+        let seq_id = r.seq_id;
+        drop(req);
+        self.records.insert(seq_id, record);
+        Ok(())
     }
 
     /// Rows `[0, rows)` of media item `idx` of request `seq_id` landed
@@ -429,13 +432,13 @@ impl EngineCore {
     /// One worker iteration against `runner`.
     fn tick(&mut self, runner: &Bound<'_, PyAny>) -> PyResult<()> {
         let core = &mut self.core;
-        with_runner(runner, |rn| core.tick(rn))
+        with_runner(runner, &mut self.records, |rn| core.tick(rn))
     }
 
     /// Collect every launched step and release every deferred page.
     fn drain_all(&mut self, runner: &Bound<'_, PyAny>) -> PyResult<()> {
         let core = &mut self.core;
-        with_runner(runner, |rn| core.drain_all(rn))
+        with_runner(runner, &mut self.records, |rn| core.drain_all(rn))
     }
 
     /// `[(seq_ids, tokens, free_ids, errors), ...]` since the last call.
@@ -459,15 +462,26 @@ impl EngineCore {
         self.core.drop_cached_contents().map_err(err)
     }
 
-    /// Request slots released since the last plan; see `BatchPlan.released`.
-    fn take_released(&mut self) -> Vec<u32> {
-        self.core.take_released()
+    /// `(request id, slot)` of each request released since the last plan;
+    /// see `BatchPlan.released`.
+    fn take_released(&mut self, py: Python<'_>) -> PyResult<Vec<(u64, u32)>> {
+        let slots = self.core.take_released();
+        slots.into_iter().map(|r| Ok((self.records.release(py, r)?, r))).collect()
     }
 
     /// Requests forgotten without a plan ever admitting them; see
     /// `Core::take_dropped`.
-    fn take_dropped(&mut self) -> Vec<u64> {
-        self.core.take_dropped()
+    fn take_dropped(&mut self, py: Python<'_>) -> Vec<u64> {
+        let dropped = self.core.take_dropped();
+        for &seq_id in &dropped {
+            self.records.forget(py, seq_id);
+        }
+        dropped
+    }
+
+    /// Requests the core holds a record of.
+    fn num_records(&self) -> usize {
+        self.records.len()
     }
 
     fn idle(&self) -> bool {

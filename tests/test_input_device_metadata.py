@@ -193,7 +193,7 @@ class _CoreRunner:
         self.pending = {}
         self.steps = 0
 
-    def launch(self, data):
+    def launch(self, data, *_):
         from gllm.runtime.core_plan import PlanStaging
         from gllm.runtime.input_data import InputData
 
@@ -243,6 +243,8 @@ class _CoreRunner:
 def test_core_staged_input_matches_page_tables(rows):
     """Rows assigned (and, with few rows, reclaimed) by the core give the
     device metadata their pages imply."""
+    from gllm._worker import Request
+
     rng = random.Random(rows)
     idata = _input_data(max_rows=8)
     runner = _CoreRunner(idata, rows)
@@ -252,7 +254,7 @@ def test_core_staged_input_matches_page_tables(rows):
             prompt = list(runner.seqs[sid - 3].token_ids[:40]) + prompt
         seq = _Seq(sid, prompt)
         runner.seqs[sid] = seq
-        runner.core.add_request(sid, prompt, [0], rng.randint(1, 40), True)
+        runner.core.add_request(Request(sid, prompt, [0], rng.randint(1, 40), ignore_eos=True))
         runner.core.tick(runner)
     for _ in range(2000):
         if runner.core.idle() and runner.core.num_live_requests() == 0:

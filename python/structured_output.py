@@ -505,7 +505,7 @@ class StructuredSampler:
             state = self._state(seq)
             # The pending token is this verify's x1 unless the history lacks
             # it: leave x1 to the trial matcher.
-            position = positions[i] - seq.raw_prompt_len
+            position = positions[i] - seq.prompt_len
             previous = None
             if position > len(state.history) and state.pending is not None:
                 value = state.pending
@@ -558,7 +558,7 @@ class StructuredSampler:
             if getattr(seq, "structured_output", None) is None or not samples[row]:
                 continue  # intermediate prefill samples are discarded
             state = self._state(seq)
-            active.append((row, int(ends[row]) - seq.raw_prompt_len, state))
+            active.append((row, int(ends[row]) - seq.prompt_len, state))
         if not active:
             return None
         # One batched feedback transfer. These views refer to the returned token

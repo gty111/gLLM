@@ -116,8 +116,8 @@ token at each position (plus top-k). It:
   right semantics for scoring given text;
 - handles **chunked prefill** by filling only the positions the current chunk
   covers; prefix-cache-skipped positions stay `null`;
-- accumulates into `GenerationSequence.prompt_logprobs_data`, a list of length
-  `raw_prompt_len` (`None` or `(token_id, logprob, top_ids, top_vals)`).
+- accumulates into `Request.prompt_logprobs_data`, a list of length
+  `prompt_len` (`None` or `(token_id, logprob, top_ids, top_vals)`).
 
 ### 3.3 `logits_from_hidden`
 
@@ -206,8 +206,8 @@ latching `_prompt_logprobs_sent` so later decode steps don't resend it.
   `tensor_model_parallel_all_gather`. This collective must be balanced, so the
   helper is invoked on **every** TP rank of the last PP stage — not just the
   output rank. That is safe because every TP rank of the stage holds identical
-  seqs (real `GenerationSequence` for PP=1, identical `FollowerSeq` mirrors for PP>1) with
-  full `token_ids`, `raw_prompt_len`, `computed_token_num`, and identical
+  seqs (`Request` records) with
+  full `token_ids`, `prompt_len`, `computed_token_num`, and identical
   `hidden_states` / `query_start_loc`. The per-seq `project` calls therefore
   match count and
   shape bit-for-bit across ranks (including heterogeneous batches, since all
@@ -223,9 +223,9 @@ latching `_prompt_logprobs_sent` so later decode steps don't resend it.
   `StageLogprobs` (`send_logprobs` / `recv_logprobs`), where the core attaches
   them.
 - **Prompt logprobs: supported.** The output-rank follower has the hidden
-  states + LM head, so it computes prompt logprobs locally. `Register` /
-  `FollowerSeq` now mirror `prompt_logprobs_enabled`, `num_prompt_logprobs` and
-  `raw_prompt_len`, and the follower keeps the full prompt `token_ids`
+  states + LM head, so it computes prompt logprobs locally. Later stages' records
+  mirror `prompt_logprobs_enabled`, `num_prompt_logprobs` and
+  `prompt_len`, and the follower keeps the full prompt `token_ids`
   (`_keeps_token_ids` is forced on) to look up the target token at each
   position. `_compute_prompt_logprobs` accumulates into the mirror's
   `prompt_logprobs_data`; the step a prompt finishes prefill, the completed list
