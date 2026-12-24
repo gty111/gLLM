@@ -141,6 +141,8 @@ class _CpuStaging:
 
 @pytest.fixture(autouse=True)
 def _host_staging(monkeypatch):
+    from pd_process import fake_nixl
+    fake_nixl(monkeypatch)
     monkeypatch.setattr(core_worker, "PlanStaging", _CpuStaging)
     # The fake runner's streams are host-side stand-ins.
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
@@ -828,7 +830,10 @@ def _pd_drained(worker):
 
 def _pd_worker_child(endpoint, prompt, mode):
     # spawn starts a fresh interpreter, without the parent pytest fixtures.
+    from pd_process import fake_nixl
+
     with pytest.MonkeyPatch.context() as patch:
+        fake_nixl(patch)
         patch.setattr(core_worker, "InputData", _InputData)
         patch.setattr(core_worker, "PlanStaging", _CpuStaging)
         patch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
@@ -840,12 +845,6 @@ def _pd_worker_child(endpoint, prompt, mode):
             worker.model_runner.model_max_length = len(prompt) + 1
         if mode == "unknown":
             from gllm.disagg.pd_manager import HandoffUnknown
-            from gllm.transfer import pd_connector
-
-            def failed_fence(device):
-                raise HandoffUnknown("injected fence failure")
-
-            patch.setattr(pd_connector, "_synchronize", failed_fence)
             with pytest.raises(HandoffUnknown):
                 worker.run_pd_decode(endpoint)
             assert not worker.sent and not worker._waiting
@@ -935,7 +934,7 @@ def test_pd_handoff_worker_retry_and_decode(monkeypatch):
     assert ticket is not None and worker.core.num_free_pages() == 1
 
     with monkeypatch.context() as patch:
-        patch.setattr(pd_connector, "pack_prompt_kv", lambda *_: pytest.fail("unexpected reserved"))
+        patch.setattr(pd_connector.PDConnector, "write", lambda *_: pytest.fail("unexpected reserved"))
         for mode in ("weights", "context", "mismatch"):
             assert not _pd_worker_attempt(worker, None, prompt, mode)
     assert worker.core.pd_ready() == ticket and worker._waiting == {7: seq}
@@ -992,11 +991,12 @@ def test_pd_handoff_checkpoint_roundtrip(tmp_path, monkeypatch):
     target = _pd_worker(4)
     torch.save(source.model_runner.model.state_dict(), path)
     target.model_runner.model.load_state_dict(torch.load(path, weights_only=True))
-    identity = source._pd_cache()[1]
-    assert target._pd_cache()[1] == identity
+    source._pd_cache()
+    target._pd_cache()
+    assert target._pd_checkpoint == source._pd_checkpoint
 
     monkeypatch.setattr(source.model_runner.model, "state_dict", lambda: pytest.fail("rehash"))
-    assert source._pd_cache()[1] == identity
+    source._pd_cache()
 
 
 def test_pd_handoff_worker_rejects_dummy_before_using_pipe():
@@ -1068,8 +1068,15 @@ def test_pd_handoff_worker_uncertain_copy_is_not_retryable(monkeypatch):
     worker = _pd_worker(4)
     prompt = list(range(11, 44))
     seq, = _wire([GenerationSequence(7, prompt, [EOS], 3, temperature=0)])
+    from pd_process import FakeAgent
+
+    def timeout(self, handle):
+        raise TimeoutError("injected after launch")
+
+    monkeypatch.setattr(FakeAgent, "check_xfer_state", timeout)
     with pytest.raises(HandoffUnknown):
         _pd_worker_attempt(worker, seq, prompt, "unknown")
+    assert worker._pd_connector.pending is not None
     assert worker.core.pd_ready() is None and worker.core.num_free_pages() == 0
     assert not worker.sent and not worker.model_runner.freed
     with pytest.raises(RuntimeError, match="no retryable"):

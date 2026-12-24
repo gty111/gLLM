@@ -1,4 +1,4 @@
-"""Opt in with PD_MODEL (local BF16 Qwen3 GQA checkpoint) and two visible FA3 GPUs."""
+"""Opt in with PD_MODEL (local BF16 Qwen3 GQA checkpoint), NIXL and two visible FA3 GPUs."""
 
 import json
 import multiprocessing as mp
@@ -131,13 +131,14 @@ def _dual_available():
     if not os.environ.get("PD_MODEL"):
         return False
     import torch
+    from gllm.transfer.nixl_transfer import _NIXL_AVAILABLE
 
     devices = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
-    return (len(devices) == len(set(devices)) == 2 and torch.cuda.device_count() == 2
+    return (_NIXL_AVAILABLE and len(devices) == len(set(devices)) == 2 and torch.cuda.device_count() == 2
             and all(torch.cuda.get_device_capability(i)[0] in (8, 9) for i in range(2)))
 
 
-@pytest.mark.skipif("not _dual_available()", reason="requires PD_MODEL and two explicitly visible FA3 GPUs")
+@pytest.mark.skipif("not _dual_available()", reason="requires NIXL, PD_MODEL and two explicitly visible FA3 GPUs")
 def test_pd_handoff_dual_cuda(tmp_path):
     model = Path(os.environ["PD_MODEL"])
     config = json.loads((model / "config.json").read_text())

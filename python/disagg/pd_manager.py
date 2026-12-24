@@ -2,8 +2,8 @@
 
 Each attempt owns a fresh pair of endpoints. Close unused copies after
 spawning. Only trusted sibling processes may send Python objects here.
-The callbacks stage host data and must stop all writes before returning
-or raising. Neither process ever sees the other's physical page numbers.
+The pipe carries control messages and descriptors only. After D exposes its
+pages, only an explicit pre-launch cancellation or a completed write is safe.
 """
 
 from multiprocessing import Pipe
@@ -68,7 +68,7 @@ class PDManager:
             raise TimeoutError("handoff reply timed out")
         return self.conn.recv()
 
-    def _send_prompt(self, key, prompt, pages, pack) -> bool:
+    def _send_prompt(self, key, prompt, pages, write) -> bool:
         self.conn.send((key, prompt))
         reply = self._recv()
         if reply == (key, "no_space"):
@@ -77,19 +77,18 @@ class PDManager:
                 and isinstance(reply[2], str) and reply[2]):
             self.rejection_reason = reply[2]
             return False
-        if reply != (key, "reserved"):
+        if not isinstance(reply, tuple) or len(reply) != 3 or reply[:2] != (key, "reserved"):
             raise ValueError("unexpected reservation reply")
 
-        # Do not stage any KV until D has reserved space for the first decode.
         try:
-            payload = pack(pages, prompt.prompt_len, prompt.page_size)
-        except HandoffUnknown:
-            raise
-        except Exception as exc:
+            if write(pages, prompt.prompt_len, prompt.page_size, reply[2], self.timeout) is not None:
+                raise HandoffUnknown("write must complete synchronously")
+        except HandoffRejected as exc:
+            # Only an explicit pre-launch refusal authorizes cancellation.
             self.copy_error = exc
-            self.conn.send((key, "cancel", None))
+            self.conn.send((key, "cancel"))
         else:
-            self.conn.send((key, "data", payload))
+            self.conn.send((key, "written"))
 
         reply = self._recv()
         if reply == (key, "rolled_back"):
@@ -98,7 +97,7 @@ class PDManager:
             raise ValueError("unexpected handoff reply")
         return True
 
-    def transfer(self, core, ticket, pack, *, checkpoint: Optional[str] = None) -> bool:
+    def transfer(self, core, ticket, write, *, checkpoint: Optional[str] = None) -> bool:
         """True confirms ownership, not output delivery. False leaves P in charge.
 
         Inspect rejection_reason or copy_error before deciding on a fresh attempt.
@@ -107,7 +106,7 @@ class PDManager:
             attempt = uuid4().int
             pages, metadata = core.pd_export(ticket, attempt)
             try:
-                committed = self._send_prompt((ticket, attempt), Prompt(*metadata, checkpoint), pages, pack)
+                committed = self._send_prompt((ticket, attempt), Prompt(*metadata, checkpoint), pages, write)
                 core.pd_resolve(ticket, attempt, committed)
                 return committed
             except Exception as exc:
@@ -120,8 +119,8 @@ class PDManager:
         with self._take_endpoint():
             self.conn.send((None, None))
 
-    def receive(self, core, unpack, *, validate=None, register=None) -> Optional[bool]:
-        """D: reserve first, publish only after unpack completes synchronously."""
+    def receive(self, core, reserve, *, validate=None, register=None) -> Optional[bool]:
+        """D: reserve first, commit only after P confirms write completion."""
         with self._take_endpoint():
             key, prompt = self._recv()
             if key is None and prompt is None:
@@ -136,15 +135,19 @@ class PDManager:
                         validate(prompt)
                     except ValueError as exc:
                         raise HandoffRejected(str(exc)) from exc
-                self.conn.send((key, "reserved"))
-                received, kind, payload = self._recv()
-                if received != key or kind not in ("cancel", "data"):
-                    raise ValueError("unexpected handoff payload")
-                if kind == "cancel":
+                target = reserve(pages, n, size, capacity)
+                try:
+                    self.conn.send((key, "reserved", target))
+                    reply = self._recv()
+                    if reply not in ((key, "cancel"), (key, "written")):
+                        raise ValueError("unexpected write completion")
+                except BaseException as exc:
+                    # PyO3 rolls back any other exception, including interrupts.
+                    # Even a failed send may have exposed the descriptors.
+                    raise HandoffUnknown("destination may still be written") from exc
+                if reply == (key, "cancel"):
                     raise _CopyFailed
                 try:
-                    if unpack(payload, pages, n, size, capacity) is not None:
-                        raise HandoffUnknown("synchronous KV copy must return None")
                     # Last fallible step before Rust commits. A failed copy
                     # must never leave a phantom entry in the worker.
                     if register is not None and register(ticket[0], prompt) is not None:

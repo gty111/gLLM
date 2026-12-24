@@ -37,10 +37,17 @@ def _pd_segment(slots=6, *, padding=0, device="cpu", **overrides):
     )
 
 
+@pytest.fixture
+def pd_transport(monkeypatch):
+    from pd_process import fake_nixl
+
+    fake_nixl(monkeypatch)
+    return pd_connector.PDConnector
+
+
 @pytest.mark.parametrize("length", [1, 4, 5, 8])
-def test_pd_handoff_host_snapshot_preserves_tail_and_padding(length):
+def test_pd_handoff_write_preserves_tail_and_padding(length, pd_transport):
     src, dst = _pd_segment(), _pd_segment(padding=64)
-    model = ("checkpoint", torch.bfloat16)
     count = -(-length // 4)
     source, target = [4, 0][:count], [1, 3][:count]
     for i, bank in enumerate(src.k_cache + src.v_cache):
@@ -52,52 +59,74 @@ def test_pd_handoff_host_snapshot_preserves_tail_and_padding(length):
         for pos in range(length):
             page, row = divmod(pos, 4)
             reference[target[page], row].copy_(original[source[page], row])
-    packet = pd_connector.pack_prompt_kv(src, model, source, length, 4)
-    assert len(packet.data) == 2 * 2 * length * 2 * 8 * 2
-    src.id_allocator.arena.backing.zero_()  # the snapshot must not alias P
-    pd_connector.unpack_prompt_kv(dst, model, packet, target, length, 4, 6)
+    target = pd_transport(dst).reserve(target, length, 4, 6)
+    assert sum(size for _, size, _ in target.pieces) == 2 * 2 * length * 2 * 8 * 2
+    pd_transport(src).write(source, length, 4, target, 1)
     assert torch.equal(dst.id_allocator.arena.backing, expected.id_allocator.arena.backing)
 
 
-@pytest.mark.parametrize("change", ["model", "dtype", "heads", "length", "size", "grid",
-                                     "truncated", "duplicate", "out_of_bounds"])
-def test_pd_handoff_host_mismatch_never_writes(change):
-    model = ("checkpoint", torch.bfloat16)
-    packet = pd_connector.pack_prompt_kv(_pd_segment(), model, [4, 0], 5, 4)
+@pytest.mark.parametrize("change", ["dtype", "heads", "length", "size", "grid",
+                                     "truncated", "duplicate", "out_of_bounds", "address"])
+def test_pd_handoff_mismatch_never_writes(change, pd_transport):
     options = {"dtype": dict(dtype=torch.float16), "heads": dict(kv_head_num=1, kv_head_dim=16)}
     dst = _pd_segment(**options.get(change, {}))
     dst.id_allocator.arena.backing.fill_(73)
-    if change == "truncated":
-        packet.data.pop()
-    with pytest.raises(ValueError):
-        pd_connector.unpack_prompt_kv(
-            dst, ("other", model[1]) if change == "model" else model, packet,
+    from gllm.disagg.pd_manager import HandoffRejected
+
+    with pytest.raises((ValueError, HandoffRejected)):
+        target = pd_transport(dst).reserve(
             {"duplicate": [2, 2], "out_of_bounds": [1, 6]}.get(change, [1, 3]),
             6 if change == "length" else 5, 8 if change == "size" else 4,
             7 if change == "grid" else 6,
         )
+        if change == "truncated":
+            target.pieces.pop()
+        if change == "address":
+            _, length, dev = target.pieces[0]
+            target.pieces[0] = (target.region.base_addr - 1, length, dev)
+        pd_transport(_pd_segment()).write([4, 0], 5, 4, target, 1)
     assert torch.all(dst.id_allocator.arena.backing == 73)
 
 
+@pytest.mark.parametrize("fault", ["launch", "timeout", "error"])
+def test_pd_handoff_nixl_failure_never_releases_uncertain_write(pd_transport, monkeypatch, fault):
+    from gllm.disagg.pd_manager import HandoffUnknown
+    from pd_process import FakeAgent
+
+    writer = pd_transport(_pd_segment())
+    target = pd_transport(_pd_segment()).reserve([1], 4, 4, 6)
+    released = []
+    monkeypatch.setattr(FakeAgent, "release_xfer_handle", lambda self, h: released.append(h))
+    if fault == "launch":
+        monkeypatch.setattr(FakeAgent, "transfer", lambda self, h: "ERR")
+    else:
+        state = "PROC" if fault == "timeout" else "ERR"
+        monkeypatch.setattr(FakeAgent, "check_xfer_state", lambda self, h: state)
+    with pytest.raises(HandoffUnknown):
+        writer.write([2], 4, 4, target, 0)
+    assert not released
+    if fault != "launch":
+        assert writer.pending is not None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires one CUDA device")
-def test_pd_handoff_cuda_host_snapshot_across_streams():
+def test_pd_handoff_cuda_descriptors_across_streams(pd_transport):
     src, dst = _pd_segment(device="cuda"), _pd_segment(device="cuda", padding=64)
-    model = ("checkpoint", torch.bfloat16)
     producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
     with torch.cuda.stream(producer):
         for i, bank in enumerate(src.k_cache + src.v_cache):
             bank.fill_(i + 5)
         for bank in dst.k_cache + dst.v_cache:
             bank.fill_(-1)
-    packet = pd_connector.pack_prompt_kv(src, model, [4, 0], 5, 4)
-    pd_connector.unpack_prompt_kv(dst, model, packet, [1, 3], 5, 4, 6)
+    target = pd_transport(dst).reserve([1, 3], 5, 4, 6)
+    pd_transport(src).write([4, 0], 5, 4, target, 1)
     with torch.cuda.stream(consumer):
         for i, bank in enumerate(dst.k_cache + dst.v_cache):
             assert torch.all(bank[1] == i + 5) and torch.all(bank[3, 0] == i + 5)
             assert torch.all(bank[3, 1:] == -1) and torch.all(bank[0] == -1)
 
 
-def test_pd_handoff_core_owns_the_copy_and_first_write():
+def test_pd_handoff_core_owns_the_copy_and_first_write(pd_transport):
     """Two real core allocators own the page IDs; the arenas only hold bytes."""
     from gllm._engine_core import EngineCore
     from gllm.runtime.core_plan import Plan
@@ -132,14 +161,13 @@ def test_pd_handoff_core_owns_the_copy_and_first_write():
         bank.normal_(generator=generator)
     before = src.id_allocator.arena.backing.clone()
     dst.id_allocator.arena.backing.fill_(37)
-    model = ("checkpoint", torch.bfloat16)
     pages, prompt_data = p.pd_export(ticket, 1)
-    packet = pd_connector.pack_prompt_kv(src, model, pages, len(prompt), 4)
+    writer, receiver = pd_transport(src), pd_transport(dst)
 
     def restore(target, n, size, capacity):
         # The extra page reserved for the first decode is not part of the transfer.
         assert (target, n, size) == ([1, 3], 8, 4)
-        pd_connector.unpack_prompt_kv(dst, model, packet, target, n, size, capacity)
+        writer.write(pages, n, size, receiver.reserve(target, n, size, capacity), 1)
 
     def interrupt(*args):
         restore(*args)

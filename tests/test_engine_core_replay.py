@@ -390,7 +390,7 @@ def _pd_decode_process(manager, spec, mode):
         send = manager.conn.send
 
         def fault(message):
-            key, status = message
+            key, status = message[:2]
             if status != "committed":
                 send(message)
             elif mode == "stale":
@@ -399,28 +399,34 @@ def _pd_decode_process(manager, spec, mode):
 
         manager.conn.send = fault
 
-    def unpack(payload, pages, n, size, slots):
+    reserved = []
+
+    def reserve(pages, n, size, slots):
+        reserved.extend(pages)
+        assert n == len(spec.prompt) and size == PAGE_SIZE and slots == capacity
+        assert len(pages) == -(-n // size)
+        return pages
+
+    def register(seq_id, prompt):
         if mode == "unfinished":
             return object()
-        assert n == len(spec.prompt) and size == PAGE_SIZE and slots == capacity
-        assert len(pages) == -(-n // size) and payload == spec.prompt
-        for pos, token in enumerate(payload):
-            dst.gpu._write(pages, pos, token)
+        for pos, token in enumerate(spec.prompt):
+            dst.gpu._write(reserved, pos, token)
             if mode == "partial" and pos == PAGE_SIZE:
-                raise OSError("injected partial write")
+                raise OSError("injected registration failure")
 
     if mode == "unfinished":
         from gllm.disagg.pd_manager import HandoffUnknown
 
         with pytest.raises(HandoffUnknown):
-            manager.receive(dst.core, unpack)
+            manager.receive(dst.core, reserve, register=register)
         assert dst.num_free_pages() == 0 and not dst.core.take_outputs()
         return
-    committed = manager.receive(dst.core, unpack)
+    committed = manager.receive(dst.core, reserve, register=register)
     dst.core.check()
     if mode in ("size", "invalid", "media"):
         assert not committed and manager.rejection_reason and not dst.core.take_outputs()
-    elif mode in ("short", "pack", "partial"):
+    elif mode in ("short", "preflight", "partial"):
         assert isinstance(manager.copy_error, OSError) == (mode == "partial")
         assert not committed and not dst.core.take_outputs() and not dst.plans
     else:
@@ -439,6 +445,7 @@ def _pd_decode_process(manager, spec, mode):
 
 
 def _pd_attempt(src, spec, mode):
+    from gllm.disagg.pd_manager import HandoffRejected
     from pd_process import decode_peer
 
     with decode_peer(_pd_decode_process, spec, mode) as sender:
@@ -452,22 +459,22 @@ def _pd_attempt(src, spec, mode):
 
             sender.conn.send = bad_prompt
 
-        def pack(pages, n, size):
+        def write(pages, n, size, target, timeout):
             assert mode not in ("short", "size", "invalid", "media") and size == PAGE_SIZE
             assert src.core.pd_ready() is None and not src.core.take_outputs()
             assert src.num_free_pages() == 0
-            if mode == "pack":
-                raise OSError("injected staging error")
-            return src.gpu._read(pages, n)
+            if mode == "preflight":
+                raise HandoffRejected("incompatible descriptors")
+            assert src.gpu._read(pages, n) == spec.prompt and len(target) == len(pages)
 
-        result = sender.transfer(src.core, src.core.pd_ready(), pack)
+        result = sender.transfer(src.core, src.core.pd_ready(), write)
         reasons = {"size": "page sizes", "invalid": "terminal", "media": "media cache"}
         if mode in reasons:
             assert reasons[mode] in sender.rejection_reason
         if mode == "short":
             with pytest.raises(RuntimeError, match="fresh pipe"):
-                sender.transfer(src.core, src.core.pd_ready(), pack)
-        assert isinstance(sender.copy_error, OSError) == (mode == "pack")
+                sender.transfer(src.core, src.core.pd_ready(), write)
+        assert isinstance(sender.copy_error, HandoffRejected) == (mode == "preflight")
         return result
 
 
@@ -476,7 +483,7 @@ def test_pd_handoff_process_retry_then_commit():
     src, spec = _pd_source()
     ticket = src.core.pd_ready()
     before = src.core.request_state(7)
-    for mode in ("short", "size", "media", "pack", "partial"):
+    for mode in ("short", "size", "media", "preflight", "partial"):
         assert not _pd_attempt(src, spec, mode)
         src.core.check()
         assert src.core.pd_ready() == ticket and src.core.request_state(7) == before
@@ -534,24 +541,25 @@ def test_pd_handoff_process_rejects_invalid_nack(fault):
         send(message)
         key = message[0]
         if fault == "late" and len(message) == 2:
-            receiver.conn.send((key, "reserved"))
+            receiver.conn.send((key, "reserved", None))
         else:
             receiver.conn.send(((ticket, 0) if fault == "stale" else key, "rejected",
                                 "" if fault == "empty" else "unsupported"))
 
     sender.conn.send = inject
     with receiver.conn, pytest.raises(HandoffUnknown):
-        sender.transfer(src.core, ticket, lambda *_: b"data")
+        sender.transfer(src.core, ticket, lambda *_: None)
     assert src.core.pd_ready() is None and src.num_free_pages() == 0
 
 
 def _blocked_source(sender, fault):
     src, spec = _pd_source()
 
-    def pack(*_):
-        return bytes(8 << 20) if fault == "unread" else spec.prompt
+    def write(*_):
+        if fault == "unread":
+            sender.conn.send(bytes(8 << 20))  # Inject a stalled large control frame.
 
-    assert sender.transfer(src.core, src.core.pd_ready(), pack)
+    assert sender.transfer(src.core, src.core.pd_ready(), write)
     assert fault == "after_ack"
     assert src.idle() and src.num_free_pages() == 2
 
@@ -562,7 +570,7 @@ def _blocked_decode(receiver, fault, stalled):
     send = conn.send
 
     def inject(message):
-        _, status = message
+        _, status = message[:2]
         if status == "reserved" and fault == "header":
             # Connection.recv() now sees a length but no body.
             os.write(conn.fileno(), struct.pack("!i", 64))
@@ -617,6 +625,32 @@ def test_pd_handoff_supervisor_stops_peer_on_worker_error():
         with workers(source, decode):
             wait_workers([source, decode], time.monotonic() + 30)
     assert decode.exitcode == 7 and source.exitcode is not None
+
+
+@pytest.mark.parametrize("fault", ["timeout", "eof", "stale"])
+def test_pd_handoff_uncertain_remote_write_pins_destination(fault):
+    from gllm.disagg.pd_manager import HandoffUnknown, PDManager, Prompt
+
+    dst = _HandoffDriver(3)
+    sender, receiver = PDManager.pair(timeout=0)
+    key = ((7, 1), 9)
+    with sender.conn:
+        sender.conn.send((key, Prompt(list(range(33)), [], 3, False, PAGE_SIZE)))
+        send = receiver.conn.send
+
+        def expose(message):
+            assert message == (key, "reserved", "target")
+            send(message)
+            if fault == "eof":
+                sender.conn.close()
+            if fault == "stale":
+                sender.conn.send((((7, 1), 8), "written"))
+
+        receiver.conn.send = expose
+        with pytest.raises(HandoffUnknown):
+            receiver.receive(dst.core, lambda *_: "target")
+    dst.core.check()
+    assert not dst.idle() and dst.num_free_pages() == 0 and not dst.core.take_outputs()
 
 
 def test_pd_handoff_process_timeout_keeps_source_pinned():

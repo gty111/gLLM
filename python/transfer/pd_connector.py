@@ -1,14 +1,14 @@
-"""Synchronous prompt KV snapshots for Rust-owned GQA pages."""
+"""NIXL writes for Rust-owned GQA pages."""
 
 from dataclasses import dataclass
 from hashlib import sha256
-from math import prod
-from typing import Optional, Sequence
+from uuid import uuid4
 
 import torch
 
-from gllm.disagg.pd_manager import HandoffUnknown
+from gllm.disagg.pd_manager import HandoffRejected, HandoffUnknown
 from gllm.runtime.memory_manager import Segment
+from gllm.transfer.nixl_transfer import NixlEndpoint, RemoteRegion
 
 
 def checkpoint_id(runner) -> str:
@@ -28,85 +28,89 @@ def checkpoint_id(runner) -> str:
 
 
 @dataclass
-class PromptKV:
-    """A private host snapshot. No tensor storage, strides or device ids on the wire."""
-
-    model: tuple[str, torch.dtype]
+class Destination:
+    region: RemoteRegion
+    metadata: bytes
     layout: tuple
-    length: int
-    data: bytearray
+    pieces: list[tuple[int, int, int]]
 
 
-def _synchronize(device: torch.device) -> None:
-    if device.type == "cuda":
-        try:
-            torch.cuda.synchronize(device)
-        except RuntimeError as exc:
-            # There is no proof the device stopped writing. Do not send a
-            # retryable rejection or reuse this worker after a failed fence.
-            raise HandoffUnknown("KV synchronization failed") from exc
+class PDConnector:
+    """Register the dedicated worker's arena lazily and keep it for its lifetime."""
 
+    def __init__(self, segment: Segment):
+        self.segment = segment
+        slots = segment.id_allocator
+        self.cache = slots.arena.cache(slots.cache_type)
+        self.layout = self.cache.layout.tensors
+        if tuple(bank.name for bank in self.layout) != ("key", "value"):
+            raise ValueError("KV handoff requires plain GQA key and value banks")
+        self.endpoint = None
+        self.peer = None
+        self.pending = None
 
-def _host_rows(
-    segment: Segment, pages: Sequence[int], n: int, size: int, model: tuple[str, torch.dtype],
-    *, payload: Optional[PromptKV] = None, capacity: Optional[int] = None,
-) -> PromptKV:
-    slots = segment.id_allocator
-    cache = slots.arena.cache(slots.cache_type)
-    device = cache.arena.backing.device
-    if device.type not in ("cpu", "cuda"):
-        raise ValueError("unsupported KV handoff device")
-    if tuple(bank.name for bank in cache.layout.tensors) != ("key", "value"):
-        raise ValueError("KV handoff requires plain GQA key and value banks")
-    if n <= 0 or size != segment.page_size:
-        raise ValueError("invalid prompt length or page size")
-    limit = cache.num_slots if capacity is None else capacity
-    if (limit > cache.num_slots or len(pages) != (n + size - 1) // size
-            or len(set(pages)) != len(pages) or any(type(p) is not int or not 0 <= p < limit for p in pages)):
-        raise ValueError("invalid KV page grid or page table")
+    def _pieces(self, pages, n, size, capacity):
+        if n <= 0 or size != self.segment.page_size:
+            raise ValueError("invalid prompt length or page size")
+        if (capacity > self.cache.num_slots or len(pages) != (n + size - 1) // size
+                or len(set(pages)) != len(pages) or any(type(p) is not int or not 0 <= p < capacity for p in pages)):
+            raise ValueError("invalid KV page grid or page table")
 
-    # All K layers, then all V layers. A contiguous byte buffer preserves
-    # BF16 bits and never pickles the arena backing a strided view.
-    banks = segment.k_cache + segment.v_cache
-    layout = cache.layout.tensors
-    dtype = banks[0].dtype
-    shape = (len(banks), n, segment.kv_head_num, segment.kv_head_dim)
-    nbytes = prod(shape) * banks[0].element_size()
-    exporting = payload is None
-    if exporting:
-        payload = PromptKV(model, layout, n, bytearray(nbytes))
-    elif (payload.model != model or payload.layout != layout or payload.length != n
-          or not isinstance(payload.data, bytearray) or len(payload.data) != nbytes):
-        raise ValueError("incompatible model, KV layout or payload length")
+        backing = self.cache.arena.mapped
+        if self.endpoint is None:
+            endpoint = NixlEndpoint(f"pd-{uuid4().hex}")
+            self.region = endpoint.region(endpoint.register(backing))
+            self.endpoint = endpoint
+        if backing.data_ptr() != self.region.base_addr or backing.nbytes != self.region.length:
+            raise RuntimeError("KV arena changed during handoff")
+        # Drain prior GPU work before reading P or exposing D to remote writes.
+        if backing.is_cuda:
+            torch.cuda.synchronize(backing.device)
 
-    host = torch.frombuffer(payload.data, dtype=dtype).view(shape)
-    # One dedicated worker per device. Drain prior writes (including work
-    # on the forward stream) and make all imported rows visible before ACK.
-    _synchronize(device)
-    try:
-        for bank, rows in zip(banks, host):
+        # Layers are strided across pages. Transfer only the dense, computed
+        # rows in each page, never padding or the first decode row.
+        pieces = []
+        for bank in self.segment.k_cache + self.segment.v_cache:
             for i, page in enumerate(pages):
-                start = i * size
-                part = rows[start:start + size]
-                local = bank[page, :len(part)]
-                if exporting:
-                    part.copy_(local)
-                else:
-                    local.copy_(part)
-    finally:
-        _synchronize(device)
-    return payload
+                rows = bank[page, :min(size, n - i * size)]
+                if not rows.is_contiguous():
+                    raise ValueError("non-contiguous KV page")
+                pieces.append((rows.data_ptr(), rows.nbytes, self.region.dev_id))
+        return pieces
 
+    def reserve(self, pages, n, size, capacity):
+        pieces = self._pieces(pages, n, size, capacity)
+        return Destination(self.region, self.endpoint.local_meta(), self.layout, pieces)
 
-def pack_prompt_kv(segment: Segment, model: tuple[str, torch.dtype],
-                   pages: Sequence[int], n: int, size: int) -> PromptKV:
-    """Read only the N completed rows. The first sampled token has no KV."""
-    return _host_rows(segment, pages, n, size, model)
+    def _prepare(self, pages, n, size, target):
+        local = self._pieces(pages, n, size, self.cache.num_slots)
+        if not isinstance(target, Destination) or target.layout != self.layout or len(target.pieces) != len(local):
+            raise ValueError("incompatible KV layout")
+        region = target.region
+        for (_, length, _), (addr, count, dev) in zip(local, target.pieces):
+            if (length != count or dev != region.dev_id or addr < region.base_addr
+                    or addr + count > region.base_addr + region.length):
+                raise ValueError("invalid destination descriptor")
+        if self.peer != region.agent_name:
+            peer = self.endpoint.connect(target.metadata)
+            if peer != region.agent_name:
+                raise ValueError("unexpected NIXL peer")
+            self.peer = peer
+        return local
 
+    def write(self, pages, n, size, target, timeout):
+        if self.pending is not None:
+            raise HandoffUnknown("previous NIXL write unresolved")
+        try:
+            local = self._prepare(pages, n, size, target)
+        except ValueError as exc:
+            raise HandoffRejected(str(exc)) from exc
 
-def unpack_prompt_kv(segment: Segment, model: tuple[str, torch.dtype], payload: PromptKV,
-                     pages: Sequence[int], n: int, size: int, capacity: int) -> None:
-    """Write a Rust-owned reservation, leaving the first decode position untouched."""
-    if not isinstance(payload, PromptKV):
-        raise ValueError("invalid prompt KV payload")
-    _host_rows(segment, pages, n, size, model, payload=payload, capacity=capacity)
+        # A failed launch or timeout does not prove the remote writer stopped.
+        try:
+            self.pending = self.endpoint.write_descs(local, target.pieces, self.peer)
+            self.endpoint.wait(self.pending, timeout_s=timeout)
+        except Exception as exc:
+            raise HandoffUnknown("NIXL write completion unknown") from exc
+        self.endpoint.release(self.pending)
+        self.pending = None

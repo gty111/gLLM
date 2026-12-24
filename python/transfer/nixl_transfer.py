@@ -1,18 +1,9 @@
-"""NIXL transfer layer for gLLM encoder disaggregation.
+"""NIXL writes for encoder embeddings and offline prompt KV.
 
-This module wraps NVIDIA NIXL (``nixl._api.nixl_agent``) and exposes a small,
-gLLM-flavoured interface used by the encoder-disaggregation data plane:
+Callers own row selection, completion and cache-page lifetimes.
 
-    Encoder (initiator) ---- NIXL WRITE (GPU->GPU) ----> LM PP0 Worker (target)
-
-The only payload this layer is ever used for is the per-item *visual
-embedding* tensor. It is deliberately agnostic to
-that fact -- it just moves contiguous GPU tensors between two registered
-memory regions -- but no other gLLM subsystem should reuse it to ship KV
-cache / hidden state / sampling output.
-
-Design notes
-------------
+Encoder disaggregation
+----------------------
 * The initiator side ("encoder") issues ``WRITE`` because a write costs one
   fewer round trip than a read.
 * The target side ("LM") pre-registers a persistent slot-pool tensor once and

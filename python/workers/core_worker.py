@@ -38,7 +38,6 @@ stages receive each step's tokens and scatter them by request.
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from functools import partial
 from math import lcm
 from typing import Dict, List, Optional
 
@@ -295,7 +294,7 @@ class CoreWorker(Worker):
     # ---- dedicated single-request offline prefill/decode ----------------
 
     def _pd_cache(self):
-        from gllm.transfer.pd_connector import checkpoint_id
+        from gllm.transfer.pd_connector import PDConnector, checkpoint_id
 
         mr = self.model_runner
         mm = mr.memory_manager
@@ -305,9 +304,10 @@ class CoreWorker(Worker):
             raise ValueError("PD handoff requires a dedicated plain GQA worker")
         if mr.model_loader.load_format != "auto":
             raise ValueError("PD requires checkpoint weights, not dummy loading")
-        if not hasattr(self, "_pd_checkpoint"):
+        if not hasattr(self, "_pd_connector"):
             self._pd_checkpoint = checkpoint_id(mr)
-        return mm.segment, (self._pd_checkpoint, mm.dtype)
+            self._pd_connector = PDConnector(mm.segment)
+        return self._pd_connector
 
     def _check_pd_budget(self, prompt_len: int, output_len: int) -> None:
         # The wire budget is already resolved, but each worker has its own limit.
@@ -320,9 +320,7 @@ class CoreWorker(Worker):
         Return None on local termination, False on rejection and True on ACK.
         An unknown outcome raises and leaves the dedicated core pinned.
         """
-        from gllm.transfer.pd_connector import pack_prompt_kv
-
-        pack = partial(pack_prompt_kv, *self._pd_cache())
+        connector = self._pd_cache()
         if seq is not None:
             if (seq.temperature != 0 or seq.repetition_penalty != 1 or seq.has_media
                     or seq.mm_contents or seq.mm_items or self._media_items(seq)
@@ -344,7 +342,7 @@ class CoreWorker(Worker):
         ticket = self.core.pd_ready()
         if ticket is None:
             raise RuntimeError("no retryable prefill")
-        committed = manager.transfer(self.core, ticket, pack, checkpoint=self._pd_checkpoint)
+        committed = manager.transfer(self.core, ticket, connector.write, checkpoint=self._pd_checkpoint)
         self._publish()  # drain the released P slot only after ACK
         return committed
 
@@ -354,9 +352,8 @@ class CoreWorker(Worker):
         ACK precedes publication. A failure after commit must not trigger replay.
         """
         from gllm.distributed.wire import Request, encode_raw
-        from gllm.transfer.pd_connector import unpack_prompt_kv
 
-        unpack = partial(unpack_prompt_kv, *self._pd_cache())
+        connector = self._pd_cache()
 
         def validate(prompt):
             if prompt.checkpoint != self._pd_checkpoint:
@@ -375,7 +372,7 @@ class CoreWorker(Worker):
             )
             self._waiting[seq_id] = WireRequest(encode_raw(request))
 
-        committed = manager.receive(self.core, unpack, validate=validate, register=register)
+        committed = manager.receive(self.core, connector.reserve, validate=validate, register=register)
         if committed:
             self._publish()  # publish y1 once, before any decode step
             while not self.core.idle():
