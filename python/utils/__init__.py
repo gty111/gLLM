@@ -19,7 +19,6 @@ from typing import (
 import filelock
 import torch
 import tqdm
-import zmq
 from logger import logger
 from torch.library import Library
 
@@ -46,38 +45,6 @@ def async_tensor_h2d(
     """Asynchronously create a tensor and copy it from host to device."""
     t = torch.tensor(data, dtype=dtype, pin_memory=pin_memory, device="cpu")
     return t.to(device=target_device, non_blocking=True)
-
-
-def make_socket(ctx, path: str, type):
-    if type == zmq.PUSH:
-        socket = ctx.socket(type)
-        socket.connect(path)
-        socket.setsockopt(zmq.SNDHWM, 0)
-        socket.setsockopt(zmq.SNDBUF, int(0.5 * 1024**3))
-        return socket
-    elif type == zmq.PULL:
-        socket = ctx.socket(type)
-        socket.bind(path)
-        socket.setsockopt(zmq.RCVHWM, 0)
-        socket.setsockopt(zmq.RCVBUF, int(0.5 * 1024**3))
-        return socket
-    else:
-        assert 0
-
-
-def make_pull_random(ctx, host):
-    """Bind a PULL socket to an OS-chosen free TCP port on ``host``.
-
-    Returns ``(socket, port)``. Instead of deriving a TCP port from a fixed
-    base (which can collide with whatever else is already listening), the
-    binder grabs whatever port is free and hands it to the connecting PUSH
-    peer out of band via ``send_obj_list``.
-    """
-    socket = ctx.socket(zmq.PULL)
-    port = socket.bind_to_random_port(f"tcp://{host}")
-    socket.setsockopt(zmq.RCVHWM, 0)
-    socket.setsockopt(zmq.RCVBUF, int(0.5 * 1024**3))
-    return socket, port
 
 
 def get_lock(model_name_or_path: Union[str, Path], cache_dir: Optional[str] = None):

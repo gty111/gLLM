@@ -113,7 +113,7 @@ fn a_bad_grid_refuses_the_request() {
     let gates = c.on_pages(&ev.allocs, vec![Some((false, vec![0]))]);
     let ev = poll(&mut c, vec![], &[], &gates);
     assert!(ev.admits.is_empty());
-    assert!(matches!(&ev.dropped[..], [(1, why)] if why.code == "internal_error" && why.message.contains("not [t, h, w]")));
+    assert!(matches!(&ev.refusals[..], [(1, why)] if why.code == "internal_error" && why.message.contains("not [t, h, w]")));
     assert!(c.pending.is_empty());
 }
 
@@ -263,7 +263,7 @@ fn watchdog_moves_items_and_gives_up() {
     assert_eq!(msgs[1], ("enc0".into(), JobMessage::Cancel((1, 0))));
     // Out of attempts: dropped before admission.
     let ev = poll(&mut c, vec![], &["embf:1:0"], &[]);
-    assert_eq!(ev.dropped.iter().map(|(id, why)| (*id, why.code)).collect::<Vec<_>>(), vec![(1, "internal_error")]);
+    assert_eq!(ev.refusals.iter().map(|(id, why)| (*id, why.code)).collect::<Vec<_>>(), vec![(1, "internal_error")]);
     assert!(c.pending.is_empty() && c.seqs.is_empty());
 }
 
@@ -315,7 +315,7 @@ fn oversized_item_drops_its_request() {
     c.submit(1, vec![IMG], vec![("image".into(), "a".into())], Budget::UNLIMITED);
     poll(&mut c, vec![], &[], &[]);
     let ev = poll(&mut c, vec![meta(1, 0, 33)], &[], &[]);
-    assert_eq!(ev.dropped.iter().map(|(id, why)| (*id, why.code)).collect::<Vec<_>>(), vec![(1, "invalid_request")]);
+    assert_eq!(ev.refusals.iter().map(|(id, why)| (*id, why.code)).collect::<Vec<_>>(), vec![(1, "invalid_request")]);
     assert!(ev.allocs.is_empty() && c.seqs.is_empty());
 }
 
@@ -330,9 +330,9 @@ fn prompt_over_the_context_window_is_refused_before_encoding() {
     sent(&mut c);
     // One meta in: the length is not known yet.
     let ev = poll(&mut c, vec![meta(1, 0, 4)], &[], &[]);
-    assert!(ev.dropped.is_empty() && ev.allocs.len() == 1);
+    assert!(ev.refusals.is_empty() && ev.allocs.len() == 1);
     let ev = poll(&mut c, vec![meta(1, 1, 3)], &[], &[]);
-    let [(1, why)] = &ev.dropped[..] else { panic!("refused: {ev:?}") };
+    let [(1, why)] = &ev.refusals[..] else { panic!("refused: {ev:?}") };
     assert_eq!(why.code, "invalid_request");
     assert_eq!(why.message, "Requested 9 input + 2 output tokens exceeds the model's context window (10).");
     // The encoders working on it stop.
@@ -361,7 +361,7 @@ fn item_its_encoder_cannot_take_refuses_the_request() {
     let mut m = meta(1, 0, 0);
     m.error = Some("too large".into());
     let ev = poll(&mut c, vec![m], &[], &[]);
-    let [(1, why)] = &ev.dropped[..] else { panic!("refused: {ev:?}") };
+    let [(1, why)] = &ev.refusals[..] else { panic!("refused: {ev:?}") };
     assert_eq!((why.code, why.message.as_str()), ("invalid_request", "too large"));
     assert!(c.seqs.is_empty());
 }
@@ -409,7 +409,7 @@ fn expansion_must_hold_one_placeholder_per_row() {
     let mut m = meta(1, 0, 4);
     m.token_ids.pop();
     let ev = poll(&mut c, vec![m], &[], &[]);
-    assert_eq!(ev.dropped.iter().map(|(id, why)| (*id, why.code)).collect::<Vec<_>>(), vec![(1, "internal_error")]);
+    assert_eq!(ev.refusals.iter().map(|(id, why)| (*id, why.code)).collect::<Vec<_>>(), vec![(1, "internal_error")]);
     assert!(ev.allocs.is_empty() && c.seqs.is_empty());
 }
 
@@ -422,17 +422,6 @@ fn skeleton_item_skew_is_never_admitted() {
     let gate = c.on_pages(&ev.allocs, vec![Some((false, vec![0]))])[0];
     poll(&mut c, vec![], &["emb:1:0"], &[gate]);
     assert!(poll(&mut c, vec![], &[], &[]).admits.is_empty());
-}
-
-#[test]
-fn failed_admission_releases_the_request() {
-    let mut c = coord(false, Duration::from_secs(20));
-    let gate = claimed(&mut c, 4);
-    poll(&mut c, vec![], &[], &[gate]);
-    assert_eq!(poll(&mut c, vec![], &["emb:1:0"], &[]).admits.len(), 1);
-    c.admit_failed(1);
-    assert_eq!(poll(&mut c, vec![], &[], &[]).unpins, vec![(1, 0, true)]);
-    assert!(c.seqs.is_empty() && c.done.is_empty());
 }
 
 #[test]

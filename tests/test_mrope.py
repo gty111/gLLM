@@ -107,11 +107,10 @@ def test_missing_placeholder_is_an_error():
 def test_request_carries_the_front_end_table():
     import msgspec
 
-    from frontend_wire import Input, Mrope, Request, decode_input
+    from frontend_wire import Input, Mrope, Request, decode_requests
 
     req = Request(7, [1, 9, 9, 9, 9, 2], [0], 4, 4, 64, False, 1.0, 1.0, 1, 1.0,
                   mrope=Mrope([1, 1, 2, 2, 0], -2))
     plain = Request(8, [1, 2], [0], 4, 4, 64, False, 1.0, 1.0, 1, 1.0)
-    seq, plain = decode_input(msgspec.msgpack.encode(Input([req, plain]))).schedule_lists
-    assert seq.mrope_table.tolist() == [[1, 1, 2, 2, 0]] and seq.mrope_delta == -2
-    assert getattr(plain, "mrope_table", None) is None
+    seq, plain = decode_requests(msgspec.msgpack.encode(Input([req, plain])))
+    assert seq.mrope == ([1, 1, 2, 2, 0], -2) and plain.mrope is None

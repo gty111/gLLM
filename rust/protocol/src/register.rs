@@ -20,13 +20,3 @@ pub struct Register {
     pub repetition_penalty: f64,
     pub structured: Option<Structured>,
 }
-
-impl Register {
-    pub fn encode_all(regs: &[Register]) -> Vec<u8> {
-        rmp_serde::to_vec(regs).expect("plain data always encodes")
-    }
-
-    pub fn decode_all(data: &[u8]) -> Result<Vec<Register>, String> {
-        rmp_serde::from_slice(data).map_err(|e| format!("malformed request registrations: {e}"))
-    }
-}

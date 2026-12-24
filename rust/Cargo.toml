@@ -26,6 +26,7 @@ gllm-engine-core = { path = "engine_core" }
 gllm-protocol = { path = "protocol" }
 anyhow = "1.0.100"
 base64 = "0.22"
+bytes = "1"
 clap = { version = "4.5.38", features = ["derive", "env"] }
 indexmap = "2"
 tokio = { version = "1.47.1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "process", "signal", "io-util"] }

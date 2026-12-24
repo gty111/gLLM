@@ -1,83 +1,12 @@
-"""The worker's side of its messages (msgpack).
+"""What the workers' Python makes of the front end's messages.
 
-The front end and the driver worker of each DP replica exchange messages
-over ZMQ, whose format the Rust crate ``gllm-protocol`` defines. The engine
-core decodes the input message into one record per request
-(``gllm._worker.Request``) and admits each from it; this module
-prepares a record's output constraint and media. The messages between
-pipeline stages are defined here.
-
-Structs are encoded as msgpack arrays in field order. Append new fields at the
-end with a default so older senders stay decodable.
+The Rust worker loop decodes them (their format is the crate
+``gllm-protocol``'s) into one record per request (``gllm._worker.Request``);
+this module gives a record its output constraint and its media tensors.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
-import msgspec
-
-from gllm._worker import decode_input as _decode_input
-
-
-def mrope_table(flat):
-    """The ``[items, 5]`` rotary segment table of its flattened rows."""
-    import numpy as np
-
-    return np.array(flat, dtype=np.int64).reshape(-1, 5)
-
-
-LogprobRow = Tuple[float, List[int], List[float]]  # sampled, top ids, top values
-PromptLogprob = Tuple[int, float, List[int], List[float]]
-
-
-# ---------------------------------------------------------------------------
-# First pipeline stage -> later stages
-# ---------------------------------------------------------------------------
-class StagePayload(msgspec.Struct, array_like=True):
-    """One message from a first-stage rank to the same TP rank of a later
-    stage: the engine core's encoded plan of one launched step and what the
-    plan does not carry."""
-    plan: Optional[bytes] = None
-    # The requests the plan admits, in its order (the engine core's
-    # ``encode_registers``, decoded by its ``Followers``).
-    registers: bytes = b""
-    # Requests released since the last plan.
-    frees: List[int] = []
-    control_cmd: int = 0
-    control_data: Any = None
-    # DP+PP: the group-wide token counts and graph bucket the first stage
-    # agreed on, so later stages size their MoE collectives alike without
-    # another barrier. ``dp_dummy_size > 0`` marks an idle group's filler
-    # step of that many tokens, whose output is discarded.
-    dp_counts: Optional[List[int]] = None
-    dp_padded_size: Optional[int] = None
-    dp_dummy_size: int = 0
-
-    def is_empty(self) -> bool:
-        return (
-            self.plan is None
-            and not self.registers
-            and not self.frees
-            and self.control_cmd == 0
-            and self.dp_counts is None
-            and self.dp_dummy_size == 0
-        )
-
-
-class StageLogprobs(msgspec.Struct, array_like=True):
-    """The last stage's logprobs of one step, back to the first stage:
-    per row of the step, and completed prompt logprobs by request slot."""
-    rows: Optional[List[Optional[LogprobRow]]] = None
-    prompt: Dict[int, List[Optional[PromptLogprob]]] = {}
-
-
-_encoder = msgspec.msgpack.Encoder()
-_stage_payload_decoder = msgspec.msgpack.Decoder(StagePayload)
-_stage_logprobs_decoder = msgspec.msgpack.Decoder(StageLogprobs)
-
-
-# ---------------------------------------------------------------------------
-# Front end -> worker
-# ---------------------------------------------------------------------------
 _TORCH_DTYPES = {
     "float32": "float32", "bfloat16": "bfloat16", "float16": "float16",
     "int64": "int64", "int32": "int32", "uint8": "uint8", "bool": "bool",
@@ -110,7 +39,7 @@ def media_arena():
 def decode_tensor(t, arena=None):
     """A decoded tensor ``(name, dtype, shape, batched, data, offset)``; an
     offset is into ``arena`` (default: the front end's media arena), or keys
-    a dict of the arena's bytes a TP peer received (:func:`arena_ranges`)."""
+    a dict of the arena's bytes a TP peer received (:func:`arena_bytes`)."""
     import math
 
     import torch
@@ -142,23 +71,23 @@ MODEL_INPUTS = frozenset({
 })
 
 
-def arena_ranges(requests) -> List[Tuple[int, int]]:
-    """The ``(offset, nbytes)`` media-arena ranges that decoded requests'
-    tensors view, for TP peers that cannot map the arena."""
+def arena_bytes(requests) -> List[Tuple[int, bytes]]:
+    """The media-arena bytes that requests' tensors view, by offset, for TP
+    peers that cannot map the arena."""
     import math
 
     import torch
 
     ranges = set()
     for req in requests:
-        tensors = list(getattr(req, "media_tensors", None) or ())
-        for item in getattr(req, "media", None) or ():
+        tensors = list(req.media_tensors or ())
+        for item in req.media or ():
             tensors.extend(item[2] or ())
         for _, dtype_name, shape, _, _, offset in tensors:
             if offset is not None:
                 itemsize = getattr(torch, _TORCH_DTYPES[dtype_name]).itemsize
                 ranges.add((offset, math.prod(shape) * itemsize))
-    return sorted(ranges)
+    return [(offset, bytes(media_arena()[offset:offset + n])) for offset, n in sorted(ranges)]
 
 
 def _preprocessed(items, arena=None) -> Dict[str, Any]:
@@ -194,68 +123,26 @@ def structured_output(spec):
     )
 
 
-def _prepare(req, arena=None) -> None:
-    """Give a decoded request its output constraint and media inputs."""
+def prepare(req, arena=None) -> None:
+    """Give a decoded request its output constraint and media inputs.
+    ``arena`` resolves media-arena offsets (see :func:`decode_tensor`)."""
     spec = req.structured
     if spec is not None:
         req.structured_output = structured_output(spec)
-    mrope = req.mrope
-    if mrope is not None:
-        req.mrope_table = mrope_table(mrope[0])
-        req.mrope_delta = mrope[1]
-    if not req.has_media:
-        return
     media = req.media
-    if media:
-        mm_contents = {"image": [], "video": []}
-        tensors = req.media_tensors
-        if tensors:
-            mm_contents["preprocessed"] = {
-                t[0]: decode_tensor(t, arena) for t in tensors if t[0] in MODEL_INPUTS
-            }
-        elif any(item[2] for item in media):
-            mm_contents["preprocessed"] = _preprocessed(media, arena)
-        else:
-            raise ValueError(f"seq {req.seq_id}: media must arrive preprocessed")
-        req.mm_contents = mm_contents
-        hashes = [item[3] for item in media]
-        if all(hashes):
-            req.mm_item_hashes = hashes
-    disagg = req.disagg_items
-    if disagg:
-        req.mm_items = [(modality, ref) for modality, ref, _, _ in disagg]
-
-
-def encode_raw(obj) -> bytes:
-    """Plain msgpack of builtin values (lists, ints, strings, None)."""
-    return _encoder.encode(obj)
-
-
-def decode_raw(data):
-    return msgspec.msgpack.decode(data)
-
-
-def decode_input(data, arena=None):
-    """Decode into the :class:`IPCPackage` the driver worker consumes.
-    ``arena`` resolves media-arena offsets (see :func:`decode_tensor`)."""
-    from gllm.distributed.comm import IPCPackage
-
-    # Read in place: bytes, a zmq frame or a memoryview.
-    requests, aborts, control, log = _decode_input(data)
-    for req in requests:
-        _prepare(req, arena)
-    pkg = IPCPackage(requests)
-    pkg.abort_ids = aborts
-    pkg.log = log
-    if control is not None:
-        cmd, tags = control
-        pkg.control_cmd = (cmd, tuple(tags or ())) if cmd in ("sleep", "wake_up") else cmd
-    return pkg
-
-
-def decode_stage_payload(data) -> StagePayload:
-    return _stage_payload_decoder.decode(data)
-
-
-def decode_stage_logprobs(data) -> StageLogprobs:
-    return _stage_logprobs_decoder.decode(data)
+    if not media:
+        return
+    mm_contents = {"image": [], "video": []}
+    tensors = req.media_tensors
+    if tensors:
+        mm_contents["preprocessed"] = {
+            t[0]: decode_tensor(t, arena) for t in tensors if t[0] in MODEL_INPUTS
+        }
+    elif any(item[2] for item in media):
+        mm_contents["preprocessed"] = _preprocessed(media, arena)
+    else:
+        raise ValueError(f"seq {req.seq_id}: media must arrive preprocessed")
+    req.mm_contents = mm_contents
+    hashes = [item[3] for item in media]
+    if all(hashes):
+        req.mm_item_hashes = hashes

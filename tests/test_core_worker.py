@@ -1,4 +1,5 @@
-"""``CoreWorker`` as the engine core's runner, on a CPU stand-in for the model.
+"""The worker loop with ``CoreWorker`` as its runner, on a CPU stand-in for
+the model and over real sockets.
 
 The fake runner executes each launched step at once: it writes the row's
 inputs into its KV pages through the device page-table rows the plans'
@@ -13,7 +14,10 @@ predecessor, else from the host relay, which needs the record's placeholders
 to be exactly where the runner expects them.
 """
 import contextlib
+import json
+import time
 from collections import deque
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -25,15 +29,15 @@ from engine_core_sim import (  # noqa: E402
     EOS, PAGE_SIZE, S0, draft, fold, fold_all, model, oracle, repeat_workload, workload,
 )
 
-from gllm.distributed import wire  # noqa: E402
-from frontend_wire import decode_output, records  # noqa: E402
-from gllm._worker import Request  # noqa: E402
+from frontend_wire import decode_output, encode_input  # noqa: E402
+from gllm._worker import Pull, Push, Request  # noqa: E402
+from gllm.distributed.comm import Links  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.workers import core_worker  # noqa: E402
 from gllm.workers.core_worker import CoreWorker  # noqa: E402
 from gllm.speculative.relay import DraftSeeds  # noqa: E402
 from gllm.layers.sampler import Sampler  # noqa: E402
-
+from gllm.structured_output import StructuredOutput  # noqa: E402
 
 
 # Whether each request's latest staged row samples, by seq_id (follower
@@ -460,7 +464,6 @@ class _Pipe:
 
     def __init__(self):
         self.stage = 0
-        self.payloads = deque()
         self.acts = deque()
         self.feedback = deque()
         self.leader = self.follower = None
@@ -468,19 +471,11 @@ class _Pipe:
     def is_stage(self, stage):
         return lambda: self.stage == stage
 
-    def send(self, payload):
-        # Through the wire format, as across processes.
-        self.payloads.append(wire.decode_stage_payload(wire.encode_raw(payload)))
-
-    def recv(self):
-        return self.payloads.popleft() if self.payloads else None
-
     def pump(self):
         """Run the last stage over every step stage 0 sent activations for."""
         outer, self.stage = self.stage, 1
         try:
-            while self.acts:
-                self.follower.run_other()
+            _step_until(self.follower, lambda: not self.acts)
         finally:
             self.stage = outer
         lead = self.leader.model_runner
@@ -491,13 +486,11 @@ class _Pipe:
             buf = lead.pending_bufs.popleft()
             lead.next_tokens_bufs[buf][: len(tokens)] = torch.tensor(tokens)
 
-    def drain_frees(self):
-        outer, self.stage = self.stage, 1
-        try:
-            while self.payloads:
-                self.follower.run_other()
-        finally:
-            self.stage = outer
+    def settle(self, condition):
+        """Run the last stage until it has caught up."""
+        self.stage = 1
+        _step_until(self.follower, condition)
+        self.stage = 0
 
 
 class _PipeEvent:
@@ -544,6 +537,7 @@ class _LastStage(_Runner):
         self.pipe = pipe
         self.overlap_depth = 4
         self.steps = 0
+        self.logprobs = False
 
     def run_batch_async(self):
         seqs = self.input_data.seqs
@@ -559,10 +553,76 @@ class _LastStage(_Runner):
             tokens.append(tok if tok is not None else 0)
         self.pipe.feedback.append((list(rows), tokens))
         self.steps += 1
-        return _Event(), len(seqs), [], 0, None
+        if not self.logprobs:
+            return _Event(), len(seqs), [], 0, None
+        sampled = torch.tensor(tokens, dtype=torch.float32)
+        self.lp_sampled_bufs = [-sampled]
+        self.lp_topid_bufs = [torch.stack([sampled, sampled + 1], 1).long()]
+        self.lp_topval_bufs = [torch.stack([-sampled, -sampled - 1], 1)]
+        return _Event(), len(seqs), [], 0, 2
+
+    def take_prompt_logprobs(self, req):
+        return [None, (req, -0.5, [], [])]
 
 
-def _pipeline(monkeypatch, pages, hybrid):
+def _step_until(w, condition):
+    """Run ``w``'s loop until ``condition()``."""
+    deadline = time.monotonic() + 30
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        w.loop.step(w)
+
+
+def _core_worker(runner, links, rank=0):
+    """A worker as ``init`` leaves it, its links' other ends the test's."""
+    w = CoreWorker.__new__(CoreWorker)
+    w.model_runner = runner
+    w.schedule_method = "chunked_prefill"
+    w.config = SimpleNamespace(nnodes=1)
+    w.rank = rank
+    w.links = links
+    w.profiles, w.memories = [], []
+    w.profile_output_dir = "/traces/"
+    w.profile = w.profiles.append
+
+    def memory(name, tags):
+        # The core is free for the runner here.
+        dropped = w.core.drop_cached_contents() if hasattr(w, "core") else 0
+        w.memories.append((name, tags))
+        return json.dumps({"cmd": name, "ok": True, "dropped": dropped})
+
+    w.memory = memory
+    w._init_role_state()
+    w.model_runner.future_map = _LastTokens()
+    w.loop = w._build_loop()
+    return w
+
+
+class _Client:
+    """The front end's ends of a driver's links."""
+
+    def __init__(self, tmp_path):
+        self.sent = []
+        requests, output = (f"ipc://{tmp_path}/{name}" for name in ("requests", "output"))
+        self._output = Pull(output)
+        self.ends = dict(requests=Pull(requests), output=Push(output))
+        self._requests = Push(requests)
+
+    def send(self, seqs=(), aborts=(), control=None):
+        self._requests.send(encode_input(seqs, aborts, control, log=None))
+        # The loop polls: let it find the message in this iteration.
+        time.sleep(0.002)
+
+    def receive(self):
+        while (data := self._output.recv()) is not None:
+            self.sent.append(decode_output(data))
+        return self.sent
+
+    def finished(self):
+        return {seq_id for out in self.receive() for seq_id in out.finished}
+
+
+def _pipeline(monkeypatch, tmp_path, pages, hybrid):
     from gllm.workers import worker as worker_mod
 
     pipe = _Pipe()
@@ -572,71 +632,54 @@ def _pipeline(monkeypatch, pages, hybrid):
     monkeypatch.setattr(core_worker, "is_last_pp_rank", last)
     monkeypatch.setattr(core_worker, "is_output_rank", last)
     monkeypatch.setattr(core_worker, "get_pp_size", lambda: 2)
+    plans, logprobs = (f"ipc://{tmp_path}/{name}" for name in ("plans", "logprobs"))
+    client = _Client(tmp_path)
+    links = [
+        Links(stages=[Push(plans)], logprobs=Pull(logprobs), **client.ends),
+        Links(plans=Pull(plans), logprobs=Push(logprobs)),
+    ]
     stages = []
     for stage, cls in ((1, _LastStage), (0, _FirstStage)):
         pipe.stage = stage
-        w = CoreWorker.__new__(CoreWorker)
-        w.model_runner = cls(pipe, pages, hybrid)
-        w.schedule_method = "chunked_prefill"
-        w.disagg_config = None
-        w.rank = 0 if stage == 0 else 1
-        w.sent = []
-        w.comm = SimpleNamespace(send_output=lambda d, s=w.sent: s.append(decode_output(d)), send_schedule_payload=pipe.send,
-                                 recv_schedule_payload=pipe.recv,
-                                 wait_for_schedule_payload=lambda timeout_ms: None)
-        w._init_role_state()
-        w.model_runner.future_map = _LastTokens()
-        stages.append(w)
-    pipe.stage = 0
+        stages.append(_core_worker(cls(pipe, pages, hybrid), links[stage], stage))
     pipe.follower, pipe.leader = stages
+    pipe.leader.client = client
     return pipe
 
 
-def _worker(pages, hybrid=False, spec_k=0):
-    w = CoreWorker.__new__(CoreWorker)
-    w.model_runner = _Runner(pages, hybrid, spec_k)
-    w.schedule_method = "chunked_prefill"
-    w.disagg_config = None
-    w.rank = 0
-    w.sent = []
-    w.comm = SimpleNamespace(send_output=lambda d, s=w.sent: s.append(decode_output(d)),
-                             wait_for_input=lambda timeout_ms: False)
-    w._init_role_state()
-    w.model_runner.future_map = _LastTokens()
+def _worker(tmp_path, pages, hybrid=False, spec_k=0):
+    client = _Client(tmp_path)
+    w = _core_worker(_Runner(pages, hybrid, spec_k), Links(**client.ends))
+    w.client = client
     return w
 
 
-def _wire(seqs):
-    """The requests as the driver receives them from the front end."""
-    return records(seqs)
+def _request(spec):
+    return Request(spec.seq_id, list(spec.prompt), [EOS], spec.output_len, temperature=0)
 
 
 def _run(w, specs):
     arrivals = deque(sorted(specs, key=lambda s: s.arrive))
     aborts = {s.seq_id: s.abort for s in specs if s.abort is not None}
-    tick = 0
-    while arrivals or not w.core.idle() or w._launched:
+    everyone = {s.seq_id for s in specs}
+    tick, deadline = 0, time.monotonic() + 30
+    while arrivals or w._launched or not w.core.idle() or w.client.finished() != everyone:
         new = []
         while arrivals and arrivals[0].arrive <= tick:
-            s = arrivals.popleft()
-            new.append(Request(s.seq_id, list(s.prompt), [EOS], s.output_len,
-                                          temperature=0))
-        if new:
-            w.scheduler.add_new_requests(_wire(new))
+            new.append(_request(arrivals.popleft()))
         due = [sid for sid, t in aborts.items() if t == tick]
-        if due:
-            w.scheduler.add_abort_ids(due)
-        w.core.tick(w)
-        w._publish()
+        if new or due:
+            w.client.send(new, due)
+        w.loop.step(w)
         tick += 1
-        assert tick < 5000
+        assert time.monotonic() < deadline, "timed out"
     return aborts
 
 
 @pytest.mark.parametrize("pages,seed", [(40, 2)])
-def test_core_worker_outputs_match_oracle(monkeypatch, pages, seed):
+def test_core_worker_outputs_match_oracle(monkeypatch, tmp_path, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _InputData)
-    w = _worker(pages)
+    w = _worker(tmp_path, pages)
     specs = workload(seed, num_requests=24, abort_rate=0.2)
     aborts = _run(w, specs)
     _check(w, specs, aborts)
@@ -644,10 +687,10 @@ def test_core_worker_outputs_match_oracle(monkeypatch, pages, seed):
 
 
 @pytest.mark.parametrize("pages,seed", [(600, -60)])
-def test_core_worker_hybrid_state(monkeypatch, pages, seed):
+def test_core_worker_hybrid_state(monkeypatch, tmp_path, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _HybridInputData)
     # State commands are enqueued on the forward stream; there is none here.
-    w = _worker(pages, hybrid=True)
+    w = _worker(tmp_path, pages, hybrid=True)
     specs = repeat_workload(-seed) if seed < 0 else workload(seed, num_requests=24,
                                                              abort_rate=0.2)
     aborts = _run(w, specs)
@@ -657,11 +700,11 @@ def test_core_worker_hybrid_state(monkeypatch, pages, seed):
 
 
 @pytest.mark.parametrize("pages,seed", [(60, 2)])
-def test_core_worker_speculative(monkeypatch, caplog, pages, seed):
+def test_core_worker_speculative(monkeypatch, tmp_path, caplog, pages, seed):
     monkeypatch.setattr(core_worker, "InputData", _InputData)
     caplog.set_level("INFO")
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
-    w = _worker(pages, spec_k=2)
+    w = _worker(tmp_path, pages, spec_k=2)
     w.model_runner.forward_stream.wait_stream = lambda stream: None
     specs = workload(seed, num_requests=24, abort_rate=0.2)
     aborts = _run(w, specs)
@@ -682,12 +725,12 @@ def test_core_worker_speculative(monkeypatch, caplog, pages, seed):
     # Repeated prompts: snapshot restores on the later stage too.
     (600, -60, True),
 ], ids=["attn", "hybrid"])
-def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
+def test_core_worker_pipeline(monkeypatch, tmp_path, pages, seed, hybrid):
     """Plans reach the last stage intact, and its sampled tokens come back
     to stage 0 by request."""
     monkeypatch.setattr(core_worker, "InputData",
                         _HybridInputData if hybrid else _InputData)
-    pipe = _pipeline(monkeypatch, pages, hybrid)
+    pipe = _pipeline(monkeypatch, tmp_path, pages, hybrid)
     w = pipe.leader
     if seed < 0:
         specs = repeat_workload(-seed)
@@ -697,18 +740,18 @@ def test_core_worker_pipeline(monkeypatch, pages, seed, hybrid):
         specs = workload(seed, num_requests=24, abort_rate=0.2)
     aborts = _run(w, specs)
     _check(w, specs, aborts)
-    pipe.drain_frees()
     follower = pipe.follower
-    assert follower.model_runner.steps > 0 and not pipe.payloads
-    # Every release reached the later stage.
-    assert len(follower.followers) == 0
+    # Every release reaches the later stage, and so does the sleep command.
+    pipe.settle(lambda: follower.loop.num_records() == 0 and follower.memories)
+    assert follower.model_runner.steps > 0
+    assert follower.memories == [("sleep", ["kv_cache"])]
     if hybrid and seed < 0:
         assert follower.model_runner.ssm.restores > 0
 
 
 def _check(w, specs, aborts):
     outputs, freed, errors = {}, set(), {}
-    for pkg in w.sent:
+    for pkg in w.client.sent:
         # One entry per request and package, like the frontend expects.
         assert len(set(pkg.seq_ids)) == len(pkg.seq_ids)
         for sid, tok in zip(pkg.seq_ids, pkg.tokens):
@@ -730,28 +773,149 @@ def _check(w, specs, aborts):
     # Every request record is dropped once its slot is released.
     assert w.core.num_records() == 0
     # Sleep mode discards the arena: a later identical prompt must not hit.
-    assert w._ready_for_memory_cmd()
-    assert w.core.drop_cached_contents() > 0
+    w.client.send(control=("sleep", ["kv_cache"]))
+    acks = []
+    _step_until(w, lambda: acks.extend(
+        o.control_ack for o in w.client.receive() if o.control_ack) or acks)
+    assert acks[0]["ok"] and acks[0]["dropped"] > 0
     _, hits = w.core.cache_stats
-    w.scheduler.add_new_requests(_wire([Request(999, list(specs[0].prompt), [EOS], 4,
-                                                           temperature=0)]))
-    while not w.core.idle() or w._launched or w.core.num_live_requests():
-        w.core.tick(w)
-        w._publish()
+    w.client.send([Request(999, list(specs[0].prompt), [EOS], 4, temperature=0)])
+    _step_until(w, lambda: 999 in w.client.finished() and w.core.idle() and not w._launched)
     assert w.core.cache_stats[1] == hits
 
 
-def test_pipelined_step_takes_prompt_logprobs_from_the_sidecar():
-    """A pipelined first stage reports the prompt logprobs the last stage
-    shipped with the step, keyed by request slot, on the row that finished
-    the prompt; the plan's rows say which ask for logprobs."""
-    worker = CoreWorker.__new__(CoreWorker)
-    worker._pipelined = True
-    data = [None, (5, -0.5, [], [])]
-    sidecar = wire.encode_raw(wire.StageLogprobs([(-0.1, [3, 4], [-0.1, -2.0]), None], {3: data}))
-    worker.comm = SimpleNamespace(recv_logprobs=lambda: wire.decode_stage_logprobs(sidecar))
-    entry = SimpleNamespace(seqs=[None, None], samples=[1, 0], reqs=[3, 5],
-                            logprobs=[1, -1], prompt_logprobs=[0, -1])
-    rows, shipped = worker._collect_sidecar(entry)
-    assert rows == [(-0.1, [3], [-0.1]), None]
-    assert worker._prompt_logprobs(entry, shipped) == [(0, data)]
+def _tokens(client, seq_id):
+    return [tok for out in client.receive() for sid, tok in zip(out.seq_ids, out.tokens)
+            if sid == seq_id]
+
+
+def test_pipeline_logprobs_come_from_the_last_stage(monkeypatch, tmp_path):
+    """The last stage reports them by row and slot; each request gets as
+    many as it asked for, and one that did not ask gets none. Its records
+    keep the prompt only for the repetition penalty's mask."""
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    pipe = _pipeline(monkeypatch, tmp_path, 40, False)
+    pipe.follower.model_runner.logprobs = True
+    w, last, records = pipe.leader, pipe.follower, {}
+    follow = last.follow
+
+    def follow_and_record(data, released, admitted, seqs, dp):
+        records.update((seq.seq_id, (seq.token_ids, seq.prompt_len)) for _, seq in admitted)
+        return follow(data, released, admitted, seqs, dp)
+
+    last.follow = follow_and_record
+    w.client.send([
+        Request(1, [5, 6], [], 6, temperature=0, repetition_penalty=1.2),
+        Request(2, [7, 8, 9], [], 6, temperature=0, logprobs=1, prompt_logprobs=0),
+    ])
+    _step_until(w, lambda: w.client.finished() == {1, 2})
+    assert records == {1: ([5, 6], 2), 2: (None, 3)}
+    seen = []
+    for out in w.client.sent:
+        rows = out.logprobs or [None] * len(out.seq_ids)
+        for seq_id, tok, row in zip(out.seq_ids, out.tokens, rows):
+            if seq_id == 1:
+                assert row is None
+            else:
+                assert row == (-tok, [tok], [-tok])
+                seen.append(tok)
+    assert seen == _tokens(w.client, 2) and len(seen) == 6
+    (got,) = [out.prompt_logprobs for out in w.client.sent if out.prompt_logprobs]
+    assert list(got) == [2] and got[2][0] is None and got[2][1][1:] == (-0.5, [], [])
+
+
+def test_tp_peer_runs_the_drivers_steps(monkeypatch, tmp_path):
+    """A peer's core sees what the driver's does, in the same iterations, so
+    both launch the same plans; the driver alone answers the front end."""
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    path = f"ipc://{tmp_path}/peer"
+    client = _Client(tmp_path)
+    inbox = Pull(path)
+    driver = _core_worker(_Runner(40), Links(peers=[Push(path)], **client.ends))
+    peer = _core_worker(_Runner(40), Links(driver=inbox), 1)
+    monkeypatch.setattr(peer, "_is_driver", lambda: False, raising=False)
+    grammars = {}
+
+    def grammar(req):
+        done = grammars.setdefault(req.seq_id, Future())
+        return done
+
+    plans = {0: [], 1: []}
+    for w in (driver, peer):
+        w.model_runner.grammars = SimpleNamespace(request=grammar)
+        launch = w.launch
+
+        def record(data, *args, launch=launch, log=plans[w.rank]):
+            log.append(bytes(data))
+            launch(data, *args)
+
+        w.launch = record
+
+    class Both:
+        def step(self, _):
+            driver.loop.step(driver)
+            peer.loop.step(peer)
+            assert plans[0] == plans[1]
+
+    both = SimpleNamespace(loop=Both())
+    specs = workload(3, num_requests=12, abort_rate=0.2)
+    constrained = [
+        Request(seq_id, [3, 4, 5], [EOS], 4, temperature=0,
+                structured_output=StructuredOutput(schema))
+        for seq_id, schema in ((100, "{}"), (101, '{"title":"broken"}'))
+    ]
+    client.send(constrained, control="start_profile")
+    client.send([_request(s) for s in specs])
+    ids = {s.seq_id for s in specs}
+    # Other requests run while the grammars compile.
+    _step_until(both, lambda: ids <= client.finished())
+    assert client.finished() == ids
+    grammars[100].set_result(None)
+    grammars[101].set_exception(ValueError("cannot compile"))
+    _step_until(both, lambda: {100, 101} <= client.finished())
+    for s in specs:
+        assert _tokens(client, s.seq_id) == oracle(s.prompt, s.output_len)
+    assert _tokens(client, 100) == oracle([3, 4, 5], 4)
+    refused = {k: v for out in client.sent for k, v in out.error_codes.items()}
+    assert refused == {101: "invalid_request"} and _tokens(client, 101) == []
+    # One session directory, named by the driver.
+    ((path,), again) = driver.profiles, peer.profiles
+    assert path.startswith("/traces/trace_session_") and again == [path]
+
+
+def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path):
+    """While another replica has work, each iteration joins the barrier once
+    and runs a step: a filler one without requests of its own."""
+    monkeypatch.setattr(core_worker, "InputData", _InputData)
+    monkeypatch.setattr(core_worker, "is_dp_attn", lambda: True)
+    w = _worker(tmp_path, 40)
+    mr = w.model_runner
+    joined, others = [], [True]
+
+    def dp_join(tokens, decode, idle):
+        joined.append((tokens, idle))
+        if not (tokens or others[0]):
+            return None, idle
+        return ([max(tokens, 1), 4], 8 if decode else None), False
+
+    def dummy_input(size):
+        data = _InputData(memory_manager=mr.memory_manager)
+        data.seqs, _ = mr.create_dummy_seqs(size)
+        mr.input_data.memory_manager = mr.memory_manager
+        mr.memory_manager._device_page_tables.pages[data.seqs[0].seq_id] = [mr.dummy]
+        return data
+
+    w.dp_join, w._build_dummy_input = dp_join, dummy_input
+    for _ in range(5):
+        w.loop.step(w)
+    assert mr.dummies == 5 and joined == [(0, True)] * 5 and mr.forwards == [8] * 5
+    specs = workload(4, num_requests=8)
+    aborts = _run(w, specs)
+    # One forward per barrier, with its bucket only for pure decode.
+    assert len(joined) == len(mr.forwards) and None in mr.forwards
+    fillers = mr.dummies
+    others[0] = False
+    for _ in range(3):
+        w.loop.step(w)
+    assert mr.dummies == fillers
+    _check(w, specs, aborts)

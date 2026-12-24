@@ -222,8 +222,8 @@ struct StepOutput {
 }
 ```
 
-The Python driver attaches logprob sidecars by row and converts the result to
-the existing `IPCPackage` until the output path moves to shared memory.
+The worker loop attaches logprobs by row and sends each step's output to the
+front end as one msgpack `Output` (`rust/protocol/src/output.rs`).
 
 ## Pending tokens
 
@@ -312,11 +312,11 @@ The core schedules for `pp_size` stages: at most
 `pp_size` steps scheduled ahead, decode requests rotating through `pp_size`
 cohorts, and a step collected `pp_size + 2` launches after it.
 
-Stage 0 forwards each plan to the same TP rank of every later stage in a
-msgpack `StagePayload` (`python/distributed/wire.py`), with a msgpack
-`Register` for each request the plan admits, from which later stages keep
-their own `Request` record (in `Followers`).
-The payload's row inputs are the plan's (`-(req + 1)` for a device row), and
+Stage 0 forwards each plan to the same TP rank of every later stage as a
+msgpack `StageMessage` (`rust/protocol/src/stage.rs`), with a `Register` for
+each request the plan admits, from which a later stage keeps its own
+`Request` record.
+The message's row inputs are the plan's (`-(req + 1)` for a device row), and
 it also carries the plan's `req` column, its state commands and its snapshot
 blocks: every stage runs the state commands on its own layers and writes the
 snapshots the plan chose.
@@ -369,12 +369,26 @@ It skips a checkpoint larger than 80% of the available memory.
 
 ## Running the core
 
-Every PP-0 TP rank runs `gllm.workers.core_worker.CoreWorker`. The worker is
-the core's runner: each loop iteration it hands frontend admissions and
-aborts to the core, calls `EngineCore.tick(worker)`, and forwards the core's
-outputs to the frontend as `IPCPackage`s.
+The worker loop is Rust (`rust/worker/src`): `FirstStage` on every PP-0 TP
+rank and `LaterStage` on the other stages. `gllm.workers.core_worker.CoreWorker`
+is its runner, which it calls back for everything that touches the model.
+Each iteration of `FirstStage`:
 
-- `launch(plan, released, admitted, rows, encodes)` launches the step
+1. The driver (TP rank 0) takes the front end's messages and decides what
+   depends on timing: which requests wait for their grammar to compile, which
+   are refused, and what the encoder-disaggregation control plane reports. It
+   sends the messages and decisions to its TP peers (`intake.rs`), one message
+   per iteration even when empty.
+2. Every rank applies them alike and ticks its core, which launches and
+   collects steps through the runner. A launched plan also goes to the later
+   stages.
+3. The driver answers the front end.
+
+An idle driver blocks on its socket, and its peers on the driver. Sleep and
+wake wait until nothing is in flight. Python sets up the sockets
+(`python/distributed/comm.py`) and hands them to the loop.
+
+- `launch(plan, released, admitted, rows, encodes, dp)` launches the step
   through the input builder and `run_batch_async`. The core keeps each
   request's `Request` record (`rust/worker/src/record.rs`: sampling
   parameters, prompt, output constraint) and hands the runner the records
@@ -398,15 +412,15 @@ outputs to the frontend as `IPCPackage`s.
   that may follow. Records keep a placeholder discipline in `token_ids` (the verify window per speculative row, one per
   plain sampling row), because the speculative runner reads the verify
   context and the host relay from it.
-- Slots released after the last launch are taken with `take_released()` so
-  runner records do not wait for another plan. Sleep mode drops the core's
+- Slots released after the last launch reach the runner through `release`, so
+  its per-request state does not wait for another plan. Sleep mode drops the core's
   prefix cache (`drop_cached_contents`) before the arena's memory goes.
 
-- Pipeline parallelism: stage 0's `launch` sends the plan (see "Pipeline
-  parallelism"), and `collect` takes generation and prompt logprobs from the
-  last stage's per-step side message, as the overlap worker does. A later
-  stage's worker mirrors the plan, runs it and keeps `overlap_depth` steps in
-  flight. The pipeline never speculates.
+- Pipeline parallelism: the loop sends each plan before stage 0 launches it
+  (see "Pipeline parallelism"), and takes the logprobs of a step that asked
+  for any from the last stage. A later stage's runner launches the plan in
+  `follow` and keeps `overlap_depth` steps in flight. The pipeline never
+  speculates.
 
 - DP attention: see "Multi-rank consistency". With pipeline stages, a
   filler step travels to the later stages like a plan, carrying the agreed
@@ -425,7 +439,7 @@ outputs to the frontend as `IPCPackage`s.
   claims them again. Released slots are zeroed by the next plan (`mm_zero`)
   before anything else lands on their pages.
 - Encoder disaggregation: the same runner path reads the rows; only the
-  writer differs. The coordinator's fanned-out events claim each item before
+  writer differs. The control plane's fanned-out events claim each item before
   admission (`claim_media`), identically on every TP rank: a cached item
   needs no write, otherwise it stays pinned until no encoder writes it
   (`unpin`), and only a complete item is cached for other prompts.

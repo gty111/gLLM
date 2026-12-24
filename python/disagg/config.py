@@ -39,7 +39,7 @@ class DisaggConfig:
     # --- LM-side manager (built on the PP0 driver in
     # ``Worker._maybe_init_disagg``). When ``is_lm`` is False the worker runs as
     # a plain monolith / text-only LM and never builds the LM-side
-    # receiver/coordinator (``gllm.disagg.lm_manager``).
+    # receiver or control plane (``gllm.disagg.lm_manager``).
     is_lm: bool = False
     discovery_endpoint: str = ""
     # ``None`` -> the worker derives ``f"lm{rank}"`` (the rank is only known in

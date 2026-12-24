@@ -1406,6 +1406,7 @@ name = "gllm-worker"
 version = "0.0.7"
 dependencies = [
  "anyhow",
+ "bytes",
  "gllm-disagg",
  "gllm-engine-core",
  "gllm-protocol",
@@ -1413,7 +1414,10 @@ dependencies = [
  "pyo3",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
  "tracing-subscriber",
+ "zeromq",
 ]
 
 [[package]]

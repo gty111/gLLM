@@ -3,7 +3,7 @@
 use gllm_engine_core::config::{Config, ScheduleMethod, StateConfig, StateKind};
 use gllm_engine_core::mm_rows::{MediaLayout, MmRowsConfig};
 use gllm_engine_core::request::Extras;
-use gllm_protocol::{LogprobRow, Output, PromptLogprob};
+use gllm_protocol::{LogprobRow, PromptLogprob};
 
 use gllm_engine_core::plan::{BatchPlan, Collected};
 use gllm_engine_core::sched::{Core, Runner};
@@ -121,8 +121,8 @@ fn err(e: EngineError) -> PyErr {
 
 #[pyclass(module = "gllm._worker", unsendable)]
 pub struct EngineCore {
-    core: Core,
-    records: Records,
+    pub(crate) core: Core,
+    pub(crate) records: Records,
     /// Top-k of a request that bounds none.
     vocab_size: i32,
 }
@@ -130,14 +130,14 @@ pub struct EngineCore {
 /// A `Runner` backed by a Python object with `launch(plan, released,
 /// admitted, rows, encodes)` (see [`Runner::launch`]), `collect(step)`, `speculate(seq_ids, reqs, ctx)` and `can_chain(seq_ids, top_ks)`. The
 /// first Python error is kept and re-raised once the core returns.
-struct PyRunner<'a, 'py> {
-    obj: &'a Bound<'py, PyAny>,
-    records: &'a mut Records,
-    failure: Option<PyErr>,
+pub(crate) struct PyRunner<'a, 'py> {
+    pub(crate) obj: &'a Bound<'py, PyAny>,
+    pub(crate) records: &'a mut Records,
+    pub(crate) failure: Option<PyErr>,
 }
 
 impl PyRunner<'_, '_> {
-    fn call<T>(&mut self, r: PyResult<T>, what: &str) -> gllm_engine_core::Result<T> {
+    pub(crate) fn call<T>(&mut self, r: PyResult<T>, what: &str) -> gllm_engine_core::Result<T> {
         r.map_err(|e| {
             self.failure.get_or_insert(e);
             EngineError(format!("runner.{what} failed"))
@@ -198,7 +198,7 @@ impl Runner for PyRunner<'_, '_> {
     }
 }
 
-type Resolved = (
+pub(crate) type Resolved = (
     Vec<(u64, u32)>,
     Vec<(u32, Py<Request>)>,
     Vec<Py<Request>>,
@@ -206,7 +206,7 @@ type Resolved = (
 );
 
 /// Apply a plan's releases and admissions to the records, and name its rows.
-fn resolve(py: Python<'_>, records: &mut Records, plan: &BatchPlan) -> PyResult<Resolved> {
+pub(crate) fn resolve(py: Python<'_>, records: &mut Records, plan: &BatchPlan) -> PyResult<Resolved> {
     let released = plan.released.iter().map(|&r| Ok((records.release(py, r)?, r))).collect::<PyResult<_>>()?;
     let admitted =
         plan.admitted.iter().map(|&(r, seq_id)| Ok((r, records.admit(py, r, seq_id)?))).collect::<PyResult<_>>()?;
@@ -226,14 +226,67 @@ fn with_runner(
 ) -> PyResult<()> {
     let mut rn = PyRunner { obj: runner, records, failure: None };
     let result = f(&mut rn);
-    match (result, rn.failure) {
+    finish(result, rn.failure)
+}
+
+/// The outcome of running the core: a runner's Python error first.
+pub(crate) fn finish(result: gllm_engine_core::Result<()>, failure: Option<PyErr>) -> PyResult<()> {
+    match (result, failure) {
         (_, Some(e)) => Err(e),
         (Ok(()), None) => Ok(()),
         (Err(e), None) => Err(err(e)),
     }
 }
 
+/// Where a prompt's media go.
+#[derive(Default)]
+pub(crate) struct MediaPlacement {
+    /// `(content key, rows, first placeholder, last + 1)` per item.
+    pub(crate) items: Vec<(u64, usize, usize, usize)>,
+    /// Each placeholder's position, item and row in the item.
+    pub(crate) placeholders: (Vec<u32>, Vec<u32>, Vec<u32>),
+    pub(crate) mrope_delta: i64,
+    /// The rotary segment table, flattened.
+    pub(crate) segments: Vec<i64>,
+    /// Expansions of items an outside encoder fills: prefill waits there.
+    pub(crate) remote_spans: Vec<(usize, usize)>,
+}
+
 impl EngineCore {
+    pub(crate) fn admit(&mut self, py: Python<'_>, record: Py<Request>, at: MediaPlacement) -> PyResult<()> {
+        let req = record.borrow(py);
+        let r = &req.req;
+        let (pos, item, row) = at.placeholders;
+        let extras = Extras {
+            hash_prompt: r.hash_token_ids.as_ref().map(|ids| ids.iter().map(|&t| i64::from(t)).collect()),
+            logprobs: r.logprobs.map_or(-1, |n| n as i32),
+            prompt_logprobs: r.prompt_logprobs.map_or(-1, |n| n as i32),
+            sampling: self.sampling(r.seq_id, r.temperature, r.top_p, req.top_k())?,
+            repetition_penalty: r.repetition_penalty as f32,
+            mrope_delta: at.mrope_delta,
+            media: at.items,
+            layout: MediaLayout { pos, item, row, segments: at.segments },
+            // The front end submitted placeholders an encoder expands.
+            report_prompt: r.disagg_items.is_some(),
+            remote_spans: at.remote_spans,
+        };
+        self.core
+            .add_request(
+                r.seq_id, core_tokens(&r.token_ids), core_tokens(&r.finish_tokens), r.output_len as usize,
+                r.ignore_eos, extras,
+            )
+            .map_err(err)?;
+        let seq_id = r.seq_id;
+        drop(req);
+        self.records.insert(seq_id, record);
+        Ok(())
+    }
+
+    /// No request is left, in any state.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.core.idle() && self.core.num_live_requests() == 0
+    }
+
     /// A request's resolved sampling settings, rejecting a top-k that keeps
     /// no token.
     fn sampling(&self, seq_id: u64, temperature: f64, top_p: f64, top_k: i64) -> PyResult<(f32, f32, i32)> {
@@ -319,10 +372,7 @@ impl EngineCore {
 
     /// Admit a request. The core reads its prompt and settings off the
     /// record, which it keeps until the request's release. One with media
-    /// passes its layout: the items as `(content key, rows, first
-    /// placeholder, last + 1)`, each placeholder's position, item and row,
-    /// and the rotary segment table. Prefill waits for the items at
-    /// `remote_spans`, which an outside encoder fills.
+    /// passes where they go (see [`MediaPlacement`]).
     #[pyo3(signature = (record, *, mrope_delta=0, media=Vec::new(), placeholders=None, segments=Vec::new(), remote_spans=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
@@ -335,37 +385,13 @@ impl EngineCore {
         segments: Vec<i64>,
         remote_spans: Vec<(usize, usize)>,
     ) -> PyResult<()> {
-        let req = record.borrow(py);
-        let r = &req.req;
-        let (pos, item, row) = placeholders.unwrap_or_default();
-        let extras = Extras {
-            hash_prompt: r.hash_token_ids.as_ref().map(|ids| ids.iter().map(|&t| i64::from(t)).collect()),
-            logprobs: r.logprobs.map_or(-1, |n| n as i32),
-            prompt_logprobs: r.prompt_logprobs.map_or(-1, |n| n as i32),
-            sampling: self.sampling(r.seq_id, r.temperature, r.top_p, req.top_k())?,
-            repetition_penalty: r.repetition_penalty as f32,
-            mrope_delta,
-            media,
-            layout: MediaLayout { pos, item, row, segments },
-            // The front end submitted placeholders an encoder expands.
-            report_prompt: r.disagg_items.is_some(),
-            remote_spans,
-        };
-        self.core
-            .add_request(
-                r.seq_id, core_tokens(&r.token_ids), core_tokens(&r.finish_tokens), r.output_len as usize,
-                r.ignore_eos, extras,
-            )
-            .map_err(err)?;
-        let seq_id = r.seq_id;
-        drop(req);
-        self.records.insert(seq_id, record);
-        Ok(())
+        let placeholders = placeholders.unwrap_or_default();
+        self.admit(py, record, MediaPlacement { items: media, placeholders, mrope_delta, segments, remote_spans })
     }
 
     /// Rows `[0, rows)` of media item `idx` of request `seq_id` landed
     /// from an outside encoder; `done` when all of them did.
-    fn media_landed(&mut self, seq_id: u64, idx: usize, rows: usize, done: bool) {
+    pub(crate) fn media_landed(&mut self, seq_id: u64, idx: usize, rows: usize, done: bool) {
         self.core.media_landed(seq_id, idx, rows, done);
     }
 
@@ -399,7 +425,7 @@ impl EngineCore {
     /// `unpin`, and the media slots `zero` and state commands `ops` (`(src,
     /// dst)`) run, in that order, before the encoder writes.
     #[allow(clippy::type_complexity)]
-    fn claim_media(
+    pub(crate) fn claim_media(
         &mut self,
         seq_id: u64,
         idx: u32,
@@ -411,21 +437,21 @@ impl EngineCore {
 
     /// No encoder writes item `idx` of request `seq_id` any more; `ok` when
     /// all its rows landed.
-    fn unpin(&mut self, seq_id: u64, idx: u32, ok: bool) -> PyResult<()> {
+    pub(crate) fn unpin(&mut self, seq_id: u64, idx: u32, ok: bool) -> PyResult<()> {
         self.core.kv.unpin(seq_id, idx, ok).map_err(err)
     }
 
     /// `(seq_id, item index)` an outside encoder must fill again.
-    fn take_media_wants(&mut self) -> Vec<(u64, u32)> {
+    pub(crate) fn take_media_wants(&mut self) -> Vec<(u64, u32)> {
         self.core.kv.take_media_wants()
     }
 
     /// Media slots in use; cached items no request holds are not counted.
-    fn media_slots(&self) -> usize {
+    pub(crate) fn media_slots(&self) -> usize {
         self.core.kv.mm_busy()
     }
 
-    fn add_aborts(&mut self, ids: Vec<u64>) {
+    pub(crate) fn add_aborts(&mut self, ids: Vec<u64>) {
         self.core.add_aborts(ids);
     }
 
@@ -464,14 +490,14 @@ impl EngineCore {
 
     /// `(request id, slot)` of each request released since the last plan;
     /// see `BatchPlan.released`.
-    fn take_released(&mut self, py: Python<'_>) -> PyResult<Vec<(u64, u32)>> {
+    pub(crate) fn take_released(&mut self, py: Python<'_>) -> PyResult<Vec<(u64, u32)>> {
         let slots = self.core.take_released();
         slots.into_iter().map(|r| Ok((self.records.release(py, r)?, r))).collect()
     }
 
     /// Requests forgotten without a plan ever admitting them; see
     /// `Core::take_dropped`.
-    fn take_dropped(&mut self, py: Python<'_>) -> Vec<u64> {
+    pub(crate) fn take_dropped(&mut self, py: Python<'_>) -> Vec<u64> {
         let dropped = self.core.take_dropped();
         for &seq_id in &dropped {
             self.records.forget(py, seq_id);
@@ -530,30 +556,6 @@ impl EngineCore {
     fn cache_stats(&self) -> (usize, usize) {
         (self.core.kv.num_allocated_pages, self.core.kv.num_hit_pages)
     }
-}
-
-/// The front-end message of a worker's own answer: requests the core never
-/// saw that are `finished`, their `(seq_id, code, message)` errors, and the
-/// acknowledgement of a memory command (a JSON object).
-#[pyfunction]
-#[pyo3(signature = (finished=Vec::new(), errors=Vec::new(), control_ack=None))]
-pub fn encode_reply<'py>(
-    py: Python<'py>,
-    finished: Vec<u64>,
-    errors: Vec<(u64, String, String)>,
-    control_ack: Option<&str>,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let mut out = Output { finished, ..Default::default() };
-    for (seq_id, code, message) in errors {
-        out.finished.push(seq_id);
-        out.error_codes.insert(seq_id, code);
-        out.errors.insert(seq_id, message);
-    }
-    out.control_ack = control_ack
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|e| PyValueError::new_err(format!("control ack: {e}")))?;
-    Ok(PyBytes::new(py, &out.encode()))
 }
 
 /// Front-end token ids as the core holds them.

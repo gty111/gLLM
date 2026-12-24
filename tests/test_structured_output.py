@@ -8,6 +8,7 @@ import torch
 
 import gllm.structured_output as so
 from staged_rows import staged, structured_mask, structured_rows
+from frontend_wire import records
 from gllm.layers.sampler import Sampler
 from gllm._worker import Request
 from staged_steps import sample_rows
@@ -197,24 +198,17 @@ def test_reasoning_cannot_finish_before_answer(backend):
     assert logits[0, 130] == 0
 
 
+class _Follower(SimpleNamespace):
+    __hash__ = object.__hash__
+
+
 def _follower(s):
-    """A later stage's record of ``s``, as the worker builds it."""
-    from gllm._worker import Followers
-    from frontend_wire import encode_registers
-    from gllm.distributed import wire
-
-    (follower,) = Followers().register(encode_registers([s]))
-    follower.structured_output = wire.structured_output(follower.structured)
-    return follower
-
-
-def test_follower_spec_roundtrip():
-    a = seq(so.StructuredOutput('{"const":7}', 129, 130, True, True, (5, 6), tag=None))
-    follower = _follower(a)
-    assert follower.structured_output == a.structured_output
-    assert follower.mm_contents is None
-    import weakref
-    assert weakref.ref(follower)() is follower
+    """What a later stage's record of ``s`` has: no prompt."""
+    (follower,) = records([s])
+    return _Follower(
+        seq_id=follower.seq_id, slot=follower.slot, token_ids=None,
+        prompt_len=follower.prompt_len, finish_tokens=follower.finish_tokens,
+        structured_output=follower.structured_output)
 
 
 @pytest.mark.parametrize("schema,text", [

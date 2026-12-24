@@ -173,7 +173,7 @@ class MmMixin:
         ctx = {"encodes": encodes, "ids": ids[num_decode_tokens:int(rows.qsl[-1])],
                "mm": mm, "mrope_positions": None, "num_decode_tokens": num_decode_tokens}
         if mm is None:
-            if encodes or any(getattr(seq, "_media", None) is not None
+            if encodes or any(getattr(seq, "_media", None) is not None or seq.disagg_items
                               for seq in seqs[num_decodes:]):
                 raise RuntimeError("media prefill rows without the plan's media rows")
             if self.uses_mrope:
@@ -278,7 +278,7 @@ class MmMixin:
         mm_input, image_grid_thw, video_grid_thw = self._mm_run_processor(seq)
         input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(seq)
 
-        if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
+        if self.uses_mrope and seq.mrope is None:
             raise RuntimeError(f"seq {seq.seq_id}: the front end sent no rotary table")
         seq._mm_precomputed = {
             "mm_input": mm_input,

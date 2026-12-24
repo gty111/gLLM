@@ -6,8 +6,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import msgspec
 
-from gllm._worker import encode_registers as _encode_registers
-from gllm.distributed.wire import decode_input
+from gllm import _worker
+from gllm.distributed import wire
 
 
 class Structured(msgspec.Struct, array_like=True):
@@ -142,7 +142,7 @@ def request_from_seq(seq) -> Request:
         prompt_logprobs=seq.num_prompt_logprobs if seq.prompt_logprobs_enabled else None,
         structured=structured,
         disagg_items=(
-            [MediaItem(modality, ref) for modality, ref in seq.mm_items] if seq.mm_items else None
+            [MediaItem(*item) for item in seq.disagg_items] if seq.disagg_items else None
         ),
     )
 
@@ -156,19 +156,22 @@ def encode_input(seqs=(), aborts=(), control=None, log=True) -> bytes:
     return _encoder.encode(Input([request_from_seq(seq) for seq in seqs], list(aborts), control, log))
 
 
+def decode_requests(data) -> list:
+    """A message's requests as a worker holds them once received."""
+    out = _worker.Request.decode(data)
+    for req in out:
+        wire.prepare(req)
+    return out
+
+
 def received(req: Request):
     """The worker's record of one request message."""
-    return decode_input(_encoder.encode(Input([req]))).schedule_lists[0]
+    return decode_requests(_encoder.encode(Input([req])))[0]
 
 
 def records(seqs) -> list:
     """``seqs`` as the worker holds them once received."""
-    return decode_input(encode_input(seqs)).schedule_lists
-
-
-def encode_registers(seqs) -> bytes:
-    """The registrations a first pipeline stage sends for ``seqs``."""
-    return _encode_registers(records(seqs))
+    return decode_requests(encode_input(seqs))
 
 
 def decode_output(data) -> Output:

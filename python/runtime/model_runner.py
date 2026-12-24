@@ -131,7 +131,7 @@ class ModelRunner(
         self.sampler = Sampler(self.grammars)
         # Prompt logprobs per request slot: lists still filling across
         # prefill chunks, and completed lists not yet claimed (by the first
-        # stage's collect, or the PP output rank's sidecar). The plan asks
+        # stage's collect, or the PP output rank's report). The plan asks
         # for a prompt's logprobs only until the engine core received them,
         # so a prompt recomputed after a preemption computes none. Both
         # dropped in ``free_follower_state``.
@@ -1209,7 +1209,7 @@ class ModelRunner(
         Runs on both PP=1 and the PP>1 output-rank follower. A completed list
         waits in ``self._prompt_logprobs_ready`` until claimed through
         :meth:`take_prompt_logprobs`: by the collect of the step under PP=1,
-        or by the output rank's sidecar to the first stage under PP>1.
+        or by the output rank to the first stage under PP>1.
 
         TP>1: ``logits_from_hidden`` -> ``ParallelLMHead`` issues a
         ``tensor_model_parallel_all_gather``, so this MUST be invoked on *every*

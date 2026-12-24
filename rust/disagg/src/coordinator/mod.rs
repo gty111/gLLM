@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use indexmap::{IndexMap, IndexSet};
+use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
 use gllm_protocol::mrope::{Mrope, MropeSpec};
@@ -94,6 +95,17 @@ pub struct Refusal {
     pub message: String,
 }
 
+impl Events {
+    pub fn is_empty(&self) -> bool {
+        self.admits.is_empty()
+            && self.allocs.is_empty()
+            && self.emb_ready.is_empty()
+            && self.unpins.is_empty()
+            && self.aborts.is_empty()
+            && self.dropped.is_empty()
+    }
+}
+
 impl Refusal {
     fn invalid(message: String) -> Self {
         Self { code: "invalid_request", message }
@@ -108,7 +120,7 @@ impl Refusal {
 /// expanded prompt and its prefix-cache key, the output budget, the media
 /// items and where each placeholder reads its row, and the rotary segment
 /// table when the model has one.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Admit {
     pub seq_id: u64,
     pub token_ids: Vec<i64>,
@@ -127,8 +139,8 @@ pub struct Admit {
 }
 
 /// One poll's decisions; every TP rank applies them in this order (see the
-/// worker), except `dropped`, which only the coordinator's owner reads.
-#[derive(Debug, Default, PartialEq)]
+/// worker).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Events {
     /// Admit the expanded requests to the scheduler.
     pub admits: Vec<Admit>,
@@ -143,7 +155,10 @@ pub struct Events {
     /// Admitted requests whose encode failed for good.
     pub aborts: Vec<u64>,
     /// Requests given up before admission (never in a scheduler).
-    pub dropped: Vec<(u64, Refusal)>,
+    pub dropped: Vec<u64>,
+    /// Why, for the answers to their clients; not fanned out.
+    #[serde(skip)]
+    pub refusals: Vec<(u64, Refusal)>,
 }
 
 /// An encoder the worker connected (NIXL) at runtime.
@@ -548,23 +563,6 @@ impl Coordinator {
         }
     }
 
-    /// The worker could not build an admitted request (e.g. its output
-    /// budget no longer fits): drop it as if never admitted.
-    pub fn admit_failed(&mut self, seq_id: u64) {
-        let h = match self.done.shift_remove(&seq_id) {
-            Some(h) => {
-                self.pending.insert(seq_id, h);
-                h
-            }
-            None => match self.pending.get(&seq_id) {
-                Some(&h) => h,
-                None => return,
-            },
-        };
-        self.seqs.get_mut(&h).expect("request").admitted = false;
-        self.abort_pending(h, None);
-    }
-
     /// Drop a dispatched request; its pinned pages are unpinned once no
     /// encoder writes them, and an admitted one is aborted in every
     /// scheduler (with `events`).
@@ -583,7 +581,8 @@ impl Coordinator {
             if s.admitted {
                 events.aborts.push(s.id);
             } else {
-                events.dropped.push((s.id, why));
+                events.dropped.push(s.id);
+                events.refusals.push((s.id, why));
             }
         }
         // Encoders still working on its items stop.

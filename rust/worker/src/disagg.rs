@@ -1,5 +1,5 @@
-//! `DisaggControl`: the coordinator and its sockets, for the worker's
-//! `gllm.disagg.lm_manager.DisaggCoordinator`.
+//! `DisaggControl`: the LM's control plane of encoder disaggregation, over
+//! the worker's NIXL agent.
 
 use std::time::Duration;
 
@@ -7,85 +7,86 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use gllm_disagg::coordinator::*;
-use gllm_disagg::discovery::Change;
-use gllm_disagg::net::{Net, check_ranks, lm_payload};
+use gllm_disagg::coordinator::{Events, Ranks, Region, Settings};
+use gllm_disagg::lm::{Lm, Transfer};
 use gllm_disagg::paging::{Paged, copy_pieces};
-use gllm_disagg::wire::{Key, MmItemMeta};
 use gllm_protocol::MropeSpec;
 
 type RegionTuple = (String, u64, u64, i64);
-/// `(seq_id, token_ids, hash_token_ids, output_len, items,
-/// placeholders, spans, mrope)`; see [`Admit`].
-type AdmitTuple = (
-    u64,
-    Vec<i64>,
-    Vec<i64>,
-    u64,
-    Vec<(u64, u64, usize, usize)>,
-    (Vec<usize>, Vec<u32>, Vec<u64>),
-    Vec<(usize, usize)>,
-    Option<(Vec<i64>, i64)>,
-);
-type EventTuple = (
-    Vec<AdmitTuple>,
-    Vec<(u64, u32, u64, usize)>,
-    Vec<(u64, u32, u64, u64, bool)>,
-    Vec<(u64, u32, bool)>,
-    Vec<u64>,
-    Vec<(u64, String, String)>,
-);
-type ChangeTuple = (&'static str, String, Option<Py<PyBytes>>, Option<String>, bool);
 
-fn ranks(agent_names: Vec<String>, metas: Vec<Vec<u8>>, regions: Vec<RegionTuple>) -> PyResult<Ranks> {
-    let ranks = Ranks {
+fn ranks(agent_names: Vec<String>, metas: Vec<Vec<u8>>, regions: Vec<RegionTuple>) -> Ranks {
+    Ranks {
         agent_names,
         metas,
         regions: regions
             .into_iter()
             .map(|(agent_name, base_addr, length, dev_id)| Region { agent_name, base_addr, length, dev_id })
             .collect(),
-    };
-    check_ranks(&ranks).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    Ok(ranks)
+    }
 }
 
-#[pyclass(unsendable)]
+fn failed(e: anyhow::Error) -> PyErr {
+    PyRuntimeError::new_err(format!("{e:#}"))
+}
+
+/// The worker's NIXL agent: `connect(meta) -> name`, `disconnect(name)`,
+/// `notifications() -> [bytes]`, and `fence()`, an event behind the forward
+/// stream's work so far whose `query()` tells whether it passed.
+pub(crate) struct NixlAgent<'a, 'py>(&'a Bound<'py, PyAny>);
+
+impl Transfer for NixlAgent<'_, '_> {
+    type Fence = Py<PyAny>;
+    type Error = PyErr;
+
+    fn connect(&mut self, nixl_meta: &[u8]) -> PyResult<String> {
+        self.0.call_method1("connect", (PyBytes::new(self.0.py(), nixl_meta),))?.extract()
+    }
+
+    fn disconnect(&mut self, agent: &str) -> PyResult<()> {
+        self.0.call_method1("disconnect", (agent,)).map(|_| ())
+    }
+
+    fn notifications(&mut self) -> PyResult<Vec<Vec<u8>>> {
+        self.0.call_method0("notifications")?.extract()
+    }
+
+    fn fence(&mut self) -> PyResult<Py<PyAny>> {
+        self.0.call_method0("fence").map(Bound::unbind)
+    }
+
+    fn passed(&mut self, fence: &Py<PyAny>) -> PyResult<bool> {
+        fence.bind(self.0.py()).call_method0("query")?.extract()
+    }
+}
+
+/// The control plane the first stage's loop drives, on the driver.
+#[pyclass(module = "gllm._worker", unsendable)]
 pub struct DisaggControl {
-    coord: Coordinator,
-    net: Net,
-    feat_dim: u64,
-    processor_config_hash: String,
-    /// Received while draining for the other kind.
-    changes: Vec<Change>,
-    metas: Vec<MmItemMeta>,
+    pub(crate) lm: Lm<Py<PyAny>>,
+    agent: Py<PyAny>,
 }
 
 impl DisaggControl {
-    fn drain(&mut self) {
-        let inbox = self.net.drain();
-        self.changes.extend(inbox.changes);
-        self.metas.extend(inbox.metas);
-    }
-
-    fn flush(&mut self) {
-        self.net.send(std::mem::take(&mut self.coord.outbox));
+    pub(crate) fn poll(&mut self, py: Python<'_>, media_slots: usize) -> PyResult<Events> {
+        self.lm.poll(&mut NixlAgent(self.agent.bind(py)), media_slots)
     }
 }
 
 #[pymethods]
 impl DisaggControl {
-    /// `mrope`: `(spatial_merge_size, tokens_per_second,
-    /// per_frame_video)` for a model with multimodal rotary positions;
-    /// each admission then carries the prompt's segment table and offset.
+    /// `agent` is this rank's receiver (see [`NixlAgent`]). `mrope`:
+    /// `(spatial_merge_size, tokens_per_second, per_frame_video)` for a
+    /// model with multimodal rotary positions; each admission then carries
+    /// the prompt's segment table and offset.
     #[new]
     #[pyo3(signature = (
-        *, lm_id, discovery_endpoint, advertise_host, meta_bind, processor_config_hash, feat_dim,
+        agent, *, lm_id, discovery_endpoint, advertise_host, meta_bind, processor_config_hash, feat_dim,
         agent_names, metas, regions, image_token_id, video_token_id, max_mm_pages, rows_per_page,
-        page_stride, overlap, redispatch_timeout_s, max_attempts, mrope = None, log_level = "info",
+        page_stride, overlap, redispatch_timeout_s, max_attempts, mrope = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        agent: Py<PyAny>,
         lm_id: String,
         discovery_endpoint: &str,
         advertise_host: &str,
@@ -104,25 +105,22 @@ impl DisaggControl {
         redispatch_timeout_s: f64,
         max_attempts: u32,
         mrope: Option<(i64, f64, bool)>,
-        log_level: &str,
     ) -> PyResult<Self> {
-        if let Ok(filter) = tracing_subscriber::EnvFilter::try_new(log_level) {
-            // The worker's log: stderr, no colors.
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(std::io::stderr)
-                .with_ansi(false)
-                .try_init();
-        }
-        let ranks = ranks(agent_names, metas, regions)?;
-        let hash = processor_config_hash.clone();
-        let net = Net::start(discovery_endpoint, &lm_id, meta_bind, advertise_host, |addr| {
-            lm_payload(&ranks, addr, feat_dim, &hash)
-        })
-        .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+        let mrope = mrope
+            .map(|(spatial_merge_size, tokens_per_second, per_frame_video)| {
+                let id = |t: i64| u32::try_from(t).map_err(|_| PyRuntimeError::new_err(format!("token id {t} out of range")));
+                PyResult::Ok(MropeSpec {
+                    image_token_id: id(image_token_id)?,
+                    video_token_id: id(video_token_id)?,
+                    spatial_merge_size,
+                    tokens_per_second,
+                    per_frame_video,
+                })
+            })
+            .transpose()?;
         let cfg = Settings {
             lm_id,
-            processor_config_hash: processor_config_hash.clone(),
+            processor_config_hash,
             image_token_id,
             video_token_id,
             max_mm_pages,
@@ -131,142 +129,23 @@ impl DisaggControl {
             overlap,
             redispatch_timeout: Duration::from_secs_f64(redispatch_timeout_s),
             max_attempts,
-            mrope: match mrope {
-                None => None,
-                Some((spatial_merge_size, tokens_per_second, per_frame_video)) => {
-                    let id = |t: i64| u32::try_from(t).map_err(|_| PyRuntimeError::new_err(format!("token id {t} out of range")));
-                    Some(MropeSpec {
-                        image_token_id: id(image_token_id)?,
-                        video_token_id: id(video_token_id)?,
-                        spatial_merge_size,
-                        tokens_per_second,
-                        per_frame_video,
-                    })
-                }
-            },
+            mrope,
         };
-        let coord = Coordinator::new(cfg, ranks, net.meta_addr.clone());
-        Ok(Self { coord, net, feat_dim, processor_config_hash, changes: Vec::new(), metas: Vec::new() })
+        let ranks = ranks(agent_names, metas, regions);
+        let lm = Lm::start(cfg, ranks, discovery_endpoint, meta_bind, advertise_host, feat_dim).map_err(failed)?;
+        Ok(Self { lm, agent })
     }
 
     /// The meta intake encoders send to.
     #[getter]
-    fn meta_addr(&self) -> String {
-        self.net.meta_addr.clone()
-    }
-
-    #[getter]
-    fn num_encoders(&self) -> usize {
-        self.coord.num_encoders()
+    fn meta_addr(&self) -> &str {
+        self.lm.meta_addr()
     }
 
     /// Advertise new per-rank NIXL metadata (the arena was registered
     /// again on wake); encoders reconnect.
     fn republish(&mut self, agent_names: Vec<String>, metas: Vec<Vec<u8>>, regions: Vec<RegionTuple>) -> PyResult<()> {
-        let ranks = ranks(agent_names, metas, regions)?;
-        self.net.republish(lm_payload(&ranks, &self.net.meta_addr, self.feat_dim, &self.processor_config_hash));
-        self.coord.set_ranks(ranks);
-        Ok(())
-    }
-
-    /// Encoders to NIXL-connect (`("add", identity, nixl_meta, job
-    /// address, reconnect)`) or disconnect (`("remove", identity, ...)`).
-    fn discovery(&mut self, py: Python<'_>) -> Vec<ChangeTuple> {
-        self.drain();
-        let changes = std::mem::take(&mut self.changes);
-        changes
-            .into_iter()
-            .filter_map(|c| self.coord.accept(c))
-            .map(|c| match c {
-                EncoderChange::Add { identity, nixl_meta, zmq_addr, reconnect } => {
-                    ("add", identity, Some(PyBytes::new(py, &nixl_meta).unbind()), Some(zmq_addr), reconnect)
-                }
-                EncoderChange::Remove { identity } => ("remove", identity, None, None, false),
-            })
-            .collect()
-    }
-
-    fn add_encoder(&mut self, identity: String, agent_name: String, zmq_addr: &str) {
-        self.net.connect(&identity, zmq_addr);
-        self.coord.add_encoder(identity, agent_name);
-    }
-
-    /// Returns the encoder's NIXL agent to disconnect, if it was known.
-    #[pyo3(signature = (identity, quiet = false))]
-    fn remove_encoder(&mut self, identity: &str, quiet: bool) -> Option<String> {
-        self.net.disconnect(identity);
-        self.coord.remove_encoder(identity, quiet)
-    }
-
-    /// `max_len`: the context window the expanded prompt and
-    /// `requested_output` (else one) tokens must fit in.
-    #[pyo3(signature = (seq_id, token_ids, items, max_len, requested_output=None))]
-    fn submit(
-        &mut self,
-        seq_id: u64,
-        token_ids: Vec<i64>,
-        items: Vec<(String, String)>,
-        max_len: u64,
-        requested_output: Option<u64>,
-    ) {
-        self.coord.submit(seq_id, token_ids, items, Budget { max_len, requested: requested_output });
-    }
-
-    /// One control-plane step: `(admits, allocs, emb_ready, unpins,
-    /// aborts, dropped)`. An item encoded again is claimed again (in
-    /// `allocs`); the engine core then waits for its rows anew.
-    fn poll(
-        &mut self,
-        media_slots: usize,
-        notifs: Vec<Vec<u8>>,
-        opened: Vec<(u64, u32, u64)>,
-    ) -> EventTuple {
-        self.drain();
-        let metas = std::mem::take(&mut self.metas);
-        let ev = self.coord.poll(metas, &notifs, &opened, media_slots);
-        self.flush();
-        let admits = ev
-            .admits
-            .into_iter()
-            .map(|a| {
-                let mrope = a.mrope.map(|m| (m.table, m.delta));
-                (a.seq_id, a.token_ids, a.hash_token_ids, a.output_len, a.items, a.placeholders, a.spans, mrope)
-            })
-            .collect();
-        let dropped = ev.dropped.into_iter().map(|(id, why)| (id, why.code.to_owned(), why.message)).collect();
-        (admits, ev.allocs, ev.emb_ready, ev.unpins, ev.aborts, dropped)
-    }
-
-    /// The cores claimed `requests` (`results`: `(cached, pages)` or
-    /// `None`); returns the claims to gate before their write.
-    fn on_pages(
-        &mut self,
-        requests: Vec<(u64, u32, u64, usize)>,
-        results: Vec<Option<(bool, Vec<u64>)>>,
-    ) -> Vec<(u64, u32, u64)> {
-        let gates = self.coord.on_pages(&requests, results);
-        self.flush();
-        gates
-    }
-
-    fn refetch(&mut self, wants: Vec<Key>) {
-        self.coord.refetch(&wants);
-        self.flush();
-    }
-
-    fn forget(&mut self, seq_id: u64) {
-        self.coord.forget(seq_id);
-        self.flush();
-    }
-
-    fn abort(&mut self, seq_ids: Vec<u64>) {
-        self.coord.abort(&seq_ids);
-        self.flush();
-    }
-
-    fn admit_failed(&mut self, seq_id: u64) {
-        self.coord.admit_failed(seq_id);
-        self.flush();
+        self.lm.republish(ranks(agent_names, metas, regions)).map_err(failed)
     }
 }
 

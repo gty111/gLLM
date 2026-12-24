@@ -219,9 +219,9 @@ latching `_prompt_logprobs_sent` so later decode steps don't resend it.
 
 - **Generation logprobs: supported.** The sampling rank is a follower on the last
   PP stage. The plan names which rows want logprobs and how many top tokens.
-  The logprobs ride the token ZMQ socket back to rank 0 as a msgpack
-  `StageLogprobs` (`send_logprobs` / `recv_logprobs`), where the core attaches
-  them.
+  The last stage sends them to the first stage's driver as a msgpack
+  `StageLogprobs` (`rust/protocol/src/stage.rs`), and the worker loop attaches
+  them to the step's tokens.
 - **Prompt logprobs: supported.** The output-rank follower has the hidden
   states + LM head, so it computes prompt logprobs locally. Later stages' records
   mirror `prompt_logprobs_enabled`, `num_prompt_logprobs` and
@@ -326,8 +326,8 @@ curl -s localhost:8200/v1/chat/completions -H 'Content-Type: application/json' -
 | `python/runtime/model_runner.py` | `_build_logprob_rows`, `_compute_prompt_logprobs`, overlap staging |
 | `python/models/*.py` | `logits_from_hidden` (LM-head projection) |
 | `python/scheduling/scheduler.py` | queue logprobs with tokens, `_attach_prompt_logprobs` |
-| `python/distributed/comm.py` | `IPCPackage.logprobs` / `prompt_logprobs`, token socket tuple |
-| `python/workers/worker.py`, `workers/overlap.py` | carry logprobs alongside tokens (incl. PP>1) |
-| `python/distributed/wire.py` | `Register` / `StageLogprobs` between pipeline stages (PP>1) |
+| `python/workers/core_worker.py` | hand a step's logprobs to the worker loop |
+| `rust/worker/src/{first,later}_stage.rs` | carry logprobs alongside tokens (incl. PP>1) |
+| `rust/protocol/src/stage.rs` | `Register` / `StageLogprobs` between pipeline stages (PP>1) |
 | `python/runtime/sequence.py` | per-seq logprob flags + `prompt_logprobs_data` |
 | `python/distributed/wire.py` | logprob rows on the front end <-> worker wire |

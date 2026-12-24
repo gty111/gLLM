@@ -8,12 +8,11 @@
 
 use std::collections::HashMap;
 
-use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
 
-use gllm_protocol::{Input, MediaItem, Register, Structured, Tensor};
+use gllm_protocol::{MediaItem, Register, Structured, Tensor};
 
 /// One request, from its arrival to its release.
 ///
@@ -34,10 +33,6 @@ pub struct Request {
     structured_output: Py<PyAny>,
     #[pyo3(get, set)]
     mm_contents: Py<PyAny>,
-    /// `[(modality, ref)]` of a request whose media an encoder service
-    /// prepares, else `None`.
-    #[pyo3(get, set)]
-    mm_items: Py<PyAny>,
     /// The request slot it holds in the engine core, while it holds one.
     #[pyo3(get, set)]
     slot: Option<u32>,
@@ -51,7 +46,6 @@ impl Request {
             req,
             structured_output: py.None(),
             mm_contents: py.None(),
-            mm_items: py.None(),
             slot: None,
         }
     }
@@ -75,7 +69,7 @@ impl Request {
         record
     }
 
-    fn register(&self) -> Register {
+    pub(crate) fn register(&self) -> Register {
         let r = &self.req;
         Register {
             seq_id: r.seq_id,
@@ -88,6 +82,12 @@ impl Request {
             repetition_penalty: r.repetition_penalty,
             structured: r.structured.clone(),
         }
+    }
+
+    pub(crate) fn set_prompt(&mut self, ids: Vec<u32>) {
+        self.prompt_len = ids.len();
+        self.has_prompt = true;
+        self.req.token_ids = ids;
     }
 
     /// The front end sends `top_k <= 0` for no limit; the samplers spell it
@@ -165,6 +165,13 @@ impl Request {
         record
     }
 
+    /// The requests of a front-end message, as the first stage decodes them.
+    #[staticmethod]
+    fn decode(py: Python<'_>, message: &[u8]) -> PyResult<Vec<Self>> {
+        let msg = gllm_protocol::Input::decode(message).map_err(PyValueError::new_err)?;
+        Ok(msg.requests.into_iter().map(|req| Request::new(py, req)).collect())
+    }
+
     #[getter]
     fn seq_id(&self) -> u64 {
         self.req.seq_id
@@ -179,9 +186,7 @@ impl Request {
 
     #[setter]
     fn set_token_ids(&mut self, ids: Vec<u32>) {
-        self.prompt_len = ids.len();
-        self.has_prompt = true;
-        self.req.token_ids = ids;
+        self.set_prompt(ids);
     }
 
     fn __len__(&self) -> usize {
@@ -306,43 +311,6 @@ impl Request {
     fn mrope(&self) -> Option<(Vec<i64>, i64)> {
         self.req.mrope.as_ref().map(|m| (m.table.clone(), m.delta))
     }
-}
-
-/// Decode one front-end message: `(requests, aborts, control, log)` with
-/// `control` `(cmd, tags)` or `None`.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-pub fn decode_input(
-    py: Python<'_>,
-    data: &Bound<'_, PyAny>,
-) -> PyResult<(Vec<Py<Request>>, Vec<u64>, Option<(String, Option<Vec<String>>)>, Option<bool>)> {
-    // Any contiguous byte buffer (bytes, a zmq frame, a memoryview) is read
-    // in place.
-    let buf = PyBuffer::<u8>::get(data)?;
-    let cells = buf
-        .as_slice(py)
-        .ok_or_else(|| PyValueError::new_err("input message must be a contiguous byte buffer"))?;
-    // SAFETY: `ReadOnlyCell<u8>` is a transparent wrapper of `u8`. `buf`
-    // keeps the export alive, and the GIL is held while the slice is read
-    // (decoding runs no Python code and copies everything it keeps), so the
-    // bytes cannot change or go away under it.
-    let bytes = unsafe { std::slice::from_raw_parts(cells.as_ptr().cast::<u8>(), cells.len()) };
-    let msg = Input::decode(bytes).map_err(PyValueError::new_err)?;
-    drop(buf);
-    let requests = msg
-        .requests
-        .into_iter()
-        .map(|req| Py::new(py, Request::new(py, req)))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok((requests, msg.aborts, msg.control.map(|c| (c.cmd, c.tags)), msg.log))
-}
-
-/// The registrations of admitted requests, for the later pipeline stages;
-/// empty without any.
-#[pyfunction]
-pub fn encode_registers<'py>(py: Python<'py>, reqs: Vec<PyRef<'py, Request>>) -> Bound<'py, PyBytes> {
-    let regs: Vec<Register> = reqs.iter().map(|r| r.register()).collect();
-    PyBytes::new(py, &if regs.is_empty() { Vec::new() } else { Register::encode_all(&regs) })
 }
 
 /// An output constraint as `(schema, tag, think_start, think_end, thinking,

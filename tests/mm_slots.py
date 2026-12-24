@@ -17,7 +17,11 @@ def remote_media(mask, spans, digests):
         pos += at
         item_of += [i] * len(at)
         row_of += list(range(len(at)))
-    return PromptMedia.from_core(len(m), items, (pos, item_of, row_of))
+    return PromptMedia(
+        keys=[k for k, _, _, _ in items], rows=[r for _, r, _, _ in items],
+        spans=[(s, e) for _, _, s, e in items], mask=mask.bool(),
+        item_of=np.asarray(item_of, dtype=np.int64), row_of=np.asarray(row_of, dtype=np.int64),
+    )
 
 
 def media_of(seq, spans):

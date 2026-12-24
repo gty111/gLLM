@@ -10,6 +10,7 @@ pub mod media;
 pub mod mrope;
 pub mod output;
 pub mod register;
+pub mod stage;
 
 pub use input::{Control, Input, MediaItem, Request, Structured, Tensor};
 pub use mrope::{Mrope, MropeSpec};
