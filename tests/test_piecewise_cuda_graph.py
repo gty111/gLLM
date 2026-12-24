@@ -1,4 +1,5 @@
 import argparse
+import gc
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from gllm.entrypoints.cli_args import engine_argv
 from gllm.entrypoints.cli_args import add_runtime_args
 from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.piecewise_cuda_graph import (
+    PausedGC,
     PiecewiseCapture,
     PiecewiseGraphRunner,
 )
@@ -32,6 +34,60 @@ def test_piecewise_cuda_graph_defaults_on_for_cli_and_library():
     # The offline engine starts workers with the CLI defaults.
     assert engine_argv() == []
     assert engine_argv(piecewise_cuda_graph=False) == ["--piecewise-cuda-graph", "off"]
+
+
+def test_no_garbage_collection_starts_during_a_capture():
+    """One that frees CUDA objects would invalidate the capture."""
+    class Cycle:
+        def __init__(self, freed):
+            self.me, self.freed = self, freed
+
+        def __del__(self):
+            self.freed.append(1)
+
+    freed, threshold = [], gc.get_threshold()
+    gc.collect()
+    gc.set_threshold(1, 1, 1)
+    with PausedGC():
+        with PausedGC():  # a runner's capture within the engine's
+            Cycle(freed)
+        garbage = [[] for _ in range(1000)]
+        assert not freed and not gc.isenabled()
+    garbage += [[] for _ in range(1000)]
+    gc.set_threshold(*threshold)
+    assert freed and gc.isenabled()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_bucket_capture_survives_collectable_cuda_graphs():
+    """Dead graphs in reference cycles wait until the capture is over."""
+    def dead_graph():
+        graph, x = torch.cuda.CUDAGraph(), torch.zeros(8, device="cuda")
+        with torch.cuda.graph(graph):
+            y = x + 1
+        cycle = [graph, x, y]
+        cycle.append(cycle)
+
+    calls = []
+
+    def model(input_data, hidden):
+        calls.append(1)
+        if len(calls) == 2:  # after the warm-up: the capture
+            gc.set_threshold(100, 1, 1)
+        # Many container allocations: enough to start a collection.
+        churn = [[i] for i in range(2000)]
+        return hidden + len(churn)
+
+    gc.collect()
+    threshold = gc.get_threshold()
+    gc.set_threshold(1 << 30)
+    dead_graph()
+    runner, stream = PiecewiseGraphRunner(model, [8]), torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        runner.capture_bucket(torch.arange(8), torch.zeros(8, 4, device="cuda"))
+    gc.set_threshold(*threshold)
+    assert 8 in runner.size_to_graph
 
 
 def test_capture_registers_eager_break_without_executing_it(monkeypatch):

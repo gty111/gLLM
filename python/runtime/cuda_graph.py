@@ -28,6 +28,7 @@ from gllm.distributed.parallel_state import (
     set_dp_forward_counts,
 )
 from gllm._worker import Request
+from gllm.runtime.piecewise_cuda_graph import PausedGC
 
 
 class CudaGraphMixin:
@@ -147,7 +148,7 @@ class CudaGraphMixin:
                 torch.cuda.synchronize()
 
             capture_ctx = car.capture() if car is not None else _nullcontext()
-            with capture_ctx:
+            with PausedGC(), capture_ctx:
                 if self._full_cuda_graph_on:
                     for size in iterator:
                         self.input_data.stage_and_set_input(
