@@ -402,6 +402,8 @@ def _pd_decode_process(manager, spec, mode):
     reserved = []
 
     def reserve(pages, n, size, slots):
+        if mode == "reserve_error":
+            raise OSError("injected NIXL registration failure")
         reserved.extend(pages)
         assert n == len(spec.prompt) and size == PAGE_SIZE and slots == capacity
         assert len(pages) == -(-n // size)
@@ -424,7 +426,7 @@ def _pd_decode_process(manager, spec, mode):
         return
     committed = manager.receive(dst.core, reserve, register=register)
     dst.core.check()
-    if mode in ("size", "invalid", "media"):
+    if mode in ("size", "invalid", "media", "reserve_error"):
         assert not committed and manager.rejection_reason and not dst.core.take_outputs()
     elif mode in ("short", "preflight", "partial"):
         assert isinstance(manager.copy_error, OSError) == (mode == "partial")
@@ -460,7 +462,8 @@ def _pd_attempt(src, spec, mode):
             sender.conn.send = bad_prompt
 
         def write(pages, n, size, target, timeout):
-            assert mode not in ("short", "size", "invalid", "media") and size == PAGE_SIZE
+            assert mode not in ("short", "size", "invalid", "media", "reserve_error")
+            assert size == PAGE_SIZE
             assert src.core.pd_ready() is None and not src.core.take_outputs()
             assert src.num_free_pages() == 0
             if mode == "preflight":
@@ -468,7 +471,10 @@ def _pd_attempt(src, spec, mode):
             assert src.gpu._read(pages, n) == spec.prompt and len(target) == len(pages)
 
         result = sender.transfer(src.core, src.core.pd_ready(), write)
-        reasons = {"size": "page sizes", "invalid": "terminal", "media": "media cache"}
+        reasons = {
+            "size": "page sizes", "invalid": "terminal", "media": "media cache",
+            "reserve_error": "injected NIXL registration failure",
+        }
         if mode in reasons:
             assert reasons[mode] in sender.rejection_reason
         if mode == "short":
@@ -483,7 +489,7 @@ def test_pd_handoff_process_retry_then_commit():
     src, spec = _pd_source()
     ticket = src.core.pd_ready()
     before = src.core.request_state(7)
-    for mode in ("short", "size", "media", "preflight", "partial"):
+    for mode in ("short", "size", "media", "reserve_error", "preflight", "partial"):
         assert not _pd_attempt(src, spec, mode)
         src.core.check()
         assert src.core.pd_ready() == ticket and src.core.request_state(7) == before

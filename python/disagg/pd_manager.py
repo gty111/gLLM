@@ -135,7 +135,14 @@ class PDManager:
                         validate(prompt)
                     except ValueError as exc:
                         raise HandoffRejected(str(exc)) from exc
-                target = reserve(pages, n, size, capacity)
+                try:
+                    target = reserve(pages, n, size, capacity)
+                except HandoffRejected:
+                    raise
+                except Exception as exc:
+                    # No descriptors have been sent. Release the reservation
+                    # and let Prefill retry with its existing prompt KV.
+                    raise HandoffRejected(f"could not prepare destination KV: {exc}") from exc
                 try:
                     self.conn.send((key, "reserved", target))
                     reply = self._recv()
