@@ -20,6 +20,7 @@ import torch
 
 from gllm.runtime.input_kernels import RowField
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
+from gllm.layers.sampling_kernels import ProposalDist
 
 
 class DSparkDrafter(Drafter):
@@ -30,7 +31,7 @@ class DSparkDrafter(Drafter):
         self.kv_views = None
         self.runner = None
         # ``propose`` per verify bucket over the GPU-prep buffers, greedy and
-        # top-k-sparse sampled; built by ``capture_graphs``.
+        # sampled; built by ``capture_graphs``.
         self.greedy_graphs = {}
         self.sampled_graphs = {}
 
@@ -72,13 +73,8 @@ class DSparkDrafter(Drafter):
         return self.draft.chain_proposals(self.draft._lm_head[0](hidden), anchors, pick)
 
     # Pipeline interface
-    def has_graph(self, n, *, sampled, sparse):
-        if not sampled:
-            graphs = self.greedy_graphs
-        elif sparse:
-            graphs = self.sampled_graphs
-        else:
-            return False  # dense q drafts eagerly
+    def has_graph(self, n, *, sampled):
+        graphs = self.sampled_graphs if sampled else self.greedy_graphs
         return any(b >= n for b in graphs)
 
     def sync_kv(self, input_data, target_hidden, num_tokens, *,
@@ -122,40 +118,30 @@ class DSparkDrafter(Drafter):
             self._capture_sampled_graphs(memory_pool, stream, buckets)
 
     def _capture_sampled_graphs(self, memory_pool, stream, buckets):
-        """Sampled (top-k-sparse) DSpark drafts per bucket, recording ``q``.
+        """Sampled DSpark drafts per bucket, recording ``q``.
 
         Sampling parameters come from static buffers filled per step; draws
-        use Gumbel-max on the default CUDA generator, which graphs replay with
-        fresh randomness. Unrestricted ``top_k`` (dense ``q``) runs eagerly.
+        use the default CUDA generator, which graphs replay with fresh
+        randomness.
         """
         r = self.runner
         gp = r._mtp_gpu_prep
         dev = gp.device
         block_table = gp.enable_block_table()
         rows, k = buckets[-1], self.num_draft_tokens
-        k_pad = min(r._sparse_kpad_capture, r.memory_manager.vocab_size)
         self._temp = torch.ones((rows, 1), dtype=torch.float32, device=dev)
         self._topk = torch.ones(rows, dtype=torch.int32, device=dev)
         self._topp = torch.ones(rows, dtype=torch.float32, device=dev)
         self._sampled_drafts = torch.zeros((rows, k), dtype=torch.int64, device=dev)
-        self._qv = torch.zeros((rows, k, k_pad), dtype=torch.float32, device=dev)
-        self._qi = torch.zeros((rows, k, k_pad), dtype=torch.int64, device=dev)
-        self._qd = torch.zeros((rows, k), dtype=torch.float32, device=dev)
+        self._q = ProposalDist.zeros(
+            rows, k, r.memory_manager.vocab_size, r.memory_manager.dtype, dev)
 
         def run(bucket):
-            record = []
-            pick = self._sparse_pick(
-                self._temp[:bucket], self._topk[:bucket], self._topp[:bucket],
-                k_pad, record,
-            )
-            drafts = self.propose_with(
+            pick = self._sampled_pick(
+                self._q, self._temp[:bucket], self._topk[:bucket], self._topp[:bucket])
+            self._sampled_drafts[:bucket].copy_(self.propose_with(
                 gp.x1_gpu(bucket), gp.ctx_gpu(bucket), block_table[:bucket], pick,
-            )
-            self._sampled_drafts[:bucket].copy_(drafts)
-            vals, idx, drawn = (torch.stack(part, dim=1) for part in zip(*record))
-            self._qv[:bucket].copy_(vals)
-            self._qi[:bucket].copy_(idx)
-            self._qd[:bucket].copy_(drawn)
+            ))
 
         for bucket in buckets:
             run(bucket)  # warm up
@@ -165,32 +151,11 @@ class DSparkDrafter(Drafter):
                 run(bucket)
             self.sampled_graphs[bucket] = graph
 
-    def _sparse_pick(self, temps, top_ks, top_ps, k_pad, record):
-        """Sampler over the top-k-sparse proposal distribution; records ``q``."""
-        r = self.runner
-
-        def pick(logits):
-            vals, idx = r._mtp_sparse_probs(logits, temps, top_ks, top_ps, k_pad)
-            column = r._gumbel_argmax(vals).unsqueeze(1)
-            record.append((vals, idx, vals.gather(1, column).squeeze(1)))
-            return idx.gather(1, column).squeeze(1)
-        return pick
-
-    def _dense_pick(self, temps, top_ks, top_ps, q):
-        """Sampler over the full-vocabulary proposal distribution.
-
-        Writes position ``j``'s distribution into ``q[:, j]`` (``[nd, k,
-        vocab]``, allocated once: stacking per-position copies would hold q
-        twice).
-        """
-        r = self.runner
-        positions = iter(range(q.shape[1]))
-
-        def pick(logits):
-            dist = q[:, next(positions)]
-            dist.copy_(r._mtp_probs_static(logits, temps, top_ks, top_ps))
-            return r._gumbel_argmax(dist)
-        return pick
+    @staticmethod
+    def _sampled_pick(q, temps, top_ks, top_ps):
+        """Sampler of the chain's successive positions, recorded in ``q``."""
+        positions = iter(range(q.probs.shape[0]))
+        return lambda logits: q.draw(next(positions), logits, temps, top_ks, top_ps)
 
     def draft_step(self, request: DraftRequest) -> DraftResult:
         """DSpark drafts ``[nd, k]`` on the device for this verify step.
@@ -199,12 +164,12 @@ class DSparkDrafter(Drafter):
         the draws. Target p follows ordinary sampling independently of q.
         """
         r, req = self.runner, request
-        decode_seqs, sampled, sparse = req.seqs, req.sampled, req.sparse
+        decode_seqs, sampled = req.seqs, req.sampled
         nd = len(decode_seqs)
         dev = req.x1_gpu.device
         if sampled:
             temps, top_ks, top_ps = r._mtp_sample_params(nd)
-            graphs = self.sampled_graphs if sparse else {}
+            graphs = self.sampled_graphs
         else:
             graphs = self.greedy_graphs
         bucket = smallest_bucket(graphs, nd)
@@ -223,9 +188,9 @@ class DSparkDrafter(Drafter):
                 self._topk[nd:bucket].fill_(1)
                 self._topp[nd:bucket].fill_(1.0)
             graphs[bucket].replay()
-            return DraftResult(drafts_gpu=self._sampled_drafts[:nd], q=r._q_sparse(
-                self._qv[:nd].clone(), self._qi[:nd].clone(), self._qd[:nd].clone(),
-            ))
+            # The accept reads these views on this stream, before the next
+            # draft overwrites them.
+            return DraftResult(drafts_gpu=self._sampled_drafts[:nd], q=self._q.rows(0, nd))
         async_state = r._mtp_async_state
         if (
             req.x1_is_gpu and async_state is not None and r._mtp_chained()
@@ -246,16 +211,8 @@ class DSparkDrafter(Drafter):
         anchors = req.x1_gpu[:nd]
         if not sampled:
             return DraftResult(drafts_gpu=self.propose(anchors, context_lens, block_table))
-        if sparse:
-            record = []
-            pick = self._sparse_pick(temps, top_ks, top_ps, r._mtp_kpad(nd), record)
-            drafts = self.propose_with(anchors, context_lens, block_table, pick)
-            return DraftResult(drafts_gpu=drafts, q=r._q_sparse(
-                *(torch.stack(part, dim=1) for part in zip(*record))))
-        q = torch.empty(
-            (nd, self.draft.block_size, r.memory_manager.vocab_size),
-            dtype=torch.float32, device=dev,
-        )
-        pick = self._dense_pick(temps, top_ks, top_ps, q)
-        drafts = self.propose_with(anchors, context_lens, block_table, pick)
-        return DraftResult(drafts_gpu=drafts, q=r._q_dense(q))
+        q = ProposalDist.zeros(nd, self.num_draft_tokens, r.memory_manager.vocab_size,
+                               r.memory_manager.dtype, dev)
+        drafts = self.propose_with(anchors, context_lens, block_table,
+                                   self._sampled_pick(q, temps, top_ks, top_ps))
+        return DraftResult(drafts_gpu=drafts, q=q)

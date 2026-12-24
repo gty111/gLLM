@@ -498,7 +498,6 @@ class CoreWorker(Worker):
                 ", ".join(f"{n / drafts:.3f}" for n in per_pos),
                 100.0 * accepted / (drafts * k),
             )
-        self.model_runner.log_mtp_tie_overflow()
 
     # ---- runner protocol (called by EngineCore.tick) ---------------------
 

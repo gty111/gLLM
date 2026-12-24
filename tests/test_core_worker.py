@@ -223,8 +223,6 @@ class _Runner:
         self.mtp_enabled = spec_k > 0
         self.speculative_num_draft_tokens = spec_k
         self._mtp_max_batch = 0
-        self.tie_overflow_logs = 0
-        self.log_mtp_tie_overflow = self._count_tie_overflow_log
         # Device state per request slot: tokens in the KV cache, and the
         # uncached last token a verify leaves for its successor (the sampler's
         # ``LastTokens`` sees only plain steps).
@@ -255,8 +253,6 @@ class _Runner:
         self.dummies = 0
 
 
-    def _count_tie_overflow_log(self):
-        self.tie_overflow_logs += 1
     def _mm_precompute_hash(self, seq):
         pass
 
@@ -679,7 +675,7 @@ def test_core_worker_speculative(monkeypatch, caplog, pages, seed):
     # The status log reports the draft acceptance the core counted.
     w._log_spec_accept()
     logged = [r.getMessage() for r in caplog.records if "MTP metrics" in r.getMessage()]
-    assert logged and mr.tie_overflow_logs > 0
+    assert logged
     assert w.core.take_spec_accept() == (0, 0, [])
 
 

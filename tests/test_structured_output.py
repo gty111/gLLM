@@ -325,23 +325,6 @@ def test_grammar_valid_but_target_rejected_draft_does_not_leak(backend):
     assert backend.states[a].history == list(map(ord, '"a'))
 
 
-def test_sparse_mtp_masked_padding_is_not_a_probability_tie_overflow():
-    from gllm.runtime.model_runner import ModelRunner
-
-    runner = SimpleNamespace(_mtp_tie_overflow=torch.tensor(0))
-    logits = torch.full((1, 16), float('-inf'))
-    logits[0, 3] = 4
-    probs, ids = ModelRunner._mtp_sparse_probs(
-        runner, logits, torch.ones(1, 1), torch.tensor([4]), torch.ones(1), 8)
-    assert runner._mtp_tie_overflow.item() == 0
-    assert probs.sum().item() == 1
-    assert ids[0, probs.argmax()].item() == 3
-    # Finite ties really can spill beyond the sparse window.
-    ModelRunner._mtp_sparse_probs(
-        runner, torch.zeros(1, 16), torch.ones(1, 1), torch.tensor([4]), torch.ones(1), 8)
-    assert runner._mtp_tie_overflow.item() == 1
-
-
 def completion(grid, seq_ids=(0,)):
     from gllm.speculative.async_state import MtpAsyncCompletion
 
