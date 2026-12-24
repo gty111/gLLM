@@ -253,28 +253,44 @@ def _draw_kernel(probs, stride, cutoff, seeds, best, VOCAB, BLOCK: tl.constexpr)
 
 
 @triton.jit
+def _kept(row, offs, valid, cut, mass):
+    """The probabilities of some tokens of a row under its cutoff."""
+    x = tl.load(row + offs, valid, other=0.).to(tl.float32)
+    return tl.where((x > 0) & (x >= cut), x / mass, 0.)
+
+
+@triton.jit
 def _accept_kernel(probs, stride, cutoff, mass, greedy, drafts, drafts_stride,
-                   q_d, q_stride, u, u_stride, accepted, K, WIDTH,
-                   HAS_GREEDY: tl.constexpr, BLOCK_K: tl.constexpr):
+                   q, q_pos_stride, q_row_stride, q_cutoff, q_mass, q_stride, u, u_stride,
+                   accepted, best, K, HAS_GREEDY: tl.constexpr, BLOCK_K: tl.constexpr):
     """Per request: accept draft ``j`` with probability ``min(1, p/q)``;
-    the accepted count is the leading run of acceptances."""
+    the accepted count is the leading run of acceptances. Opens ``best`` for
+    the offers of the token after them."""
     seq = tl.program_id(0).to(tl.int64)
     j = tl.arange(0, BLOCK_K)
     valid = j < K
-    row = seq * WIDTH + j
+    first = seq * (K + 1)
+    row = first + j
+    at = seq * q_stride + j
     draft = tl.load(drafts + seq * drafts_stride + j, valid, other=0)
-    w = tl.load(probs + row * stride + draft, valid, other=0.).to(tl.float32)
-    cut = tl.load(cutoff + row, valid, other=1.)
-    m = tl.load(mass + row, valid, other=1.)
-    p = tl.where(w >= cut, w / m, 0.)
+    p_d = _kept(probs, row * stride + draft, valid, tl.load(cutoff + row, valid, other=1.),
+                tl.load(mass + row, valid, other=1.))
+    q_d = _kept(q, j.to(tl.int64) * q_pos_stride + seq * q_row_stride + draft, valid,
+                tl.load(q_cutoff + at, valid, other=1.), tl.load(q_mass + at, valid, other=1.))
     if HAS_GREEDY:
-        best = tl.load(greedy + row, valid, other=-1)
-        p = tl.where(best >= 0, (draft == best).to(tl.float32), p)
-    q = tl.load(q_d + seq * q_stride + j, valid, other=1.)
-    r = tl.load(u + seq * u_stride + j, valid, other=0.)
-    ratio = tl.where(q > 0, tl.minimum(p / tl.maximum(q, 1e-30), 1.), 1.)
-    first_reject = tl.min(tl.where(valid & ~(r < ratio), j, K), 0)
-    tl.store(accepted + seq, first_reject.to(tl.int64))
+        token = tl.load(greedy + row, valid, other=-1)
+        p_d = tl.where(token >= 0, (draft == token).to(tl.float32), p_d)
+    ratio = tl.where(q_d > 0, tl.minimum(p_d / tl.maximum(q_d, 1e-30), 1.), 1.)
+    accept = tl.load(u + seq * u_stride + j, valid, other=0.) < ratio
+    pos = tl.min(tl.where(valid & ~accept, j, K), 0)
+    tl.store(accepted + seq, pos.to(tl.int64))
+    opening = tl.full([], 0, tl.int64)
+    if HAS_GREEDY:
+        # p is one-hot: a rejected draft was another token, so the residual,
+        # like p itself, holds only the greedy one. No offer outranks it.
+        token = tl.load(greedy + first + pos).to(tl.int64)
+        opening = tl.where(token >= 0, 0x7FFFFFFF80000000 | token, opening)
+    tl.store(best + seq, opening)
 
 
 @triton.jit
@@ -288,14 +304,13 @@ def _bonus_kernel(probs, stride, cutoff, mass, accepted, q, q_pos_stride, q_row_
     offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     pos = tl.load(accepted + seq)
     row = seq * (K + 1) + pos
-    x = tl.load(probs + row * stride + offs, offs < VOCAB, other=0.).to(tl.float32)
-    weights = tl.where(x >= tl.load(cutoff + row), x / tl.load(mass + row), 0.)
+    weights = _kept(probs, row * stride + offs, offs < VOCAB, tl.load(cutoff + row),
+                    tl.load(mass + row))
     rank = tl.full([], 0, tl.int64)
     if pos < K:
-        y = tl.load(q + pos * q_pos_stride + seq * q_row_stride + offs, offs < VOCAB,
-                    other=0.).to(tl.float32)
         at = seq * q_stride + pos
-        residual = weights - tl.where(y >= tl.load(q_cutoff + at), y / tl.load(q_mass + at), 0.)
+        residual = weights - _kept(q, pos * q_pos_stride + seq * q_row_stride + offs,
+                                   offs < VOCAB, tl.load(q_cutoff + at), tl.load(q_mass + at))
         if tl.max(residual, 0) > 0:
             weights = residual
             rank = tl.full([], 1, tl.int64)
@@ -426,11 +441,10 @@ def accept_and_draw(probs, cutoff, mass, greedy, drafts, q, u, seeds, accepted, 
         tokens.copy_(draw(probs, cutoff, seeds))
     elif probs.is_cuda:
         _accept_on_cuda(probs, cutoff, mass, greedy, drafts, q, u, seeds, accepted, tokens)
+        return
     else:
         _accept_and_draw_torch(probs, cutoff, mass, greedy, drafts, q, u, accepted, tokens)
     if greedy is not None:
-        # p is one-hot: a rejected draft was another token, so the residual,
-        # like p itself, holds only the greedy one.
         best = greedy[torch.arange(n, device=probs.device) * (k + 1) + accepted]
         tokens.copy_(torch.where(best >= 0, best, tokens))
 
@@ -438,20 +452,21 @@ def accept_and_draw(probs, cutoff, mass, greedy, drafts, q, u, seeds, accepted, 
 def _accept_on_cuda(probs, cutoff, mass, greedy, drafts, q, u, seeds, accepted, tokens):
     n, k = drafts.shape
     vocab = probs.shape[1]
-    drafts, q_d, u = _unit_stride(drafts), _unit_stride(q.at(drafts)), _unit_stride(u)
-    q_cutoff, q_mass = q.cutoff.contiguous(), q.mass.contiguous()
+    drafts, u = _unit_stride(drafts), _unit_stride(u)
+    q_cutoff, q_mass = q.cutoff, q.mass
+    if q_cutoff.stride() != q_mass.stride() or q_cutoff.stride(-1) != 1:
+        q_cutoff, q_mass = q_cutoff.contiguous(), q_mass.contiguous()
+    proposal = (q.probs, q.probs.stride(0), q.probs.stride(1), q_cutoff, q_mass,
+                q_cutoff.stride(0))
+    # ``tokens`` collects the offers, then sheds their rank and score.
     _accept_kernel[(n,)](
-        probs, probs.stride(0), cutoff, mass, cutoff if greedy is None else greedy,
-        drafts, drafts.stride(0), q_d, q_d.stride(0), u, u.stride(0), accepted, k, k + 1,
-        HAS_GREEDY=greedy is not None, BLOCK_K=triton.next_power_of_2(k),
-    )
-    best = torch.zeros_like(seeds)
+        probs, probs.stride(0), cutoff, mass, greedy, drafts, drafts.stride(0), *proposal,
+        u, u.stride(0), accepted, tokens, k, HAS_GREEDY=greedy is not None,
+        BLOCK_K=triton.next_power_of_2(k))
     _bonus_kernel[(n, triton.cdiv(vocab, _ROW_BLOCK))](
-        probs, probs.stride(0), cutoff, mass, accepted,
-        q.probs, q.probs.stride(0), q.probs.stride(1), q_cutoff, q_mass, k,
-        seeds, best, k, vocab, BLOCK=_ROW_BLOCK,
-    )
-    tokens.copy_(best & 0x7FFFFFFF)
+        probs, probs.stride(0), cutoff, mass, accepted, *proposal, seeds, tokens, k, vocab,
+        BLOCK=_ROW_BLOCK)
+    tokens.bitwise_and_(0x7FFFFFFF)
 
 
 def _accept_and_draw_torch(probs, cutoff, mass, greedy, drafts, q, u, accepted, tokens):
