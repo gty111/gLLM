@@ -1004,7 +1004,7 @@ class MtpMixin:
         ctx_lens = self._mtp_staged_rows(nd)[:, RowField.CTX].tolist()
         staged_plan = self._mtp_staged(nd)[0]
         self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(
-            self.memory_manager, decode_seqs, staged_plan.view("seq")[:nd],
+            self.memory_manager.penalty_pool, decode_seqs, staged_plan.view("seq")[:nd],
             staged_plan.penalty_row[:nd], staged_plan.penalty[:nd])
         self._mtp_prep_epoch += 1
 

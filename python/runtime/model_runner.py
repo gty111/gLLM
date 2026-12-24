@@ -1629,7 +1629,7 @@ class OverlapModelRunner(ModelRunner):
             hidden = self.output_hidden_states[:num_cal_tokens]
             logits = self.model.compute_logits(self.input_data, hidden)
             self.input_data.prepare_sample()
-            self.memory_manager.apply_resolved_repetition_tokens(self.input_data)
+            self.memory_manager.penalty_pool.apply_resolved_tokens(self.input_data)
             next_tokens_gpu = None
             # ``lp_k`` doubles as the "logprobs requested this batch" flag for
             # the collect side: ``None`` => none requested (skip staging),

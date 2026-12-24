@@ -275,7 +275,7 @@ class InputData:
         # out per request.
         self.rep_rows = self.row_penalty_row_cpu[lo:hi]
         self.rep_penalties = self.row_penalty_cpu[lo:hi]
-        self.repetition_penalty = self.memory_manager.build_repetition_penalty_mask(
+        self.repetition_penalty = self.memory_manager.penalty_pool.gather(
             self.seqs, self.row_seq_cpu[lo:hi], self.rep_rows, self.rep_penalties)
         self.needs_repetition_penalty = self.repetition_penalty is not None
 

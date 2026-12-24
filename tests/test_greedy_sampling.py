@@ -71,7 +71,7 @@ def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
         SimpleNamespace(temperature=0.5, top_k=20, top_p=0.95),
     ]
     data.memory_manager = SimpleNamespace(
-        dtype=torch.float32, vocab_size=32, build_repetition_penalty_mask=lambda seqs, ids, rows, penalties: None
+        dtype=torch.float32, vocab_size=32, penalty_pool=SimpleNamespace(gather=lambda seqs, ids, rows, penalties: None)
     )
     sampling = pack_sampling(data.seqs, 32)
     data.row_penalty_cpu, data.row_penalty_row_cpu = sampling[3].view(np.float32), sampling[4]

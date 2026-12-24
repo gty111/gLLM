@@ -31,7 +31,7 @@ from gllm.models.weight_utils import (
     copy_single_proj_dim1,
     get_tensor_from_dict,
 )
-from gllm.runtime.memory_manager import (
+from gllm.runtime.cache_config import (
     DeepseekV4KVCacheConfig,
     DeepseekV4StateCacheConfig,
 )

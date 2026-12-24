@@ -17,7 +17,8 @@ from gllm.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
     parse_text_config,
 )
-from gllm.runtime.memory_manager import MemoryManager, Segment, SSMSegment
+from gllm.runtime.cache_segments import Segment, SSMSegment
+from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import LazySafetensors
 from gllm._worker import Request
 from staged_steps import arena_for, commit, return_blocks, take_blocks, take_pages

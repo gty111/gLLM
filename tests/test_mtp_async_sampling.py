@@ -189,7 +189,7 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
 ):
     runner, seqs, hidden = _runner(monkeypatch)
     runner.memory_manager.dtype = torch.bfloat16
-    runner.memory_manager.build_repetition_penalty_mask = lambda seqs, ids, rows, penalties: None
+    runner.memory_manager.penalty_pool = SimpleNamespace(gather=lambda seqs, ids, rows, penalties: None)
     runner.capture_sizes = [3]
     runner._mtp_draft_graph = backend != "mtp_eager"
     for seq in seqs:
@@ -235,7 +235,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     vocab = 129  # Larger than the erroneous 65-slot route.
     runner.memory_manager.vocab_size = vocab
     runner.memory_manager.dtype = torch.bfloat16
-    runner.memory_manager.build_repetition_penalty_mask = lambda seqs, ids, rows, penalties: None
+    runner.memory_manager.penalty_pool = SimpleNamespace(gather=lambda seqs, ids, rows, penalties: None)
     for seq in seqs:
         seq.temperature, seq.top_k, seq.top_p = temperature, top_k, 1.
         seq.repetition_penalty = 1.

@@ -2,15 +2,13 @@ import pytest
 import torch
 
 from gllm.layers.ops.triton_decode_attention import decode_attention_fwd
-from gllm.runtime.memory_manager import (
+from gllm.runtime.cache_config import (
     DeepseekV4KVCacheConfig,
     DeepseekV4StateCacheConfig,
-    DeepseekV4StateSegment,
-    MemoryManager,
-    SSMSegment,
     SSMCacheConfig,
-    Segment,
 )
+from gllm.runtime.cache_segments import DeepseekV4StateSegment, Segment, SSMSegment
+from gllm.runtime.memory_manager import MemoryManager
 from staged_steps import arena_for, return_blocks, return_pages, take_blocks, take_pages
 
 

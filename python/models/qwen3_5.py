@@ -24,7 +24,7 @@ Architectural cheat-sheet (Qwen3.5-0.8B config):
       out     = out_proj(norm)
 
   ``conv_state`` (Cin, kernel) and ``ssm_state`` (Nv, Hk, Hv) live in the
-  :class:`gllm.runtime.memory_manager.SSMSegment` arena view; each row's
+  :class:`gllm.runtime.cache_segments.SSMSegment` arena view; each row's
   block comes from the engine core's plan (``recurrent_state_slot_per_seq``).
 * Some checkpoints ship an ``mtp.*`` multi-token-prediction head for
   speculative decoding; gllm does not load or run it yet (only ``model.*``
@@ -92,7 +92,7 @@ from gllm.layers.ops.mtp_embed_norm import (
 from gllm.layers.ops.output_gate import sigmoid_output_gate
 from gllm.layers.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 from gllm.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
-from gllm.runtime.memory_manager import SSMCacheConfig
+from gllm.runtime.cache_config import SSMCacheConfig
 from gllm.models.qwen2 import Qwen2MLP
 from gllm.models.qwen2_moe import Qwen2MoeSparseMoeBlock
 from gllm.models.weight_utils import (
@@ -237,7 +237,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     ``A_log``, ``dt_bias``, ``norm``, ``out_proj``. The actual recurrence
     runs on the vendored FLA Triton kernels at
     :mod:`gllm.layers.ops.fla`. State lives in the
-    :class:`gllm.runtime.memory_manager.SSMSegment` arena view, addressed via
+    :class:`gllm.runtime.cache_segments.SSMSegment` arena view, addressed via
     ``input_data.get_recurrent_state_slot_per_seq()``.
     """
 

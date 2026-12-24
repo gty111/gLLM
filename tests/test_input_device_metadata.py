@@ -19,7 +19,7 @@ def _input_data(max_rows=8, max_len=4096, use_mla=False):
         page_size=PAGE, use_mla=use_mla, kv_head_dim=576, use_recurrent_state=False,
         use_ssm_cache=False,
         dtype=torch.bfloat16, vocab_size=1000, requires_mrope_buffer=True,
-        build_repetition_penalty_mask=lambda seqs, ids, rows, penalties: None,
+        penalty_pool=SimpleNamespace(gather=lambda seqs, ids, rows, penalties: None),
     )
     return InputData(True, mm, max_len, max_running_seqs=max_rows)
 

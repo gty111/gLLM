@@ -742,7 +742,8 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
 
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
     from staged_steps import RecordedInputData as InputData, arena_for
-    from gllm.runtime.memory_manager import MemoryManager, Segment, SSMSegment
+    from gllm.runtime.cache_segments import Segment, SSMSegment
+    from gllm.runtime.memory_manager import MemoryManager
     from gllm._worker import Request
 
     torch.manual_seed(71)
