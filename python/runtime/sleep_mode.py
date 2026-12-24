@@ -138,7 +138,10 @@ class SleepAllocator:
         self._host_ptr: Optional[int] = None
         self._host_size = 0
 
-        # Keep the ctypes trampolines alive for the life of the process.
+        # PyTorch calls back until the process ends, also while the garbage
+        # collector takes the interpreter's last objects apart: an extra
+        # reference keeps it off this one and the trampolines.
+        ctypes.pythonapi.Py_IncRef(ctypes.py_object(self))
         self._alloc_cb = _ALLOC_FN(self._malloc)
         self._free_cb = _FREE_FN(self._free)
         alloc_ptr = ctypes.cast(self._alloc_cb, ctypes.c_void_p).value
@@ -200,12 +203,12 @@ class SleepAllocator:
             logger.exception("sleep-mode allocation of %d bytes failed", size)
             return None
 
-    def _free(self, ptr, size, device, stream):
-        allocations = self.__dict__.get("_allocations")
-        if sys.is_finalizing() or allocations is None:
-            # Process or allocator teardown: the driver releases everything
-            # with the context, and our state may already be gone.
+    def _free(self, ptr, size, device, stream, finalizing=sys.is_finalizing):
+        # At exit the driver releases everything with the context. A default
+        # argument, as this module's globals may be cleared by then.
+        if finalizing():
             return
+        allocations = self._allocations
         try:
             alloc = allocations.pop(int(ptr), None)
             if alloc is None:

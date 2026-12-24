@@ -1,5 +1,8 @@
 """GPU tests for the sleep-mode VMM allocator (gllm.runtime.sleep_mode)."""
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -156,3 +159,13 @@ def test_extend_cache_commits_one_handle_at_the_same_address():
     assert freed["kv_cache"] == final
     allocator.wake_up(["kv_cache"])
     assert int(backing[:final].max()) == 0  # discarded and zero-filled
+
+
+def test_allocator_outlives_its_references():
+    """PyTorch calls it back until the process ends: one taken apart by the
+    garbage collector at exit fails every remaining free."""
+    from gllm.runtime.sleep_mode import SleepAllocator
+
+    ref = weakref.ref(SleepAllocator())
+    gc.collect()
+    assert ref() is not None
