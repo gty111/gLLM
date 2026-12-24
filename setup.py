@@ -92,15 +92,15 @@ setup(
     },
     rust_extensions=[
         RustExtension(
-            "gllm._engine_core",
-            path="rust/engine_core/Cargo.toml",
+            "gllm._worker",
+            path="rust/worker/Cargo.toml",
             binding=Binding.PyO3,
-            features=["python", "pyo3/extension-module"],
+            features=["pyo3/extension-module"],
             py_limited_api=True,
             debug=False,
         ),
         RustExtension(
-            "gllm._offline_tokenizer",
+            "gllm._frontend",
             path="rust/frontend/Cargo.toml",
             binding=Binding.PyO3,
             features=["python", "pyo3/extension-module"],
@@ -121,10 +121,10 @@ setup(
             path="rust/frontend/Cargo.toml",
             debug=False,
         ),
-        # The discovery registry of encoder disaggregation (rust/frontend).
+        # The discovery registry of encoder disaggregation (rust/disagg).
         RustBin(
             "gllm-discovery",
-            path="rust/frontend/Cargo.toml",
+            path="rust/disagg/Cargo.toml",
             debug=False,
         ),
     ],

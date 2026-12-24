@@ -276,12 +276,26 @@ class Qwen2Model(nn.Module):
         if is_last_pp_rank():
             self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, input_data: InputData, hidden_states=None, residual=None):
+    def forward(
+        self,
+        input_data: InputData,
+        hidden_states=None,
+        residual=None,
+        deepstack_input_embeds=None,
+    ):
+        """``deepstack_input_embeds``: visual features to add after the first
+        layers, one tensor per layer."""
         if is_first_pp_rank() and hidden_states is None:
             hidden_states = self.embed_tokens(input_data.get_tokens())
-        for i in range(len(self.layers)):
-            layer = self.layers[i]
+        deepstack = deepstack_input_embeds or {}
+        for layer_idx, layer in enumerate(self.layers, self.start_layer):
             hidden_states, residual = layer(input_data, hidden_states, residual)
+            embeds = deepstack.get(f"deepstack_input_embeds_{layer_idx}")
+            if embeds is not None:
+                # Into the residual, which every rank holds in full. The hidden
+                # states may still be a per-rank partial, and the all-reduce
+                # would then count the features ``tp_size`` times.
+                residual = residual + embeds
         if is_last_pp_rank():
             hidden_states, _ = maybe_fused_norm(
                 hidden_states, residual, self.norm, self._fuse_tail

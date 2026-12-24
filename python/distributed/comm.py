@@ -1,12 +1,24 @@
-import queue
-import threading
-from typing import Dict, List, Optional
+"""The sockets between a replica's workers and its front end.
 
-import zmq
+``connect`` sets up a rank's ends (``gllm._worker.Pull`` / ``Push``) for the
+worker loop, which does all the sending and receiving
+(``rust/worker/src/first_stage.rs`` and ``later_stage.rs``). A receiver binds
+and a sender connects:
 
-from gllm.distributed import wire
+* front end -> driver: requests, aborts and commands; driver -> front end:
+  tokens. The driver is the first stage's TP rank 0, one per DP replica;
+* driver -> its TP peers: each iteration's input. It goes over sockets and not
+  NCCL, whose broadcasts would share NVLink with the model's all-reduces;
+* a first-stage rank -> the same TP rank of every later stage: its plans;
+* the last stage's TP rank 0 -> driver: logprobs. Sampled tokens stay on the
+  device.
+"""
+
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+from gllm._worker import Pull, Push
 from gllm.distributed.parallel_state import (
-    get_output_rank,
     get_pp_rank,
     get_pp_size,
     get_rank,
@@ -16,444 +28,78 @@ from gllm.distributed.parallel_state import (
     recv_obj_list,
     send_obj_list,
 )
-from gllm.runtime.sequence import GenerationSequence
-from gllm.utils import make_pull_random, make_socket
-
-_SHUTDOWN = object()  # sentinel pushed onto a sender queue to drain it
 
 
-class IPCPackage:
-    def __init__(self, schedule_lists: List[GenerationSequence]):
-        # front-end => worker
-        self.log = True
-        self.schedule_lists = schedule_lists
-        self.abort_ids = []  # seq_ids to abort
-        # The driver's decisions about output constraints, by seq_id: refused
-        # requests, requests of this package held back until their grammar is
-        # compiled, and requests held earlier whose grammar is now ready.
-        self.refused = []
-        self.held = []
-        self.ready = []
-        self.control_cmd = None  # optional control command (e.g., start/stop profile)
-        # ``control_cmd_code`` and ``control_data`` are populated by the
-        # rank-0 worker before it broadcasts an :class:`IPCPackage` to its
-        # TP peers via :meth:`zmqComm.send_input_to_tp`. They carry
-        # the post-translation form of ``control_cmd`` (e.g. the
-        # profile_session_dir) so that every TP rank applies an
-        # *identical* command -- otherwise each rank would mint its own
-        # ``time.time()``-based dir and the per-rank traces would
-        # scatter across N session folders. ``control_cmd`` (the raw
-        # string) is dropped on the worker after translation; only the
-        # code/data pair survives the broadcast.
-        self.control_cmd_code = 0
-        self.control_data = None
-        # Encoder-disaggregation control events (gllm.disagg.lm_manager.
-        # DisaggEvents) generated authoritatively on TP0 and fanned out with the
-        # input so every PP=0 TP rank admits / advances disagg seqs in the same
-        # iteration. ``None`` on every non-disagg iteration / the monolith.
-        self.disagg_events = None
-        # worker => front-end
-        self.free_ids = []  # seq_ids to free
-        self.request_errors = {}  # terminal per-request capacity errors
-        # Error code per ``request_errors`` entry; absent means capacity.
-        self.request_error_codes = {}
-        # seq_id -> (cached, newly cached) prompt tokens, with the first token.
-        self.prompt_cache = {}
-        self.act_schedule_ids = []
-        self.next_tokens = []
-        # Per-token logprobs aligned with ``next_tokens`` (one entry per acted
-        # seq). Each entry is ``(sampled_logprob, top_ids, top_vals)`` or
-        # ``None`` when the seq did not request logprobs. Empty on the common
-        # (no-logprobs) path so it adds nothing to the encoded payload.
-        self.logprobs = []
-        # Prompt-token logprobs, keyed by seq_id, sent once when a seq finishes
-        # prefill. Each value is a list
-        # (per prompt position: ``None`` or ``(token_id, logprob, ids, vals)``).
-        self.prompt_logprobs = {}
-        # Sleep-mode command result (dict) from a column driver; ``None`` on
-        # every ordinary output package.
-        self.control_ack = None
+@dataclass
+class Links:
+    """One rank's ends; those it has no part in stay unset."""
 
-    def is_input_empty(self) -> bool:
-        """True iff this package carries no front-end => worker work.
-
-        Used by the TP broadcast fast-path to skip the
-        ``broadcast_object_list`` call on iters with no new requests /
-        aborts / control commands (the steady-state decode case, where
-        99 %+ of iters have nothing to send).
-        """
-        return (
-            len(self.schedule_lists) == 0
-            and len(self.abort_ids) == 0
-            and not (self.refused or self.held or self.ready)
-            and self.control_cmd_code == 0
-        )
+    requests: Optional[Pull] = None
+    output: Optional[Push] = None
+    peers: List[Push] = field(default_factory=list)
+    driver: Optional[Pull] = None
+    stages: List[Push] = field(default_factory=list)
+    # A later stage's messages from the first one.
+    plans: Optional[Pull] = None
+    # The driver's receiving end, or the last stage's sending one.
+    logprobs: object = None
 
 
-class zmqComm:
-    def __init__(
-        self,
-        host_addr,
-        launch_mode,
-        master_addr,
-        schedule_path,
-        output_path,
-        token_path,
-        dp_rank=0,
-        dp_size=1,
-    ):
-        self.host_addr = host_addr
-        self.master_addr = master_addr
-        self.launch_mode = launch_mode
-        self.schedule_path = schedule_path
-        self.output_path = output_path
-        self.token_path = token_path
-        # Data-parallel (DP) attention. When ``dp_size > 1`` the engine runs
-        # ``dp_size`` independent full-model replicas. Each replica binds its
-        # *own* request PULL socket (``schedule_path_dp{r}``), which the front
-        # end pushes to; outputs fan in to the front end's single output PULL.
-        self.dp_rank = dp_rank
-        self.dp_size = dp_size
+class _Paths:
+    """Fixed socket paths: every worker runs on this node."""
 
-    def init(self):
-        self.ctx = zmq.Context()
-        # Persistent zmq-sender threads keyed by socket. See ``_get_sender``
-        # for why we avoid the prior fresh-thread-per-send pattern.
-        self._senders: Dict["zmq.Socket", "queue.SimpleQueue"] = {}
+    def __init__(self, schedule_path, token_path):
+        self.schedule_path, self.token_path = schedule_path, token_path
 
-        # Worker socket layout: every PP-0 TP rank is a *column driver*. Column
-        # ``k`` consists of (PP=0,TP=k), (PP=1,TP=k), ..., (PP=N-1,TP=k);
-        # the driver runs its own deterministic scheduler and only sends
-        # ``wire.StagePayload`` to *its own column's* PP-other ranks. New
-        # requests / aborts / control commands arrive at rank 0 from the
-        # frontend and are fanned out to PP=0 TP peers via zmq PUSH/PULL
-        # (:meth:`send_input_to_tp`). The fan-out deliberately avoids
-        # NCCL: a NCCL broadcast shares NVLink with the model's per-layer
-        # all-reduce and produced 5-9 ms decode-AR tail spikes on ~1 % of
-        # decode iters; zmq stays on the CPU and never touches NVLink.
-        # The last stage sends logprobs back to its column driver over the
-        # token socket; sampled tokens stay on the device.
-        #
-        # For PP=1 (overlap path) the per-column structure collapses
-        # cleanly: ``schedule_other_sockets`` is empty, no tokens leg,
-        # and the per-iter input zmq fan-out alone handles every
-        # cross-rank message.
-        rank = get_rank()
-        pp_rank = get_pp_rank()
-        tp_rank = get_tp_rank()
-        pp_size = get_pp_size()
-        tp_size = get_tp_size()
+    def plans(self, rank) -> str:
+        return f"{self.schedule_path}_{rank}"
 
-        # The frontend driver is PP=0 TP=0. Non-DP: that's global rank 0 (the
-        # sole poller, unchanged). DP+EP: each DP group's tp_rank==0 is a
-        # driver, so there are ``dp_size`` drivers, each binding a *distinct*
-        # request path (``schedule_path_dp{dp_rank}``); the frontend keeps one
-        # PUSH per DP group pointed at these paths.
-        if pp_rank == 0 and tp_rank == 0:
-            req_path = self.schedule_path
-            if self.dp_size > 1:
-                req_path = f"{self.schedule_path}_dp{self.dp_rank}"
-            self.request_socket = make_socket(self.ctx, req_path, zmq.PULL)
-            self.output_socket = make_socket(self.ctx, self.output_path, zmq.PUSH)
-            if pp_size > 1:
-                # last-stage output_rank => this column's PP=0 driver : next
-                # tokens (single PULL, broadcast inside the stage-0 TP group
-                # below). DP+PP: each DP group is an independent replica, so the
-                # token leg is keyed per DP group (``token_path_dp{d}``) -- group
-                # ``d``'s last stage pushes to group ``d``'s PP=0 driver.
-                tok_path = self.token_path
-                if self.dp_size > 1:
-                    tok_path = f"{self.token_path}_dp{self.dp_rank}"
-                if self.launch_mode == "normal":
-                    self.token_socket = make_socket(
-                        self.ctx, tok_path, zmq.PULL
-                    )
-                else:
-                    # The port goes to the output rank once this rank has
-                    # received the PP-other ranks' addresses below: the
-                    # output rank is one of them and sends its address first.
-                    self.token_socket, port_token = make_pull_random(
-                        self.ctx, self.master_addr
-                    )
+    def peer(self, rank) -> str:
+        return f"{self.schedule_path}_tpinput_{rank}"
 
-        # Every PP-0 rank becomes a column driver. For ``pp_size == 1``
-        # the loop is empty, ``schedule_other_sockets`` stays an empty
-        # list, and the schedule send paths short-circuit -- exactly
-        # what we want for the overlap path.
-        #
-        # On top of the column-driver fan-out (rank 0 -> PP-other in
-        # the same column) we also need a *PP-0 TP fan-out* so that
-        # rank 0 can ship the front-end :class:`IPCPackage` to every
-        # peer column driver (PP=0 TP=k for k>0). That used to ride
-        # NCCL but now goes over zmq for the NVLink-contention reason
-        # documented above. ``_input_tp_sockets`` is the rank-0 send
-        # side; ``_input_tp_recv_socket`` is the per-peer recv side.
-        self._input_tp_sockets: List[zmq.Socket] = []
-        self._input_tp_recv_socket: Optional[zmq.Socket] = None
-        if pp_rank == 0:
-            self.schedule_other_sockets: List[zmq.Socket] = []
-            # Ranks per pipeline stage. DP+PP: a stage is a ``dp x tp`` grid, so
-            # this column's PP-other rank at stage ``pp`` sits ``pp * stage_size``
-            # above this driver's global rank (same ``(dp, tp)`` position).
-            stage_size = self.dp_size * tp_size
-            if pp_size > 1:
-                if self.launch_mode == "normal":
-                    for pp in range(1, pp_size):
-                        target_rank = pp * stage_size + rank
-                        socket = make_socket(
-                            self.ctx,
-                            f"{self.schedule_path}_{target_rank}",
-                            zmq.PUSH,
-                        )
-                        self.schedule_other_sockets.append(socket)
-                else:
-                    for pp in range(1, pp_size):
-                        target_rank = pp * stage_size + rank
-                        # The PULL binder (target) picks a free port and sends
-                        # back its (addr, port); we just connect to it.
-                        info = [None, None]
-                        recv_obj_list(info, target_rank)
-                        addr_each, port_each = info
-                        socket = make_socket(
-                            self.ctx,
-                            f"tcp://{addr_each}:{port_each}",
-                            zmq.PUSH,
-                        )
-                        self.schedule_other_sockets.append(socket)
-            # PP-0 TP fan-out (replaces the NCCL flag broadcast in
-            # :meth:`send_input_to_tp`). For tp_size==1 the
-            # broadcast short-circuits and we never touch any of
-            # these sockets, so skip the setup entirely.
-            if tp_size > 1:
-                if tp_rank == 0:
-                    # Each DP group's tp_rank==0 fans out to *its own* TP peers
-                    # (global ranks ``rank+1 .. rank+tp_size-1``). For the
-                    # non-DP case ``rank == 0`` so this is the original
-                    # ``peer_rank = peer_tp``; for DP+TP each group's driver
-                    # targets its own peers (global ranks are unique, so the
-                    # ``_tpinput_{peer_rank}`` paths never collide across groups).
-                    for peer_tp in range(1, tp_size):
-                        peer_rank = rank + peer_tp
-                        if self.launch_mode == "normal":
-                            socket = make_socket(
-                                self.ctx,
-                                f"{self.schedule_path}_tpinput_{peer_rank}",
-                                zmq.PUSH,
-                            )
-                        else:
-                            # The PULL peer picks a free port and sends back its
-                            # (addr, port); we just connect to it.
-                            info = [None, None]
-                            recv_obj_list(info, peer_rank)
-                            addr_each, port_each = info
-                            socket = make_socket(
-                                self.ctx,
-                                f"tcp://{addr_each}:{port_each}",
-                                zmq.PUSH,
-                            )
-                        self._input_tp_sockets.append(socket)
-                else:
-                    if self.launch_mode == "normal":
-                        self._input_tp_recv_socket = make_socket(
-                            self.ctx,
-                            f"{self.schedule_path}_tpinput_{rank}",
-                            zmq.PULL,
-                        )
-                    else:
-                        # Bind a free port and hand (addr, port) to rank 0.
-                        self._input_tp_recv_socket, port_input = make_pull_random(
-                            self.ctx, self.host_addr
-                        )
-                        send_obj_list([self.host_addr, port_input], 0)
-            if pp_rank == 0 and tp_rank == 0 and pp_size > 1 and self.launch_mode != "normal":
-                send_obj_list([port_token], get_output_rank())
-        else:
-            # PP-other rank: pull from its own column driver
-            # (rank ``tp_rank`` on PP=0).
-            if self.launch_mode == "normal":
-                self.schedule_socket = make_socket(
-                    self.ctx, f"{self.schedule_path}_{rank}", zmq.PULL
-                )
-            else:
-                # Bind a free port and hand (addr, port) to the column driver.
-                self.schedule_socket, port_schedule = make_pull_random(
-                    self.ctx, self.host_addr
-                )
-                send_obj_list([self.host_addr, port_schedule], tp_rank)
 
-        if is_output_rank() and pp_size != 1:
-            # output_rank (last-PP TP=0) => this column's PP=0 driver : tokens.
-            # DP+PP keys the leg per DP group (see the PP=0 PULL bind above).
-            tok_path = self.token_path
-            if self.dp_size > 1:
-                tok_path = f"{self.token_path}_dp{self.dp_rank}"
-            if self.launch_mode == "normal":
-                self.token_socket = make_socket(self.ctx, tok_path, zmq.PUSH)
-            else:
-                port_token = [None]
-                recv_obj_list(port_token, 0)
-                self.token_socket = make_socket(
-                    self.ctx,
-                    f"tcp://{self.master_addr}:{port_token[0]}",
-                    zmq.PUSH,
-                )
+def _bind(host, dst) -> Pull:
+    """Bind a free port and tell ``dst``, which connects to it, the address."""
+    link = Pull(f"tcp://{host}:0")
+    send_obj_list([f"tcp://{host}:{link.port}"], dst)
+    return link
 
-    def send_logprobs(self, logprobs: "wire.StageLogprobs") -> None:
-        """The last stage's logprobs of one step, back to the first stage."""
-        self.token_socket.send(wire.encode_raw(logprobs), copy=False)
 
-    def recv_logprobs(self) -> "wire.StageLogprobs":
-        """Block for the last stage's next :meth:`send_logprobs`."""
-        return wire.decode_stage_logprobs(self.token_socket.recv(copy=False).buffer)
+def _connect(src) -> Push:
+    """Connect to the address ``src`` sends (:func:`_bind`)."""
+    address = [None]
+    recv_obj_list(address, src)
+    return Push(address[0])
 
-    def send_output(self, output):
-        self.output_socket.send(wire.encode_output(output), copy=False)
 
-    def send_output_bytes(self, data: bytes):
-        """An output message already encoded (see ``wire.encode_output``)."""
-        self.output_socket.send(data, copy=False)
+def connect(host_addr, launch_mode, master_addr, schedule_path, output_path, token_path,
+            dp_rank=0, dp_size=1) -> Links:
+    """This rank's links. Collective: on several nodes the ranks exchange
+    their addresses, in the order the code below has."""
+    rank, pp_rank, pp_size = get_rank(), get_pp_rank(), get_pp_size()
+    tp_rank, tp_size = get_tp_rank(), get_tp_size()
+    # A stage is a ``dp x tp`` grid: the same position of stage ``pp`` sits
+    # ``pp * stage_size`` ranks above the first stage's.
+    stage_size = dp_size * tp_size
+    suffix = f"_dp{dp_rank}" if dp_size > 1 else ""
+    local = _Paths(schedule_path, token_path + suffix) if launch_mode == "normal" else None
+    links = Links()
+    if pp_rank > 0:
+        links.plans = Pull(local.plans(rank)) if local else _bind(host_addr, rank % stage_size)
+        if is_output_rank():
+            links.logprobs = Push(local.token_path) if local else _connect(rank % stage_size)
+        return links
 
-    def _get_sender(self, socket: "zmq.Socket") -> "queue.SimpleQueue":
-        """Return a persistent FIFO whose thread encodes payloads and ships
-        them to ``socket``.
-
-        Originally we spun up a fresh sending ``threading.Thread`` for every
-        send. Profiler showed ~205 us per ``threading.start()`` call
-        and ~28 ms / run of pure thread-creation overhead (Qwen3-0.6B TP=2,
-        137 batches, two sends per batch). Replacing those one-shot threads
-        with one long-lived sender per socket drops each send to a
-        ``SimpleQueue.put`` (~1 us) and also makes the zmq usage thread-safe
-        by construction -- zmq sockets are not safe to share across threads
-        and the previous design relied on each one-shot send finishing before
-        the next batch's send happened, which was racy under load.
-
-        The sender thread is daemon=True so it dies with the process; we
-        deliberately don't bother with a graceful shutdown path because
-        worker processes exit via SIGTERM today.
-        """
-        sender = self._senders.get(socket)
-        if sender is not None:
-            return sender
-        q: "queue.SimpleQueue" = queue.SimpleQueue()
-
-        def _run() -> None:
-            while True:
-                payload = q.get()
-                if payload is _SHUTDOWN:
-                    return
-                try:
-                    socket.send(wire.encode_raw(payload), copy=False)
-                except Exception:
-                    # Mirror the prior fire-and-forget behaviour: a failing
-                    # send used to crash a one-shot thread silently. Don't
-                    # take down the whole sender on a single bad send.
-                    pass
-
-        t = threading.Thread(target=_run, daemon=True, name="zmq-sender")
-        t.start()
-        self._senders[socket] = q
-        return q
-
-    def send_schedule_payload(
-        self,
-        payload: "wire.StagePayload",
-    ):
-        """Ship one :class:`~gllm.distributed.wire.StagePayload` to this
-        column's PP-other ranks (encoded on the sender thread).
-
-        With the per-column scheduler design each PP-0 TP rank runs its
-        own deterministic scheduler and fans new front-end work out via
-        :meth:`send_input_to_tp`. The only zmq schedule traffic that
-        remains is the PP=0 TP=k -> PP=p TP=k path for ``p > 0``, which
-        still benefits from the delta-style payload because we don't have
-        a CPU-side group covering "this column" cheaply.
-
-        Callers must be PP=0 ranks (see :meth:`init`); we no longer
-        differentiate "first PP" vs "other PP" follower groups because
-        each PP-0 rank only owns one set of sockets (its own column's
-        PP-other followers).
-        """
-        if payload.is_empty():
-            return
-        if not getattr(self, "schedule_other_sockets", None):
-            return
-        for socket in self.schedule_other_sockets:
-            self._get_sender(socket).put(payload)
-
-    def broadcast_control_cmd(
-        self, control_cmd_code: int, profile_session_dir: Optional[str] = None
-    ):
-        """Ship an empty-schedule payload to this column's PP-other ranks.
-
-        Used by the profiler-start/stop plumbing on each PP-0 TP rank
-        (every column driver fires this independently after the
-        :meth:`send_input_to_tp` step in the schedule loop has
-        agreed that a control command needs forwarding to PP-other
-        followers). For PP=1 the socket list is empty and this is a
-        no-op.
-        """
-        payload = wire.StagePayload(
-            control_cmd=control_cmd_code,
-            control_data=profile_session_dir,
-        )
-        if not getattr(self, "schedule_other_sockets", None):
-            return
-        for socket in self.schedule_other_sockets:
-            self._get_sender(socket).put(payload)
-
-    # ------------------------------------------------------------------
-    # zmq-backed PP=0 TP-group input broadcast (column-driver path)
-    # ------------------------------------------------------------------
-    #
-    # Every PP=0 TP rank runs its own scheduler (column driver) and
-    # therefore needs the exact same stream of front-end => worker
-    # messages (new requests, aborts, control commands). Rank-0 polls
-    # the front-end zmq socket, aggregates whatever is waiting into a
-    # single :class:`IPCPackage`, and ships that to its peer column
-    # drivers via the dedicated zmq fan-out set up in :meth:`init`
-    # (zmq, not NCCL, for the NVLink-contention reason documented there).
-    #
-    # Determinism rule: every PP=0 TP rank MUST call this every iteration
-    # in the same order. Rank 0 sends EXACTLY ONE message per iter (possibly
-    # the empty one); peers block-recv exactly once. Skipping the call would
-    # desync the column-driver schedulers across TP ranks.
-
-    def send_input_to_tp(self, parts) -> None:
-        """Rank-0-driven fan-out of one iteration's input to PP=0 TP peers.
-
-        Single-shot zmq PUSH/PULL of the message ``parts`` (see
-        ``gllm.workers.worker._pack_tp_input``): the driver sends exactly one
-        message per peer per iteration, possibly the empty one, so the peers
-        stay in lockstep without any per-iter NCCL traffic.
-
-        Caller contract: every PP=0 TP rank calls this (the driver) or
-        :meth:`recv_input_from_tp` (a peer) every iteration in the same
-        order; PP-other ranks never do (their column gets updates over
-        :meth:`send_schedule_payload`). See the section comment above for
-        why this does not ride NCCL.
-        """
-        for sock in self._input_tp_sockets:
-            sock.send_multipart(parts, copy=False)
-
-    def recv_input_from_tp(self):
-        """A peer's blocking receive of the driver's :meth:`send_input_to_tp`."""
-        return self._input_tp_recv_socket.recv_multipart(copy=False)
-
-    def recv_schedule_payload(self) -> Optional["wire.StagePayload"]:
-        if self.schedule_socket.poll(timeout=0) != 0:
-            return wire.decode_stage_payload(self.schedule_socket.recv(copy=False).buffer)
-        return None
-
-    def wait_for_input(self, timeout_ms: int) -> None:
-        """Block until front-end input is waiting or ``timeout_ms`` passes."""
-        self.request_socket.poll(timeout=timeout_ms)
-
-    def wait_for_schedule_payload(self, timeout_ms: int) -> None:
-        """Block until a schedule payload is waiting or ``timeout_ms`` passes."""
-        self.schedule_socket.poll(timeout=timeout_ms)
-
-    def recv_input_frame(self):
-        """The next front-end message (undecoded), or ``None``."""
-        if self.request_socket.poll(timeout=0) != 0:
-            return self.request_socket.recv(copy=False).buffer
-        return None
+    if tp_rank == 0:
+        links.requests = Pull(schedule_path + suffix)
+        links.output = Push(output_path)
+    later = [pp * stage_size + rank for pp in range(1, pp_size)]
+    links.stages = [Push(local.plans(r)) if local else _connect(r) for r in later]
+    if tp_rank > 0:
+        links.driver = Pull(local.peer(rank)) if local else _bind(host_addr, rank - tp_rank)
+        return links
+    peers = range(rank + 1, rank + tp_size)
+    links.peers = [Push(local.peer(r)) if local else _connect(r) for r in peers]
+    if pp_size > 1:
+        links.logprobs = Pull(local.token_path) if local else _bind(master_addr, later[-1])
+    return links

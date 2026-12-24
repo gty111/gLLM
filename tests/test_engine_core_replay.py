@@ -613,7 +613,7 @@ def test_host_buffers_collect_like_lists(spec_k):
     _check_oracle(traces[1], specs)
     assert traces[0].events == traces[1].events
     assert traces[0].packages == traces[1].packages
-    from gllm.distributed.wire import decode_output
+    from frontend_wire import decode_output
 
     sent = [lp for data in traces[1].packages for lp in (decode_output(data).logprobs or []) if lp]
     assert sent, "no sampled-token logprobs reached the front end"

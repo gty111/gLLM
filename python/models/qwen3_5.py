@@ -24,7 +24,7 @@ Architectural cheat-sheet (Qwen3.5-0.8B config):
       out     = out_proj(norm)
 
   ``conv_state`` (Cin, kernel) and ``ssm_state`` (Nv, Hk, Hv) live in the
-  :class:`gllm.runtime.memory_manager.SSMSegment` arena view; each row's
+  :class:`gllm.runtime.cache_segments.SSMSegment` arena view; each row's
   block comes from the engine core's plan (``recurrent_state_slot_per_seq``).
 * Some checkpoints ship an ``mtp.*`` multi-token-prediction head for
   speculative decoding; gllm does not load or run it yet (only ``model.*``
@@ -92,7 +92,7 @@ from gllm.layers.ops.mtp_embed_norm import (
 from gllm.layers.ops.output_gate import sigmoid_output_gate
 from gllm.layers.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 from gllm.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
-from gllm.runtime.memory_manager import SSMCacheConfig
+from gllm.runtime.cache_config import SSMCacheConfig
 from gllm.models.qwen2 import Qwen2MLP
 from gllm.models.qwen2_moe import Qwen2MoeSparseMoeBlock
 from gllm.models.weight_utils import (
@@ -237,7 +237,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     ``A_log``, ``dt_bias``, ``norm``, ``out_proj``. The actual recurrence
     runs on the vendored FLA Triton kernels at
     :mod:`gllm.layers.ops.fla`. State lives in the
-    :class:`gllm.runtime.memory_manager.SSMSegment` arena view, addressed via
+    :class:`gllm.runtime.cache_segments.SSMSegment` arena view, addressed via
     ``input_data.get_recurrent_state_slot_per_seq()``.
     """
 
@@ -620,7 +620,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 checkpoints=checkpoints,
             ).reshape(seq_len, self.tp_num_v_heads, self.head_v_dim)
         g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
-        core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
+        core_attn_out = chunk_gated_delta_rule(
             q=qd,
             k=kd,
             v=vd,
@@ -630,14 +630,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             initial_state_indices=cache_indices,
             cu_seqlens=query_start_loc,
             scale=self._scale,
-            head_first=False,
             use_qk_l2norm_in_kernel=True,
             checkpoints=checkpoints,
-        )[:2]
-        if last_recurrent_state is not None:
-            ssm_state[cache_indices] = last_recurrent_state.to(
-                ssm_state.dtype, copy=False
-            )
+        )
         core_attn_out = core_attn_out.reshape(
             seq_len, self.tp_num_v_heads, self.head_v_dim
         )
@@ -1595,8 +1590,10 @@ class Qwen3_5Model(nn.Module):
                 deepstack_input_embeds is not None
                 and f"deepstack_input_embeds_{global_idx}" in deepstack_input_embeds
             ):
-                hidden_states = (
-                    hidden_states
+                # Into the residual: the hidden states may still be a per-rank
+                # partial, which the coming all-reduce would add up.
+                residual = (
+                    residual
                     + deepstack_input_embeds[f"deepstack_input_embeds_{global_idx}"]
                 )
 

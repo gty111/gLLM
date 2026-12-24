@@ -124,7 +124,7 @@ host memory and decodes only the gathered rows on the GPU.
   and MTP. Penalties and grammar are applied before argmax.
 
 Generic layers live in `layers/hyper_connection.py`, `layers/position_learning.py`,
-`layers/attention/{qsa,paged_sparse}.py`, `layers/attention/sparse/` and
+`layers/attention/paged_sparse.py`, `layers/attention/sparse/` and
 `layers/ops/{hyper_connection,qsa,state_snapshot}.py`.
 There are no model-named directories under `layers`.
 
@@ -256,7 +256,7 @@ logits. MTP tests compare logits and accepted states numerically rather than
 requiring whole generated paragraphs to be identical across modes.
 
 ```bash
-python -m pytest tests/test_qwen4_exp*.py tests/test_output_budget.py -q
+python -m pytest tests/test_qwen4_exp*.py tests/test_greedy_sampling.py -q
 
 GLLM_FLASH_NEXT_CHECKPOINT=/path/to/bf16/snapshot python -m pytest tests/test_qwen4_exp.py -q
 

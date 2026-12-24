@@ -47,7 +47,6 @@ from sgl_kernel import (
 from gllm.layers.ops.cache_kernels import (
     concat_and_cache_mla as _triton_concat_and_cache_mla,
     concat_and_cache_mla_fp8 as _triton_concat_and_cache_mla_fp8,
-    dequant_mla_fp8_flat as _triton_dequant_mla_fp8_flat,
     dequant_mla_fp8_slots as _triton_dequant_mla_fp8_slots,
     gather_and_dequant_mla_fp8 as _triton_gather_and_dequant_mla_fp8,
     gather_and_maybe_dequant_cache as _triton_gather_and_maybe_dequant_cache,
@@ -58,8 +57,8 @@ from gllm.layers.ops.batched_rotary_kernel import (
     batched_rotary_embedding as _triton_batched_rotary_embedding,
 )
 from gllm.layers.ops.gemma_rmsnorm import (
-    gemma_fused_add_rms_norm_reference_reduction as _triton_gemma_fused_add_rms_norm,
-    gemma_rms_norm_reference_reduction as _triton_gemma_rms_norm,
+    gemma_fused_add_rms_norm as _triton_gemma_fused_add_rms_norm,
+    gemma_rms_norm as _triton_gemma_rms_norm,
 )
 from gllm.layers.ops.silu_and_mul import silu_and_mul as _triton_silu_and_mul
 
@@ -152,22 +151,6 @@ def gather_and_dequant_mla_fp8(
     )
 
 
-def dequant_mla_fp8_flat(
-    src_cache: torch.Tensor,
-    kv_lora_rank: int,
-    qk_rope_head_dim: int,
-) -> torch.Tensor:
-    """Dequant the whole FP8-packed MLA cache to a flat bf16 latent buffer.
-
-    Returns ``[num_slots, kv_lora_rank + qk_rope_head_dim]`` bf16 indexed by
-    absolute physical cache slot (DeepSeek Sparse Attention prefill). See
-    :func:`gllm.layers.ops.cache_kernels.dequant_mla_fp8_flat`.
-    """
-    return _triton_dequant_mla_fp8_flat(
-        src_cache, kv_lora_rank, qk_rope_head_dim
-    )
-
-
 def dequant_mla_fp8_slots(
     src_cache: torch.Tensor,
     slot_ids: torch.Tensor,
@@ -176,8 +159,7 @@ def dequant_mla_fp8_slots(
 ) -> torch.Tensor:
     """Dequant only ``slot_ids`` of the FP8-packed MLA cache -> flat bf16 buffer.
 
-    Gather-only variant of :func:`dequant_mla_fp8_flat`: fills only the referenced
-    physical slots (DSA prefill top-k's unique slots), physical-slot-indexed. See
+    Fills only the referenced physical slots (DSA prefill top-k's unique slots), physical-slot-indexed. See
     :func:`gllm.layers.ops.cache_kernels.dequant_mla_fp8_slots`.
     """
     return _triton_dequant_mla_fp8_slots(
@@ -449,15 +431,6 @@ def moe_sum(input: torch.Tensor, output: torch.Tensor):
         # routed_scaling_factor=1.0 -> plain sum (kernel computes
         # ``out[t,d] = scale * sum_k(input[t,k,d])``).
         _sgl_moe_sum_reduce(input, output, 1.0)
-
-
-def moe_sum_reduce(
-    input: torch.Tensor,
-    output: torch.Tensor,
-    routed_scaling_factor: float = 1.0,
-):
-    """Fused sum + scale across the topk dim: output = scale * sum(input, dim=1)."""
-    _sgl_moe_sum_reduce(input, output, routed_scaling_factor)
 
 
 def moe_align_block_size(

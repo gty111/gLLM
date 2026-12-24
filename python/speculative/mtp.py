@@ -29,7 +29,7 @@ from gllm.runtime.core_plan import shared_host_plan_staging
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData, RowLayout
 from gllm.runtime.input_kernels import RowField
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
 from gllm.layers.sampling_kernels import (
     ProposalDist,
@@ -190,7 +190,7 @@ class MtpMixin:
         index = async_tensor_h2d(last.tolist(), torch.int64, hidden.device, True)
         self._mtp_seeds.record(reqs[rows].tolist(), ends.tolist(), hidden.index_select(0, index))
 
-    def prepare_input_mtp(self, seqs: List[GenerationSequence]) -> None:
+    def prepare_input_mtp(self, seqs: List[Request]) -> None:
         """Minimal prep for a fused MTP step: batch bookkeeping only.
 
         Sets just what ``step_once_mtp_async``'s gate and ``_mtp_decode`` read
@@ -485,7 +485,7 @@ class MtpMixin:
         shape the captured graph expects.
         """
         seqs = [
-            GenerationSequence(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
+            Request(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
             for i in range(nd)
         ]
         return seqs, ([ctx] * nd, [[1] * qlen] * nd)
@@ -1004,7 +1004,7 @@ class MtpMixin:
         ctx_lens = self._mtp_staged_rows(nd)[:, RowField.CTX].tolist()
         staged_plan = self._mtp_staged(nd)[0]
         self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(
-            self.memory_manager, decode_seqs, staged_plan.view("seq")[:nd],
+            self.memory_manager.penalty_pool, decode_seqs, staged_plan.view("seq")[:nd],
             staged_plan.penalty_row[:nd], staged_plan.penalty[:nd])
         self._mtp_prep_epoch += 1
 
@@ -1321,11 +1321,11 @@ class MtpMixin:
                 )
             # A request released since keeps no seed: its slot may be reused.
             keep = [i for i, seq_id in enumerate(state.seq_ids)
-                    if by_id[seq_id]._core_req is not None]
+                    if by_id[seq_id].slot is not None]
             if keep:
                 index = async_tensor_h2d(keep, torch.int64, relay_hidden.device, True)
                 self._mtp_seeds.record(
-                    [by_id[state.seq_ids[i]]._core_req for i in keep],
+                    [by_id[state.seq_ids[i]].slot for i in keep],
                     [int(contexts[i]) for i in keep], relay_hidden.index_select(0, index))
             # The GPU state resumes from the block of each request's last
             # consumed token; the engine core makes that block the first one
@@ -1333,15 +1333,3 @@ class MtpMixin:
             # from the core's order (resume column 0).
             state.reset()
         return committed
-
-
-def __getattr__(name: str):
-    # ``EmbeddingInfo`` is defined in ``gllm.multimodal.mixin`` (it is shared
-    # with the multimodal embedding cache there). Resolve it lazily so this
-    # module does not import the mixin at module level, keeping the import
-    # graph one-directional.
-    if name == "EmbeddingInfo":
-        from gllm.multimodal.mixin import EmbeddingInfo
-
-        return EmbeddingInfo
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

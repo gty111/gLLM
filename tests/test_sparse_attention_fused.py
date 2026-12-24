@@ -9,10 +9,51 @@ from gllm.layers.attention.paged_sparse import (
     select_paged_query,
     update_compressed_index,
 )
-from gllm.layers.attention.qsa import apply_indexer_rope, indexer_rotary_cache
 from gllm.layers.layernorm import GemmaRMSNorm
 from gllm.layers.ops.qsa import prepare_qsa
 from gllm.layers.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
+
+
+def indexer_rotary_cache(positions, rotary):
+    """Resolve text or T/H/W positions to the shared rotary frequency pairs."""
+    cache = rotary.cos_sin_cache[positions]
+    if positions.ndim == 1:
+        return cache
+    if positions.ndim != 2 or positions.shape[0] != 3:
+        raise ValueError("Expected text positions or three MRoPE axes")
+    if rotary.mrope_interleaved:
+        axis = rotary.interleaved_axis.view(1, -1, 1).expand(positions.shape[-1], -1, 1)
+        return cache.permute(1, 2, 0).gather(2, axis).squeeze(2)
+    cos, sin = cache.chunk(2, -1)
+    sections = rotary.mrope_section
+    return torch.cat(
+        [
+            torch.cat([part[i] for i, part in enumerate(value.split(sections, -1))], -1)
+            for value in (cos, sin)
+        ],
+        -1,
+    )
+
+
+def apply_indexer_rope(tensor, positions, rotary, *, cos_sin=None):
+    """Use the main attention's rotary frequencies with an indexer's head size.
+
+    QSA index heads use the SAME rotary dimension as main Q/K, rather than
+    applying partial_rotary_factor to the smaller indexer head dimension.
+    The initial serving path accepts logical one-dimensional text positions.
+    """
+    if tensor.shape[0] != positions.shape[-1]:
+        raise ValueError("Indexer RoPE expects one position per row")
+    dim = rotary.rotary_dim
+    if dim > tensor.shape[-1]:
+        raise ValueError("Indexer head is smaller than the shared rotary dimension")
+    cache = indexer_rotary_cache(positions, rotary) if cos_sin is None else cos_sin
+    cos, sin = cache.chunk(2, dim=-1)
+    cos, sin = cos.to(tensor.dtype).unsqueeze(1), sin.to(tensor.dtype).unsqueeze(1)
+    left, right = tensor[..., :dim].chunk(2, -1)
+    return torch.cat(
+        (left * cos - right * sin, right * cos + left * sin, tensor[..., dim:]), -1
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')

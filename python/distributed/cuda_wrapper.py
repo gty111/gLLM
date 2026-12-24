@@ -21,7 +21,6 @@ from typing import Any, Dict, List, Optional
 
 
 cudaError_t = ctypes.c_int
-cudaMemcpyKind = ctypes.c_int
 
 
 class cudaIpcMemHandle_t(ctypes.Structure):

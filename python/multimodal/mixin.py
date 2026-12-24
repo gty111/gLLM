@@ -18,7 +18,7 @@ from gllm.multimodal.batching import pack_media_items, split_media_items
 from gllm.multimodal.common import media_row_width, profile_images
 from gllm.multimodal.media import local_media
 from gllm.runtime.core_plan import MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, MM_STRAY, MM_WAITING
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 
 
 class MtpVisual(NamedTuple):
@@ -91,7 +91,7 @@ class MmMixin:
             return arena.cache(MM_EMBED)
         width = self.mm_row_width()
         dtype = self.model_loader.dtype
-        rows = rows_per_page(arena.physical_page_bytes, width, dtype)
+        rows = rows_per_page(arena.grid.page_bytes, width, dtype)
         cache = arena.register_cache(embed_layout(MM_EMBED, width, dtype, rows))
         self._mm_pool = cache.tensor("rows")
         self._mm_rows_per_slot = rows
@@ -141,7 +141,7 @@ class MmMixin:
 
     @torch.inference_mode()
     def _mm_prepare_cpu(
-        self, seqs: List[GenerationSequence], *, num_decodes: int, rows,
+        self, seqs: List[Request], *, num_decodes: int, rows,
     ) -> Dict:
         """CPU phase of :meth:`mm_prepare_inputs`.
 
@@ -173,7 +173,7 @@ class MmMixin:
         ctx = {"encodes": encodes, "ids": ids[num_decode_tokens:int(rows.qsl[-1])],
                "mm": mm, "mrope_positions": None, "num_decode_tokens": num_decode_tokens}
         if mm is None:
-            if encodes or any(getattr(seq, "_media", None) is not None
+            if encodes or any(getattr(seq, "_media", None) is not None or seq.disagg_items
                               for seq in seqs[num_decodes:]):
                 raise RuntimeError("media prefill rows without the plan's media rows")
             if self.uses_mrope:
@@ -216,7 +216,7 @@ class MmMixin:
         return torch.isin(input_ids_cpu, placeholder_token_id_cpu)
 
     def _mm_run_processor(
-        self, seq: GenerationSequence
+        self, seq: Request
     ) -> Tuple[Dict, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """The prompt's processor outputs ``(mm_input, image_grid_thw,
         video_grid_thw)``: the front end (or the encoder service's front
@@ -229,7 +229,7 @@ class MmMixin:
         return mm_input, mm_input.get("image_grid_thw"), mm_input.get("video_grid_thw")
 
     def _mm_build_is_multimodal_cpu(
-        self, seq: GenerationSequence, start: int = 0, end: Optional[int] = None
+        self, seq: Request, start: int = 0, end: Optional[int] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Build CPU IDs and placeholder mask for the requested token span.
 
@@ -242,7 +242,7 @@ class MmMixin:
         input_ids_cpu = torch.tensor(seq.token_ids[start:end], device="cpu")
         return input_ids_cpu, self._mm_placeholder_mask(input_ids_cpu)
 
-    def _mm_precompute_hash(self, seq: GenerationSequence) -> None:
+    def _mm_precompute_hash(self, seq: Request) -> None:
         """Run the processors and lay out the prompt's media items before
         the engine core admits it.
 
@@ -278,7 +278,7 @@ class MmMixin:
         mm_input, image_grid_thw, video_grid_thw = self._mm_run_processor(seq)
         input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(seq)
 
-        if self.uses_mrope and getattr(seq, "mrope_table", None) is None:
+        if self.uses_mrope and seq.mrope is None:
             raise RuntimeError(f"seq {seq.seq_id}: the front end sent no rotary table")
         seq._mm_precomputed = {
             "mm_input": mm_input,
@@ -448,7 +448,7 @@ class MmMixin:
 
     @torch.inference_mode()
     def mm_prepare_inputs(
-        self, seqs: List[GenerationSequence], *, num_decodes: int, rows,
+        self, seqs: List[Request], *, num_decodes: int, rows,
     ):
         """Prepare embeddings and positions using the caller-owned partition."""
         ctx = self._mm_prepare_cpu(seqs, num_decodes=num_decodes, rows=rows)

@@ -9,12 +9,28 @@ therefore sees a stable address even though the dynamic core ran eagerly.
 from __future__ import annotations
 
 import contextlib
+import gc
 import threading
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 import torch
 from logger import logger
+
+
+class PausedGC:
+    """Keep the garbage collector from running on its own while graphs are
+    captured. A collection may free CUDA objects in reference cycles (an old
+    graph, a tensor with pending events), and the CUDA calls that takes
+    invalidate the capture under way, at a random point."""
+
+    def __enter__(self):
+        self._enabled = gc.isenabled()
+        gc.disable()
+
+    def __exit__(self, *exc):
+        if self._enabled:
+            gc.enable()
 
 
 class PiecewiseCapture:
@@ -575,7 +591,7 @@ class PiecewiseGraphRunner:
         )
         capture = PiecewiseCapture(graph_pool=self.graph_pool)
         runtime.capture = capture
-        with runtime.activate(), capture:
+        with PausedGC(), runtime.activate(), capture:
             output = self.model(input_data, static_input)
             if output is not None:
                 if self.static_output is None:

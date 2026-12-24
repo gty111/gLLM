@@ -25,13 +25,14 @@ for supported models, launch modes, and serving examples.
 
 ## Source layout
 
-Python library sources live directly in `python/`; Rust crates live in `rust/`.
+Python library sources live directly in `python/`; Rust crates live in `rust/`,
+whose `Cargo.toml` says what each crate is for.
 The build maps `python/` to the installed `gllm` package and installs the
 `gllm-frontend` server binary (`rust/frontend`) next to the Python interpreter;
 building it needs Rust 1.95 or newer (`setup.py` refuses an older `cargo`)
 and network access for its git dependencies. Front-end changes and vLLM crate
 upgrades are checked with the scripts in `rust/frontend/parity/` (see its
-README); CI runs clippy and the unit tests on `rust/frontend`. Install the checkout in editable mode before running
+README); CI runs clippy and the unit tests on the whole workspace. Install the checkout in editable mode before running
 examples or tests; adding the repository root to `PYTHONPATH` does not install
 the package.
 

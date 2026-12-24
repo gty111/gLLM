@@ -1,14 +1,13 @@
-"""What every worker rank does besides scheduling.
+"""What every worker rank does besides running the model.
 
-The engine core (:mod:`gllm.workers.core_worker`) schedules; this base class
-brings up the rank (distributed groups, the model runner, the frontend
-sockets), receives frontend input and fans it out to the TP peers, runs
-control commands (profiler, sleep mode) and hosts encoder disaggregation's
-LM-side state. Every PP-0 TP rank runs the same loop on the same input, so
-the ranks of a stage stay in lockstep; later pipeline stages follow the
-plans their column's first-stage rank sends them.
+This base class brings up the rank (distributed groups, the model runner, the
+sockets, encoder disaggregation's receiver) and runs the commands that need
+every rank: the profiler, and sleep mode's release and restore of GPU memory.
+The loop itself, from receiving input to sending tokens, runs in Rust and
+calls back into :class:`gllm.workers.core_worker.CoreWorker`.
 """
 
+import json
 import logging
 import os
 import sys
@@ -20,8 +19,7 @@ import torch
 import torch.distributed as dist
 from logger import logger
 
-from gllm.distributed import wire
-from gllm.distributed.comm import IPCPackage, zmqComm
+from gllm.distributed import comm, wire
 from gllm.distributed.parallel_state import (
     dp_all_gather_meta,
     get_pp_group,
@@ -43,104 +41,13 @@ from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
 
 
-# Sleep mode, requested by the front end.
-# Control codes for sleep mode, next to the profiler's 1 (start) / 2 (stop).
-MEMORY_SLEEP_CMD = 3
-MEMORY_WAKE_CMD = 4
-_MEMORY_CMDS = (MEMORY_SLEEP_CMD, MEMORY_WAKE_CMD)
-# Sent by a first-stage rank to its column's later stages: start compiling the
-# grammar ``(schema, tag, stop tokens)`` of a request that will follow.
-COMPILE_GRAMMAR_CMD = 5
-# How long a request may wait for its grammar before the log says so.
-_SLOW_GRAMMAR_SECONDS = 30.0
-_MEMORY_CMD_NAMES = {"sleep": MEMORY_SLEEP_CMD, "wake_up": MEMORY_WAKE_CMD}
-
-
-def _merge_inputs(packages, translate=None) -> IPCPackage:
-    """One iteration's front-end packages as one. ``translate`` turns a
-    control command into the ``(code, data)`` every TP rank applies."""
-    cum = IPCPackage([])
-    cum.log = None
-    for pkg in packages:
-        cum.schedule_lists.extend(pkg.schedule_lists)
-        cum.abort_ids.extend(pkg.abort_ids)
-        if pkg.log is not None:
-            cum.log = pkg.log
-        if translate is not None and pkg.control_cmd is not None:
-            code, data = translate(pkg.control_cmd)
-            if code != 0:
-                cum.control_cmd_code = code
-                cum.control_data = data
-    return cum
-
-
-# TP fan-out message kinds: nothing this iteration, or the front end's own
-# frames plus the driver's decisions.
-_TP_EMPTY, _TP_FRAMES = b"", b"F"
-
-
-def _pack_tp_input(cum: Optional[IPCPackage], frames: List[bytes], media=()) -> List[bytes]:
-    """The driver's input for its TP peers, as message parts.
-
-    The front end's msgpack frames go unchanged, after a small header of what
-    the driver decided: which requests it refused, holds back or lets go (see
-    :meth:`Worker._hold_for_grammars`), the translated control command, the log flag and this iteration's
-    disaggregation events. Peers decode the frames themselves; media tensors
-    in the front end's arena are views a peer on the same node maps too. A
-    peer on another node cannot, so ``media`` lists the ``(offset, nbytes)``
-    arena ranges to send along (see :func:`wire.arena_ranges`).
-    """
-    if cum is None:
-        return [_TP_EMPTY]
-    data = cum.control_data
-    events = cum.disagg_events.to_wire() if cum.disagg_events is not None else None
-    header = [cum.refused, cum.held, cum.ready, cum.control_cmd_code,
-              list(data) if isinstance(data, tuple) else data, cum.log, events,
-              [offset for offset, _ in media]]
-    parts = [_TP_FRAMES, wire.encode_raw(header), *frames]
-    if media:
-        arena = memoryview(wire.media_arena())
-        parts.extend(arena[offset:offset + nbytes] for offset, nbytes in media)
-    return parts
-
-
-def _unpack_tp_input(parts) -> Optional[IPCPackage]:
-    """Inverse of :func:`_pack_tp_input` on received zmq frames. The
-    disaggregation events stay in their wire form (``cum.disagg_events``);
-    the worker rebuilds them against its own records."""
-    kind = parts[0].bytes
-    if kind == _TP_EMPTY:
-        return None
-    refused, held, ready, code, data, log, events, offsets = wire.decode_raw(parts[1].buffer)
-    frames = parts[2:len(parts) - len(offsets)]
-    # Writable copies, like the arena the front end's views come from.
-    arena = {
-        offset: bytearray(part.buffer)
-        for offset, part in zip(offsets, parts[len(parts) - len(offsets):])
-    } if offsets else None
-    cum = _merge_inputs([wire.decode_input(f.buffer, arena) for f in frames])
-    cum.refused, cum.held, cum.ready = refused, held, ready
-    cum.control_cmd_code = code
-    cum.control_data = tuple(data) if code in _MEMORY_CMDS else data
-    cum.log = log
-    cum.disagg_events = events
-    return cum
-
-
 class Worker(TorchProfilerMixin):
-    # Sleep/wake command received from the frontend, executed by
-    # ``_maybe_run_memory_cmd`` once this column has no work in flight.
-    _pending_memory_cmd = None
-    # Requests held back until their grammar is compiled, by seq_id. The same
-    # on every rank of the first stage.
-    _compiling = None
     # Path of the front end's media arena (set by ``gllm.engine.llm.build_worker``).
     media_arena = None
-    # Encoder-disaggregation coordinator (PP0 TP0 of an LM node only).
-    _disagg_coord = None
-    # A TP peer's disaggregated requests awaiting admission, by seq_id: the
-    # records the coordinator's admissions are rebuilt from.
-    _disagg_pending = None
+    # Encoder disaggregation on an LM node: this rank's NIXL receiver over the
+    # cache arena (every first-stage TP rank), and the control plane (TP0).
+    _disagg_recv = None
+    _control_plane = None
 
     def __init__(
         self,
@@ -149,7 +56,8 @@ class Worker(TorchProfilerMixin):
         local_rank,
         pp_rank,
         tp_rank,
-        comm: zmqComm,
+        socket_paths,
+        host_addr,
         mp_alive,
         mp_load_progress,
     ):
@@ -163,7 +71,8 @@ class Worker(TorchProfilerMixin):
         self.use_ep = config.use_ep
         self.master_addr = config.master_addr
         self.master_port = config.master_port
-        self.comm = comm
+        self.socket_paths = socket_paths
+        self.host_addr = host_addr
         self.mp_alive = mp_alive
         self.mp_load_progress = mp_load_progress
         self.assigned_layers = config.assigned_layers
@@ -173,15 +82,6 @@ class Worker(TorchProfilerMixin):
         # pickled here from the parent across the spawn boundary; ``None`` on the
         # monolith path.
         self.disagg_config = config.disagg_config
-        # Encoder-disaggregation LM-side state, built lazily in :meth:`init` when
-        # ``disagg_config.is_lm`` is set. ``_disagg_recv`` (the per-rank NIXL
-        # receiver over the cache arena) lives on *every* PP0 TP rank; ``_disagg_coord`` (the TP0
-        # control plane) lives only on TP0 (== rank 0). ``_is_disagg_lm`` is the
-        # cheap per-iter routing flag (true on every column). All ``None`` /
-        # False on the monolith.
-        self._disagg_recv = None
-        self._disagg_coord = None
-        self._is_disagg_lm = False
         self.init_profiler_state()
 
     def init_logger(self):
@@ -254,7 +154,10 @@ class Worker(TorchProfilerMixin):
         self.rank = get_rank()
         torch.cuda.set_device(f"cuda:{self.local_rank}")
 
-        self.comm.init()
+        self.links = comm.connect(
+            self.host_addr, self.config.launch_mode, self.master_addr, *self.socket_paths,
+            dp_rank=self.dp_rank, dp_size=self.dp_size,
+        )
 
         # Bring up the custom NVLink-P2P all-reduce path before the model
         # runner builds CUDA graphs -- graph capture has to see the same
@@ -294,7 +197,7 @@ class Worker(TorchProfilerMixin):
 
         self.mp_alive[self.local_rank] = 1
 
-        if is_last_pp_rank() or self._polls_frontend():
+        if is_last_pp_rank() or self._is_driver():
             # Only now: it holds the GIL about half of its 1-2 s, which would
             # delay the start by as much as it overlapped.
             self.model_runner.grammars.warm_up()
@@ -307,20 +210,18 @@ class Worker(TorchProfilerMixin):
         Gated by ``disagg_config.is_lm`` (the entrypoint builds the config; see
         ``gllm.disagg.config.DisaggConfig``). Each PP0 TP rank builds a
         :class:`DisaggReceiver` (its arena registered with NIXL); the per-rank NIXL
-        handshakes are gathered to TP0, which additionally builds the
-        :class:`DisaggCoordinator` (control plane). TP>1 is supported natively:
-        the encoder multi-writes the full embedding into every rank's arena and
-        the coordinator fans its decisions out as per-iter events (see
-        :meth:`recv_ipc_package`).
+        handshakes are gathered to TP0, which additionally starts the control
+        plane. TP>1 is supported natively: the encoder multi-writes the full
+        embedding into every rank's arena, and the worker loop fans the
+        control plane's decisions out with the input.
         """
         cfg = self.disagg_config
         if cfg is None or not cfg.is_lm:
             return
         if not is_first_pp_rank():
             return
-        from gllm.disagg.lm_manager import DisaggCoordinator, DisaggReceiver
+        from gllm.disagg.lm_manager import DisaggReceiver, start_control_plane
 
-        self._is_disagg_lm = True
         lm_id = cfg.lm_id if cfg.lm_id is not None else "lm0"
 
         if sleep_mode.sleep_mode_enabled():
@@ -347,7 +248,7 @@ class Worker(TorchProfilerMixin):
         self._disagg_recv = recv
 
         # Gather every PP0 TP rank's NIXL handshake (agent meta + arena
-        # region) to TP0 so the coordinator can pack every rank's region
+        # region) to TP0 so the control plane can pack every rank's region
         # into each EncoderJob and publish all agent metas to discovery. This is
         # a one-time, non-hot-path all-gather over the TP group.
         handshake = recv.handshake()
@@ -361,89 +262,11 @@ class Worker(TorchProfilerMixin):
             rank_handshakes = [handshake]
 
         if self.tp_rank == 0:
-            self._disagg_coord = DisaggCoordinator(
-                self.model_runner,
-                recv,
-                rank_handshakes=rank_handshakes,
-                lm_id=lm_id,
-                discovery_endpoint=cfg.discovery_endpoint,
-                processor_config_hash=cfg.processor_config_hash,
-                advertise_host=cfg.advertise_host,
-                meta_bind=cfg.meta_bind,
-                nixl_backend=cfg.nixl_backend,
-                encoder_dp=cfg.encoder_dp,
-            )
-            self._disagg_coord.setup()
-
-    def _admit_requests(self, seqs):
-        """Route new front-end seqs: disagg mm seqs -> coordinator, else scheduler.
-
-        A disaggregated multimodal request carries ``seq.mm_items`` (the raw
-        per-item content the encoder needs) and a *skeleton* token-id list. It
-        must not enter the scheduler until its visual embeddings have arrived.
-        On TP0 it is handed to the coordinator; the other TP ranks keep the
-        record until the coordinator's fanned-out admission expands it (see
-        :meth:`_apply_disagg_events`). Everything else (text, and the monolith
-        path) goes straight to the scheduler on every column.
-        """
-        if not self._is_disagg_lm:
-            self.scheduler.add_new_requests(seqs)
-            return
-        direct = []
-        for seq in seqs:
-            if getattr(seq, "mm_items", None):
-                if self._disagg_coord is not None:
-                    self._disagg_coord.submit(seq)
-                else:
-                    # As the coordinator does with what it was handed.
-                    seq.mm_items = None
-                    seq.mm_contents = None
-                    if self._disagg_pending is None:
-                        self._disagg_pending = {}
-                    self._disagg_pending[seq.seq_id] = seq
-            else:
-                direct.append(seq)
-        if direct:
-            self.scheduler.add_new_requests(direct)
-
-    def _apply_disagg_events(self, events) -> None:
-        """Apply one iteration's fanned-out disagg events on this column.
-
-        Runs identically on every PP0 TP rank (TP0 applies the objects it
-        built; peers theirs, rebuilt from the wire form). ``ADMIT`` adds the
-        expanded seq to this column's scheduler; ``ALLOC`` / ``UNPIN`` claim
-        and release media slots in *this rank's* engine core; ``EMB_READY``
-        tells the core which rows landed, which bounds the seq's prefill
-        (the rows are read in place later).
-        Keeping all of them on the same fanned-out stream guarantees every
-        column mutates its scheduler / model runner / arena in lockstep.
-        """
-        if not events:
-            return
-        if events.allocs:
-            pages = self._disagg_claim(events.allocs)
-            if self._disagg_coord is not None:
-                self._disagg_coord.on_pages(events.allocs, pages)
-        if events.admits:
-            self.scheduler.add_new_requests(events.admits)
-        self._disagg_landed(events.emb_ready)
-        if events.aborts:
-            # An admitted seq whose encode failed unrecoverably (coordinator
-            # watchdog gave up). Drop it from every column's scheduler in this
-            # same iteration; the core's abort -> ``model_runner.free``
-            # reclaims its page / SSM slot on each rank.
-            self.scheduler.add_abort_ids(events.aborts)
-        # After the admits, which hand the requests their claimed slots.
-        self._disagg_unpin(events.unpins)
+            self._control_plane = start_control_plane(
+                self.model_runner, recv, rank_handshakes, lm_id, cfg)
 
     def _init_role_state(self):
-        """A later pipeline stage keeps one record per request the first
-        stage admitted, in the engine core's ``Followers`` table."""
-        if is_first_pp_rank():
-            return
-        from gllm._engine_core import Followers
-
-        self.followers = Followers()
+        """Set up what this rank's pipeline stage needs, before it serves."""
 
     def _build_dummy_input(self, size: int = 1) -> InputData:
         """Build a throwaway ``size``-token decode batch for an idle DP group.
@@ -464,233 +287,10 @@ class Worker(TorchProfilerMixin):
         dummy.stage_sequences(seqs, rows, num_decodes=size, stream=self.model_runner.forward_stream)
         return dummy
 
-    def _polls_frontend(self) -> bool:
-        """Whether this rank talks to the frontend (polls requests / sends output).
-
-        Non-DP: only global rank 0 (unchanged). DP+EP: each DP group's
-        ``tp_rank == 0`` is that group's column driver -- it polls its own
-        request socket (bound at ``schedule_path_dp{dp_rank}``) and fans the
-        input out to its TP peers via :meth:`zmqComm.send_input_to_tp`.
-        """
-        if is_dp_attn():
-            return get_tp_rank() == 0
-        return self.rank == 0
-
-    def recv_ipc_package(self):
-        """Drain frontend zmq on the driver, fan out to TP peers.
-
-        Every PP=0 TP rank invokes this each iter; only rank 0
-        actually polls the frontend socket. The aggregated
-        :class:`IPCPackage` (or ``None`` if nothing was waiting) is
-        shipped to peer column drivers over a CPU-side zmq fan-out
-        (see :meth:`zmqComm.send_input_to_tp`) so every column
-        driver adds the same requests / aborts / control commands to
-        its local scheduler in lockstep, without consuming NVLink
-        bandwidth that would otherwise contend with the model's
-        per-layer all-reduce.
-        """
-        self._maybe_run_memory_cmd()
-        cum: Optional[IPCPackage] = None
-        frames: List[bytes] = []
-        media = []
-        if self._polls_frontend():
-            while True:
-                frame = self.comm.recv_input_frame()
-                if frame is None:
-                    break
-                frames.append(frame)
-            cum = _merge_inputs(
-                [wire.decode_input(f) for f in frames], self._translate_control_cmd
-            )
-            if self.config.nnodes > 1 and get_tp_size() > 1:
-                # Peers on other nodes decode every frame, refused ones too.
-                media = wire.arena_ranges(cum.schedule_lists)
-            self._decide_grammars(cum)
-
-        # TP0 control plane: drive the disagg coordinator (discovery / meta /
-        # notif / dispatch / watchdog) once per iter and attach the resulting
-        # ADMIT / EMB_READY events to the package so they fan out with the input
-        # and every column applies them in this same iteration. Must run before
-        # the empty-elision (events alone are enough to keep ``cum`` alive) and
-        # before the broadcast so peers receive them.
-        if self.rank == 0 and self._disagg_coord is not None:
-            events = self._disagg_coord.poll()
-            errors = self._disagg_coord.take_errors()
-            if errors:
-                self._send_request_errors(errors)
-            if events:
-                if cum is None:
-                    cum = IPCPackage([])
-                    cum.log = None
-                cum.disagg_events = events
-
-        if self._polls_frontend():
-            if (
-                cum is not None
-                and cum.is_input_empty()
-                and cum.log is None
-                and cum.disagg_events is None
-            ):
-                cum = None
-
-        if get_tp_size() > 1:
-            if get_tp_rank() == 0:
-                self.comm.send_input_to_tp(_pack_tp_input(cum, frames, media))
-            else:
-                cum = _unpack_tp_input(self.comm.recv_input_from_tp())
-
-        if cum is None:
-            return
-
-        self._hold_for_grammars(cum)
-        if cum.schedule_lists:
-            self._admit_requests(cum.schedule_lists)
-        if cum.disagg_events is not None:
-            events = cum.disagg_events
-            if isinstance(events, list):  # a TP peer: the wire form
-                from gllm.disagg.lm_manager import DisaggEvents
-
-                if self._disagg_pending is None:
-                    self._disagg_pending = {}
-                events = DisaggEvents.from_wire(events, self.model_runner, self._disagg_pending)
-            self._apply_disagg_events(events)
-        if cum.abort_ids:
-            self.scheduler.add_abort_ids(cum.abort_ids)
-            # TP0 also releases the embedding pages of aborted seqs still
-            # pending pre-admission (the scheduler-side
-            # teardown above already covers admitted seqs on every column).
-            if self._disagg_coord is not None:
-                self._disagg_coord.abort(cum.abort_ids)
-            elif self._disagg_pending:
-                for seq_id in cum.abort_ids:
-                    self._disagg_pending.pop(seq_id, None)
-        if cum.log is not None:
-            self.scheduler.set_log(cum.log)
-        if cum.control_cmd_code in _MEMORY_CMDS:
-            # Sleep/wake must not race in-flight batches: defer until idle.
-            # PP followers receive it when it actually runs.
-            self._pending_memory_cmd = (cum.control_cmd_code, cum.control_data)
-        elif cum.control_cmd_code != 0:
-            # Apply locally on this column driver, then forward to
-            # PP-other followers on the stage-payload socket so
-            # they enable / disable the profiler in the same iter.
-            self._apply_control_cmd(cum.control_cmd_code, cum.control_data)
-            if get_pp_size() > 1:
-                self.comm.broadcast_control_cmd(
-                    cum.control_cmd_code, cum.control_data
-                )
-
-    def _decide_grammars(self, cum) -> None:
-        """Decide (driver only) which requests wait for their grammar.
-
-        A constraint can take seconds to compile. The request waits outside
-        the scheduler meanwhile, so the others keep running, and a bad schema
-        is answered with an error and cannot fail inside the sampler.
-        """
-        errors = {}
-        for seq_id, (seq, since) in (self._compiling or {}).items():
-            grammar = self.model_runner.grammars.request(seq)
-            if grammar.done():
-                self._sort_grammar(seq_id, grammar, cum.ready, errors)
-            elif time.monotonic() - since > _SLOW_GRAMMAR_SECONDS:
-                logger.warning("Request %d still waits for its grammar to compile", seq_id)
-                self._compiling[seq_id] = (seq, time.monotonic())
-        for seq in cum.schedule_lists:
-            if getattr(seq, "structured_output", None) is None:
-                continue
-            grammar = self.model_runner.grammars.request(seq)
-            if grammar.done():
-                self._sort_grammar(seq.seq_id, grammar, [], errors)
-            else:
-                cum.held.append(seq.seq_id)
-        if errors:
-            cum.refused.extend(errors)
-            self._send_request_errors(
-                {seq_id: ("invalid_request", msg) for seq_id, msg in errors.items()})
-
-    @staticmethod
-    def _sort_grammar(seq_id, grammar, ready, errors) -> None:
-        exc = grammar.exception()
-        if exc is None:
-            ready.append(seq_id)
-            return
-        if not isinstance(exc, ValueError):
-            logger.error("Compiling the grammar of request %d failed", seq_id, exc_info=exc)
-        errors[seq_id] = str(exc)
-
-    def _hold_for_grammars(self, cum) -> None:
-        """Apply the driver's decisions, alike on every first-stage rank.
-
-        ``cum.schedule_lists`` becomes the requests to admit now: those held
-        earlier whose grammar is ready, then the new ones not held back.
-        """
-        if self._compiling is None:
-            self._compiling = {}
-        compiling = self._compiling
-        admitted = [compiling.pop(seq_id)[0] for seq_id in cum.ready]
-        refused, held = set(cum.refused), set(cum.held)
-        for seq_id in refused:
-            compiling.pop(seq_id, None)
-        for seq in cum.schedule_lists:
-            if seq.seq_id in refused:
-                continue
-            constrained = getattr(seq, "structured_output", None) is not None
-            if constrained and is_last_pp_rank():
-                # This rank samples too: its own copy, started now.
-                self.model_runner.grammars.request(seq)
-            if seq.seq_id not in held:
-                admitted.append(seq)
-                continue
-            compiling[seq.seq_id] = (seq, time.monotonic())
-            if get_pp_size() > 1:
-                spec = seq.structured_output
-                self.comm.broadcast_control_cmd(
-                    COMPILE_GRAMMAR_CMD, [spec.schema, spec.tag, list(seq.finish_tokens)])
-        cum.schedule_lists = admitted
-        # The scheduler never saw a held request: answer its abort here.
-        dropped = [seq_id for seq_id in cum.abort_ids if compiling.pop(seq_id, None) is not None]
-        if dropped:
-            cum.abort_ids = [seq_id for seq_id in cum.abort_ids if seq_id not in dropped]
-            if self._polls_frontend():
-                pkg = IPCPackage([])
-                pkg.free_ids = dropped
-                self.comm.send_output(pkg)
-
-    def _send_request_errors(self, errors) -> None:
-        """Answer requests no scheduler will see: ``seq_id -> (code, message)``."""
-        pkg = IPCPackage([])
-        pkg.free_ids = list(errors)
-        pkg.request_errors = {seq_id: msg for seq_id, (_, msg) in errors.items()}
-        pkg.request_error_codes = {seq_id: code for seq_id, (code, _) in errors.items()}
-        self.comm.send_output(pkg)
-
-    def _translate_control_cmd(self, control_cmd):
-        """rank-0-only string -> (code, data) translation for broadcast."""
-        if isinstance(control_cmd, tuple):
-            # Sleep mode: ("sleep" | "wake_up", tags).
-            name, tags = control_cmd
-            return _MEMORY_CMD_NAMES.get(name, 0), tuple(tags)
-        if control_cmd == "start_profile":
-            import os
-            start_ts = int(time.time())
-            profile_session_dir = os.path.join(
-                self.profile_output_dir,
-                f"trace_session_{start_ts}",
-            )
-            return 1, profile_session_dir
-        if control_cmd == "stop_profile":
-            return 2, None
-        return 0, None
-
-    def _apply_control_cmd(self, cmd_code: int, data=None):
-        if cmd_code in _MEMORY_CMDS:
-            # PP followers: the column driver forwards the command only once
-            # it is idle, and a follower runs batches in order, so it is idle
-            # here too.
-            ack = self._run_memory_cmd(cmd_code, data)
-            self._sync_memory_cmd(ack)
-            return
-        super()._apply_control_cmd(cmd_code, data)
+    def _is_driver(self) -> bool:
+        """Whether this rank talks to the front end: TP rank 0 of the first
+        stage, one per DP replica."""
+        return is_first_pp_rank() and get_tp_rank() == 0
 
     def _disagg_restore_arena(self) -> None:
         """Re-register the woken arena with NIXL and republish (PP0 ranks).
@@ -713,8 +313,10 @@ class Worker(TorchProfilerMixin):
             raise RuntimeError(
                 "cache arena not restored on every TP rank; see worker logs"
             )
-        if self._disagg_coord is not None:
-            self._disagg_coord.republish(gathered)
+        if self._control_plane is not None:
+            from gllm.disagg.lm_manager import republish
+
+            republish(self._control_plane, gathered)
 
     def _sleep_memory(self, allocator, tags) -> dict:
         """Release this rank's memory for ``tags``; returns bytes per tag."""
@@ -755,28 +357,16 @@ class Worker(TorchProfilerMixin):
                 t: b for t, b in zip(sleep_mode.ALL_TAGS, totals) if t in nbytes
             }
 
-    def _ready_for_memory_cmd(self) -> bool:
-        """True when no request state remains on this column driver."""
-        raise NotImplementedError
-
-    def _maybe_run_memory_cmd(self) -> None:
-        pending = self._pending_memory_cmd
-        if pending is None or not self._ready_for_memory_cmd():
-            return
-        self._pending_memory_cmd = None
-        code, tags = pending
-        if get_pp_size() > 1:
-            self.comm.broadcast_control_cmd(code, tags)
-        ack = self._run_memory_cmd(code, tags)
+    def memory(self, name: str, tags) -> str:
+        """Run ``sleep`` or ``wake_up`` for ``tags`` on every rank of the
+        replica; returns the acknowledgement as JSON. The loop calls it with
+        nothing in flight."""
+        ack = self._run_memory_cmd(name, tuple(tags))
         self._sync_memory_cmd(ack)
-        if self._polls_frontend():
-            pkg = IPCPackage([])
-            pkg.control_ack = ack
-            self.comm.send_output(pkg)
+        return json.dumps(ack)
 
-    def _run_memory_cmd(self, code: int, tags) -> dict:
+    def _run_memory_cmd(self, name: str, tags) -> dict:
         """Release (sleep) or restore (wake) this rank's tagged GPU memory."""
-        name = "sleep" if code == MEMORY_SLEEP_CMD else "wake_up"
         ack = {"cmd": name, "ok": True}
         if not sleep_mode.sleep_mode_enabled():
             return {"cmd": name, "ok": False, "error": "sleep mode is disabled (--no-sleep-mode)"}
@@ -785,7 +375,7 @@ class Worker(TorchProfilerMixin):
         free_before = torch.cuda.mem_get_info()[0]
         nbytes = {}
         try:
-            if code == MEMORY_SLEEP_CMD:
+            if name == "sleep":
                 nbytes = self._sleep_memory(allocator, tags)
             else:
                 nbytes = allocator.wake_up(tags)
@@ -796,7 +386,7 @@ class Worker(TorchProfilerMixin):
         # not its own wake succeeded. Keyed on the requested tags (the same on
         # every rank) and idempotent, so a retried wake also repairs a
         # registration that failed last time.
-        if code == MEMORY_WAKE_CMD and sleep_mode.KV_CACHE_TAG in tags and self._disagg_recv is not None:
+        if name == "wake_up" and sleep_mode.KV_CACHE_TAG in tags and self._disagg_recv is not None:
             try:
                 self._disagg_restore_arena()
             except Exception as e:
@@ -807,7 +397,7 @@ class Worker(TorchProfilerMixin):
             elapsed = time.perf_counter() - start
             free, total = torch.cuda.mem_get_info()
             released = sum(nbytes.values())
-            if code == MEMORY_SLEEP_CMD and free - free_before < 0.9 * released:
+            if name == "sleep" and free - free_before < 0.9 * released:
                 logger.warning(
                     "Sleep mode released %.2f GiB but device free memory rose by "
                     "only %.2f GiB: something else still references it",
@@ -826,10 +416,7 @@ class Worker(TorchProfilerMixin):
             ack.update(bytes=nbytes, seconds=elapsed)
         return ack
 
-    # Set by the last DP barrier: every replica was idle at it.
-    _dp_world_idle = False
-
-    def _dp_forward_barrier(self, real_ntok: int, is_decode: bool, idle: bool = False):
+    def dp_join(self, real_ntok: int, is_decode: bool, idle: bool = False):
         """Cross-DP lockstep barrier: agree on who runs + the graph decision.
 
         Every replica schedules its *own* shard independently, so the batches
@@ -844,9 +431,10 @@ class Worker(TorchProfilerMixin):
         a decode step).
 
         ``idle`` marks a group with nothing left to run (see
-        ``dp_all_gather_meta``). Returns ``(counts_to_publish, padded_size)``,
-        or ``None`` when *every* group is idle -- the caller then skips the
-        forward in unison (a lone MoE collective would hang). ``counts_to_publish`` is what
+        ``dp_all_gather_meta``). Returns ``(step, all_idle)``: ``step`` is
+        ``(counts_to_publish, padded_size)``, or ``None`` when no group has
+        tokens -- the caller then skips the forward in unison (a lone MoE
+        collective would hang). ``counts_to_publish`` is what
         ``set_dp_forward_counts`` (and, under PP, the schedule payload) should
         carry. The published counts tell each MoE layer how to size / slice the
         gather, in two shapes:
@@ -861,9 +449,8 @@ class Worker(TorchProfilerMixin):
           1-token dummy size.
         """
         real_counts, decode_flags, all_idle = dp_all_gather_meta(real_ntok, is_decode, idle)
-        self._dp_world_idle = all_idle
         if sum(real_counts) == 0:
-            return None
+            return None, all_idle
         # Idle replicas pad to a 1-token dummy so all kernels see >=1 token.
         fwd_counts = [c if c > 0 else 1 for c in real_counts]
         # Graph only when *every* group is a pure-decode (or idle-dummy) step
@@ -874,15 +461,7 @@ class Worker(TorchProfilerMixin):
         counts_to_publish = (
             [padded_size] * self.dp_size if padded_size is not None else fwd_counts
         )
-        return counts_to_publish, padded_size
-
-    def run_pp0(self):
-        """One iteration of a first-stage rank."""
-        raise NotImplementedError
-
-    def run_other(self):
-        """One iteration of a later pipeline stage."""
-        raise NotImplementedError
+        return (counts_to_publish, padded_size), all_idle
 
     def handle_keyboardInterrupt(self):
         # Same rationale as ``handle_exception``: on shutdown do not call the
@@ -917,11 +496,8 @@ class Worker(TorchProfilerMixin):
 def run_worker(worker: Worker):
     try:
         worker.init()
-        while True:
-            if worker.pp_rank == 0:
-                worker.run_pp0()
-            else:
-                worker.run_other()
+        # Returns only by raising.
+        worker.loop.run(worker)
     except KeyboardInterrupt as e:
         worker.handle_keyboardInterrupt()
     except Exception as e:

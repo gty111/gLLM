@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: System packages
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev python3-dev
       # Keep in sync with `rust-version` in rust/Cargo.toml.
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -47,6 +47,6 @@ jobs:
         with:
           workspaces: rust
       - name: Clippy
-        run: cargo clippy --release --locked --workspace --all-targets --features gllm-frontend/python,gllm-engine-core/python -- -D warnings
+        run: cargo clippy --release --locked --workspace --all-targets --features gllm-frontend/python -- -D warnings
       - name: Tests
         run: cargo test --release --locked --workspace

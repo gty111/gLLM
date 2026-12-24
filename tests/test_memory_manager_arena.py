@@ -2,25 +2,19 @@ import pytest
 import torch
 
 from gllm.layers.ops.triton_decode_attention import decode_attention_fwd
-from gllm.runtime.cache_arena import CacheArena
-from gllm.runtime.memory_manager import (
+from gllm.runtime.cache_config import (
     DeepseekV4KVCacheConfig,
     DeepseekV4StateCacheConfig,
-    DeepseekV4StateSegment,
-    MemoryManager,
-    SSMSegment,
     SSMCacheConfig,
-    Segment,
 )
-from staged_steps import return_blocks, return_pages, take_blocks, take_pages
+from gllm.runtime.cache_segments import DeepseekV4StateSegment, Segment, SSMSegment
+from gllm.runtime.memory_manager import MemoryManager
+from staged_steps import arena_for, return_blocks, return_pages, take_blocks, take_pages
 
 
 def _arena_for(layout, slots=12):
-    arena = CacheArena(
-        torch.empty(slots * layout.entry_bytes, dtype=torch.uint8),
-        physical_page_bytes=layout.entry_bytes,
-    )
-    return arena, arena.register_cache(layout)
+    arena, caches = arena_for([layout], slots * max(layout.entry_bytes, 1024))
+    return arena, caches[layout.name]
 
 
 def test_ssm_reset_blocks_zeroes_only_the_given_blocks():
@@ -34,14 +28,13 @@ def test_ssm_reset_blocks_zeroes_only_the_given_blocks():
         kv_head_dim=8, vocab_size=32, ssm_cache_config=cfg,
     )
     kv_layout = manager._kv_cache_layout()
-    arena = CacheArena(
-        torch.empty(24 * kv_layout.entry_bytes, dtype=torch.uint8),
-        physical_page_bytes=kv_layout.entry_bytes,
+    state_layout = manager._ssm_cache_layout("ssm_state")
+    _, caches = arena_for(
+        [kv_layout, state_layout, manager._ssm_cache_layout("ssm_snapshot")],
+        8 * max(state_layout.entry_bytes, 1024),
     )
-    arena.register_cache(kv_layout)
-    working = arena.register_cache(manager._ssm_cache_layout("ssm_state"))
-    snapshot = arena.register_cache(manager._ssm_cache_layout("ssm_snapshot"))
-    segment = SSMSegment(cfg, state_cache=working, snapshot_cache=snapshot)
+    segment = SSMSegment(
+        cfg, state_cache=caches["ssm_state"], snapshot_cache=caches["ssm_snapshot"])
     blocks = take_blocks(segment, 4)
     segment.conv_state.fill_(1)
     segment.temporal_state.fill_(2)
@@ -67,8 +60,9 @@ def test_dsv4_state_segment_is_request_owned_and_resets_reused_slots():
         dsv4_state_cache_config=cfg,
     )
     layout = manager._dsv4_state_cache_layout()
-    arena, cache = _arena_for(layout, slots=5)
-    segment = DeepseekV4StateSegment(cfg, state_cache=cache)
+    _, caches = arena_for(
+        [manager._kv_cache_layout(), layout], 5 * max(layout.entry_bytes, 1024))
+    segment = DeepseekV4StateSegment(cfg, state_cache=caches[layout.name])
 
     first, = take_blocks(segment, 1)
     second, = take_blocks(segment, 1)
@@ -219,9 +213,8 @@ def test_recurrent_request_bound_covers_what_the_arena_can_run():
     budget = 40 * state.entry_bytes
     assert manager.max_recurrent_requests(budget) == 10
     # An arena of that size never holds more working states than the bound.
-    arena = CacheArena(torch.empty(budget, dtype=torch.uint8),
-                       physical_page_bytes=state.entry_bytes)
-    assert arena.register_cache(state).num_slots // 4 <= 10
+    _, caches = arena_for([manager._kv_cache_layout(), state], budget)
+    assert caches["ssm_state"].num_slots // 4 <= 10
 
 
 def test_fp8_kv_banks_halve_the_entry_and_keep_layer_rows_aligned():

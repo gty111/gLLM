@@ -4,8 +4,8 @@
 //! local rank) and supervises them, then serves the OpenAI API and talks to the
 //! workers directly over ZMQ.
 
-use _offline_tokenizer::server::{self, EngineOptions};
-use _offline_tokenizer::{http, render};
+use gllm_frontend::server::{self, EngineOptions};
+use gllm_frontend::{http, render};
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use tracing::{error, info};
@@ -63,7 +63,7 @@ struct Args {
 /// until a signal or a worker exit; requests reach them from node 0.
 async fn run_headless(args: &Args) -> Result<()> {
     let ipc_prefix = uuid::Uuid::new_v4().simple().to_string();
-    let (launcher, mut engine_exit) = _offline_tokenizer::launcher::Launcher::new(
+    let (launcher, mut engine_exit) = gllm_frontend::launcher::Launcher::new(
         args.python.clone().unwrap_or_else(server::default_python),
         args.model_path.clone(),
         args.engine_args.clone(),
@@ -102,7 +102,7 @@ async fn main() -> Result<()> {
         return render::run(&args.model_path, path, server::chat_parsers(&args.model_path, args.tool_call_parser.clone(), args.reasoning_parser.clone())).await;
     }
 
-    if _offline_tokenizer::launcher::is_headless(&args.engine_args) {
+    if gllm_frontend::launcher::is_headless(&args.engine_args) {
         return run_headless(&args).await;
     }
     let server::Engine { state, launcher, exited: mut engine_exit } = server::start(EngineOptions {

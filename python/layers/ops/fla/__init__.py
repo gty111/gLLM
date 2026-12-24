@@ -1,18 +1,17 @@
 """Vendored flash-linear-attention Triton kernels.
 
-Sources: copied verbatim from sglang's ``srt/layers/attention/fla/`` (which
-itself is a port of `fla-org/flash-linear-attention
-<https://github.com/fla-org/flash-linear-attention>`_, Apache-2.0). The only
-modifications are the ``sglang.srt.*`` imports rewritten to point at
-:mod:`gllm.layers.ops.fla._sgl_compat` and at the in-tree paths.
+Sources: sglang's ``srt/layers/attention/fla/``, itself a port of
+`fla-org/flash-linear-attention
+<https://github.com/fla-org/flash-linear-attention>`_ (Apache-2.0), reduced to
+the inference paths used here.
 
 Public surface (re-exported here for convenience):
 
 * :func:`chunk_gated_delta_rule` — chunked prefill kernel for the Gated
   DeltaNet linear-attention forward pass.
-* :func:`fused_recurrent_gated_delta_rule` /
-  :func:`fused_recurrent_gated_delta_rule_packed_decode` — recurrent decode
+* :func:`fused_recurrent_gated_delta_rule_packed_decode` — recurrent decode
   kernel for GDN (single-token state update).
+* :func:`fused_recurrent_gdn_spec` — the same over a speculative window.
 * :func:`fused_gdn_gating` — fused ``(A_log, a, b, dt_bias) -> (g, beta)``
   precompute used before :func:`chunk_gated_delta_rule`.
 * :func:`rms_norm_gated` / :class:`RMSNormGated` — fused RMSNorm + sigmoid
@@ -22,7 +21,6 @@ Public surface (re-exported here for convenience):
 from gllm.layers.ops.fla.chunk import chunk_gated_delta_rule
 from gllm.layers.ops.fla.fused_gdn_gating import fused_gdn_gating
 from gllm.layers.ops.fla.fused_recurrent import (
-    fused_recurrent_gated_delta_rule,
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_gdn_spec,
 )
@@ -33,7 +31,6 @@ __all__ = [
     "RMSNormGated",
     "chunk_gated_delta_rule",
     "fused_gdn_gating",
-    "fused_recurrent_gated_delta_rule",
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_gdn_spec",
     "rms_norm_gated",

@@ -29,7 +29,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import torch
 from logger import logger
 
-from gllm._engine_core import MediaStaging
+from gllm._worker import MediaStaging
 from gllm.disagg.paging import num_pages, row_index
 
 

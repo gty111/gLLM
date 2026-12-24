@@ -17,14 +17,18 @@ def remote_media(mask, spans, digests):
         pos += at
         item_of += [i] * len(at)
         row_of += list(range(len(at)))
-    return PromptMedia.from_core(len(m), items, (pos, item_of, row_of))
+    return PromptMedia(
+        keys=[k for k, _, _, _ in items], rows=[r for _, r, _, _ in items],
+        spans=[(s, e) for _, _, s, e in items], mask=mask.bool(),
+        item_of=np.asarray(item_of, dtype=np.int64), row_of=np.asarray(row_of, dtype=np.int64),
+    )
 
 
 def media_of(seq, spans):
     """Lay out ``seq``'s media as items over ``spans`` (prompt order)."""
     mask = torch.isin(torch.tensor(seq.token_ids), torch.tensor([126, 127]))
     seq._media = remote_media(mask, spans, [bytes([i + 1]) * 8 for i in range(len(spans))])
-    seq._core_req = seq.seq_id
+    seq.slot = seq.seq_id
     return seq._media
 
 
@@ -44,5 +48,5 @@ def place(runner, seq, features, slots=None):
         runner._mm_store_rows(padded, mine, rows)
         reads.append(mine)
         at += rows
-    runner.plan_reads = {**getattr(runner, 'plan_reads', {}), seq._core_req: reads}
+    runner.plan_reads = {**getattr(runner, 'plan_reads', {}), seq.slot: reads}
     return reads

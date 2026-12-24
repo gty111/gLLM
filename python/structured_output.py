@@ -334,7 +334,7 @@ class _State:
         self.guard = None
         if self.tokenizer is not None and (self.ctx is None or (
                 self.spec.tag is not None and (self.spec.thinking or self.spec.allow_think_start))):
-            from gllm._offline_tokenizer import ReasoningGuard
+            from gllm._worker import ReasoningGuard
 
             self.guard = ReasoningGuard(
                 self.tokenizer, prefilled=self.spec.thinking, prefix=self.spec.prefix_tail,
@@ -505,7 +505,7 @@ class StructuredSampler:
             state = self._state(seq)
             # The pending token is this verify's x1 unless the history lacks
             # it: leave x1 to the trial matcher.
-            position = positions[i] - seq.raw_prompt_len
+            position = positions[i] - seq.prompt_len
             previous = None
             if position > len(state.history) and state.pending is not None:
                 value = state.pending
@@ -532,15 +532,6 @@ class StructuredSampler:
         xgr.apply_token_bitmask_inplace(logits, mask.to(logits.device, non_blocking=logits.is_cuda))
         return active
 
-    def commit_speculative(self, active, consumed, bonuses):
-        for row, state in active:
-            for token in consumed[row]:
-                state.accept(token)
-                state.history.append(token)
-            # The bonus is emitted but not consumed yet: the same pending
-            # convention as plain sampling, so either kind of step follows.
-            state.pending = torch.tensor(bonuses[row], dtype=torch.int64)
-
     def mask(self, logits, seqs, ends, samples):
         prepared = self.prepare(seqs, ends, samples, logits.shape[-1], logits.device)
         return self.apply(logits, prepared)
@@ -558,7 +549,7 @@ class StructuredSampler:
             if getattr(seq, "structured_output", None) is None or not samples[row]:
                 continue  # intermediate prefill samples are discarded
             state = self._state(seq)
-            active.append((row, int(ends[row]) - seq.raw_prompt_len, state))
+            active.append((row, int(ends[row]) - seq.prompt_len, state))
         if not active:
             return None
         # One batched feedback transfer. These views refer to the returned token

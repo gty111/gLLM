@@ -18,11 +18,7 @@ from gllm.layers.ops.deepseek_v4.mhc import (
     mhc_post_fused,
     mhc_pre_combine,
 )
-from gllm.layers.ops.deepseek_v4.mxfp4_qat import (
-    hadamard_mxfp4_fake_quantize_fused,
-    mxfp4_fake_quantize_fused,
-    normalized_hadamard_fused,
-)
+from gllm.layers.ops.deepseek_v4.mxfp4_qat import hadamard_mxfp4_fake_quantize_fused
 from gllm.layers.ops.deepseek_v4.rope import apply_rope_inplace_fused
 from gllm.layers.ops.deepseek_v4.scatter import scatter_rows_where
 
@@ -34,7 +30,5 @@ __all__ = [
     "mhc_mix_and_sumsq",
     "mhc_post_fused",
     "mhc_pre_combine",
-    "mxfp4_fake_quantize_fused",
-    "normalized_hadamard_fused",
     "scatter_rows_where",
 ]

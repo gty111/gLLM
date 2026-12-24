@@ -4,7 +4,7 @@ newly written to it."""
 import pytest
 
 from engine_core_sim import PAGE_SIZE, RustDriver, Spec, run
-from gllm.distributed.wire import decode_output
+from frontend_wire import decode_output
 
 
 class _Packages:
@@ -20,18 +20,18 @@ class _Packages:
 
     def take_outputs(self):
         outs = []
-        for data, _ in self._core.take_output_packages():
+        for data in self._core.take_output_packages():
             msg = decode_output(data)
             for sid, cache in msg.prompt_cache.items():
                 assert sid not in self.usage, "prompt cache usage sent twice"
-                assert sid in msg.act_schedule_ids, "usage without the first token"
+                assert sid in msg.seq_ids, "usage without the first token"
                 self.usage[sid] = tuple(cache)
             for sid, prompt in msg.prompts.items():
                 assert sid not in self.prompts, "prompt sent twice"
-                assert sid in msg.act_schedule_ids, "prompt without the first token"
+                assert sid in msg.seq_ids, "prompt without the first token"
                 self.prompts[sid] = prompt
-            tokens = [t if isinstance(t, list) else [t] for t in msg.next_tokens]
-            outs.append((msg.act_schedule_ids, tokens, msg.free_ids, list(msg.request_errors.items())))
+            tokens = [t if isinstance(t, list) else [t] for t in msg.tokens]
+            outs.append((msg.seq_ids, tokens, msg.finished, list(msg.errors.items())))
         return outs
 
 

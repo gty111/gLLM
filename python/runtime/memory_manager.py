@@ -1,751 +1,24 @@
-from dataclasses import dataclass, field
-from math import lcm
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional
 
-import numpy as np
 import torch
 import torch.distributed as dist
 from logger import logger
 
-from gllm.distributed.parallel_state import get_pp_size
-from gllm.runtime.cache_arena import (
-    CacheArena,
-    CacheLayout,
-    CacheTensorLayout,
-    RegisteredCache,
-    common_page_grid,
-    layout_alignment,
-    select_physical_page_bytes,
+from gllm._worker import ArenaGrid
+from gllm.layers.repetition_penalty import RepetitionPenaltyPool
+from gllm.runtime.cache_arena import CacheArena, CacheLayout, CacheTensorLayout, page_grid
+from gllm.runtime.cache_config import (
+    DeepseekV4KVCacheConfig,
+    DeepseekV4StateCacheConfig,
+    SSMCacheConfig,
 )
-from gllm.runtime.sequence import GenerationSequence
-from gllm.runtime.sleep_mode import KV_CACHE_TAG, SleepAllocator
-from gllm.runtime.state_reset import slot_bytes, zero_slots
-from gllm.utils import async_tensor_h2d, get_dtype_bytes
+from gllm.runtime.cache_segments import DeepseekV4StateSegment, Segment, SSMSegment
+from gllm.runtime.sleep_mode import SleepAllocator
+from gllm.utils import get_dtype_bytes
 
 # DeepSeek Sparse Attention FP8 MLA cache: the nope latent is quantized in
 # 128-wide tiles (one fp32 scale per tile), matching FlashMLA's packed layout.
 _DSA_FP8_TILE = 128
-
-
-@dataclass
-class DeepseekV4KVCacheConfig:
-    """PP-local V4 paged-cache banks sharing the ordinary request page table."""
-
-    compress_ratios: List[int]
-    head_dim: int
-    index_head_dim: int = 128
-    qk_rope_head_dim: int = 64
-    dtype: torch.dtype = torch.bfloat16
-    _c4_layers: Dict[int, int] = field(init=False, repr=False)
-    _c128_layers: Dict[int, int] = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        self.compress_ratios = [int(ratio) for ratio in self.compress_ratios]
-        if self.head_dim <= 0 or self.index_head_dim <= 0:
-            raise ValueError((self.head_dim, self.index_head_dim))
-        invalid = [ratio for ratio in self.compress_ratios if ratio not in (0, 4, 128)]
-        if invalid:
-            raise ValueError(f"unsupported V4 compression ratios: {invalid}")
-        self._c4_layers = {
-            layer_id: index
-            for index, layer_id in enumerate(
-                i for i, ratio in enumerate(self.compress_ratios) if ratio == 4
-            )
-        }
-        self._c128_layers = {
-            layer_id: index
-            for index, layer_id in enumerate(
-                i for i, ratio in enumerate(self.compress_ratios) if ratio == 128
-            )
-        }
-
-    @classmethod
-    def from_model_config(
-        cls,
-        config,
-        *,
-        start_layer: int = 0,
-        end_layer: Optional[int] = None,
-    ) -> "DeepseekV4KVCacheConfig":
-        ratios = getattr(config, "compress_ratios", None)
-        if ratios is None:
-            rates = getattr(config, "compress_rates", {})
-            ratios = [rates.get(layer_type, 0) for layer_type in config.layer_types]
-        if end_layer is None:
-            end_layer = len(ratios)
-        return cls(
-            compress_ratios=list(ratios[start_layer:end_layer]),
-            head_dim=config.head_dim,
-            index_head_dim=config.index_head_dim,
-            qk_rope_head_dim=config.qk_rope_head_dim,
-        )
-
-    @property
-    def num_layers(self) -> int:
-        return len(self.compress_ratios)
-
-    @property
-    def num_c4_layers(self) -> int:
-        return len(self._c4_layers)
-
-    @property
-    def num_c128_layers(self) -> int:
-        return len(self._c128_layers)
-
-    @staticmethod
-    def compressed_rows_per_page(page_size: int, ratio: int) -> int:
-        return max(1, (int(page_size) + int(ratio) - 1) // int(ratio))
-
-
-@dataclass
-class SSMCacheConfig:
-    """Layout description for the recurrent-state cache used by linear-attention
-    (Mamba / Gated DeltaNet) layers.
-
-    ``num_layers`` is the count of *linear-attention* layers on this PP rank,
-    *not* the total decoder depth. The full-attention layers continue to use
-    the regular paged KV cache (``Segment.k_cache`` / ``v_cache``) and do not
-    consume slots here.
-
-    Shapes (per layer, after TP sharding on the head dim):
-
-    * ``conv_state``  : ``(num_slots, conv_dim, conv_kernel - 1)``
-    * ``temporal_state``: ``(num_slots, num_v_heads, head_v_dim, head_k_dim)``
-
-    Slot 0 in the working-state arena view is reserved as the CUDA-graph dummy
-    (mirrors how :class:`MemoryManager` reserves a dummy KV page) so a padded
-    decode row can write into it without polluting any real request's state.
-    """
-
-    num_layers: int
-    conv_dim: int
-    conv_kernel: int
-    num_v_heads: int
-    head_v_dim: int
-    head_k_dim: int
-    # Recurrent (temporal) SSM state dtype. Mamba/GDN papers accumulate the
-    # delta-rule recurrence in fp32 even when the rest of the model is
-    # bf16/fp16, controlled by ``mamba_ssm_dtype`` in the HF config.
-    dtype: torch.dtype = torch.float32
-    # Conv-state dtype tracks the model's activation dtype because the vendored
-    # ``causal_conv1d_*`` kernels do a typed ``tl.load(...)`` from the conv
-    # state buffer and need it to match the input ``mixed_qkv`` dtype to keep
-    # the Triton ``tl.if`` branches type-consistent.
-    conv_state_dtype: torch.dtype = torch.bfloat16
-
-    # ``layer_id`` here is the PP-local *decoder* layer id (0..num_local_layers-1).
-    # ``ssm_layer_ids`` is the subset that should hit the SSM cache. Both are
-    # populated by the model file at construction time.
-    ssm_layer_ids: List[int] = field(default_factory=list)
-    # Additional histories share the request slot and prefix snapshot lifecycle.
-    # Shapes exclude the slot axis; dtype follows the convolution state.
-    auxiliary_shapes: Dict[str, tuple] = field(default_factory=dict)
-    auxiliary_dtypes: Dict[str, torch.dtype] = field(default_factory=dict)
-
-    def conv_state_shape_per_slot(self):
-        return (self.conv_dim, self.conv_kernel - 1)
-
-    def temporal_state_shape_per_slot(self):
-        return (self.num_v_heads, self.head_v_dim, self.head_k_dim)
-
-
-@dataclass
-class DeepseekV4StateCacheConfig:
-    """Packed per-request state layout for V4 learned KV compressors.
-
-    V4 has two incompatible recurrent-state shapes: C4 layers keep an
-    overlapping main-compressor window and a second indexer-compressor window,
-    while C128 layers keep one much wider main-compressor window.  Packing all
-    of them into one flat row gives every request one stable arena slot without
-    padding every layer to the largest shape.
-
-    ``compress_ratios`` is PP-local and uses 0 for ordinary sliding-window
-    layers.  The offsets below are therefore also PP-local decoder-layer ids.
-    """
-
-    compress_ratios: List[int]
-    head_dim: int
-    index_head_dim: int = 128
-    dtype: torch.dtype = torch.float32
-    # Sliding-window ring. A window row is readable for exactly ``window_size``
-    # positions, so this is one ring per request rather than one row per token:
-    # the per-token form allocated 32x what could ever be read back at 4K
-    # context and 256x at 32K, and it was 76% of every KV page.
-    window_size: int = 128
-    qk_rope_head_dim: int = 64
-    # The ring holds values the model already rounded through E4M3 (see
-    # ``deepseek_v4.kv_fp8``), so it is stored packed by default. False keeps
-    # plain BF16 rows -- same numbers, 1.75x the bytes.
-    window_fp8: bool = True
-    _main_layouts: Dict[int, Tuple[int, int, Tuple[int, int]]] = field(
-        init=False, repr=False
-    )
-    _index_layouts: Dict[int, Tuple[int, int, Tuple[int, int]]] = field(
-        init=False, repr=False
-    )
-    state_numel: int = field(init=False)
-
-    @classmethod
-    def from_model_config(
-        cls,
-        config,
-        *,
-        start_layer: int = 0,
-        end_layer: Optional[int] = None,
-    ) -> "DeepseekV4StateCacheConfig":
-        """Build a PP-local layout from raw or Transformers-normalized config."""
-        ratios = getattr(config, "compress_ratios", None)
-        if ratios is None:
-            rates = getattr(config, "compress_rates", {})
-            ratios = [rates.get(layer_type, 0) for layer_type in config.layer_types]
-        if end_layer is None:
-            end_layer = len(ratios)
-        return cls(
-            compress_ratios=list(ratios[start_layer:end_layer]),
-            head_dim=config.head_dim,
-            index_head_dim=config.index_head_dim,
-            window_size=int(
-                getattr(config, "window_size", None)
-                or getattr(config, "sliding_window", 128)
-            ),
-            qk_rope_head_dim=config.qk_rope_head_dim,
-        )
-
-    def __post_init__(self) -> None:
-        from gllm.layers.attention.deepseek_v4.kv_fp8 import supports_packed_layout
-
-        if self.dtype != torch.float32:
-            raise ValueError("DeepSeek-V4 compressor state must be float32")
-        if self.window_size <= 0:
-            raise ValueError(f"window_size must be positive, got {self.window_size}")
-        # Packing needs whole 64-wide NoPE groups. Every real V4 checkpoint
-        # (512 latent / 64 RoPE -> 448 NoPE) qualifies; the synthetic
-        # geometries in unit tests do not, and keep BF16 rows.
-        self.window_fp8 = self.window_fp8 and supports_packed_layout(
-            self.head_dim, self.qk_rope_head_dim
-        )
-        if self.head_dim <= 0 or self.index_head_dim <= 0:
-            raise ValueError((self.head_dim, self.index_head_dim))
-
-        self.compress_ratios = [int(ratio) for ratio in self.compress_ratios]
-        self._main_layouts = {}
-        self._index_layouts = {}
-        offset = 0
-        for layer_id, ratio in enumerate(self.compress_ratios):
-            if ratio not in (0, 4, 128):
-                raise ValueError(
-                    f"unsupported V4 compression ratio {ratio} at layer {layer_id}"
-                )
-            if ratio == 0:
-                continue
-            coefficient = 2 if ratio == 4 else 1
-            shape = (coefficient * ratio, coefficient * self.head_dim)
-            end = offset + shape[0] * shape[1]
-            self._main_layouts[layer_id] = (offset, end, shape)
-            offset = end
-            if ratio == 4:
-                index_shape = (
-                    coefficient * ratio,
-                    coefficient * self.index_head_dim,
-                )
-                end = offset + index_shape[0] * index_shape[1]
-                self._index_layouts[layer_id] = (offset, end, index_shape)
-                offset = end
-        if offset == 0:
-            raise ValueError("V4 state cache needs at least one compressed layer")
-        self.state_numel = offset
-
-    @property
-    def num_layers(self) -> int:
-        return len(self.compress_ratios)
-
-    @property
-    def window_row_width(self) -> int:
-        """Elements per ring row: packed bytes, or BF16 latent dims."""
-        if not self.window_fp8:
-            return self.head_dim
-        from gllm.layers.attention.deepseek_v4.kv_fp8 import raw_row_bytes
-
-        return raw_row_bytes(self.head_dim, self.qk_rope_head_dim)
-
-    @property
-    def window_row_dtype(self) -> torch.dtype:
-        return torch.uint8 if self.window_fp8 else torch.bfloat16
-
-    def state_layout(
-        self, layer_id: int, *, indexer: bool = False
-    ) -> Tuple[int, int, Tuple[int, int]]:
-        layouts = self._index_layouts if indexer else self._main_layouts
-        try:
-            return layouts[int(layer_id)]
-        except KeyError as exc:
-            kind = "indexer" if indexer else "main"
-            raise ValueError(
-                f"V4 layer {layer_id} has no {kind} compressor state"
-            ) from exc
-
-
-class RecurrentStateSegment:
-    """One arena-backed block of recurrent state per running request.
-
-    Two model families need this and only differ in what a block *contains*:
-    GDN/Mamba keep a conv window plus a temporal state, DeepSeek-V4 keeps the
-    learned KV-compressor windows.  The engine core allocates, resets and
-    frees the blocks (as plan state ops); both want slot 0 reserved as the
-    CUDA-graph padding sentinel that padded rows can point at without aliasing
-    a live request.
-
-    Subclasses own their tensor views and implement :meth:`_reset_block`.
-    """
-
-    cache_arena: "CacheArena"
-    arena_type: str
-
-    def _reset_block(self, block: int) -> None:
-        raise NotImplementedError
-
-    def reset_blocks(self, blocks: list) -> None:
-        """Reset several blocks; subclasses may batch the launches."""
-        for block in blocks:
-            self._reset_block(block)
-
-    def _reserve_dummy_slot(self) -> None:
-        """Claim slot 0 as the padding sentinel and put it in a defined state."""
-        dummy = self.cache_arena.allocator.allocate(self.arena_type, slot=0)
-        if dummy != [0]:
-            raise RuntimeError(
-                f"cache arena did not reserve {self.arena_type} frame 0: {dummy}"
-            )
-        self._reset_block(0)
-
-
-class DeepseekV4StateSegment(RecurrentStateSegment):
-    """Request-owned V4 compressor states backed by the shared cache arena."""
-
-    def __init__(
-        self,
-        cfg: DeepseekV4StateCacheConfig,
-        *,
-        state_cache: RegisteredCache,
-    ) -> None:
-        self.cfg = cfg
-        self.cache_arena = state_cache.arena
-        self.arena_type = state_cache.name
-        self.num_blocks = state_cache.num_slots
-        self.kv = state_cache.tensor("compressor_kv")
-        self.score = state_cache.tensor("compressor_score")
-        # [blocks, layers, window_size, row_width]: one sliding-window ring per
-        # request, addressed by ``position % window_size``.
-        self.window = state_cache.tensor("window")
-        expected = (state_cache.capacity_slots, cfg.state_numel)
-        if self.kv.shape != expected or self.score.shape != expected:
-            raise ValueError((self.kv.shape, self.score.shape, expected))
-
-        self._reserve_dummy_slot()
-
-    def _reset_block(self, block: int) -> None:
-        self.kv[block].zero_()
-        self.score[block].fill_(-torch.inf)
-        self.window[block].zero_()
-
-    def _window_rows(
-        self, blocks: torch.Tensor, positions: torch.Tensor
-    ) -> torch.Tensor:
-        """Ring row index for each position: ``position % window_size``."""
-        window = self.window
-        return positions.to(device=window.device, dtype=torch.int64).remainder(
-            window.shape[2]
-        )
-
-    def _window_offsets(
-        self, blocks: torch.Tensor, layer_id: int, positions: torch.Tensor
-    ) -> torch.Tensor:
-        """Flat element offsets of ``(block, layer, position % W)`` ring rows.
-
-        The ring shares a block with the compressor states, so it is a strided
-        view rather than a contiguous one; the offsets are built from its own
-        strides.
-        """
-        window = self.window
-        return (
-            blocks.to(device=window.device, dtype=torch.int64) * window.stride(0)
-            + int(layer_id) * window.stride(1)
-            + self._window_rows(blocks, positions) * window.stride(2)
-        )
-
-    def store_window(
-        self,
-        layer_id: int,
-        blocks: torch.Tensor,
-        positions: torch.Tensor,
-        values: torch.Tensor,
-    ) -> None:
-        """Write one KV row per (request, position) into the ring."""
-        cfg = self.cfg
-        values = values.reshape(-1, values.shape[-1])
-        if not cfg.window_fp8:
-            self.window[
-                blocks.to(self.window.device, torch.int64),
-                int(layer_id),
-                self._window_rows(blocks, positions),
-            ] = values
-            return
-        offsets = self._window_offsets(blocks, layer_id, positions)
-        from gllm.layers.attention.deepseek_v4.kv_fp8 import pack_raw_fp8
-
-        pack_raw_fp8(
-            values,
-            self.window,
-            offsets.reshape(-1),
-            rope_dim=cfg.qk_rope_head_dim,
-        )
-
-    def gather_window(
-        self,
-        layer_id: int,
-        blocks: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        """Read ring rows as BF16, whatever the ring's storage format.
-
-        Both sparse-attention kernels V4 dispatches to take BF16 KV, so a
-        packed ring is dequantized on the way into their workspace; the bytes
-        moved from HBM still drop by 43%.
-        """
-        cfg = self.cfg
-        if not cfg.window_fp8:
-            return self.window[
-                blocks.to(self.window.device, torch.int64),
-                int(layer_id),
-                self._window_rows(blocks, positions),
-            ]
-        offsets = self._window_offsets(blocks, layer_id, positions)
-        from gllm.layers.attention.deepseek_v4.kv_fp8 import gather_raw_fp8
-
-        return gather_raw_fp8(
-            self.window,
-            offsets,
-            head_dim=cfg.head_dim,
-            rope_dim=cfg.qk_rope_head_dim,
-        )
-
-    def gather_states(
-        self, blocks: torch.Tensor, layer_id: int, *, indexer: bool = False
-    ) -> "CompressorState":
-        """Gather a batch for the pure-PyTorch compressor reference path.
-
-        Advanced indexing creates a batch-contiguous copy; call
-        :meth:`store_states` after decode.  Fused online kernels can instead
-        consume the stable flat arena plus slot ids directly.
-        """
-        from gllm.layers.attention.deepseek_v4.compressor import CompressorState
-
-        start, end, shape = self.cfg.state_layout(layer_id, indexer=indexer)
-        indices = blocks.to(device=self.kv.device, dtype=torch.long)
-        return CompressorState(
-            kv=self.kv[:, start:end].index_select(0, indices).view(-1, *shape),
-            score=self.score[:, start:end]
-            .index_select(0, indices)
-            .view(-1, *shape),
-        )
-
-    def store_states(
-        self,
-        blocks: torch.Tensor,
-        layer_id: int,
-        state: "CompressorState",
-        *,
-        indexer: bool = False,
-    ) -> None:
-        """Commit a gathered compressor state batch back to request slots."""
-        start, end, shape = self.cfg.state_layout(layer_id, indexer=indexer)
-        indices = blocks.to(device=self.kv.device, dtype=torch.long)
-        expected = (indices.numel(), *shape)
-        if state.kv.shape != expected or state.score.shape != expected:
-            raise ValueError((state.kv.shape, state.score.shape, expected))
-        self.kv[:, start:end].index_copy_(0, indices, state.kv.reshape(-1, end - start))
-        self.score[:, start:end].index_copy_(
-            0, indices, state.score.reshape(-1, end - start)
-        )
-
-class SSMSegment(RecurrentStateSegment):
-    """GDN/Mamba tensor views and lifecycle over the shared cache arena.
-
-    Working state and prefix snapshots register separate allocation types so
-    the arena can treat snapshots as pressure-reclaimable, but both types use
-    the same aligned slot grid and the same conv/temporal tensor views. Their
-    slot ids are therefore directly usable by the existing GDN kernels. Slot 0
-    of the working type is reserved for CUDA-graph padding.
-
-    The segment never allocates storage itself. Both working state and prefix
-    snapshots are registered cache layouts over the process-wide arena.
-    """
-
-    # Class-level default: ``_reserve_dummy_slot`` resets slot 0 during
-    # ``__init__``, before the instance attribute below is assigned.
-    restore_stream: Optional["torch.cuda.Stream"] = None
-
-    def __init__(
-        self,
-        cfg: SSMCacheConfig,
-        *,
-        state_cache: RegisteredCache,
-        snapshot_cache: RegisteredCache,
-    ):
-        self.cfg = cfg
-        if state_cache.arena is not snapshot_cache.arena:
-            raise ValueError("SSM working state and snapshots must share one arena")
-        if state_cache.layout.tensors != snapshot_cache.layout.tensors:
-            raise ValueError("SSM working state and snapshot layouts must match")
-        self.cache_arena = state_cache.arena
-        self.arena_type = state_cache.name
-        self.snapshot_arena_type = snapshot_cache.name
-        # Each logical block holds ONE full per-layer
-        # GDN recurrent state (conv window + temporal state). A running sequence
-        # borrows one block for its rolling state; an MTP verify step transiently
-        # borrows ``k`` extra blocks per seq for the per-token checkpoints; a
-        # prefix-cached prefix keeps its state in a reclaimable arena slot. The
-        # cached state is copied into a fresh working slot on a hit, so GDN's
-        # in-place updates never touch the cached copy.
-        self.num_blocks = state_cache.num_slots
-        conv_shape = cfg.conv_state_shape_per_slot()
-        temp_shape = cfg.temporal_state_shape_per_slot()
-
-        # Layout: ``[num_layers, num_blocks, *per_block]`` as a single stacked
-        # tensor view. ``conv_state[layer_id]`` still returns that layer's
-        # ``[num_blocks, *per_block]`` slice, now with an arena entry stride.
-        # Kernels consume the explicit stride. The stacked view lets one
-        # indexed copy move a block across ALL layers instead of one launch
-        # per layer.
-        # Registered tensors are slot-major; recurrent kernels use layer-major
-        # views. ``movedim`` changes only metadata and retains the stable arena
-        # entry stride required by CUDA Graph replay.
-        self.conv_state = state_cache.tensor("conv_state").movedim(1, 0)
-        self.temporal_state = state_cache.tensor("temporal_state").movedim(1, 0)
-        self.auxiliary_states = {
-            name: state_cache.tensor(name) for name in cfg.auxiliary_shapes
-        }
-        if self.conv_state.shape != (cfg.num_layers, state_cache.capacity_slots, *conv_shape):
-            raise ValueError(self.conv_state.shape)
-        if self.temporal_state.shape != (
-            cfg.num_layers,
-            state_cache.capacity_slots,
-            *temp_shape,
-        ):
-            raise ValueError(self.temporal_state.shape)
-        # Slot-major views for resets: each block is one contiguous entry, so
-        # zeroing it is a plain fill rather than a per-layer strided walk.
-        self._slot_states = [
-            state_cache.tensor("conv_state"),
-            state_cache.tensor("temporal_state"),
-            *self.auxiliary_states.values(),
-        ]
-        self._slot_bytes = [slot_bytes(state) for state in self._slot_states]
-
-        self._reserve_dummy_slot()
-
-        # Optional CUDA stream that ``copy_state`` (the prefix-cache restore)
-        # must run on. Under overlap scheduling the snapshot WRITE happens
-        # inside the model forward on ``forward_stream``, while the restore is
-        # issued from the scheduler on the CPU thread (default stream). With no
-        # shared stream the restore could read a snapshot the in-flight forward
-        # has not finished writing. ``OverlapModelRunner`` sets this to
-        # ``forward_stream`` so the restore is FIFO-ordered after the forward's
-        # snapshot write (it is always enqueued after the forward launch).
-        # ``None`` (non-overlap) keeps the restore on the single default stream,
-        # where it is already serialized with the forward.
-        self.restore_stream: Optional["torch.cuda.Stream"] = None
-
-    def _reset_block(self, block: int) -> None:
-        def _zero():
-            for state in self._slot_states:
-                state[block].zero_()
-
-        if self.restore_stream is not None:
-            with torch.cuda.stream(self.restore_stream):
-                _zero()
-        else:
-            _zero()
-
-    def reset_blocks(self, blocks: list) -> None:
-        """Zero several blocks on the current stream.
-
-        A block is one contiguous entry per state tensor. One kernel per state
-        writes every listed entry at bandwidth; an indexed fill was several
-        times slower for multi-megabyte entries, and a fill per block costs a
-        launch per block and state.
-        """
-        if blocks:
-            zero_slots(self._slot_bytes, list(blocks))
-
-    def copy_state(
-        self,
-        src_kind: str,
-        src_slot: int,
-        dst_kind: str,
-        dst_slot: int,
-    ) -> None:
-        """Copy a full multi-layer recurrent state between two arena entries.
-
-        ``src_kind``/``dst_kind`` ("working"/"snapshot") are semantic labels
-        for the copy direction; both index the same strided tensor view.
-
-        * Prefill capture: ``copy_state("working", req_block, "snapshot",
-          cached_block)`` after the GDN layer crosses a cacheable page boundary.
-        * Prefix-cache hit restore: ``copy_state("snapshot", cached_block,
-          "working", req_block)`` before the new request's first forward, giving
-          it a private mutable copy (copy-on-write; the cached block stays
-          read-only for other future hits).
-        """
-        src_conv, src_temp = self._pool(src_kind)
-        dst_conv, dst_temp = self._pool(dst_kind)
-        if src_conv is None or dst_conv is None:
-            return
-
-        def _do_copies():
-            # Stacked ``[num_layers, num_blocks, *]`` -> copy every layer's slot
-            # in one op per state (2 launches) instead of ``2 * num_layers``.
-            dst_conv[:, dst_slot].copy_(src_conv[:, src_slot])
-            dst_temp[:, dst_slot].copy_(src_temp[:, src_slot])
-            for state in getattr(self, "auxiliary_states", {}).values():
-                state[dst_slot].copy_(state[src_slot])
-
-        # Pin the copies to ``restore_stream`` when set (overlap scheduling) so
-        # a restore that reads a snapshot written by the in-flight forward is
-        # ordered after that write. The restore is always enqueued after the
-        # forward launch on the CPU thread, so same-stream FIFO is sufficient
-        # -- no explicit event needed. ``None`` -> current (default) stream.
-        if self.restore_stream is not None:
-            with torch.cuda.stream(self.restore_stream):
-                _do_copies()
-        else:
-            _do_copies()
-
-    def _pool(self, kind: str):
-        # Working state and snapshots use the same logical grid over the same
-        # physical arena. The kind only documents capture vs restore; the two
-        # entries always have distinct live ownership.
-        if kind in ("working", "snapshot"):
-            return self.conv_state, self.temporal_state
-        raise ValueError(f"unknown SSM state kind: {kind!r}")
-
-    # An MTP verify forward runs the GDN recurrent kernel over [x1, d1..dk] and
-    # checkpoints the state after each token into transient arena entries (one
-    # entry per verify step, per sequence).
-    # The verify forward does NOT write the sequence's rolling block (it passes
-    # ``disable_state_update``). After the accept step knows each seq committed
-    # ``1+na`` tokens, we copy the step-``na`` checkpoint block's contents into
-    # the sequence's rolling block -- the exact post-commit recurrent state,
-    # with no rollback and no recompute forward. The transient blocks are then
-    # returned to the arena. One rolling block remains the source of
-    # truth so ordinary one-token decode is unchanged; the selected checkpoint
-    # is committed there before the transient blocks are released.
-
-
-class Segment:
-    def __init__(
-        self,
-        num_layers: int,
-        page_size: int,
-        kv_head_num: int,
-        kv_head_dim: int,
-        use_mla: bool,
-        cache: RegisteredCache,
-        index_head_dim: int = 0,
-        qk_rope_head_dim: int = 0,
-        mla_cache_fp8: bool = False,
-        dsv4_kv_cache_config: Optional[DeepseekV4KVCacheConfig] = None,
-        index_key_fp8: bool = False,
-    ):
-        """``num_layers`` here is the number of layers that *actually consume
-        KV pages*. For text-only / non-hybrid models that's the full decoder
-        depth; for Qwen3.5 and other hybrid GDN models it's the count of
-        ``full_attention`` layers (the linear-attention layers route their
-        recurrent state through :class:`SSMSegment` instead).
-
-        ``index_head_dim`` (> 0 only for DeepSeek Sparse Attention / V3.2)
-        allocates a parallel per-layer **indexer key cache** of shape
-        ``[num_pages, page_size, index_head_dim]``. The lightning indexer's
-        post-norm+rope key is a single-head ``index_head_dim`` (128) vector per
-        token that cannot be derived from the MLA latent (it comes from a
-        separate ``wk`` projection), so it needs its own paged cache written by
-        the same ``slot_mapping`` as the MLA latent. ``index_key_fp8`` adds
-        the packed FP8 copy that DSA's FP8 scoring reads.
-        """
-        self.num_layers = num_layers
-        self.num_pages = cache.num_slots
-        self.page_size = page_size
-        self.kv_head_num = kv_head_num
-        self.kv_head_dim = kv_head_dim
-        self.index_head_dim = index_head_dim
-        # DeepSeek Sparse Attention: the MLA latent cache is stored in FlashMLA's
-        # FP8 packed layout (656 bytes/token) only when ``mla_cache_fp8`` is
-        # explicitly enabled -- that layout is what the SM90 *sparse* decode
-        # kernel reads (bf16 sparse decode is Blackwell-only). Default is a plain
-        # bf16 latent cache + dense decode, which is exact for prompts <=
-        # index_topk. Every non-DSA model keeps its bf16 latent cache unchanged.
-        self.mla_cache_fp8 = use_mla and index_head_dim > 0 and mla_cache_fp8
-        self.dsv4_kv_cache_config = dsv4_kv_cache_config
-        if dsv4_kv_cache_config is not None:
-            self.dsv4_compressed_cache = [None] * dsv4_kv_cache_config.num_layers
-            self.dsv4_index_cache = [None] * dsv4_kv_cache_config.num_layers
-            if dsv4_kv_cache_config.num_c4_layers:
-                c4 = cache.tensor("dsv4_c4")
-                index = cache.tensor("dsv4_c4_index")
-                for layer_id, bank_id in dsv4_kv_cache_config._c4_layers.items():
-                    self.dsv4_compressed_cache[layer_id] = c4[:, bank_id]
-                    self.dsv4_index_cache[layer_id] = index[:, bank_id]
-            if dsv4_kv_cache_config.num_c128_layers:
-                c128 = cache.tensor("dsv4_c128")
-                for layer_id, bank_id in dsv4_kv_cache_config._c128_layers.items():
-                    self.dsv4_compressed_cache[layer_id] = c128[:, bank_id]
-            # Keep generic cache attributes well-defined for callers that
-            # branch on model capability rather than probing attributes.
-            self.kv_cache = self.dsv4_compressed_cache
-            self.index_k_cache = None
-            self.index_k_fp8_cache = None
-        elif not use_mla:
-            keys = cache.tensor("key")
-            values = cache.tensor("value")
-            expected = (
-                cache.capacity_slots,
-                num_layers,
-                page_size,
-                kv_head_num,
-                kv_head_dim,
-            )
-            if keys.shape != expected or values.shape != expected:
-                raise ValueError((keys.shape, values.shape, expected))
-            self.k_cache = [keys[:, layer] for layer in range(num_layers)]
-            self.v_cache = [values[:, layer] for layer in range(num_layers)]
-        else:
-            latent = cache.tensor("mla")
-            self.kv_cache = [latent[:, layer] for layer in range(num_layers)]
-        # DeepSeek Sparse Attention: parallel indexer key cache (bf16, one
-        # single-head index_head_dim vector per token per layer). Only
-        # allocated when index_head_dim > 0.
-        if index_head_dim > 0 and dsv4_kv_cache_config is None:
-            index = cache.tensor("index_key")
-            self.index_k_cache = [index[:, layer] for layer in range(num_layers)]
-            self.index_k_fp8_cache = None
-            if index_key_fp8:
-                # DSA FP8 indexer scoring: a parallel paged FP8 index-K cache in
-                # the 132-byte block-contiguous layout the deep_gemm paged-MQA-
-                # logits kernel reads (per page: [page_size*index_head_dim fp8]
-                # [page_size*(index_head_dim/128)*4 scale]). ``index_head_dim``
-                # (128) => 128 fp8 + 4 scale = 132 bytes/token.
-                index_fp8 = cache.tensor("index_key_fp8")
-                self.index_fp8_bytes = index_fp8.shape[-1] // page_size
-                self.index_k_fp8_cache = [
-                    index_fp8[:, layer] for layer in range(num_layers)
-                ]
-        else:
-            self.index_k_cache = None
-            self.index_k_fp8_cache = None
-        self.id_allocator = cache.slot_allocator()
-
-    def get_num_free_pages(self):
-        return self.id_allocator.get_num_free_ids()
 
 
 class MemoryManager:
@@ -845,39 +118,14 @@ class MemoryManager:
         self.cache_arena: Optional[CacheArena] = None
         self.segment: Optional[Segment] = None
 
-        # Lazily allocated on the first batch that actually uses a non-1.0
-        # ``repetition_penalty`` (so workloads that never set one pay nothing,
-        # not even GPU memory). ``_rep_pool`` is a ``[num_slots + 1, vocab]``
-        # tensor: row 0 is an immutable all-ones sentinel reused for every
-        # seq with ``repetition_penalty == 1.0`` (multiplying through it is a
-        # no-op), rows ``1..num_slots`` are per-request persistent rows. A row
-        # is seeded with its request's prompt; each output reaches it on the
-        # device, and the per-step ``[batch, vocab]`` mask is a single
-        # ``index_select`` gather over the rows.
-        self.max_running_seqs = max_running_seqs
-        self._rep_pool: Optional[torch.Tensor] = None
-        # The request (seq id) whose history each pool row holds, -1 for
-        # none. The engine core hands each request with a penalty its row and
-        # passes it to a later request once the holder is released, which
-        # then seeds it afresh.
-        self._rep_owner: Optional[np.ndarray] = None
+        # Per-request penalty rows; allocates nothing until a request sets a
+        # repetition penalty.
+        self.penalty_pool = RepetitionPenaltyPool(vocab_size, dtype, max_running_seqs)
 
     @property
     def use_ssm_cache(self) -> bool:
         """True for GDN/Mamba models, which own snapshots and block tables."""
         return self.ssm_cache_config is not None
-
-    @property
-    def recurrent_segment(self) -> Optional[RecurrentStateSegment]:
-        """The per-request recurrent-state pool, whichever family provides it.
-
-        A model is GDN/Mamba *or* DeepSeek-V4, never both, so at most one of
-        these is ever constructed. Everything that only needs the request ->
-        slot lifecycle (the scheduler's admission gate, ``InputData``'s per-seq
-        slot buffer, the engine core) goes through this handle; only code that
-        touches GDN's own tensors reaches for ``ssm_segment``.
-        """
-        return self.ssm_segment or self.dsv4_state_segment
 
     @property
     def use_recurrent_state(self) -> bool:
@@ -886,9 +134,7 @@ class MemoryManager:
             or self.dsv4_state_cache_config is not None
         )
 
-    def init(
-        self, reserve_dummy_page: bool = False, *, warmup_kv_pages: int = 1,
-    ):
+    def init(self, *, warmup_kv_pages: int = 1):
         """Reserve one arena and register every persistent model cache.
 
         The arena's address range covers the memory budget, but only the
@@ -896,46 +142,24 @@ class MemoryManager:
         the rest once the runtime headroom is measured.
         """
         layouts = self._cache_layouts()
-        physical_page_bytes, padded = self._agree_page_grid(layouts)
-        kv_layout = layouts["kv_cache"]
-        free_mem = self.usable_free()
-        kv_page_bytes = padded.get("kv_cache", kv_layout.entry_bytes)
-        kv_slot_bytes = (
-            (kv_page_bytes + physical_page_bytes - 1) // physical_page_bytes
-            * physical_page_bytes
-        )
-        self._kv_slot_bytes = kv_slot_bytes
+        grid = self._page_grid(layouts)
+        kv_slot_bytes = grid.slot_bytes("kv_cache")
         allocator = SleepAllocator.get()
-        budget = free_mem // allocator.granularity * allocator.granularity
+        budget = self.usable_free() // allocator.granularity * allocator.granularity
         num_kv_slots = self._common_slots(budget // kv_slot_bytes)
-        # Slot zero is reserved for graph padding. Piecewise capture also
-        # borrows one request's states before releasing them again.
-        recurrent_bytes = 0
-        for name in ("ssm_state", "dsv4_state"):
-            if name not in layouts:
-                continue
-            entry = layouts[name].entry_bytes
-            stride = (entry + physical_page_bytes - 1) // physical_page_bytes * physical_page_bytes
-            slots = 2 + self.speculative_num_draft_tokens if name == "ssm_state" else 2
-            recurrent_bytes += slots * stride
-        warmup_slots = warmup_kv_pages
-        if recurrent_bytes:
-            # Slot alignment can leave a partial KV slot between groups.
-            warmup_slots += 1 + (recurrent_bytes + kv_slot_bytes - 1) // kv_slot_bytes
-        warmup_slots = self._common_slots(warmup_slots, reduce=max)
+        # Piecewise capture borrows one request's states and releases them.
+        warmup_slots = self._common_slots(
+            grid.warmup_slots(warmup_kv_pages, self.states_per_request), reduce=max
+        )
         if warmup_slots > num_kv_slots:
             raise RuntimeError("Not enough GPU memory to warm up the cache arena")
         committed_bytes = warmup_slots * kv_slot_bytes
         backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
-        arena = CacheArena(
-            backing, physical_page_bytes=physical_page_bytes, committed_bytes=committed_bytes,
-        )
+        arena = CacheArena(backing, grid)
+        arena.commit(committed_bytes)
         # The same immutable layouts drive grain selection and registration.
         # New persistent groups must be declared in _cache_layouts as well.
-        caches = {
-            name: arena.register_cache(layout, entry_bytes=padded.get(name))
-            for name, layout in layouts.items()
-        }
+        caches = {name: arena.register_cache(layout) for name, layout in layouts.items()}
         kv_cache = caches["kv_cache"]
         self.cache_arena = arena
         self.num_pages = kv_cache.num_slots
@@ -957,7 +181,7 @@ class MemoryManager:
             cfg = self.ssm_cache_config
             state_cache = caches["ssm_state"]
             snapshot_cache = caches["ssm_snapshot"]
-            per_seq_blocks = 1 + self.speculative_num_draft_tokens
+            per_seq_blocks = self.states_per_request
             # Slot 0 is the graph-padding state and is never allocatable. This
             # checks viability only; it does not reserve a separate SSM pool.
             usable_ssm_slots = max(0, state_cache.num_slots - 1)
@@ -997,26 +221,25 @@ class MemoryManager:
 
         # The engine core allocates every other page; this one backs rows no
         # request owns (warmup, graph capture, padding).
-        self.dummy_page = self.segment.id_allocator.allocate() if reserve_dummy_page else None
+        self.dummy_page = grid.dummy_page
 
-        cache_names = ", ".join(arena.allocator.cache_type_names)
         logger.info(
             "%s cache arena: %.2f GiB, physical page %.2f KB; registered caches: "
             "%s; KV=%d pages (%d tokens/page, %.2f KB/token: %s)",
             "Warmup",
             committed_bytes / (1 << 30),
-            physical_page_bytes / 1024,
-            cache_names,
+            grid.page_bytes / 1024,
+            ", ".join(layouts),
             self.num_pages,
             self.page_size,
             kv_slot_bytes / (1024 * self.page_size),
-            self.kv_bank_summary(kv_layout),
+            self.kv_bank_summary(layouts["kv_cache"]),
         )
         if usable_ssm_slots is not None:
             logger.info(
                 "Shared SSM capacity: %d slots, MTP state demand=%d slots/request",
                 usable_ssm_slots,
-                1 + self.speculative_num_draft_tokens,
+                self.states_per_request,
             )
         if usable_dsv4_slots is not None:
             logger.info(
@@ -1047,36 +270,28 @@ class MemoryManager:
         )
 
     @staticmethod
-    def _agree_page_grid(layouts) -> Tuple[int, Dict[str, int]]:
-        """This rank's physical page size and any padded entry sizes.
-
-        Every rank uses the slot ids the first pipeline stage chose, so a
-        slot must name the same physical pages on every rank. Ranks with
-        identical caches (one stage, or TP within a stage) keep their own
-        grain; pipeline stages whose layers differ share one slot grid.
-        """
-        natural = select_physical_page_bytes(layouts.values())
+    def _page_grid(layouts: Dict[str, CacheLayout]) -> ArenaGrid:
+        """The arena's slot grid. Every rank uses the slot ids the first
+        pipeline stage chose, so a slot must name the same physical pages on
+        every rank."""
         if not dist.is_initialized() or dist.get_world_size() == 1:
-            return natural, {}
-        local = ({name: layout.entry_bytes for name, layout in layouts.items()},
-                 layout_alignment(layouts.values()))
-        gathered = [None for _ in range(dist.get_world_size())]
-        dist.all_gather_object(gathered, local)
-        if all(entries == local[0] for entries, _ in gathered):
-            return natural, {}
-        alignment = lcm(*(align for _, align in gathered))
-        page, padded = common_page_grid(
-            [entries for entries, _ in gathered], alignment, dist.get_rank()
-        )
+            return page_grid(layouts.values())
+
+        def all_gather(local):
+            gathered = [None for _ in range(dist.get_world_size())]
+            dist.all_gather_object(gathered, local)
+            return gathered
+
+        grid = page_grid(layouts.values(), all_gather, dist.get_rank())
         logger.info(
-            "Cache arena slot grid shared across pipeline stages: physical page "
-            "%.2f KB, %s", page / 1024,
+            "Cache arena slot grid shared by all ranks: physical page %.2f KB, %s",
+            grid.page_bytes / 1024,
             ", ".join(
-                f"{name} {padded[name] // page} pages ({layouts[name].entry_bytes} -> "
-                f"{padded[name]} bytes)" for name in padded
+                f"{name} {grid.span(name)} pages ({layout.entry_bytes} -> "
+                f"{grid.slot_bytes(name)} bytes)" for name, layout in layouts.items()
             ),
         )
-        return page, padded
+        return grid
 
     @staticmethod
     def _common_slots(local: int, *, reduce=min) -> int:
@@ -1093,7 +308,8 @@ class MemoryManager:
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         free_mem = self.usable_free()
-        initial_bytes = arena.allocator.num_physical_pages * arena.physical_page_bytes
+        initial_bytes = arena.mapped.numel()
+        kv_slot_bytes = arena.grid.slot_bytes("kv_cache")
         # ``reserve_growth`` is the allocator's footprint for the peak forward,
         # fragmentation included; the margin on the live peak covers the
         # fragmentation other batch shapes may add.
@@ -1106,19 +322,16 @@ class MemoryManager:
         if free_mem >= headroom:
             budget = max(0, free_mem - headroom - (allocator.granularity - 1))
             candidate_slots = min(
-                arena.backing.numel() // self._kv_slot_bytes,
-                self.num_pages + budget // self._kv_slot_bytes,
+                arena.backing.numel() // kv_slot_bytes,
+                self.num_pages + budget // kv_slot_bytes,
             )
         slots = self._common_slots(candidate_slots)
-        size = slots * self._kv_slot_bytes
+        size = slots * kv_slot_bytes
         if size < initial_bytes:
             raise RuntimeError("Not enough GPU memory to retain the measured runtime headroom")
         allocator.extend_cache(arena.backing, size)
-        arena.expand_startup_capacity(size)
-        self.num_pages = self.segment.num_pages = slots
-        if self.recurrent_segment is not None:
-            segment = self.recurrent_segment
-            segment.num_blocks = arena.cache(segment.arena_type).num_slots
+        arena.commit(size)
+        self.num_pages = slots
         logger.info(
             "Automatic cache arena: %.2f GiB, %d KV pages, %.2f GiB runtime "
             "headroom (%.2f GiB transient peak, %.2f GiB allocator growth)",
@@ -1131,32 +344,21 @@ class MemoryManager:
     ) -> int:
         """Check the final single-request capacity before admitting requests.
 
-        The shared arena's advertised KV and recurrent capacities overlap.
-        Claim one request's working states in the allocator to account for
-        their actual aligned extents and the already-reserved dummy slots.
-        This touches CPU ownership metadata only, not the cache tensors.
-        Prefix snapshots are evictable and need no permanent reservation.
+        The shared arena's advertised KV and recurrent capacities overlap, so
+        this counts the pages left beside one request's working states and
+        the padding slots. Prefix snapshots are evictable and need no
+        permanent reservation.
         """
         lookahead = mtp_lookahead
-        segment = self.recurrent_segment
-        allocator = self.cache_arena.allocator
-        blocks = []
-        state_count = 0
-        if segment is not None:
-            state_count = 1 + self.speculative_num_draft_tokens if self.ssm_segment is not None else 1
-            blocks = allocator.allocate(segment.arena_type, state_count)
-            if blocks is None:
-                raise RuntimeError(
-                    "Cache arena cannot hold the recurrent working states "
-                    "for one request. Raise --gpu-memory-util or --tp."
-                )
-        try:
-            kv_pages = self.get_num_free_pages()
-            # Reserve the worst speculative suffix for both paged histories.
-            max_length = max(0, kv_pages * self.page_size - lookahead)
-        finally:
-            if blocks:
-                allocator.free(segment.arena_type, blocks)
+        state_count = self.states_per_request
+        kv_pages = self.cache_arena.grid.request_kv_pages(state_count)
+        if kv_pages is None:
+            raise RuntimeError(
+                "Cache arena cannot hold the recurrent working states "
+                "for one request. Raise --gpu-memory-util or --tp."
+            )
+        # Reserve the worst speculative suffix for both paged histories.
+        max_length = max(0, kv_pages * self.page_size - lookahead)
 
         logger.info(
             "Single-request cache capacity: %d tokens (%d KV pages after "
@@ -1172,6 +374,14 @@ class MemoryManager:
             )
         return max_length
 
+    @property
+    def states_per_request(self) -> int:
+        """Working recurrent states of a running request: the rolling one and
+        a checkpoint per draft token; 0 for a model without any."""
+        if self.ssm_cache_config is not None:
+            return 1 + self.speculative_num_draft_tokens
+        return 1 if self.dsv4_state_cache_config is not None else 0
+
     def usable_free(self) -> int:
         """Free device memory the engine may still take."""
         return max(0, torch.cuda.mem_get_info()[0] - self.keep_free)
@@ -1186,7 +396,7 @@ class MemoryManager:
         if self.ssm_cache_config is None:
             return None
         slot = self._ssm_cache_layout("ssm_state").entry_bytes
-        return budget_bytes // ((1 + self.speculative_num_draft_tokens) * slot)
+        return budget_bytes // (self.states_per_request * slot)
 
     def _cache_layouts(self) -> Dict[str, CacheLayout]:
         """Declare all arena groups before choosing a physical page size."""
@@ -1340,7 +550,7 @@ class MemoryManager:
             tensors.append(
                 CacheTensorLayout(auxiliary_name, cfg.auxiliary_dtypes.get(auxiliary_name, cfg.conv_state_dtype), shape)
             )
-        return CacheLayout(name, tuple(tensors), prefer_high=True)
+        return CacheLayout(name, tuple(tensors))
 
     def _dsv4_state_cache_layout(self) -> CacheLayout:
         cfg = self.dsv4_state_cache_config
@@ -1361,7 +571,6 @@ class MemoryManager:
                     (cfg.num_layers, cfg.window_size, cfg.window_row_width),
                 ),
             ),
-            prefer_high=True,
         )
 
     def store_index_k(
@@ -1431,104 +640,3 @@ class MemoryManager:
             self.k_scale,
             self.v_scale,
         )
-
-    def _ensure_rep_rows(self, rows: int) -> None:
-        """Grow the pool (all-ones rows) to hold rows ``0 .. rows - 1``.
-
-        The engine core hands out rows compactly to running requests with a
-        penalty, so the pool stays within ``max_running_seqs`` rows in
-        steady state and is allocated in steps of that size."""
-        have = 0 if self._rep_pool is None else self._rep_pool.shape[0]
-        if rows <= have:
-            return
-        rows = max(rows, have + max(self.max_running_seqs, 1) + (have == 0))
-        new_rows = torch.ones((rows - have, self.vocab_size), dtype=self.dtype, device="cuda")
-        self._rep_pool = new_rows if self._rep_pool is None else torch.cat([self._rep_pool, new_rows])
-        owner = np.full(rows, -1, dtype=np.int64)
-        if self._rep_owner is not None:
-            owner[:have] = self._rep_owner
-        self._rep_owner = owner
-
-    def build_repetition_penalty_mask(self, seqs: List[GenerationSequence], seq_ids, rows,
-                                      penalties):
-        """Return a ``[batch, vocab]`` scaling-penalty mask, or ``None``.
-
-        ``seq_ids``, ``rows`` and ``penalties`` give each row's request, pool
-        row and penalty, as the engine core packed them (row 0, the all-ones
-        row, for none); a record of ``seqs`` is read only to seed a row.
-        Persistent: a row is seeded with its request's prompt (the record as
-        admitted) the first time the request is seen there; its outputs
-        reach the row on the device, as the next step's inputs
-        (:meth:`apply_resolved_repetition_tokens`) or through the
-        speculative commit. The batch mask gathers those rows in one op.
-        """
-        rows = np.asarray(rows, dtype=np.int64)
-        if not rows.any():
-            return None
-        self._ensure_rep_rows(int(rows.max()) + 1)
-        owner = self._rep_owner
-        new_rows: List[int] = []
-        new_tokens: List[int] = []
-        new_pens: List[float] = []
-        reset_rows: List[int] = []
-        for i in np.flatnonzero(rows).tolist():
-            row, seq_id = int(rows[i]), int(seq_ids[i])
-            if owner[row] == seq_id:
-                continue
-            owner[row] = seq_id
-            seq = seqs[i]
-            reset_rows.append(row)
-            prompt = [token for token in seq.token_ids if token >= 0]
-            new_rows.extend([row] * len(prompt))
-            new_tokens.extend(prompt)
-            new_pens.extend([float(penalties[i])] * len(prompt))
-
-        pool = self._rep_pool
-        if reset_rows:
-            pool[reset_rows] = 1.0
-        if new_rows:
-            row_t = async_tensor_h2d(new_rows, torch.long, "cuda", True)
-            token_t = async_tensor_h2d(new_tokens, torch.long, "cuda", True)
-            pen_t = async_tensor_h2d(new_pens, self.dtype, "cuda", True)
-            pool[row_t, token_t] = pen_t
-        batch_rows_t = async_tensor_h2d(rows.tolist(), torch.long, "cuda", True)
-        return pool.index_select(0, batch_rows_t)
-
-    def apply_resolved_repetition_tokens(self, input_data) -> None:
-        """Add overlap-resolved decode tokens to persistent penalty rows.
-
-        In the overlap path, CPU metadata may contain FutureMap placeholders
-        while ``input_data.tokens`` already contains their real GPU values.
-        Update both the persistent pool and this batch's gathered mask before
-        sampling so PP followers never need a CPU token round trip merely to
-        apply repetition penalty correctly.
-        """
-        mask = getattr(input_data, "repetition_penalty", None)
-        num_decodes = int(getattr(input_data, "num_decodes", 0))
-        if mask is None or num_decodes <= 0:
-            return
-
-        pool_rows = np.asarray(input_data.rep_rows[:num_decodes])
-        rows = np.flatnonzero(pool_rows).tolist()
-        if not rows:
-            return
-        slots = pool_rows[rows].tolist()
-        penalties = np.asarray(input_data.rep_penalties)[rows].tolist()
-
-        # Pinned + non_blocking: this runs on ``forward_stream`` right after the
-        # forward is enqueued, and a pageable ``as_tensor(..., device=cuda)``
-        # copy would block the host until that whole forward finished,
-        # serializing the overlap pipeline.
-        device = input_data.tokens.device
-        row_t = async_tensor_h2d(rows, torch.long, device, True)
-        slot_t = async_tensor_h2d(slots, torch.long, device, True)
-        penalty_t = async_tensor_h2d(penalties, self.dtype, device, True)
-        # Ordinary overlap decode has one input token per decode row and decode
-        # rows form the leading batch partition.
-        token_t = input_data.tokens[:num_decodes].index_select(0, row_t)
-        self._rep_pool[slot_t, token_t] = penalty_t
-        mask[row_t, token_t] = penalty_t
-
-    def get_num_free_pages(self):
-        return self.segment.get_num_free_pages()
-

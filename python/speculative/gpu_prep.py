@@ -4,7 +4,7 @@ Motivation (measured on Qwen3.5-0.8B, 1×H200, 64 concurrent greedy decodes with
 host-side phase profiling): one fused MTP step cost ~12.4 ms, of which ~4.3 ms was
 **host** time spent rebuilding input arrays in Python -- per-batch input metadata for the
 draft batch (0.5 ms) and for the verify batch (1.5 ms), the per-seq GPU
-context-length bookkeeping (2.1 ms) and the dummy pad-``GenerationSequence`` objects the
+context-length bookkeeping (2.1 ms) and the dummy pad-``Request`` objects the
 padded buckets needed. All of that is pure overhead: the arrays are simple
 affine functions of *per-sequence* facts the engine already knows, and the
 verify batch's token ids already live on the GPU (they are the draft chain's
@@ -21,7 +21,7 @@ This module removes that host work by keeping a persistent batch representation:
   **directly into the static input buffers** that the captured draft / verify
   CUDA graphs read, and
 * pads a bucket by writing dummy rows on the GPU instead of building throwaway
-  ``GenerationSequence`` objects on the host.
+  ``Request`` objects on the host.
 
 The formulas mirror ``InputData._cal_*`` exactly for the shapes MTP uses (one
 token per seq for a draft step, a uniform ``1+k`` query over a cached context
@@ -37,7 +37,7 @@ import torch
 from gllm.runtime.device_page_table import DevicePageTables
 from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
 from gllm.runtime.input_kernels import ROW_W, RowField, derive_token_metadata
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 
 # Per-row facts use the ordinary input row layout (``input_kernels.ROW_*``):
 # context length, page-table row and page count, plus the speculative anchor
@@ -70,7 +70,7 @@ class MtpDraftMaterializer:
     """Per-forward binding for a uniform GPU-native MTP draft batch."""
 
     prep: "MtpGpuPrep"
-    seqs: List[GenerationSequence]
+    seqs: List[Request]
     materialization = MetadataMaterialization.GPU_UNIFORM
 
     def materialize_buffers(
@@ -87,7 +87,7 @@ class MtpVerifyMaterializer:
     """Per-forward binding for a uniform GPU-native MTP verify batch."""
 
     prep: "MtpGpuPrep"
-    seqs: List[GenerationSequence]
+    seqs: List[Request]
     drafts_gpu: torch.Tensor
     materialization = MetadataMaterialization.GPU_UNIFORM
 
@@ -188,7 +188,7 @@ class MtpGpuPrep:
 
     def push_meta(
         self,
-        seqs: List[GenerationSequence],
+        seqs: List[Request],
         bucket: int,
         *,
         epoch: int,
@@ -277,14 +277,14 @@ class MtpGpuPrep:
     def verify_materializer(
         self,
         *,
-        seqs: List[GenerationSequence],
+        seqs: List[Request],
         drafts_gpu: torch.Tensor,
     ) -> MtpVerifyMaterializer:
         """Bind this persistent writer to one uniform verify forward."""
         return MtpVerifyMaterializer(self, seqs, drafts_gpu)
 
     def draft_materializer(
-        self, *, seqs: List[GenerationSequence]
+        self, *, seqs: List[Request]
     ) -> MtpDraftMaterializer:
         """Bind this persistent writer to one uniform draft forward."""
         return MtpDraftMaterializer(self, seqs)

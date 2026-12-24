@@ -1,4 +1,6 @@
-//! What the core hands the runner each step, and what it reports to clients.
+//! What the core hands the runner each step, and what the runner returns.
+
+use gllm_protocol::{LogprobRow, PromptLogprob};
 
 pub use crate::kv::StateOp;
 use crate::mm_rows::MmRows;
@@ -108,12 +110,6 @@ impl BatchPlan {
     }
 }
 
-/// A sampled token's logprob, then the ids and logprobs of the top tokens.
-pub type LogprobRow = (f64, Vec<u32>, Vec<f64>);
-/// A prompt position: its token, the token's logprob, then the ids and
-/// logprobs of the top tokens. The first position has none.
-pub type PromptLogprob = Option<(u32, f64, Vec<u32>, Vec<f64>)>;
-
 /// What the runner returns for a launched step, per row.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Collected {
@@ -137,65 +133,6 @@ impl Collected {
             self.logprobs.get_mut(i).and_then(Option::take),
             self.prompt.get_mut(i).and_then(Option::take),
         )
-    }
-}
-
-/// Client-visible results, in the order they were produced.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Output {
-    /// Requests that produced tokens, with the tokens of each.
-    pub seq_ids: Vec<u64>,
-    pub tokens: Vec<Vec<i32>>,
-    /// Requests that are finished, aborted or rejected.
-    pub free_ids: Vec<u64>,
-    /// Terminal errors, keyed by request.
-    pub errors: Vec<(u64, String)>,
-    /// Per row of `seq_ids`, the sampled token's logprobs; shorter when the
-    /// last rows have none.
-    pub logprobs: Vec<Option<LogprobRow>>,
-    /// Whole-prompt logprobs, each sent with the request's first token.
-    pub prompt_logprobs: Vec<(u64, Vec<PromptLogprob>)>,
-    /// Per request, prompt tokens read from and newly written to the prefix
-    /// cache, each sent with the request's first token.
-    pub prompt_cache: Vec<(u64, u32, u32)>,
-    /// Prompts the front end does not know (expanded after it submitted
-    /// them), each sent with the request's first token.
-    pub prompts: Vec<(u64, Vec<i32>)>,
-}
-
-impl Output {
-    /// One request's committed tokens with their extras.
-    pub fn push_row(
-        &mut self,
-        seq_id: u64,
-        tokens: Vec<i32>,
-        (logprobs, prompt): (Option<LogprobRow>, Option<Vec<PromptLogprob>>),
-    ) {
-        if logprobs.is_some() {
-            self.logprobs.resize(self.seq_ids.len(), None);
-            self.logprobs.push(logprobs);
-        }
-        if let Some(prompt) = prompt {
-            self.prompt_logprobs.push((seq_id, prompt));
-        }
-        self.seq_ids.push(seq_id);
-        self.tokens.push(tokens);
-    }
-
-    pub fn push_prompt_cache(&mut self, seq_id: u64, usage: Option<(u32, u32)>) {
-        if let Some((cached, created)) = usage {
-            self.prompt_cache.push((seq_id, cached, created));
-        }
-    }
-
-    pub fn push_prompt(&mut self, seq_id: u64, prompt: Option<Vec<i32>>) {
-        if let Some(prompt) = prompt {
-            self.prompts.push((seq_id, prompt));
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.seq_ids.is_empty() && self.free_ids.is_empty() && self.errors.is_empty()
     }
 }
 

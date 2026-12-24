@@ -1,15 +1,15 @@
 import pytest
 
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 
 pytestmark = pytest.mark.core
 
 
 def _seq(**kw):
-    return GenerationSequence(0, [1, 2, 3], [], output_len=4, **kw)
+    return Request(0, [1, 2, 3], [], output_len=4, **kw)
 
 
-@pytest.mark.parametrize("top_k", [0, -5, None, -1])
+@pytest.mark.parametrize("top_k", [0, -5, -1])
 def test_unrestricted_top_k_is_minus_one(top_k):
     # The front end encodes "no top-k limit" as 0; the samplers and the MTP
     # draft distribution only recognize -1.

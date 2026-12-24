@@ -7,15 +7,11 @@ import triton.language as tl
 
 from gllm.layers.ops.fla.index import prepare_chunk_indices
 from gllm.layers.ops.fla.op import safe_exp
-from gllm.layers.ops.fla.utils import (
-    autotune_cache_kwargs,
-    is_tf32_supported,
-)
 from gllm.layers.ops.fla.wy_fast import recompute_w_u_fwd
 
 # TF32 for the block-merge dot products (16x16 matmuls) is safe and ~2x faster on SM90.
 # The numerically sensitive forward-substitution uses scalar ops, not tl.dot.
-if is_tf32_supported:
+if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8:
     _MERGE_DOT_PRECISION = tl.constexpr("tf32")
 else:
     _MERGE_DOT_PRECISION = tl.constexpr("ieee")
@@ -34,7 +30,7 @@ else:
         for num_warps in [1, 2, 4]
     ],
     key=["H", "Hg", "K", "BC"],
-    **autotune_cache_kwargs,
+    cache_results=True,
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kkt_solve_kernel(

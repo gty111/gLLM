@@ -3,12 +3,10 @@ import pytest
 
 from gllm.layers.attention.deepseek_v4.ops import (
     apply_rope_inplace,
-    compressed_indices,
     fp8_fake_quantize_inplace,
     precompute_rope_frequencies,
     sparse_attention_fused,
     sparse_attention_reference,
-    window_indices,
 )
 
 
@@ -74,41 +72,6 @@ def test_deepseek_v4_fp8_qat_handles_prefix_slice_bitwise():
 
     fp8_fake_quantize_inplace(actual)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-def test_window_indices_prefill_and_decode_match_reference_layout():
-    prefill = window_indices(4, 1, 6, 0)[0]
-    torch.testing.assert_close(
-        prefill,
-        torch.tensor(
-            [
-                [0, -1, -1, -1],
-                [0, 1, -1, -1],
-                [0, 1, 2, -1],
-                [0, 1, 2, 3],
-                [1, 2, 3, 4],
-                [2, 3, 4, 5],
-            ],
-            dtype=torch.int32,
-        ),
-    )
-    # start_pos=6 means circular slot 2 was just written: oldest -> newest.
-    torch.testing.assert_close(
-        window_indices(4, 1, 1, 6)[0],
-        torch.tensor([[3, 0, 1, 2]], dtype=torch.int32),
-    )
-
-
-def test_compressed_indices_are_causal():
-    actual = compressed_indices(4, 1, 12, 0, 12)[0]
-    assert actual.shape == (12, 3)
-    for token in range(12):
-        count = (token + 1) // 4
-        torch.testing.assert_close(
-            actual[token, :count],
-            torch.arange(12, 12 + count, dtype=torch.int32),
-        )
-        assert torch.all(actual[token, count:] == -1)
 
 
 def test_sparse_attention_sink_matches_scalar_reference():

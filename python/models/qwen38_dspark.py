@@ -61,7 +61,7 @@ from gllm.models.weight_utils import get_tensor_from_dict
 
 
 if TYPE_CHECKING:
-    from gllm.runtime.memory_manager import Segment
+    from gllm.runtime.cache_segments import Segment
 
 
 @dataclass(frozen=True)

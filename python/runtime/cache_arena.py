@@ -1,27 +1,22 @@
-"""Extensible GPU cache arena with typed, strided tensor views.
+"""One GPU allocation shared by every persistent cache, as typed tensor views.
 
-The arena owns one byte tensor and divides it into fixed-size physical pages.
-Cache consumers register a *type* describing the number of physical pages in
-one logical slot.  Types can have different slot sizes and can reuse the same
-bytes at different times; KV and recurrent state are merely the first two
-users of this mechanism.
+The KV cache, recurrent state and encoded media rows all live in one byte
+tensor. Each registers a :class:`CacheLayout`, the tensors stored in one of its
+slots, and gets views over an aligned fixed-stride slot grid: kernels see a
+stable base pointer and stride (required by CUDA Graph) whichever slots are in
+use. The same bytes serve different caches at different times.
 
-Every type uses an aligned fixed-stride slot grid.  That gives kernels a stable
-base pointer and stride (required by CUDA Graph) while the allocator decides
-which slots are physically live.  An eviction callback lets a cache type drop
-unpinned metadata when another type claims overlapping bytes.
+Sizes only: how the bytes divide into physical pages and slots is Rust's
+:class:`gllm._worker.ArenaGrid`, and who holds a slot is the engine core's.
 """
 
 from dataclasses import dataclass
-from math import ceil, gcd, lcm
-from typing import Dict, Iterable, List, Optional, Tuple
+from math import lcm
+from typing import Callable, Dict, Iterable, List, Tuple
 
 import torch
 
-from gllm.runtime.native_cache_arena import (
-    NativeCacheArenaAllocator as CacheArenaAllocator,
-    NativeCacheType as ArenaCacheType,
-)
+from gllm._worker import ArenaGrid
 from gllm.utils import get_dtype_bytes
 
 
@@ -65,7 +60,6 @@ class CacheLayout:
 
     name: str
     tensors: Tuple[CacheTensorLayout, ...]
-    prefer_high: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "tensors", tuple(self.tensors))
@@ -93,124 +87,60 @@ class CacheLayout:
         return _align_up(offsets[last.name] + last.nbytes, alignment)
 
 
-def select_physical_page_bytes(
-    layouts: Iterable[CacheLayout], *, min_page_bytes: int = 1024
-) -> int:
-    """Choose one fixed accounting grain before allocating the arena.
-
-    Use the GCD of logical entry sizes when it meets the metadata-budget
-    floor. Below the floor, registration rounds each entry up to whole
-    physical pages; the logical tensor shape and packed bank offsets remain
-    unchanged. Include scalar alignment so every slot has valid typed views.
-    """
+def page_grid(
+    layouts: Iterable[CacheLayout],
+    all_gather: Callable[[object], List[object]] = lambda local: [local],
+    rank: int = 0,
+) -> ArenaGrid:
+    """The slot grid of an arena holding ``layouts``: the KV cache, then the
+    working recurrent state and its snapshots if the model has any. Ranks
+    whose caches differ in size (pipeline stages) agree on one grid."""
     layouts = tuple(layouts)
-    if not layouts or min_page_bytes <= 0:
-        raise ValueError("cache layouts and a positive minimum page size are required")
-    alignment = layout_alignment(layouts)
-    common = gcd(*(layout.entry_bytes for layout in layouts))
-    floor = _align_up(min_page_bytes, alignment)
-    return common if common >= floor else floor
-
-
-def layout_alignment(layouts: Iterable[CacheLayout]) -> int:
-    """The scalar alignment every physical page must keep."""
-    return lcm(16, *(
-        get_dtype_bytes(tensor.dtype)
-        for layout in layouts for tensor in layout.tensors
+    # Every physical page must keep the alignment of every scalar.
+    alignment = lcm(16, *(
+        get_dtype_bytes(tensor.dtype) for layout in layouts for tensor in layout.tensors
     ))
-
-
-def common_page_grid(
-    entries_by_rank: List[Dict[str, int]],
-    alignment: int,
-    rank: int,
-    *,
-    reference: str = "kv_cache",
-    min_page_bytes: int = 1024,
-) -> Tuple[int, Dict[str, int]]:
-    """One slot grid for ranks whose caches differ in size.
-
-    Cache ids are chosen once (by the scheduler on the first pipeline stage)
-    and used on every stage, whose layers, and so cache entry sizes, differ.
-    A slot id names the same physical pages on every rank only if each cache
-    spans the same number of physical pages everywhere. Each cache takes the
-    largest size relative to ``reference`` over the ranks, so a rank pads the
-    caches that are relatively smaller on it; each rank then picks the
-    smallest page that fits its own entries. Returns this rank's physical
-    page size and padded entry size per cache.
-    """
-    names = list(entries_by_rank[0])
-    if any(list(entries) != names for entries in entries_by_rank):
-        raise ValueError(f"ranks register different caches: {entries_by_rank}")
-    floor = _align_up(min_page_bytes, alignment)
-
-    def natural_page(entries):
-        common = gcd(*entries.values())
-        common = _align_up(common, alignment) if common % alignment else common
-        return common if common >= floor else floor
-
-    # The finest grain any rank would use on its own for the reference cache.
-    spans = {reference: max(
-        ceil(entries[reference] / natural_page(entries)) for entries in entries_by_rank
-    )}
-    for name in names:
-        if name == reference:
-            continue
-        # Exact rational maximum of entry / reference over the ranks.
-        num, den = max(
-            ((entries[name], entries[reference]) for entries in entries_by_rank),
-            key=lambda pair: pair[0] / pair[1],
-        )
-        spans[name] = max(1, -(-spans[reference] * num // den))
-    entries = entries_by_rank[rank]
-    page = max(ceil(entries[name] / spans[name]) for name in names)
-    page = max(_align_up(page, alignment), floor)
-    return page, {name: spans[name] * page for name in names}
+    entries = [(layout.name, layout.entry_bytes) for layout in layouts]
+    ranks = all_gather((entries, alignment))
+    return ArenaGrid([e for e, _ in ranks], rank, lcm(*(a for _, a in ranks)))
 
 
 class RegisteredCache:
     """A registered cache layout and its stable tensor views."""
 
-    def __init__(
-        self,
-        arena: "CacheArena",
-        layout: CacheLayout,
-        cache_type: ArenaCacheType,
-    ):
+    def __init__(self, arena: "CacheArena", layout: CacheLayout):
         self.arena = arena
         self.layout = layout
-        self.cache_type = cache_type
+        self.name = layout.name
+        # Physical slot stride, including any padding to whole pages.
+        self.slot_bytes = arena.grid.slot_bytes(layout.name)
+        if self.slot_bytes < layout.entry_bytes:
+            raise ValueError((layout.name, self.slot_bytes, layout.entry_bytes))
+        # Rows of the views: slots of the reserved range, mapped or not.
+        self.capacity_slots = arena.backing.numel() // self.slot_bytes
         offsets = layout.packed_offsets()
         self._tensors = {
-            tensor.name: arena.entry_view(
-                layout.name,
-                tensor.dtype,
-                tensor.shape,
-                entry_offset_bytes=offsets[tensor.name],
-            )
+            tensor.name: self._view(tensor, offsets[tensor.name])
             for tensor in layout.tensors
         }
 
-    @property
-    def name(self) -> str:
-        return self.layout.name
+    def _view(self, tensor: CacheTensorLayout, offset: int) -> torch.Tensor:
+        """``[capacity_slots, *tensor.shape]``, ``offset`` bytes into each slot."""
+        item = get_dtype_bytes(tensor.dtype)
+        stride = [1]
+        for dim in reversed(tensor.shape[1:]):
+            stride.append(stride[-1] * dim)
+        return torch.as_strided(
+            self.arena.backing.view(tensor.dtype),
+            size=(self.capacity_slots, *tensor.shape),
+            stride=(self.slot_bytes // item, *reversed(stride[:len(tensor.shape)])),
+            storage_offset=offset // item,
+        )
 
     @property
     def num_slots(self) -> int:
-        return self.cache_type.num_slots
-
-    @property
-    def capacity_slots(self) -> int:
-        return self.arena.backing.numel() // self.slot_bytes
-
-    @property
-    def entry_bytes(self) -> int:
-        return self.layout.entry_bytes
-
-    @property
-    def slot_bytes(self) -> int:
-        """Physical slot stride, including any page-grain padding."""
-        return self.cache_type.pages_per_slot * self.arena.physical_page_bytes
+        """Slots backed by memory."""
+        return self.arena.grid.slots(self.name)
 
     def tensor(self, name: str) -> torch.Tensor:
         try:
@@ -218,203 +148,42 @@ class RegisteredCache:
         except KeyError as exc:
             raise KeyError(f"cache {self.name!r} has no tensor {name!r}") from exc
 
-    def slot_allocator(self) -> "ArenaSlotAllocator":
-        return ArenaSlotAllocator(self.arena, self.name)
-
 
 class CacheArena:
-    """One GPU storage allocation plus its generic physical-page allocator."""
+    """The GPU storage every cache's views share, divided by ``grid``."""
 
-    def __init__(
-        self, backing: torch.Tensor, physical_page_bytes: int,
-        *, committed_bytes: Optional[int] = None,
-    ):
+    def __init__(self, backing: torch.Tensor, grid: ArenaGrid):
         if backing.dtype != torch.uint8 or not backing.is_contiguous():
             raise ValueError("cache arena backing must be contiguous uint8")
-        if physical_page_bytes <= 0 or backing.numel() % physical_page_bytes:
-            raise ValueError((backing.numel(), physical_page_bytes))
         self.backing = backing
-        self.physical_page_bytes = int(physical_page_bytes)
-        if committed_bytes is None:
-            committed_bytes = backing.numel()
-        if not 0 < committed_bytes <= backing.numel() or committed_bytes % physical_page_bytes:
-            raise ValueError(committed_bytes)
-        self.allocator = CacheArenaAllocator(committed_bytes // physical_page_bytes)
-        self._registered_caches: Dict[str, RegisteredCache] = {}
+        self.grid = grid
+        self._caches: Dict[str, RegisteredCache] = {}
+        self.commit(backing.numel())
+
+    def commit(self, size: int) -> None:
+        """Only the first ``size`` bytes have memory behind them."""
+        if not 0 < size <= self.backing.numel() or size % self.grid.page_bytes:
+            raise ValueError((size, self.backing.numel(), self.grid.page_bytes))
+        self.grid.pages = size // self.grid.page_bytes
 
     @property
     def mapped(self) -> torch.Tensor:
         """The backing's mapped prefix, which holds every page; the rest of
         the reserved range has no memory behind it."""
-        return self.backing[: self.allocator.num_physical_pages * self.physical_page_bytes]
+        return self.backing[: self.grid.pages * self.grid.page_bytes]
 
-    def expand_startup_capacity(self, committed_bytes: int) -> None:
-        """Publish a larger mapped prefix before requests can enter the arena."""
-        pages = committed_bytes // self.physical_page_bytes
-        if (
-            committed_bytes % self.physical_page_bytes
-            or committed_bytes > self.backing.numel()
-            or pages < self.allocator.num_physical_pages
-        ):
-            raise ValueError(committed_bytes)
-        if pages == self.allocator.num_physical_pages:
-            return
-        allocator = CacheArenaAllocator(pages)
-        for name in self.allocator.cache_type_names:
-            old = self.allocator.cache_type(name)
-            allocator.register_type(
-                name, old.entry_bytes, self.physical_page_bytes, prefer_high=old.prefer_high,
-            )
-        for name in self.allocator.cache_type_names:
-            old = self.allocator.cache_type(name)
-            if old.retained_slots:
-                raise RuntimeError("Cannot resize an arena with retained prefixes")
-            for slot in old.live_slots:
-                if allocator.allocate(name, slot=slot) != [slot]:
-                    raise RuntimeError(f"Could not preserve reserved {name} slot {slot}")
-        for name in self.allocator.cache_type_names:
-            old = self.allocator.cache_type(name)
-            new = allocator.cache_type(name)
-            new.evictor = old.evictor
-            new.reclaimer = old.reclaimer
-            new.reclaimable_count = old.reclaimable_count
-        self.allocator = allocator
-        for name, cache in self._registered_caches.items():
-            cache.cache_type = allocator.cache_type(name)
-
-    def register_cache(
-        self, layout: CacheLayout, *, entry_bytes: Optional[int] = None
-    ) -> RegisteredCache:
-        """Register a multi-bank cache and materialize all of its views.
-
-        ``entry_bytes`` pads each entry past the layout's own size.
-        """
-        if layout.name in self._registered_caches:
+    def register_cache(self, layout: CacheLayout) -> RegisteredCache:
+        """Materialize the views of a cache. One the grid was not built with
+        takes slots of whole pages of the size already chosen."""
+        if layout.name in self._caches:
             raise ValueError(f"arena cache {layout.name!r} already exists")
-        if entry_bytes is not None and entry_bytes < layout.entry_bytes:
-            raise ValueError((layout.name, entry_bytes, layout.entry_bytes))
-        cache_type = self.register_cache_type(
-            layout.name,
-            layout.entry_bytes if entry_bytes is None else entry_bytes,
-            prefer_high=layout.prefer_high,
-        )
-        cache = RegisteredCache(self, layout, cache_type)
-        self._registered_caches[layout.name] = cache
+        if layout.name not in self.grid:
+            self.grid.add(layout.name, layout.entry_bytes)
+        cache = self._caches[layout.name] = RegisteredCache(self, layout)
         return cache
 
     def cache(self, name: str) -> RegisteredCache:
         try:
-            return self._registered_caches[name]
+            return self._caches[name]
         except KeyError as exc:
             raise KeyError(f"unknown registered cache {name!r}") from exc
-
-    def register_cache_type(
-        self,
-        name: str,
-        entry_bytes: int,
-        *,
-        prefer_high: bool = False,
-    ) -> ArenaCacheType:
-        return self.allocator.register_type(
-            name,
-            entry_bytes,
-            self.physical_page_bytes,
-            prefer_high=prefer_high,
-        )
-
-    def entry_view(
-        self,
-        name: str,
-        dtype: torch.dtype,
-        trailing_shape,
-        *,
-        entry_offset_bytes: int = 0,
-    ) -> torch.Tensor:
-        """Return ``[num_slots, *trailing_shape]`` over a cache-type grid."""
-        cache_type = self.allocator.cache_type(name)
-        item_size = get_dtype_bytes(dtype)
-        if entry_offset_bytes % item_size:
-            raise ValueError((entry_offset_bytes, dtype))
-        numel = 1
-        for dim in trailing_shape:
-            numel *= int(dim)
-        if entry_offset_bytes + numel * item_size > cache_type.entry_bytes:
-            raise ValueError(
-                f"view exceeds {name} entry: offset={entry_offset_bytes}, "
-                f"bytes={numel * item_size}, entry={cache_type.entry_bytes}"
-            )
-        inner_stride = []
-        running = 1
-        for dim in reversed(tuple(trailing_shape)):
-            inner_stride.append(running)
-            running *= int(dim)
-        return self.strided_view(
-            dtype,
-            (
-                self.backing.numel() // (cache_type.pages_per_slot * self.physical_page_bytes),
-                *tuple(trailing_shape),
-            ),
-            (
-                cache_type.pages_per_slot * self.physical_page_bytes // item_size,
-                *reversed(inner_stride),
-            ),
-            storage_offset_bytes=entry_offset_bytes,
-        )
-
-    def strided_view(
-        self,
-        dtype: torch.dtype,
-        shape,
-        stride,
-        *,
-        storage_offset_bytes: int = 0,
-    ) -> torch.Tensor:
-        """Build an arbitrary stable tensor layout over the arena storage.
-
-        ``entry_view`` covers the common slot-major layout. This lower-level
-        primitive supports cache shapes with additional leading axes (for
-        example layer-major recurrent state) without teaching the allocator
-        about those axes.
-        """
-        item_size = get_dtype_bytes(dtype)
-        if storage_offset_bytes % item_size:
-            raise ValueError((storage_offset_bytes, dtype))
-        return torch.as_strided(
-            self.backing.view(dtype),
-            size=tuple(shape),
-            stride=tuple(stride),
-            storage_offset=storage_offset_bytes // item_size,
-        )
-
-
-class ArenaSlotAllocator:
-    """Slot allocator of one registered cache type."""
-
-    def __init__(self, arena: CacheArena, cache_type: str):
-        self.arena = arena
-        self.cache_type = cache_type
-
-    @property
-    def size(self):
-        return self.arena.allocator.cache_type(self.cache_type).num_slots
-
-    def allocate(self, id: Optional[int] = None):
-        slots = self.arena.allocator.allocate(
-            self.cache_type, slot=id, retain=id is not None
-        )
-        if slots is None:
-            raise RuntimeError(f"no free {self.cache_type} arena slot")
-        return slots[0]
-
-    def free(self, id: int):
-        self.arena.allocator.free(self.cache_type, [id])
-
-    def retain_many(self, ids: Iterable[int]) -> None:
-        if self.arena.allocator.retain_many(self.cache_type, ids) is None:
-            raise RuntimeError(f"cannot retain occupied {self.cache_type} arena slots")
-
-    def is_free(self, id: int) -> bool:
-        return self.arena.allocator.is_free(self.cache_type, id)
-
-    def get_num_free_ids(self):
-        return self.arena.allocator.num_available_slots(self.cache_type)

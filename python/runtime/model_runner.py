@@ -52,7 +52,7 @@ from gllm.runtime.model_loader import (
     propagate_serving_config, resolve_vision_attention_backend,
 )
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
-from gllm.runtime.sequence import GenerationSequence
+from gllm._worker import Request
 from gllm.speculative.async_state import MtpAsyncBatchState
 from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp_head import MtpHeadDrafter
@@ -131,7 +131,7 @@ class ModelRunner(
         self.sampler = Sampler(self.grammars)
         # Prompt logprobs per request slot: lists still filling across
         # prefill chunks, and completed lists not yet claimed (by the first
-        # stage's collect, or the PP output rank's sidecar). The plan asks
+        # stage's collect, or the PP output rank's report). The plan asks
         # for a prompt's logprobs only until the engine core received them,
         # so a prompt recomputed after a preemption computes none. Both
         # dropped in ``free_follower_state``.
@@ -799,7 +799,7 @@ class ModelRunner(
                 "forwards.",
                 type(self.model).__name__,
             )
-        from gllm.layers.ops.fla._sgl_compat import set_piecewise_cuda_graph_enabled
+        from gllm.layers.ops.fla.layernorm_gated import set_piecewise_cuda_graph_enabled
 
         set_piecewise_cuda_graph_enabled(self._piecewise_cuda_graph_on)
         self._piecewise_runner = None
@@ -914,7 +914,7 @@ class ModelRunner(
         warmup_pages = 1 + sum(-(-len(ids) // self.page_size) for ids in prefill_ids)
         if self._full_cuda_graph_on:
             warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
-        self.memory_manager.init(reserve_dummy_page=True, warmup_kv_pages=warmup_pages)
+        self.memory_manager.init(warmup_kv_pages=warmup_pages)
         lookahead = self.speculative_num_draft_tokens if self.mtp_enabled else 0
         if isinstance(self._drafter, DSparkDrafter):
             self._drafter.bind_kv(self.memory_manager.segment)
@@ -988,7 +988,7 @@ class ModelRunner(
             self.input_data.embedding_size = hidden_states.shape[0]
 
     def prepare_input(
-        self, seqs: List[GenerationSequence] = None, input_data: InputData = None,
+        self, seqs: List[Request] = None, input_data: InputData = None,
         *, rows=None, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
         layout=None,
     ):
@@ -1033,7 +1033,7 @@ class ModelRunner(
         (such as SSM state) may own.
         """
         seqs = [
-            GenerationSequence(idx, [1, 2], [], output_len=1) for idx in range(size)
+            Request(idx, [1, 2], [], output_len=1) for idx in range(size)
         ]
         return seqs, ([1] * size, [[2]] * size)
 
@@ -1067,7 +1067,7 @@ class ModelRunner(
         remaining = total_tokens
         while remaining > 0:
             length = min(per_seq, remaining)
-            seqs.append(GenerationSequence(len(seqs), [1] * length, [], output_len=1))
+            seqs.append(Request(len(seqs), [1] * length, [], output_len=1))
             ids.append([1] * length)
             remaining -= length
         return seqs, ([0] * len(seqs), ids)
@@ -1204,19 +1204,18 @@ class ModelRunner(
         prefix-cache-skipped positions stay ``None``. The targets come from
         the staged rows: a chunk's own input ids, then the plan's next prompt
         token after a chunk that stops short; a record supplies only its
-        ``raw_prompt_len`` and settings.
+        ``prompt_len`` and settings.
 
         Runs on both PP=1 and the PP>1 output-rank follower. A completed list
         waits in ``self._prompt_logprobs_ready`` until claimed through
         :meth:`take_prompt_logprobs`: by the collect of the step under PP=1,
-        or by the output rank's sidecar to the first stage under PP>1.
+        or by the output rank to the first stage under PP>1.
 
         TP>1: ``logits_from_hidden`` -> ``ParallelLMHead`` issues a
         ``tensor_model_parallel_all_gather``, so this MUST be invoked on *every*
         TP rank of the (last-PP) stage, not just the output rank, or it
         deadlocks. That is safe because every TP rank of the stage holds
-        identical seqs (real ``GenerationSequence`` for PP=1, identical ``FollowerSeq``
-        mirrors for PP>1), identical ``hidden_states`` and ``query_start_loc``:
+        identical requests, identical ``hidden_states`` and ``query_start_loc``:
         the per-seq ``project`` calls (count + shapes) match bit-for-bit across
         ranks, so the collective is balanced. Each rank computes the same
         result; only the output rank's copy is actually shipped (others drop).
@@ -1242,7 +1241,7 @@ class ModelRunner(
                 continue
             req = int(reqs[i])
             c0, end, ids = rows.span(i)
-            prompt_len = seq.raw_prompt_len
+            prompt_len = seq.prompt_len
             start = int(rows.qsl[i])
             n = end - c0
             # positions p=c0+j predict prompt token p+1; only p+1 <= prompt_len-1
@@ -1630,7 +1629,7 @@ class OverlapModelRunner(ModelRunner):
             hidden = self.output_hidden_states[:num_cal_tokens]
             logits = self.model.compute_logits(self.input_data, hidden)
             self.input_data.prepare_sample()
-            self.memory_manager.apply_resolved_repetition_tokens(self.input_data)
+            self.memory_manager.penalty_pool.apply_resolved_tokens(self.input_data)
             next_tokens_gpu = None
             # ``lp_k`` doubles as the "logprobs requested this batch" flag for
             # the collect side: ``None`` => none requested (skip staging),

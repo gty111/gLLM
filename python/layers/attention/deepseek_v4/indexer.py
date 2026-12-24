@@ -8,11 +8,7 @@ from gllm.distributed.parallel_state import get_tp_size
 from gllm.layers.attention.deepseek_v4.ops import apply_rope_inplace
 from gllm.layers.attention.deepseek_v4.compressor import DeepseekV4Compressor
 from gllm.layers.linear import ColumnParallelLinear
-from gllm.layers.ops.deepseek_v4 import (
-    hadamard_mxfp4_fake_quantize_fused,
-    mxfp4_fake_quantize_fused,
-    normalized_hadamard_fused,
-)
+from gllm.layers.ops.deepseek_v4 import hadamard_mxfp4_fake_quantize_fused
 
 
 def _check_hadamard_input(x: torch.Tensor) -> None:
@@ -26,23 +22,8 @@ def _check_hadamard_input(x: torch.Tensor) -> None:
         )
 
 
-def normalized_hadamard(x: torch.Tensor) -> torch.Tensor:
-    """Apply the exact normalized Hadamard transform used by DeepSeek-V4."""
-    _check_hadamard_input(x)
-    return normalized_hadamard_fused(x)
-
-
-def mxfp4_fake_quantize(x: torch.Tensor, group_size: int = 32) -> torch.Tensor:
-    """Quantize/dequantize FP4 E2M1 with power-of-two E8M0 group scales."""
-    if x.shape[-1] % group_size:
-        raise ValueError(
-            f"last dimension {x.shape[-1]} must be divisible by {group_size}"
-        )
-    return mxfp4_fake_quantize_fused(x, group_size)
-
-
 def rotate_and_quantize(x: torch.Tensor) -> torch.Tensor:
-    """``mxfp4_fake_quantize(normalized_hadamard(x))`` in one kernel."""
+    """Normalized Hadamard transform, then MXFP4 (E2M1, E8M0 scale per 32)."""
     _check_hadamard_input(x)
     return hadamard_mxfp4_fake_quantize_fused(x)
 
@@ -70,45 +51,6 @@ def indexer_scores(
     # helper can change top-k choices for nearby scores.
     logits = torch.einsum("bshd,btd->bsht", query, compressed_kv)
     return (logits.relu_() * head_weights.unsqueeze(-1)).sum(dim=2)
-
-
-def causal_indexer_topk(
-    scores: torch.Tensor,
-    *,
-    compress_ratio: int,
-    start_pos: int,
-    topk: int = 512,
-    offset: int = 0,
-) -> torch.Tensor:
-    """Apply C4 causality and select compressed-cache positions."""
-    if scores.ndim != 3:
-        raise ValueError("index scores must have shape [B,S,T]")
-    _, sequence_length, compressed_length = scores.shape
-    masked_scores = scores
-    if start_pos == 0:
-        valid_count = (
-            torch.arange(1, sequence_length + 1, device=scores.device)
-            // compress_ratio
-        )
-        candidates = torch.arange(compressed_length, device=scores.device)
-        masked_scores = scores.masked_fill(
-            candidates.view(1, 1, -1) >= valid_count.view(1, -1, 1),
-            -torch.inf,
-        )
-    selected = masked_scores.topk(min(topk, compressed_length), dim=-1).indices
-    if start_pos == 0:
-        valid_count = (
-            torch.arange(1, sequence_length + 1, device=scores.device)
-            // compress_ratio
-        )
-        selected = torch.where(
-            selected >= valid_count.view(1, -1, 1),
-            -1,
-            selected + offset,
-        )
-    else:
-        selected = selected + offset
-    return selected.to(torch.int32)
 
 
 def prepare_indexer_query_and_weights(
@@ -186,11 +128,8 @@ class DeepseekV4Indexer(torch.nn.Module):
 
 
 __all__ = [
-    "causal_indexer_topk",
     "DeepseekV4Indexer",
     "indexer_scores",
-    "mxfp4_fake_quantize",
-    "normalized_hadamard",
     "prepare_indexer_query_and_weights",
     "rotate_and_quantize",
 ]

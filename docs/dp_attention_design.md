@@ -106,8 +106,8 @@ Key accessors in `parallel_state.py`: `is_dp_attn()` (`_DP_SIZE > 1`), `get_dp_s
   That replica owns the seq's KV for its whole lifetime. Aborts are *broadcast* to
   all replicas (a replica that doesn't own the id ignores it).
 - **Driver → TP peers:** only each replica's `tp_rank == 0` polls the frontend
-  (`Worker._polls_frontend`). It fans the `IPCPackage` out to its TP followers over
-  a CPU-side zmq PUSH/PULL (`broadcast_input_to_tp`) so every column driver in the
+  (`rust/worker/src/first_stage.rs`). It fans the input out to its TP peers over
+  a CPU-side zmq PUSH/PULL so every column driver in the
   replica adds the same requests/aborts in lockstep — no NVLink contention with the
   model's per-layer all-reduce.
 - **Replica → frontend (fan-in):** each driver PUSHes its output package into the
@@ -125,7 +125,7 @@ Engine flag: `--dp N` (see `python/entrypoints/cli_args.py`). World size is
 Because each replica schedules *independently*, at any step some replicas may have
 work and others may be idle. But the MoE runs collectives over the DP/EP group, so
 **all replicas must enter — and skip — the forward together**. This is enforced by a
-single unconditional all-gather every iteration (`Worker._schedule_forward_dp`):
+single unconditional all-gather every iteration (`Worker.dp_join`):
 
 ```python
 # python/workers/worker.py
@@ -198,9 +198,9 @@ every MoE layer sizes/slices its gather identically. Two layouts:
   variable-length gather. The graph/eager decision is derived from `decode_flags`
   gathered in the barrier, so it is identical on all ranks.
 - **Overlap (async) scheduling.** The DP path is compatible; the per-iter barrier and
-  the published counts flow through the same stage payload (`wire.StagePayload`). For `pp > 1`
-  the barrier result (counts + graph bucket) rides the payload to PP-other stages so
-  they replay without re-running the barrier (`_schedule_forward_dp_pp`).
+  the published counts flow through the same stage message (`DpStep` in `rust/protocol/src/stage.rs`). For `pp > 1`
+  the barrier result (counts + graph bucket) rides the message to PP-other stages so
+  they replay without re-running the barrier.
 
 ---
 

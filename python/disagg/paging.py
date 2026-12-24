@@ -31,7 +31,7 @@ def rows_per_page(page_bytes: int, feat_dim: int, dtype: torch.dtype) -> int:
 
 def embed_layout(name: str, feat_dim: int, dtype: torch.dtype, rows: int) -> CacheLayout:
     return CacheLayout(
-        name, (CacheTensorLayout("rows", dtype, (rows, feat_dim)),), prefer_high=True
+        name, (CacheTensorLayout("rows", dtype, (rows, feat_dim)),)
     )
 
 

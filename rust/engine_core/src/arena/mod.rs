@@ -1,16 +1,18 @@
 //! Cache-arena ownership and prefix-index metadata.
 //!
-//! The engine core drives the allocator; the runner's arena layout uses the
-//! same one through the `ArenaCore` Python class. CPU metadata only: no
-//! tensors, no CUDA.
+//! `grid` fixes the slot geometry the runner's tensor views share with the
+//! core, `alloc` tracks who owns which slot, `prefix` indexes the contents.
+//! CPU metadata only: no tensors, no CUDA.
 
 pub mod alloc;
+pub mod grid;
 pub mod prefix;
 
 pub use alloc::ArenaCore;
+pub use grid::ArenaGrid;
 pub use prefix::PrefixCore;
 
-/// Error kinds mirror the Python exceptions the bindings raise.
+/// Error kinds name the Python exceptions the bindings raise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArenaError {
     Index(&'static str),
