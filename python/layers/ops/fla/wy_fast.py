@@ -151,6 +151,3 @@ def recompute_w_u_fwd(
         num_stages=3,
     )
     return w, u
-
-
-fwd_recompute_w_u = recompute_w_u_fwd

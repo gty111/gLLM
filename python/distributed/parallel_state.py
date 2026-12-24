@@ -615,14 +615,6 @@ def resolve_pp_layer_idx(layer_name, idx, start_layer_idx):
         return layer_name
 
 
-def resolve_ep_expert_idx(expert_idx, expert_map):
-    if expert_map is not None:
-        local_expert_idx = expert_map[expert_idx]
-    else:
-        local_expert_idx = expert_idx
-    return local_expert_idx
-
-
 def tensor_model_parallel_all_gather(input_: torch.Tensor, dim=-1) -> torch.Tensor:
     """All-gather the input tensor across model parallel group."""
     if dim < 0:

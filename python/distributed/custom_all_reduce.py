@@ -452,10 +452,3 @@ def init_custom_allreduce(
 
 def get_custom_allreduce() -> Optional[CustomAllreduce]:
     return _CUSTOM_AR
-
-
-def shutdown_custom_allreduce() -> None:
-    global _CUSTOM_AR
-    if _CUSTOM_AR is not None:
-        _CUSTOM_AR.close()
-        _CUSTOM_AR = None

@@ -846,18 +846,6 @@ class MemoryManager:
         return self.ssm_cache_config is not None
 
     @property
-    def recurrent_segment(self) -> Optional[RecurrentStateSegment]:
-        """The per-request recurrent-state pool, whichever family provides it.
-
-        A model is GDN/Mamba *or* DeepSeek-V4, never both, so at most one of
-        these is ever constructed. Everything that only needs the request ->
-        slot lifecycle (the scheduler's admission gate, ``InputData``'s per-seq
-        slot buffer, the engine core) goes through this handle; only code that
-        touches GDN's own tensors reaches for ``ssm_segment``.
-        """
-        return self.ssm_segment or self.dsv4_state_segment
-
-    @property
     def use_recurrent_state(self) -> bool:
         return (
             self.ssm_cache_config is not None

@@ -167,16 +167,7 @@ def gemma_fused_add_rms_norm(
     _launch(input, input, weight, epsilon, residual=residual)
 
 
-# The previous names advertised a "reference reduction" (bitwise-equal to
-# ``aten::mean``); the single Triton path no longer promises that, so callers
-# use the plain names. Aliases keep any out-of-tree caller working.
-gemma_rms_norm_reference_reduction = gemma_rms_norm
-gemma_fused_add_rms_norm_reference_reduction = gemma_fused_add_rms_norm
-
-
 __all__ = [
     "gemma_fused_add_rms_norm",
-    "gemma_fused_add_rms_norm_reference_reduction",
     "gemma_rms_norm",
-    "gemma_rms_norm_reference_reduction",
 ]

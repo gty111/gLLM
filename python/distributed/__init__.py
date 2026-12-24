@@ -9,12 +9,10 @@ from gllm.distributed.custom_all_reduce import (
     CustomAllreduce,
     get_custom_allreduce,
     init_custom_allreduce,
-    shutdown_custom_allreduce,
 )
 
 __all__ = [
     "CustomAllreduce",
     "get_custom_allreduce",
     "init_custom_allreduce",
-    "shutdown_custom_allreduce",
 ]

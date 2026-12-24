@@ -8,10 +8,6 @@ import torch
 import triton
 import triton.language as tl
 
-from gllm.layers.ops.fla.utils import input_guard
-
-BT_LIST = [8, 16, 32, 64, 128]
-
 
 @triton.jit
 def l2norm_fwd_kernel1(
@@ -173,21 +169,3 @@ def l2norm_fwd(
         )
 
     return y
-
-
-class L2NormFunction(torch.autograd.Function):
-
-    @staticmethod
-    @input_guard
-    def forward(ctx, x, eps=1e-6, output_dtype=None):
-        return l2norm_fwd(x, eps, output_dtype)
-
-
-def l2norm(
-    x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None
-) -> torch.Tensor:
-    return L2NormFunction.apply(x, eps, output_dtype)
-
-
-l2_norm = l2norm
-

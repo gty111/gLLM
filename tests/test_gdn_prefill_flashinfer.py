@@ -143,11 +143,10 @@ def test_indexed_prefill_numerics_and_dynamic_graph(lens, fused_inputs):
             initial_state_indices=slots,
             cu_seqlens=boundaries,
             scale=128**-0.5,
-            head_first=False,
             use_qk_l2norm_in_kernel=True,
-        )[:2]
+        )
 
-    expected, _ = reference()
+    expected = reference()
     final = state[slots].clone()
     state.copy_(original)
     result = flashinfer_prefill(
@@ -216,7 +215,7 @@ def test_indexed_prefill_state_offsets_exceed_int32():
     beta = torch.rand_like(g)
     boundaries = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32)
     boundaries._cpu_view = boundaries.cpu()
-    expected, _ = chunk_gated_delta_rule(
+    expected = chunk_gated_delta_rule(
         q=q,
         k=k,
         v=v,
@@ -226,9 +225,8 @@ def test_indexed_prefill_state_offsets_exceed_int32():
         initial_state_indices=slots,
         cu_seqlens=boundaries,
         scale=128**-0.5,
-        head_first=False,
         use_qk_l2norm_in_kernel=True,
-    )[:2]
+    )
     final = state[slots].clone()
     state.index_copy_(0, slots.long(), original)
     actual = flashinfer_prefill(q, k, v, g, beta, state, slots, boundaries, 128**-0.5)

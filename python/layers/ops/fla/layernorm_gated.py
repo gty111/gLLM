@@ -12,21 +12,19 @@ import torch
 import triton
 import triton.language as tl
 
-from gllm.layers.ops.fla._sgl_compat import get_global_server_args
-from gllm.layers.ops.fla._sgl_compat import (
-    cdiv,
-    cpu_has_amx_support,
-    device_context,
-    is_cpu,
-    is_npu,
-    next_power_of_2,
-)
-
-_is_npu = is_npu()
-_use_cpu = is_cpu() and cpu_has_amx_support()
-
 # Maximum rows per Triton block for layernorm gated kernel
 MAX_ROWS_PER_BLOCK = 4
+
+_piecewise_cuda_graph = False
+
+
+def set_piecewise_cuda_graph_enabled(enabled: bool) -> None:
+    """Tell the kernel whether forwards run under piecewise CUDA graphs.
+
+    The model runner calls this before any profile, capture or serving forward.
+    """
+    global _piecewise_cuda_graph
+    _piecewise_cuda_graph = enabled
 
 
 @triton.jit
@@ -170,14 +168,10 @@ def _get_sm_count(device: torch.device) -> int:
 def calc_rows_per_block(M: int, device: torch.device) -> int:
     # When piecewise cuda graph is enabled, use a constant value to avoid
     # torch.compile creating guards on the dynamic batch dimension.
-    try:
-        if not get_global_server_args().disable_piecewise_cuda_graph:
-            return MAX_ROWS_PER_BLOCK
-    except ValueError:
-        # Global server args not initialized (e.g., in unit tests)
-        pass
+    if _piecewise_cuda_graph:
+        return MAX_ROWS_PER_BLOCK
     sm_count = _get_sm_count(device)
-    rows_per_block = next_power_of_2(cdiv(M, 2 * sm_count))
+    rows_per_block = triton.next_power_of_2(triton.cdiv(max(M, 1), 2 * sm_count))
     rows_per_block = min(rows_per_block, MAX_ROWS_PER_BLOCK)
     return rows_per_block
 
@@ -249,40 +243,35 @@ def _layer_norm_fwd(
     # Calculate rows per block based on SM count
     rows_per_block = calc_rows_per_block(M, x.device)
     # Update grid to use rows_per_block
-    grid = (cdiv(M, rows_per_block), ngroups)
-    with device_context(x.device):
-        _layer_norm_fwd_1pass_kernel[grid](
-            x,
-            out,
-            weight,
-            bias,
-            z,
-            mean,
-            rstd,
-            stride_x_outer,
-            stride_x_inner,
-            stride_y_outer,
-            stride_y_inner,
-            stride_z_outer,
-            stride_z_inner,
-            M,
-            group_size,
-            eps,
-            BLOCK_N=BLOCK_N,
-            ROWS_PER_BLOCK=rows_per_block,
-            ROWS_PER_OUTER=rows_per_outer,
-            HAS_BIAS=bias is not None,
-            HAS_Z=z is not None,
-            NORM_BEFORE_GATE=norm_before_gate,
-            IS_RMS_NORM=is_rms_norm,
-            num_warps=num_warps,
-            ACTIVATION=activation,
-        )
+    grid = (triton.cdiv(M, rows_per_block), ngroups)
+    _layer_norm_fwd_1pass_kernel[grid](
+        x,
+        out,
+        weight,
+        bias,
+        z,
+        mean,
+        rstd,
+        stride_x_outer,
+        stride_x_inner,
+        stride_y_outer,
+        stride_y_inner,
+        stride_z_outer,
+        stride_z_inner,
+        M,
+        group_size,
+        eps,
+        BLOCK_N=BLOCK_N,
+        ROWS_PER_BLOCK=rows_per_block,
+        ROWS_PER_OUTER=rows_per_outer,
+        HAS_BIAS=bias is not None,
+        HAS_Z=z is not None,
+        NORM_BEFORE_GATE=norm_before_gate,
+        IS_RMS_NORM=is_rms_norm,
+        num_warps=num_warps,
+        ACTIVATION=activation,
+    )
     return out, mean, rstd
-
-
-if _is_npu:
-    from sgl_kernel_npu.fla.layernorm_gated import layer_norm_fwd_npu as _layer_norm_fwd
 
 
 def rms_norm_gated(
@@ -319,8 +308,6 @@ def rms_norm_gated(
     weight = weight.contiguous()
     if bias is not None:
         bias = bias.contiguous()
-    if _is_npu:
-        assert activation == "swish", "NPU only supports swish activation"
     y, mean, rstd = _layer_norm_fwd(
         x,
         weight,
@@ -333,94 +320,6 @@ def rms_norm_gated(
         activation=activation,
     )
     return y.reshape(x_shape_og)
-
-
-class LayerNormFn(torch.autograd.Function):
-
-    @staticmethod
-    def forward(
-        ctx,
-        x,
-        weight,
-        bias,
-        z=None,
-        eps=1e-6,
-        group_size=None,
-        norm_before_gate=True,
-        is_rms_norm=False,
-        activation: str = "swish",
-    ):
-        return rms_norm_gated(
-            x=x,
-            weight=weight,
-            bias=bias,
-            eps=eps,
-            z=z,
-            group_size=group_size,
-            norm_before_gate=norm_before_gate,
-            is_rms_norm=is_rms_norm,
-            activation=activation,
-        )
-
-
-def layernorm_fn(
-    x,
-    weight,
-    bias,
-    z=None,
-    eps=1e-6,
-    group_size=None,
-    norm_before_gate=True,
-    is_rms_norm=False,
-    activation: str = "swish",
-):
-    return LayerNormFn.apply(
-        x, weight, bias, z, eps, group_size, norm_before_gate, is_rms_norm, activation
-    )
-
-
-class LayerNorm(torch.nn.Module):
-
-    def __init__(
-        self,
-        hidden_size,
-        eps=1e-5,
-        group_size=None,
-        norm_before_gate=True,
-        device=None,
-        dtype=None,
-    ):
-        """If group_size is not None, we do GroupNorm with each group having group_size elements.
-        group_size=None is equivalent to group_size=hidden_size (i.e. there's only 1 group).
-        """
-
-        if device is None:
-            device = torch.device("cuda", torch.cuda.current_device())
-        factory_kwargs = {"device": device, "dtype": dtype}
-        super().__init__()
-        self.eps = eps
-        self.weight = torch.nn.Parameter(torch.empty(hidden_size, **factory_kwargs))
-        self.bias = torch.nn.Parameter(torch.empty(hidden_size, **factory_kwargs))
-        self.group_size = group_size
-        self.norm_before_gate = norm_before_gate
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        torch.nn.init.ones_(self.weight)
-        torch.nn.init.zeros_(self.bias)
-
-    def forward(self, x, z=None):
-        """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
-        return layernorm_fn(
-            x,
-            self.weight,
-            self.bias,
-            z=z,
-            group_size=self.group_size,
-            eps=self.eps,
-            norm_before_gate=self.norm_before_gate,
-            is_rms_norm=False,
-        )
 
 
 class RMSNorm(torch.nn.Module):
@@ -455,24 +354,14 @@ class RMSNorm(torch.nn.Module):
 
     def forward(self, x, z=None):
         """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
-        if _use_cpu:
-            assert (
-                self.norm_before_gate
-                and self.group_size is None
-                and self.activation == "swish"
-            ), "CPU rmsnorm_gated currently only supports norm before gate without group size or activation other than swish"
-            return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
-                x, self.weight, z, self.eps
-            )
-        else:
-            return layernorm_fn(
-                x,
-                self.weight,
-                self.bias,
-                z=z,
-                eps=self.eps,
-                group_size=self.group_size,
-                norm_before_gate=self.norm_before_gate,
-                is_rms_norm=True,
-                activation=self.activation,
-            )
+        return rms_norm_gated(
+            x=x,
+            weight=self.weight,
+            bias=self.bias,
+            z=z,
+            eps=self.eps,
+            group_size=self.group_size,
+            norm_before_gate=self.norm_before_gate,
+            is_rms_norm=True,
+            activation=self.activation,
+        )

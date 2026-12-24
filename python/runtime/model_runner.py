@@ -799,7 +799,7 @@ class ModelRunner(
                 "forwards.",
                 type(self.model).__name__,
             )
-        from gllm.layers.ops.fla._sgl_compat import set_piecewise_cuda_graph_enabled
+        from gllm.layers.ops.fla.layernorm_gated import set_piecewise_cuda_graph_enabled
 
         set_piecewise_cuda_graph_enabled(self._piecewise_cuda_graph_on)
         self._piecewise_runner = None

@@ -57,84 +57,6 @@ def _validate_inputs(
     return kv.shape[0], kv.shape[1], head_dim, overlap
 
 
-def compress_prefill_batch(
-    kv: torch.Tensor,
-    score: torch.Tensor,
-    ape: torch.Tensor,
-    ratio: int,
-    lengths: torch.Tensor,
-) -> tuple[torch.Tensor | None, CompressorState, torch.Tensor]:
-    """Compress a padded variable-length batch in one tensor program."""
-    batch, sequence_length, head_dim, overlap = _validate_inputs(
-        kv, score, ape, ratio
-    )
-    if lengths.ndim != 1 or lengths.numel() != batch:
-        raise ValueError("lengths must have one entry per prefill row")
-    lengths = lengths.to(device=kv.device, dtype=torch.long)
-
-    state = make_compressor_state(batch, ratio, head_dim, device=kv.device)
-    full_counts = lengths // ratio
-    max_chunks = sequence_length // ratio
-    compressed = None
-    if max_chunks:
-        cutoff = max_chunks * ratio
-        full_kv = kv[:, :cutoff].unflatten(1, (max_chunks, ratio))
-        full_score = score[:, :cutoff].unflatten(1, (max_chunks, ratio)) + ape
-        if overlap:
-            overlap_kv = full_kv.new_zeros(
-                batch, max_chunks, 2 * ratio, head_dim
-            )
-            overlap_score = full_score.new_full(
-                (batch, max_chunks, 2 * ratio, head_dim), -torch.inf
-            )
-            overlap_kv[:, :, ratio:] = full_kv[..., head_dim:]
-            overlap_score[:, :, ratio:] = full_score[..., head_dim:]
-            overlap_kv[:, 1:, :ratio] = full_kv[:, :-1, :, :head_dim]
-            overlap_score[:, 1:, :ratio] = full_score[:, :-1, :, :head_dim]
-            full_kv, full_score = overlap_kv, overlap_score
-        compressed = (full_kv * full_score.softmax(dim=2)).sum(dim=2)
-        valid_chunks = (
-            torch.arange(max_chunks, device=kv.device).unsqueeze(0)
-            < full_counts.unsqueeze(1)
-        )
-        compressed.masked_fill_(~valid_chunks.unsqueeze(-1), 0)
-
-    rows = torch.arange(batch, device=kv.device).unsqueeze(1)
-    within = torch.arange(ratio, device=kv.device).unsqueeze(0)
-    cutoffs = full_counts * ratio
-    remainder = lengths - cutoffs
-    if overlap:
-        previous_positions = cutoffs.unsqueeze(1) - ratio + within
-        previous_valid = cutoffs.ge(ratio).unsqueeze(1)
-        safe_previous = previous_positions.clamp(0, max(sequence_length - 1, 0))
-        previous_kv = kv[rows, safe_previous]
-        previous_score = score[rows, safe_previous] + ape.unsqueeze(0)
-        state.kv[:, :ratio].copy_(
-            torch.where(previous_valid.unsqueeze(-1), previous_kv, 0)
-        )
-        state.score[:, :ratio].copy_(
-            torch.where(previous_valid.unsqueeze(-1), previous_score, -torch.inf)
-        )
-        state_offset = ratio
-    else:
-        state_offset = 0
-
-    remainder_positions = cutoffs.unsqueeze(1) + within
-    remainder_valid = within < remainder.unsqueeze(1)
-    safe_remainder = remainder_positions.clamp(0, max(sequence_length - 1, 0))
-    remainder_kv = kv[rows, safe_remainder]
-    remainder_score = score[rows, safe_remainder] + ape.unsqueeze(0)
-    state.kv[:, state_offset : state_offset + ratio].copy_(
-        torch.where(remainder_valid.unsqueeze(-1), remainder_kv, 0)
-    )
-    state.score[:, state_offset : state_offset + ratio].copy_(
-        torch.where(
-            remainder_valid.unsqueeze(-1), remainder_score, -torch.inf
-        )
-    )
-    return compressed, state, full_counts
-
-
 def compress_prefill_continue_batch(
     kv: torch.Tensor,
     score: torch.Tensor,
@@ -442,7 +364,6 @@ __all__ = [
     "CompressorState",
     "DeepseekV4Compressor",
     "compress_decode_batch",
-    "compress_prefill_batch",
     "compress_prefill_continue_batch",
     "make_compressor_state",
 ]

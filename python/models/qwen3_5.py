@@ -620,7 +620,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 checkpoints=checkpoints,
             ).reshape(seq_len, self.tp_num_v_heads, self.head_v_dim)
         g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
-        core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
+        core_attn_out = chunk_gated_delta_rule(
             q=qd,
             k=kd,
             v=vd,
@@ -630,14 +630,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             initial_state_indices=cache_indices,
             cu_seqlens=query_start_loc,
             scale=self._scale,
-            head_first=False,
             use_qk_l2norm_in_kernel=True,
             checkpoints=checkpoints,
-        )[:2]
-        if last_recurrent_state is not None:
-            ssm_state[cache_indices] = last_recurrent_state.to(
-                ssm_state.dtype, copy=False
-            )
+        )
         core_attn_out = core_attn_out.reshape(
             seq_len, self.tp_num_v_heads, self.head_v_dim
         )

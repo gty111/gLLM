@@ -1333,15 +1333,3 @@ class MtpMixin:
             # from the core's order (resume column 0).
             state.reset()
         return committed
-
-
-def __getattr__(name: str):
-    # ``EmbeddingInfo`` is defined in ``gllm.multimodal.mixin`` (it is shared
-    # with the multimodal embedding cache there). Resolve it lazily so this
-    # module does not import the mixin at module level, keeping the import
-    # graph one-directional.
-    if name == "EmbeddingInfo":
-        from gllm.multimodal.mixin import EmbeddingInfo
-
-        return EmbeddingInfo
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
