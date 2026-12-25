@@ -134,8 +134,8 @@ _WORLD_SIZE = 1
 # With ``--enable-ep`` the *experts* are, in contrast, sharded across all
 # replicas with ``EP = DP x TP``: every replica holds ``1/DP`` of the routed
 # experts. Each MoE layer therefore all-gathers the per-replica tokens into the
-# global batch, runs its local expert shard, and all-reduces the result back
-# before each replica slices out its own rows. Without EP every replica holds
+# global batch, runs its local expert shard, and reduces the contributions
+# for each replica's rows. Without EP every replica holds
 # all experts (TP-sharding each expert's projections) and its MoE runs on its
 # own tokens only.
 #
@@ -165,7 +165,7 @@ _PP_GROUP = None
 _DP_GROUP = None
 # EP process group: the routed experts are sharded across the ranks of a single
 # pipeline stage (``dp_size * tp_size`` ranks). For ``pp_size == 1`` this is the
-# whole world; :func:`ep_all_reduce` sums the expert shards over it. ``None``
+# whole world. Both routed-output reductions use this group. ``None``
 # outside DP+EP (the non-DP MoE path reduces over the TP group instead).
 _EP_GROUP = None
 _USE_EP = True
@@ -261,7 +261,7 @@ def init_dp_ep(
       (:func:`dp_gather_hidden`, :func:`dp_all_gather_meta`).
     * **Optional EP groups** -- fix ``pp``, all ``(dp, tp)`` (the ``S`` ranks of one
       stage). The routed experts are sharded across a stage's ``S`` ranks;
-      :func:`ep_all_reduce` sums the shards over :func:`get_ep_group`.
+      :func:`dp_reduce_routed` sums the shards over :func:`get_ep_group`.
     * **PP** -- adjacent stages talk via ``rank +/- S`` (same ``(dp, tp)``),
       see :func:`get_next_pp_rank` / :func:`get_last_pp_rank`.
 
@@ -428,6 +428,33 @@ def dp_local_slice(x_global: torch.Tensor, counts) -> torch.Tensor:
     start = sum(counts[:_DP_RANK])
     end = start + counts[_DP_RANK]
     return x_global[start:end]
+
+
+def dp_reduce_routed(x: torch.Tensor, counts) -> torch.Tensor:
+    """Sum DP+EP expert contributions and return this replica's token rows.
+
+    At TP=1 the stage's EP ranks are in DP order, so one reduce-scatter
+    returns exactly the slice each replica consumes. With TP>1 each slice
+    is needed by multiple ranks. All ranks decide from the same counts.
+    """
+    if _TP_SIZE != 1 or not is_dp_attn() or not is_use_ep():
+        return dp_local_slice(ep_all_reduce(x), counts)
+
+    rows = counts[0]
+    if not _dp_counts_uniform(counts):
+        # Pack only when the average payload is at least 256 KiB per
+        # replica and the largest shard is at most twice the smallest.
+        rows = max(counts)
+        if min(counts) * 2 < rows or x.nbytes < _DP_SIZE * 256 * 1024:
+            return dp_local_slice(ep_all_reduce(x), counts)
+        padded = x.new_zeros((_DP_SIZE, rows, x.shape[1]))
+        for dst, src in zip(padded, x.split(counts)):
+            dst[: src.shape[0]].copy_(src)
+        x = padded.flatten(0, 1)
+
+    local = x.new_empty((rows, x.shape[1]))
+    dist.reduce_scatter_single(local, x.contiguous(), group=_EP_GROUP)
+    return local if counts[_DP_RANK] == rows else local[: counts[_DP_RANK]]
 
 
 def ep_all_reduce(x: torch.Tensor) -> torch.Tensor:
