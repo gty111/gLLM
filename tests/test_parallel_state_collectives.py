@@ -1,6 +1,55 @@
+import pytest
 import torch
 
 import gllm.distributed.parallel_state as parallel_state
+
+
+@pytest.mark.parametrize(
+    "counts,tp,scatter",
+    [
+        ([4, 4], 1, True),
+        ([64, 96], 1, True),
+        ([128, 64], 1, True),
+        ([72, 80, 64], 1, True),
+        ([4, 3], 1, False),
+        ([1, 256], 1, False),
+        ([256, 0], 1, False),
+        ([64, 64], 2, False),
+    ],
+)
+def test_dp_reduce_routed_returns_only_local_rows(monkeypatch, counts, tp, scatter):
+    ps = parallel_state
+    group = object()
+    monkeypatch.setattr(ps, "_DP_SIZE", len(counts))
+    monkeypatch.setattr(ps, "_TP_SIZE", tp)
+    monkeypatch.setattr(ps, "_USE_EP", True)
+    monkeypatch.setattr(ps, "_EP_GROUP", group)
+    # Distinct rows and an extra contribution make missed reductions and
+    # slices starting at the wrong offset observable.
+    x = torch.arange(sum(counts) * 1024, dtype=torch.float32).view(-1, 1024)
+    expected = (x + 1).split(counts)
+    calls = []
+
+    def reduce_scatter(out, packed, group):
+        assert group is ps.get_ep_group()
+        assert packed.is_contiguous()
+        shards = packed.view(len(counts), max(counts), -1)
+        for shard, source in zip(shards, x.split(counts)):
+            torch.testing.assert_close(shard[: len(source)], source)
+        out.copy_(shards[rank] + 1)
+        calls.append("scatter")
+
+    def all_reduce(value, group):
+        assert group is ps.get_ep_group()
+        value.add_(1)
+        calls.append("all_reduce")
+
+    monkeypatch.setattr(ps.dist, "reduce_scatter_single", reduce_scatter)
+    monkeypatch.setattr(ps.dist, "all_reduce", all_reduce)
+    for rank, want in enumerate(expected):
+        monkeypatch.setattr(ps, "_DP_RANK", rank)
+        torch.testing.assert_close(ps.dp_reduce_routed(x.clone(), counts), want)
+    assert calls == ["scatter" if scatter else "all_reduce"] * len(counts)
 
 
 def test_ep_all_reduce_reuses_tp_fast_path_without_dp(monkeypatch):

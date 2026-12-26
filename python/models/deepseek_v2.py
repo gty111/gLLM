@@ -177,9 +177,8 @@ class DeepseekV2MOE(nn.Module):
         2. all-gather every replica's tokens into the global batch;
         3. run this replica's local expert shard over the global batch
            (``reduce_results=False`` -> partial, non-local rows are zero);
-        4. all-reduce over the DP/EP group so every token accumulates the
-           contribution of *all* its top-k experts wherever they live;
-        5. slice this replica's own rows back out and fold in the shared output.
+        4. reduce the routed contributions across the EP group and fold
+           the shared output into this replica's rows.
 
         ``get_dp_forward_counts`` gives the per-replica row counts (published by
         the worker each iteration). It is ``None`` only during the profile /
@@ -192,7 +191,7 @@ class DeepseekV2MOE(nn.Module):
             # The shared experts are dense and TP-sharded with
             # ``reduce_results=False`` (the non-DP path relies on the single
             # trailing TP all-reduce to sum them). Here the trailing reduce is
-            # replaced by the EP all-reduce on the *routed* output only, so the
+            # replaced by the EP reduction on the *routed* output only, so the
             # shared partials must be summed across the TP subgroup explicitly.
             if get_tp_size() > 1:
                 shared_output = tensor_model_parallel_all_reduce(shared_output)

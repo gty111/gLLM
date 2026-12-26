@@ -6,8 +6,7 @@ from typing_extensions import TypeAlias
 
 from gllm.distributed.parallel_state import (
     dp_gather_hidden,
-    dp_local_slice,
-    ep_all_reduce,
+    dp_reduce_routed,
     get_dp_forward_counts,
     get_dp_size,
 )
@@ -48,9 +47,8 @@ def dp_ep_moe_routed(experts, gate, hidden_states, num_tokens):
        top experts live elsewhere are zero), chunking the rows so the peak
        expert activation stays bounded by :func:`get_moe_chunk_size` regardless
        of ``dp_size``;
-    3. all-reduce over the EP group so every token accumulates all its top-k
-       experts wherever they live;
-    4. slice this replica's own rows back out.
+    3. sum over the EP group and return this replica's rows, using
+       reduce-scatter where the layout permits it.
 
     ``gate`` maps the (global) hidden states to router logits; ``experts`` is the
     block's :class:`FusedMoE`. Returns this replica's local routed output. Shared
@@ -89,9 +87,7 @@ def dp_ep_moe_routed(experts, gate, hidden_states, num_tokens):
                 routed = out.new_empty((m, out.shape[1]))
             routed[start:end] = out
 
-    routed = ep_all_reduce(routed)
-    routed = dp_local_slice(routed, counts)
-    return routed
+    return dp_reduce_routed(routed, counts)
 
 
 def extract_rope_config(config, default_theta: float = 10000.0):
