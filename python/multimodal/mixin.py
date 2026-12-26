@@ -158,10 +158,6 @@ class MmMixin:
         it already sits on the device. Decode rows only contribute a token
         count: their embedding rows are re-written in one fused call by
         :meth:`OverlapModelRunner._fixup_vl_decode_embeddings`.
-
-        Returning a context dict (instead of going straight to GPU work) lets
-        the overlap scheduler run this phase concurrently with the previous
-        batch's GPU forward.
         """
         if num_decodes is not None and not 0 <= num_decodes <= len(seqs):
             raise ValueError("decode partition is outside the current batch")

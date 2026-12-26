@@ -186,7 +186,7 @@ def make_inputs(model, speculative_num_draft_tokens=0):
         state_cache=caches["ssm_state"],
         snapshot_cache=caches["ssm_snapshot"],
     )
-    return manager, RecordedInputData(True, manager, max_seq_length=128, max_running_seqs=4)
+    return manager, RecordedInputData(manager, max_seq_length=128, max_running_seqs=4)
 
 
 def make_request(manager, seq_id, tokens):

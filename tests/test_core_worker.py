@@ -59,14 +59,16 @@ def _stage_rows(seqs, plan, first=0):
 
 
 class _InputData:
-    use_ssm_cache = False
+    """The runner's one input: a step is staged into it, then written to
+    the device buffers."""
 
-    def __init__(self, memory_manager=None, **_):
+    def __init__(self, memory_manager):
         self.seqs = None
         self.memory_manager = memory_manager
-        self.segment = getattr(memory_manager, "segment", None)
+        self.page_tables = memory_manager._device_page_tables
+        self.staged = False
 
-    def cal_input_staged(self, seqs, plan, step, *, num_decodes, num_mtp_verify_rows=0):
+    def stage_plan(self, seqs, plan, step, *, num_decodes, num_mtp_verify_rows=0):
         # The rows run as the step's packed input says, not as the records
         # (left alone between steps when the runner reads them on demand).
         assert plan.staged and plan.num_rows == len(seqs)
@@ -78,6 +80,7 @@ class _InputData:
             # A later pipeline stage: the plan says which rows decode.
             num_decodes = plan.num_decode
         state = None if plan.state is None else plan.state[:, 0].tolist()
+        self.staged = True
         self._stage(seqs, num_decodes, plan.view("snapshot").tolist(), state)
 
     def _stage(self, seqs, num_decodes, snapshots, state_blocks):
@@ -91,8 +94,11 @@ class _InputData:
                 assert i >= num_decodes, "a decode row takes a snapshot"
                 self.ssm_snapshot_write_slot_per_seq_cpu[i] = block
 
-    def copy_to_input_buffer(self, segment):
-        pass
+    def stage_sequences(self, seqs, rows, *, num_decodes, stream):
+        """A DP filler, on the dummy page."""
+        self.seqs, self.staged = list(seqs), True
+        for seq in seqs:
+            self.page_tables.pages[seq.seq_id] = [self.memory_manager.dummy_page]
 
 
 class _Tables:
@@ -147,10 +153,6 @@ def _host_staging(monkeypatch):
     monkeypatch.setattr(core_worker, "PlanStaging", _CpuStaging)
     # The fake runner's streams are host-side stand-ins.
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
-
-
-class _HybridInputData(_InputData):
-    use_ssm_cache = True
 
 
 class _StateSegment:
@@ -220,8 +222,8 @@ class _Runner:
             segment=SimpleNamespace(), ssm_snapshot_stride=1,
         )
         # The worker takes the device page table from here at start.
-        self.input_data = SimpleNamespace(page_tables=_Tables())
-        self.memory_manager._device_page_tables = self.input_data.page_tables
+        self.memory_manager._device_page_tables = _Tables()
+        self.input_data = _InputData(self.memory_manager)
         self.mtp_enabled = spec_k > 0
         self.speculative_num_draft_tokens = spec_k
         self._mtp_max_batch = 0
@@ -263,11 +265,9 @@ class _Runner:
         if req is not None:
             self.sampler.release(req)
 
-    def prepare_input_cpu(self, input_data):
-        self.input_data = input_data
-
-    def prepare_input_gpu(self):
-        self.input_data.copy_to_input_buffer(self.memory_manager.segment)
+    def prepare_input(self):
+        assert self.input_data.staged, "no step was staged since the last one"
+        self.input_data.staged = False
 
     # ---- speculation --------------------------------------------------
 
@@ -341,7 +341,6 @@ class _Runner:
             self.dev_ctx[req] = ctx + 1 + len(accepted)
             self.dev_last[req] = bonus
             rows.append(accepted + [bonus])
-        self.input_data = SimpleNamespace(seqs=prefill, ssm_snapshot_write_slot_per_seq_cpu=None)
         _stage_rows(prefill, plan, first=len(decode))
         for seq in prefill:
             rows.append([self._run_row(seq, seq.slot, scatter=False)])
@@ -677,7 +676,6 @@ def _run(w, specs):
 
 @pytest.mark.parametrize("pages,seed", [(40, 2)])
 def test_core_worker_outputs_match_oracle(monkeypatch, tmp_path, pages, seed):
-    monkeypatch.setattr(core_worker, "InputData", _InputData)
     w = _worker(tmp_path, pages)
     specs = workload(seed, num_requests=24, abort_rate=0.2)
     aborts = _run(w, specs)
@@ -687,7 +685,6 @@ def test_core_worker_outputs_match_oracle(monkeypatch, tmp_path, pages, seed):
 
 @pytest.mark.parametrize("pages,seed", [(600, -60)])
 def test_core_worker_hybrid_state(monkeypatch, tmp_path, pages, seed):
-    monkeypatch.setattr(core_worker, "InputData", _HybridInputData)
     # State commands are enqueued on the forward stream; there is none here.
     w = _worker(tmp_path, pages, hybrid=True)
     specs = repeat_workload(-seed) if seed < 0 else workload(seed, num_requests=24,
@@ -700,7 +697,6 @@ def test_core_worker_hybrid_state(monkeypatch, tmp_path, pages, seed):
 
 @pytest.mark.parametrize("pages,seed", [(60, 2)])
 def test_core_worker_speculative(monkeypatch, tmp_path, caplog, pages, seed):
-    monkeypatch.setattr(core_worker, "InputData", _InputData)
     caplog.set_level("INFO")
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     w = _worker(tmp_path, pages, spec_k=2)
@@ -727,8 +723,6 @@ def test_core_worker_speculative(monkeypatch, tmp_path, caplog, pages, seed):
 def test_core_worker_pipeline(monkeypatch, tmp_path, pages, seed, hybrid):
     """Plans reach the last stage intact, and its sampled tokens come back
     to stage 0 by request."""
-    monkeypatch.setattr(core_worker, "InputData",
-                        _HybridInputData if hybrid else _InputData)
     pipe = _pipeline(monkeypatch, tmp_path, pages, hybrid)
     w = pipe.leader
     if seed < 0:
@@ -792,7 +786,6 @@ def test_pipeline_logprobs_come_from_the_last_stage(monkeypatch, tmp_path):
     """The last stage reports them by row and slot; each request gets as
     many as it asked for, and one that did not ask gets none. Its records
     keep the prompt only for the repetition penalty's mask."""
-    monkeypatch.setattr(core_worker, "InputData", _InputData)
     pipe = _pipeline(monkeypatch, tmp_path, 40, False)
     pipe.follower.model_runner.logprobs = True
     w, last, records = pipe.leader, pipe.follower, {}
@@ -826,7 +819,6 @@ def test_pipeline_logprobs_come_from_the_last_stage(monkeypatch, tmp_path):
 def test_tp_peer_runs_the_drivers_steps(monkeypatch, tmp_path):
     """A peer's core sees what the driver's does, in the same iterations, so
     both launch the same plans; the driver alone answers the front end."""
-    monkeypatch.setattr(core_worker, "InputData", _InputData)
     path = f"ipc://{tmp_path}/peer"
     client = _Client(tmp_path)
     inbox = Pull(path)
@@ -885,7 +877,6 @@ def test_tp_peer_runs_the_drivers_steps(monkeypatch, tmp_path):
 def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path):
     """While another replica has work, each iteration joins the barrier once
     and runs a step: a filler one without requests of its own."""
-    monkeypatch.setattr(core_worker, "InputData", _InputData)
     monkeypatch.setattr(core_worker, "is_dp_attn", lambda: True)
     w = _worker(tmp_path, 40)
     mr = w.model_runner
@@ -897,14 +888,7 @@ def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path):
             return None, idle
         return ([max(tokens, 1), 4], 8 if decode else None), False
 
-    def dummy_input(size):
-        data = _InputData(memory_manager=mr.memory_manager)
-        data.seqs, _ = mr.create_dummy_seqs(size)
-        mr.input_data.memory_manager = mr.memory_manager
-        mr.memory_manager._device_page_tables.pages[data.seqs[0].seq_id] = [mr.dummy]
-        return data
-
-    w.dp_join, w._build_dummy_input = dp_join, dummy_input
+    w.dp_join = dp_join
     for _ in range(5):
         w.loop.step(w)
     assert mr.dummies == 5 and joined == [(0, True)] * 5 and mr.forwards == [8] * 5

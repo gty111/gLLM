@@ -57,7 +57,6 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
-from gllm.runtime.input_data import InputData
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.workers.worker import Worker
 
@@ -78,8 +77,6 @@ class _Launched:
     reqs: list
     logprobs: list
     prompt_logprobs: list
-    # Keeps the staged CPU input alive until the forward stream consumed it.
-    input_data: object = None
     # A speculative step: its device completion and decode rows.
     completion: object = None
     decode: list = field(default_factory=list)
@@ -290,7 +287,7 @@ class CoreWorker(Worker):
         """Filler steps share the runner's output buffers with real steps:
         settle the oldest so a launch never reuses a buffer in flight."""
         while self._dummies and len(self._dummies) + self._num_in_flight() > keep:
-            copy_done, _ = self._dummies.popleft()
+            copy_done = self._dummies.popleft()
             if copy_done is not None:
                 copy_done.synchronize()
 
@@ -303,17 +300,23 @@ class CoreWorker(Worker):
         first = is_first_pp_rank()
         if first:
             self._retire_dummies(mr.overlap_depth)
-        input_data = self._build_dummy_input(1)
+        self._stage_filler()
         # Slot 0 of ``last_token`` is never read: the filler samples into it.
         mr.future_map.set_rows([-1], mr.forward_stream)
-        mr.prepare_input_cpu(input_data)
-        mr.prepare_input_gpu()
+        self._prepare_input()
         copy_done = self._run_dp(mr, (counts, padded))[0]
         if first:
-            self._dummies.append((copy_done, input_data))
+            self._dummies.append(copy_done)
         else:
-            self._in_flight.append((copy_done, input_data))
+            self._in_flight.append(copy_done)
             self._retire(self._lag)
+
+    def _stage_filler(self) -> None:
+        """Stage one dummy decode row, on the page table's dummy row: it
+        never touches a request's KV pages or state."""
+        mr = self.model_runner
+        seqs, rows = mr.create_dummy_seqs(1)
+        mr.input_data.stage_sequences(seqs, rows, num_decodes=1, stream=mr.forward_stream)
 
     @staticmethod
     def _run_dp(mr, dp):
@@ -433,27 +436,26 @@ class CoreWorker(Worker):
                 self._page_tables.apply_device_writes(step.writes)
         return step
 
+    def _prepare_input(self) -> None:
+        """Fill the runner's device input from the staged step."""
+        with torch.cuda.stream(self.model_runner.forward_stream):
+            self.model_runner.prepare_input()
+
     def _launch_plain(self, plan, seqs, num_decode, dp) -> _Launched:
         mr = self.model_runner
         if mr.mtp_enabled:
             # Clears the speculation decision the core may have asked for.
             mr.mtp_begin_iter(None)
-        input_data = InputData(
-            use_buffer=False,
-            memory_manager=mr.memory_manager,
-            max_seq_length=mr.model_max_length,
-        )
         if dp is not None:
             self._retire_dummies(mr.overlap_depth)
         step = self._upload(plan)
-        input_data.cal_input_staged(seqs, plan, step, num_decodes=num_decode)
+        mr.input_data.stage_plan(seqs, plan, step, num_decodes=num_decode)
         mr.future_map.set_rows_device(plan.view("req").tolist(), step.slots, mr.forward_stream)
-        mr.prepare_input_cpu(input_data)
-        mr.prepare_input_gpu()
+        self._prepare_input()
         copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, dp)
         return _Launched(
             plan.step, copy_done, batch_size, buf_idx, lp_k, seqs,
-            plan.view("samples").tolist(), *self._row_logprobs(plan), input_data,
+            plan.view("samples").tolist(), *self._row_logprobs(plan),
         )
 
     def _launch_speculative(self, plan, seqs, num_decode) -> _Launched:
@@ -583,11 +585,10 @@ class CoreWorker(Worker):
         self.release(released)
         for slot, seq in admitted:
             mr.sampler.bind(slot, seq)
-        input_data = self._stage_follower(seqs, plan)
-        mr.prepare_input_cpu(input_data)
-        mr.prepare_input_gpu()
+        self._stage_follower(seqs, plan)
+        self._prepare_input()
         copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, dp)
-        self._in_flight.append((copy_done, input_data))
+        self._in_flight.append(copy_done)
         report = None
         tops, prompt_tops = plan.view("logprobs"), plan.view("prompt_logprobs")
         if is_output_rank() and ((tops >= 0).any() or (prompt_tops >= 0).any()):
@@ -617,28 +618,21 @@ class CoreWorker(Worker):
                 prompts[req] = data
         return rows, prompts
 
-    def _stage_follower(self, seqs, plan) -> InputData:
+    def _stage_follower(self, seqs, plan) -> None:
         mr = self.model_runner
         if plan.view("state_ops").shape[0]:
             self.run_state_ops(plan["state_ops"])
-        input_data = InputData(
-            use_buffer=False,
-            memory_manager=mr.memory_manager,
-            max_seq_length=mr.model_max_length,
-        )
         reqs = plan.view("req").tolist()
         step = self._upload(plan)
-        input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
+        mr.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
         mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
         # A step with media rows carries its rotary positions; a later
         # stage does not run the multimodal prep.
-        if step.mrope is not None:
-            input_data.set_mrope_position(step.mrope)
-        return input_data
+        mr.input_data.mrope_positions_cpu = step.mrope
 
     def _retire(self, keep: int) -> None:
         """The last stage reuses an output buffer only after its copy."""
         while len(self._in_flight) > keep:
-            copy_done, _ = self._in_flight.popleft()
+            copy_done = self._in_flight.popleft()
             if is_last_pp_rank():
                 copy_done.synchronize()

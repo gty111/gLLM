@@ -45,7 +45,6 @@ from gllm.runtime.config import EngineConfig
 from gllm.runtime.cuda_graph import CudaGraphMixin
 from gllm.runtime.input_data import InputData
 from gllm.runtime.flashinfer_autotune import flashinfer_autotune
-from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
     ModelLoader, check_vision_attention_backend, load_dspark_draft,
@@ -687,7 +686,6 @@ class ModelRunner(
             max_running_seqs=self.max_running_seqs,
             max_seq_length=self.model_max_length,
             memory_manager=self.memory_manager,
-            use_buffer=True,
         )
         # Detect actual QKV MHA/GQA layers instead of treating MLA and QKV
         # attention as model-wide mutually-exclusive modes. The runner owns the
@@ -987,36 +985,23 @@ class ModelRunner(
             self.input_hidden_states[: hidden_states.shape[0]] = hidden_states
             self.input_data.embedding_size = hidden_states.shape[0]
 
-    def prepare_input(
-        self, seqs: List[Request] = None, input_data: InputData = None,
-        *, rows=None, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
-        layout=None,
-    ):
-        """Stage ``seqs`` over ``rows`` (see :meth:`InputData.stage_sequences`
-        for the rows, partition and row ``layout``) or install a prebuilt
-        input."""
-        # Prebuilt inputs already carry their own rows and partition.
-        if input_data is not None and (
-            rows is not None or num_decodes is not None or num_mtp_verify_rows
-            or layout is not None
-        ):
-            raise ValueError("prebuilt input already owns its decode partition")
-        if input_data is not None:
-            self.input_data.set_input_from_prebuilt(input_data)
-        else:
-            assert seqs is not None
-            self.input_data.stage_and_set_input(
-                seqs, rows, num_decodes=num_decodes or 0,
-                num_mtp_verify_rows=num_mtp_verify_rows, layout=layout,
-            )
+    def prepare_input(self) -> None:
+        """Write the step staged in ``input_data`` to its device buffers and
+        embed its media, all in the current stream's order.
+
+        The buffers are shared with the previous step, whose forward must
+        precede this on the stream; no other synchronization is needed, and
+        nothing here waits for the device.
+        """
+        self.input_data.copy_to_input_buffer()
         if self.use_mm and is_first_pp_rank():
             # Verify rows embed and position like decode rows.
             input_embeddings, mrope_positions = self.mm_prepare_inputs(
                 self.input_data.seqs, num_decodes=self.input_data.num_decode_rows(),
                 rows=self.input_data.staged_rows(),
             )
-            # Kimi keeps the plain 1-D positions set by ``stage_and_set_input``
-            # above; only the Qwen-VL family overrides with 3-D mrope.
+            # Kimi keeps the plain 1-D positions already in the buffer; only
+            # the Qwen-VL family overrides them with 3-D mrope.
             if self.uses_mrope:
                 self.input_data.set_mrope_position(mrope_positions)
             self.prepare_input_embeddings(input_embeddings)
@@ -1438,57 +1423,11 @@ class OverlapModelRunner(ModelRunner):
             )
             for _ in range(self._num_output_bufs)
         ]
-        # Holds the context produced by ``_mm_prepare_cpu`` between the CPU
-        # and GPU phases of input prep when the overlap worker drives us.
-        self._pending_mm_ctx: Optional[Dict] = None
         logger.info(
             "Overlap scheduling enabled: future_limit=%s tp_size=%s",
             self.future_map.future_limit,
             get_tp_size(),
         )
-
-    def prepare_input_cpu(self, input_data: InputData) -> None:
-        """CPU-only portion of input prep.
-
-        Safe to invoke while the previous batch's forward is still consuming
-        the shared GPU input buffers — this only touches Python attributes
-        and CPU tensors. The companion :meth:`prepare_input_gpu` issues the
-        actual H2D and embed work on ``forward_stream`` behind the previous
-        batch's GPU work.
-        """
-        self.input_data.set_input_from_prebuilt_cpu(input_data)
-        if self.use_mm and is_first_pp_rank():
-            assert self._pending_mm_ctx is None, (
-                "prepare_input_cpu called twice without an intervening "
-                "prepare_input_gpu"
-            )
-            self._pending_mm_ctx = self._mm_prepare_cpu(
-                self.input_data.seqs, num_decodes=self.input_data.num_decode_rows(),
-                rows=self.input_data.staged_rows(),
-            )
-        else:
-            self._pending_mm_ctx = None
-
-    def prepare_input_gpu(self) -> None:
-        """GPU/H2D portion of input prep, fully async.
-
-        All work (H2D copies into the shared input buffers, deferred multimodal
-        embed for prefill seqs, and decode-embedding scatter) is enqueued on
-        ``forward_stream``. Because the buffers are shared, prep must follow
-        the previous forward anyway; stream FIFO provides that ordering without
-        consumed/ready events. Enqueueing remains host-asynchronous.
-        """
-        with torch.cuda.stream(self.forward_stream):
-            self.input_data.copy_to_input_buffer()
-            if self._pending_mm_ctx is not None:
-                ctx = self._pending_mm_ctx
-                self._pending_mm_ctx = None
-                input_embeddings = self._mm_prepare_gpu(ctx)
-                # Kimi uses plain 1-D positions (already copied into the input
-                # buffer above); only Qwen-VL overrides with 3-D mrope.
-                if self.uses_mrope:
-                    self.input_data.set_mrope_position(ctx["mrope_positions"])
-                self.prepare_input_embeddings(input_embeddings)
 
     def _run_forward_on_stream(
         self, num_cal_tokens: int, dp_padded_size: Optional[int] = None
@@ -1544,7 +1483,7 @@ class OverlapModelRunner(ModelRunner):
         future_indices = self.future_map.alloc_future_indices(batch_size)
         future_slot_ids = self.future_map.slot_ids(future_indices)
 
-        # ``prepare_input_gpu`` enqueued all H2D + (VL) embed work immediately
+        # ``prepare_input`` enqueued all H2D + (VL) embed work immediately
         # before this call on ``forward_stream``. FIFO ordering protects the
         # shared input buffers without cross-stream events.
         # DP+EP metadata collectives are issued on the worker's default stream

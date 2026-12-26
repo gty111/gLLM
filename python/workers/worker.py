@@ -35,7 +35,6 @@ from gllm.distributed.parallel_state import (
     warmup_pp_communicators,
 )
 from gllm.runtime.config import EngineConfig
-from gllm.runtime.input_data import InputData
 from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
 
@@ -278,25 +277,6 @@ class Worker(TorchProfilerMixin):
 
     def _init_role_state(self):
         """Set up what this rank's pipeline stage needs, before it serves."""
-
-    def _build_dummy_input(self, size: int = 1) -> InputData:
-        """Build a throwaway ``size``-token decode batch for an idle DP group.
-
-        Idle groups must still enter the forward (its MoE layers run a
-        collective over the whole DP/EP world), so they ride along with a dummy
-        batch whose sampled tokens are discarded. The dummy references the
-        memory manager's dummy pages, so it never touches real KV state.
-        """
-        mm = self.model_runner.memory_manager
-        seqs, rows = self.model_runner.create_dummy_seqs(size)
-        # Host staging puts the rows on the page table's dummy row.
-        dummy = InputData(
-            use_buffer=False,
-            memory_manager=mm,
-            max_seq_length=self.model_runner.model_max_length,
-        )
-        dummy.stage_sequences(seqs, rows, num_decodes=size, stream=self.model_runner.forward_stream)
-        return dummy
 
     def _is_driver(self) -> bool:
         """Whether this rank talks to the front end: TP rank 0 of the first

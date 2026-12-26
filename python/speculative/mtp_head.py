@@ -15,7 +15,6 @@ from logger import logger
 from tqdm import tqdm
 
 from gllm.distributed.parallel_state import get_local_rank, is_first_pp_rank
-from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_data import InputData, RowLayout
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
@@ -301,10 +300,11 @@ class MtpHeadDrafter(Drafter):
             # One query per request at its shifted draft position. That
             # position can lie inside a request's prompt on its first decode,
             # so the decode partition is the caller's, not re-inferred.
-            r.prepare_input(decode_seqs, rows=(
+            r.input_data.stage_sequences(decode_seqs, (
                 [ctx_lens[i] + j + MTP_DRAFT_POS_OFFSET for i in range(nd)],
                 [[x1[i] if j == 0 else drafts_cols[i][-1]] for i in range(nd)],
             ), num_decodes=nd, layout=layout)
+            r.prepare_input()
             # ``mtp.forward`` reaches the same attention backend as an ordinary
             # model forward.  The graph path prepares its static draft plan in
             # ``_step_forward*``; eager fallback must prepare the dynamic
@@ -362,14 +362,7 @@ class MtpHeadDrafter(Drafter):
         # graph reads these exact buffers). Padded rows [nd:bucket] are written
         # as dummy rows by the GPU prep (no throwaway records).
         gp = r._mtp_gpu_prep_batch(decode_seqs, x1, bucket)
-        ForwardMetadataPlan.uniform_gpu(
-            num_rows=bucket,
-            qlen=1,
-            is_mtp_verify=False,
-        ).materialize(
-            self.input,
-            gp.draft_materializer(seqs=decode_seqs),
-        )
+        gp.prepare_draft(self.input, decode_seqs)
         self._d_nd = bucket
         # x1 already sits in the staged metadata on the device -> D2D copy
         # instead of another pageable H2D of the host ``x1`` list.
@@ -488,7 +481,6 @@ class MtpHeadDrafter(Drafter):
             max_running_seqs=r.max_running_seqs,
             max_seq_length=r.model_max_length,
             memory_manager=r.memory_manager,
-            use_buffer=True,
         )
 
     @torch.inference_mode()

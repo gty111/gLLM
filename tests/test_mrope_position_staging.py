@@ -40,9 +40,8 @@ def test_prefill_positions_continue_past_the_prompt_grid():
     assert np.array_equal(span_positions(table, 2, 7), full[:, 2:7])
 
 
-def test_prebuilt_input_embeds_verify_rows_as_decode_rows(monkeypatch):
-    """A mixed MTP step installs a prebuilt input; its multimodal prep takes
-    the partition from the input, not from records that never left
+def test_staged_input_embeds_verify_rows_as_decode_rows(monkeypatch):
+    """A mixed MTP step's multimodal prep takes the partition from the input, not from records that never left
     admission (their verify placeholders are not token ids)."""
     from types import SimpleNamespace
 
@@ -51,7 +50,7 @@ def test_prebuilt_input_embeds_verify_rows_as_decode_rows(monkeypatch):
     monkeypatch.setattr(model_runner, "is_first_pp_rank", lambda: True)
     seen = {}
     data = SimpleNamespace(
-        seqs=["a", "b", "c"], set_input_from_prebuilt=lambda prebuilt: None,
+        seqs=["a", "b", "c"], copy_to_input_buffer=lambda: None,
         num_decode_rows=lambda: 2, staged_rows=lambda: "rows",
         set_mrope_position=lambda positions: None,
     )
@@ -64,7 +63,7 @@ def test_prebuilt_input_embeds_verify_rows_as_decode_rows(monkeypatch):
         input_data=data, use_mm=True, uses_mrope=True,
         mm_prepare_inputs=mm_prepare_inputs, prepare_input_embeddings=lambda e: None,
     )
-    model_runner.ModelRunner.prepare_input(runner, input_data=object())
+    model_runner.ModelRunner.prepare_input(runner)
     assert seen == {"num_decodes": 2, "rows": "rows"}
 
 

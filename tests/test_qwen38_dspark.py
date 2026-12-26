@@ -822,7 +822,7 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
         seq.page_table = take_pages(manager, (len(tokens) + 15) // 16)
         assert _record_state(manager, seq)
         seq.to_compute_token_num = len(tokens)
-        data = InputData(True, manager, max_seq_length=64, max_running_seqs=1)
+        data = InputData(manager, max_seq_length=64, max_running_seqs=1)
         data.stage_and_set_input([seq])
         data.forward_metadata_plan.attention_metadata = (seq.page_table, len(tokens))
         return data, manager, seq
@@ -1081,7 +1081,7 @@ def test_target_taps_packed_batch_matches_independent_hybrid_states(batch):
     for layer in model.model.layers:
         if layer.self_attn is not None:
             layer.self_attn.attn.set_backend(IndependentCausalAttention())
-    data = InputData(True, manager, max_seq_length=64, max_running_seqs=batch)
+    data = InputData(manager, max_seq_length=64, max_running_seqs=batch)
     data.stage_and_set_input(seqs)
     data.forward_metadata_plan.attention_metadata = [
         (seq.page_table, len(tokens)) for seq, tokens in zip(seqs, token_rows)

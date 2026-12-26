@@ -26,8 +26,7 @@ from gllm.distributed.parallel_state import (
     is_last_pp_rank,
 )
 from gllm.runtime.core_plan import shared_host_plan_staging
-from gllm.runtime.forward_metadata import ForwardMetadataPlan
-from gllm.runtime.input_data import InputData, RowLayout
+from gllm.runtime.input_data import RowLayout
 from gllm.runtime.input_kernels import RowField
 from gllm._worker import Request
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
@@ -198,16 +197,7 @@ class MtpMixin:
         multimodal pass -- ``_mtp_decode``'s GPU-native prep fills the device
         buffers for the draft and verify forwards from scratch.
         """
-        idata = self.input_data
-        idata.seqs = seqs
-        idata.embedding_size = 0
-        idata.is_mtp_verify = False
-        idata.num_mtp_verify_rows = 0
-        idata.num_decodes = len(seqs)
-        idata.num_decode_tokens = len(seqs)
-        idata.num_prefills = 0
-        idata.max_query_len = 1
-        idata.install_forward_metadata_plan(ForwardMetadataPlan.deferred_mtp(len(seqs)))
+        self.input_data.set_deferred_mtp(seqs)
 
     def mtp_async_can_chain(self, top_ks) -> bool:
         """Whether the decode rows, of resolved top-k ``top_ks`` (the engine
@@ -614,18 +604,7 @@ class MtpMixin:
                 if kk
                 else self.input_data.tokens.new_zeros((nd, 0))
             )
-        plan = ForwardMetadataPlan.uniform_gpu(
-            num_rows=bucket,
-            qlen=qlen,
-            is_mtp_verify=True,
-        )
-        plan.materialize(
-            self.input_data,
-            gp.verify_materializer(
-                seqs=decode_seqs,
-                drafts_gpu=dg,
-            ),
-        )
+        gp.prepare_verify(self.input_data, decode_seqs, qlen, dg)
         graph.replay()
         num_real = nd * qlen
         v_hidden = self.output_hidden_states[:num_real]
@@ -772,8 +751,8 @@ class MtpMixin:
                 return MtpVerifyResult(logits, hidden, drafts)
 
         # A chained mixed batch keeps graph-produced drafts on the GPU: it
-        # runs from the core's staged rows, whose verify rows the
-        # materializer patches from device state. Otherwise the verify rows
+        # runs from the core's staged rows, whose verify rows the GPU prep
+        # patches from device state. Otherwise the verify rows
         # are staged on the host from the host drafts. The sequences describe
         # neither and are left alone.
         mixed_gpu_prep = None
@@ -803,33 +782,19 @@ class MtpMixin:
                 )
             if mixed_gpu_prep is None:
                 plan, device_step = self._mtp_host_verify_plan(plan, ctx_lens, x1, drafts)
-            prebuilt = InputData(
-                use_buffer=False,
-                memory_manager=self.memory_manager,
-                max_seq_length=self.model_max_length,
-            )
-            prebuilt.cal_input_staged(
+            self.input_data.stage_plan(
                 verify_and_prefill, plan, device_step,
                 num_decodes=0, num_mtp_verify_rows=nd,
             )
-            self.prepare_input(input_data=prebuilt)
         else:
-            self.prepare_input(
-                verify_and_prefill, num_mtp_verify_rows=nd,
-                rows=(ctx_lens, [[x1[i]] + drafts[i] for i in range(nd)]),
+            self.input_data.stage_sequences(
+                verify_and_prefill, (ctx_lens, [[x1[i]] + drafts[i] for i in range(nd)]),
+                num_mtp_verify_rows=nd,
                 layout=RowLayout.of_plan(self._mtp_staged(nd)[0]),
             )
+        self.prepare_input()
         if mixed_gpu_prep is not None:
-            plan = self.input_data.forward_metadata_plan
-            if plan is None:
-                raise RuntimeError("mixed MTP forward has no metadata plan")
-            plan = plan.with_gpu_patch(num_rows=nd, qlen=1 + kk)
-            plan.materialize(
-                self.input_data,
-                mixed_gpu_prep.mixed_patch_materializer(
-                    drafts_gpu=drafts_gpu_for_mixed
-                ),
-            )
+            mixed_gpu_prep.patch_verify_rows(self.input_data, 1 + kk, drafts_gpu_for_mixed)
 
         total_tokens = int(self.input_data.tokens_cpu.shape[0])
         all_hidden = None
