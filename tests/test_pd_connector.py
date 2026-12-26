@@ -59,6 +59,28 @@ def test_write_preserves_tail_and_padding(length, staged, pd_transport):
     assert torch.equal(dst.cache.arena.backing, expected.cache.arena.backing)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_staged_writeback_reordered_pages(dtype, pd_transport):
+    # Two full pages in reverse order and a single valid row on the last page.
+    dst = _segment(num_layers=3, padding=64, dtype=dtype)
+    receiver = pd_transport(dst, staging_bytes=8193)
+    pages = [4, 0, 2]
+    target = receiver.reserve(pages, 9, 4, 6)
+    assert target.region is receiver.staging_region
+    dst.cache.arena.backing.fill_(37)
+    receiver.staging.random_(0, 256)
+    expected = _segment(num_layers=3, padding=64, dtype=dtype)
+    expected.cache.arena.backing.fill_(37)
+    offset = 0
+    for bank in expected.k_cache + expected.v_cache:
+        for i in range(9):
+            row = bank[pages[i // 4], i % 4].view(torch.uint8).flatten()
+            row.copy_(receiver.staging[offset:offset + row.nbytes])
+            offset += row.nbytes
+    receiver.finish(target, pages, 9, 4)
+    assert torch.equal(dst.cache.arena.backing, expected.cache.arena.backing)
+
+
 def test_staging_reuse_and_direct_fallback(pd_transport):
     src, dst = _segment(), _segment()
     writer, receiver = pd_transport(src), pd_transport(dst, staging_bytes=512)
@@ -128,7 +150,8 @@ def test_nixl_failure_never_releases_uncertain_write(pd_transport, monkeypatch, 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires one CUDA device")
-def test_cuda_descriptors_across_streams(pd_transport):
+@pytest.mark.parametrize("staging_bytes", [0, 1024])
+def test_cuda_descriptors_across_streams(pd_transport, staging_bytes):
     src, dst = _segment(device="cuda"), _segment(device="cuda", padding=64)
     producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
     with torch.cuda.stream(producer):
@@ -136,8 +159,11 @@ def test_cuda_descriptors_across_streams(pd_transport):
             bank.fill_(i + 5)
         for bank in dst.k_cache + dst.v_cache:
             bank.fill_(-1)
-    target = pd_transport(dst).reserve([1, 3], 5, 4, 6)
+    receiver = pd_transport(dst, staging_bytes=staging_bytes)
+    target = receiver.reserve([1, 3], 5, 4, 6)
     pd_transport(src).write([4, 0], 5, 4, target, 1)
+    with torch.cuda.stream(producer):
+        receiver.finish(target, [1, 3], 5, 4)
     with torch.cuda.stream(consumer):
         for i, bank in enumerate(dst.k_cache + dst.v_cache):
             assert torch.all(bank[1] == i + 5) and torch.all(bank[3, 0] == i + 5)

@@ -97,14 +97,37 @@ class PDConnector:
         """Drain local copies before Rust can publish the reserved pages."""
         if target.region is self.region:
             return
+        keys, values = self.cache.tensor("key"), self.cache.tensor("value")
+        if keys.dtype == values.dtype == torch.bfloat16:
+            self._write_bf16_pages(keys, values, pages, n, size)
+        else:
+            self._write_rows(pages, n, size)
+        if self.staging.is_cuda:
+            torch.cuda.synchronize(self.staging.device)
+
+    def _write_bf16_pages(self, keys, values, pages, n, size):
+        # _rows packs K then V, layer-major with no padding after the last token.
+        _, layers, _, heads, width = keys.shape
+        length = 2 * layers * n * heads * width * keys.element_size()
+        packed = self.staging[:length].view(keys.dtype).view(2, layers, n, heads, width)
+        full, tail = divmod(n, size)
+        if full:
+            indices = torch.tensor(pages[:full], device=keys.device, dtype=torch.long)
+        for bank, src in zip((keys, values), packed):
+            if full:
+                # Keep the arena's page stride and share the staged storage.
+                blocks = src[:, :full * size].view(layers, full, size, heads, width)
+                bank.index_copy_(0, indices, blocks.transpose(0, 1))
+            if tail:
+                bank[pages[-1], :, :tail].copy_(src[:, full * size:], non_blocking=True)
+
+    def _write_rows(self, pages, n, size):
         offset = 0
         for rows in self._rows(pages, n, size):
             end = offset + rows.nbytes
             data = self.staging[offset:end].view(rows.dtype).view_as(rows)
             rows.copy_(data, non_blocking=True)
             offset = end
-        if self.staging.is_cuda:
-            torch.cuda.synchronize(self.staging.device)
 
     def _prepare(self, pages, n, size, target):
         local = self._pieces(pages, n, size, self.cache.num_slots)
