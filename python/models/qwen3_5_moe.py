@@ -33,7 +33,6 @@ from __future__ import annotations
 from gllm.distributed.parallel_state import (
     get_ep_rank,
     get_ep_size,
-    get_tp_size,
 )
 from gllm.layers.moe import determine_expert_map
 from gllm.models.qwen3_5 import (
@@ -76,18 +75,6 @@ class Qwen3_5MoeLLMForCausalLM(Qwen3_5ForCausalLM):
         ctx = super()._make_load_context(weights)
         attn = ctx.extra.get("_attn_ref")
         assert attn is not None, "Qwen3.5-MoE expects >=1 full-attn layer"
-        tp_size = get_tp_size()
-        if attn.total_num_kv_heads >= tp_size:
-            num_kv_head_replicas = 1
-        else:
-            num_kv_head_replicas = tp_size // attn.total_num_kv_heads
-        qkv_block_n = (
-            attn.qkv_proj.weight_block_size[0]
-            if hasattr(attn.qkv_proj, "weight_block_size")
-            else None
-        )
-        ctx.extra["num_kv_head_replicas"] = num_kv_head_replicas
-        ctx.extra["qkv_block_n"] = qkv_block_n
 
         num_experts = getattr(self.config, "num_experts", 0)
         if num_experts <= 0:
