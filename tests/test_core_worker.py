@@ -257,9 +257,6 @@ class _Runner:
         self.dummies = 0
 
 
-    def _mm_precompute_hash(self, seq):
-        pass
-
     def free_follower_state(self, seq_id, req=None):
         self.freed.append(seq_id)
         if req is not None:

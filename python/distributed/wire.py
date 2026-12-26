@@ -5,7 +5,7 @@ The Rust worker loop decodes them (their format is the crate
 this module gives a record its output constraint and its media tensors.
 """
 
-from typing import Any, Dict, List, Tuple
+from typing import List, Tuple
 
 _TORCH_DTYPES = {
     "float32": "float32", "bfloat16": "bfloat16", "float16": "float16",
@@ -37,14 +37,14 @@ def media_arena():
 
 
 def decode_tensor(t, arena=None):
-    """A decoded tensor ``(name, dtype, shape, batched, data, offset)``; an
+    """A decoded tensor ``(name, dtype, shape, data, offset)``; an
     offset is into ``arena`` (default: the front end's media arena), or keys
     a dict of the arena's bytes a TP peer received (:func:`arena_bytes`)."""
     import math
 
     import torch
 
-    _, dtype_name, shape, _, data, offset = t
+    _, dtype_name, shape, data, offset = t
     name = _TORCH_DTYPES.get(dtype_name)
     if name is None:
         raise ValueError(f"unsupported tensor dtype {dtype_name}")
@@ -63,14 +63,6 @@ def decode_tensor(t, arena=None):
     return torch.frombuffer(bytearray(data), dtype=dtype).reshape(shape)
 
 
-# Processor outputs the vision towers consume; others (front-end bookkeeping
-# such as per-item patch counts) are dropped.
-MODEL_INPUTS = frozenset({
-    "pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw",
-    "second_per_grid_ts",
-})
-
-
 def arena_bytes(requests) -> List[Tuple[int, bytes]]:
     """The media-arena bytes that requests' tensors view, by offset, for TP
     peers that cannot map the arena."""
@@ -80,34 +72,12 @@ def arena_bytes(requests) -> List[Tuple[int, bytes]]:
 
     ranges = set()
     for req in requests:
-        tensors = list(req.media_tensors or ())
-        for item in req.media or ():
-            tensors.extend(item[2] or ())
-        for _, dtype_name, shape, _, _, offset in tensors:
-            if offset is not None:
-                itemsize = getattr(torch, _TORCH_DTYPES[dtype_name]).itemsize
-                ranges.add((offset, math.prod(shape) * itemsize))
+        for _, _, tensors, _ in req.media or ():
+            for _, dtype_name, shape, _, offset in tensors or ():
+                if offset is not None:
+                    itemsize = getattr(torch, _TORCH_DTYPES[dtype_name]).itemsize
+                    ranges.add((offset, math.prod(shape) * itemsize))
     return [(offset, bytes(media_arena()[offset:offset + n])) for offset, n in sorted(ranges)]
-
-
-def _preprocessed(items, arena=None) -> Dict[str, Any]:
-    """Merge per-item processor outputs into one batch, in prompt order."""
-    import torch
-
-    parts: Dict[str, list] = {}
-    batched: Dict[str, bool] = {}
-    for _, _, tensors, _ in items:
-        if not tensors:
-            raise ValueError("a request cannot mix preprocessed and raw media")
-        for t in tensors:
-            if t[0] not in MODEL_INPUTS:
-                continue
-            parts.setdefault(t[0], []).append(decode_tensor(t, arena))
-            batched[t[0]] = t[3]
-    return {
-        name: torch.stack(ts) if batched[name] else torch.cat(ts, dim=0)
-        for name, ts in parts.items()
-    }
 
 
 def structured_output(spec):
@@ -124,7 +94,8 @@ def structured_output(spec):
 
 
 def prepare(req, arena=None) -> None:
-    """Give a decoded request its output constraint and media inputs.
+    """Give a decoded request its output constraint and media inputs: the
+    vision tower's, by name, of each item in prompt order.
     ``arena`` resolves media-arena offsets (see :func:`decode_tensor`)."""
     spec = req.structured
     if spec is not None:
@@ -132,17 +103,8 @@ def prepare(req, arena=None) -> None:
     media = req.media
     if not media:
         return
-    mm_contents = {"image": [], "video": []}
-    tensors = req.media_tensors
-    if tensors:
-        mm_contents["preprocessed"] = {
-            t[0]: decode_tensor(t, arena) for t in tensors if t[0] in MODEL_INPUTS
-        }
-    elif any(item[2] for item in media):
-        mm_contents["preprocessed"] = _preprocessed(media, arena)
-    else:
+    if not all(tensors for _, _, tensors, _ in media):
         raise ValueError(f"seq {req.seq_id}: media must arrive preprocessed")
-    req.mm_contents = mm_contents
-    hashes = [item[3] for item in media]
-    if all(hashes):
-        req.mm_item_hashes = hashes
+    req.mm_contents = [
+        {t[0]: decode_tensor(t, arena) for t in tensors} for _, _, tensors, _ in media
+    ]

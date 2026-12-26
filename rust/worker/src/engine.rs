@@ -3,12 +3,13 @@
 use gllm_engine_core::config::{Config, ScheduleMethod, StateConfig, StateKind};
 use gllm_engine_core::mm_rows::{MediaLayout, MmRowsConfig};
 use gllm_engine_core::request::Extras;
-use gllm_protocol::{LogprobRow, PromptLogprob};
+use gllm_protocol::{LogprobRow, MediaItem, PromptLogprob};
 
 use gllm_engine_core::plan::{BatchPlan, Collected};
 use gllm_engine_core::sched::handoff::{CopyFailure, ImportOutcome, PdPrompt};
 use gllm_engine_core::sched::{Core, Runner};
 use gllm_engine_core::EngineError;
+use crate::media::{MediaPlacement, encoder_calls};
 use crate::record::{Records, Request};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -129,6 +130,8 @@ pub struct EngineCore {
     pub(crate) records: Records,
     /// Top-k of a request that bounds none.
     vocab_size: i32,
+    /// Rows of input one encoder call takes.
+    pub(crate) encode_budget: usize,
 }
 
 /// A `Runner` backed by a Python object with `launch(plan, released,
@@ -137,6 +140,8 @@ pub struct EngineCore {
 pub(crate) struct PyRunner<'a, 'py> {
     pub(crate) obj: &'a Bound<'py, PyAny>,
     pub(crate) records: &'a mut Records,
+    /// Rows of input one encoder call takes.
+    pub(crate) encode_budget: usize,
     pub(crate) failure: Option<PyErr>,
 }
 
@@ -152,11 +157,11 @@ impl PyRunner<'_, '_> {
 impl Runner for PyRunner<'_, '_> {
     /// The runner gets the plan's [`BatchPlan::encode`] bytes and what its
     /// slots mean: `(request id, slot)` of each released request, `(slot,
-    /// record)` of each admitted one, each row's record, and `(record, item,
-    /// media slots)` of each media item to encode.
+    /// record)` of each admitted one, each row's record, and the encoder calls
+    /// (see [`Encode`]).
     fn launch(&mut self, plan: &BatchPlan) -> gllm_engine_core::Result<()> {
         let py = self.obj.py();
-        let r = resolve(py, self.records, plan).and_then(|(released, admitted, rows, encodes)| {
+        let r = resolve(py, self.records, plan, self.encode_budget).and_then(|(released, admitted, rows, encodes)| {
             let data = PyBytes::new(py, &plan.encode());
             self.obj.call_method1("launch", (data, released, admitted, rows, encodes))
         });
@@ -202,15 +207,24 @@ impl Runner for PyRunner<'_, '_> {
     }
 }
 
+/// A media item to encode: `(record, item, rows, media slots)`.
+pub(crate) type Encode = (Py<Request>, u32, usize, Vec<u32>);
+
 pub(crate) type Resolved = (
     Vec<(u64, u32)>,
     Vec<(u32, Py<Request>)>,
     Vec<Py<Request>>,
-    Vec<(Py<Request>, u32, Vec<u32>)>,
+    Vec<Vec<Encode>>,
 );
 
-/// Apply a plan's releases and admissions to the records, and name its rows.
-pub(crate) fn resolve(py: Python<'_>, records: &mut Records, plan: &BatchPlan) -> PyResult<Resolved> {
+/// Apply a plan's releases and admissions to the records, name its rows, and
+/// split the media it encodes into calls of `encode_budget` rows.
+pub(crate) fn resolve(
+    py: Python<'_>,
+    records: &mut Records,
+    plan: &BatchPlan,
+    encode_budget: usize,
+) -> PyResult<Resolved> {
     let released = plan.released.iter().map(|&r| Ok((records.release(py, r)?, r))).collect::<PyResult<_>>()?;
     let admitted =
         plan.admitted.iter().map(|&(r, seq_id)| Ok((r, records.admit(py, r, seq_id)?))).collect::<PyResult<_>>()?;
@@ -218,17 +232,23 @@ pub(crate) fn resolve(py: Python<'_>, records: &mut Records, plan: &BatchPlan) -
     let encodes = plan
         .mm_alloc
         .iter()
-        .map(|(r, item, slots)| Ok((records.at(py, *r)?, *item, slots.clone())))
+        .map(|(r, item, slots)| {
+            let record = records.at(py, *r)?;
+            let media = record.borrow(py).req.media.as_ref().and_then(|m| m.get(*item as usize)).map(MediaItem::outline);
+            let rows = media.as_ref().map_or(0, MediaItem::rows);
+            Ok((media, (record, *item, rows, slots.clone())))
+        })
         .collect::<PyResult<_>>()?;
-    Ok((released, admitted, rows, encodes))
+    Ok((released, admitted, rows, encoder_calls(encodes, encode_budget)))
 }
 
 fn with_runner(
     runner: &Bound<'_, PyAny>,
     records: &mut Records,
+    encode_budget: usize,
     f: impl FnOnce(&mut dyn Runner) -> gllm_engine_core::Result<()>,
 ) -> PyResult<()> {
-    let mut rn = PyRunner { obj: runner, records, failure: None };
+    let mut rn = PyRunner { obj: runner, records, encode_budget, failure: None };
     let result = f(&mut rn);
     finish(result, rn.failure)
 }
@@ -240,20 +260,6 @@ pub(crate) fn finish(result: gllm_engine_core::Result<()>, failure: Option<PyErr
         (Ok(()), None) => Ok(()),
         (Err(e), None) => Err(err(e)),
     }
-}
-
-/// Where a prompt's media go.
-#[derive(Default)]
-pub(crate) struct MediaPlacement {
-    /// `(content key, rows, first placeholder, last + 1)` per item.
-    pub(crate) items: Vec<(u64, usize, usize, usize)>,
-    /// Each placeholder's position, item and row in the item.
-    pub(crate) placeholders: (Vec<u32>, Vec<u32>, Vec<u32>),
-    pub(crate) mrope_delta: i64,
-    /// The rotary segment table, flattened.
-    pub(crate) segments: Vec<i64>,
-    /// Expansions of items an outside encoder fills: prefill waits there.
-    pub(crate) remote_spans: Vec<(usize, usize)>,
 }
 
 impl EngineCore {
@@ -371,7 +377,12 @@ impl EngineCore {
             collect_lag,
             table_rows,
         };
-        Ok(Self { core: Core::new(cfg).map_err(err)?, records: Records::default(), vocab_size })
+        Ok(Self {
+            core: Core::new(cfg).map_err(err)?,
+            records: Records::default(),
+            vocab_size,
+            encode_budget: max_num_batched_tokens,
+        })
     }
 
     /// Admit a request. The core reads its prompt and settings off the
@@ -545,13 +556,13 @@ impl EngineCore {
     /// One worker iteration against `runner`.
     fn tick(&mut self, runner: &Bound<'_, PyAny>) -> PyResult<()> {
         let core = &mut self.core;
-        with_runner(runner, &mut self.records, |rn| core.tick(rn))
+        with_runner(runner, &mut self.records, self.encode_budget, |rn| core.tick(rn))
     }
 
     /// Collect every launched step and release every deferred page.
     fn drain_all(&mut self, runner: &Bound<'_, PyAny>) -> PyResult<()> {
         let core = &mut self.core;
-        with_runner(runner, &mut self.records, |rn| core.drain_all(rn))
+        with_runner(runner, &mut self.records, self.encode_budget, |rn| core.drain_all(rn))
     }
 
     /// `[(seq_ids, tokens, free_ids, errors), ...]` since the last call.

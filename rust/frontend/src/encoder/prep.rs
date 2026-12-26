@@ -7,13 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use bytes::Bytes;
 use llm_multimodal::MediaContentPart;
 use serde_json::Value;
 use vllm_chat::{ChatLlm, LoadModelBackendsOptions};
 
-use crate::backend::{grid_rows, merge_media};
-use gllm_protocol::Tensor;
+use crate::backend::{RawTensor, grid_rows, media_item};
 
 /// One preprocessed item.
 #[derive(Debug)]
@@ -25,7 +23,7 @@ pub struct Prepared {
     /// The processor's `[t, h, w]` patch grid.
     pub grid: Vec<i64>,
     /// The vision tower's inputs and their bytes.
-    pub tensors: Vec<(Tensor, Bytes)>,
+    pub tensors: Vec<RawTensor>,
     /// The item's content digest, as the server keys it.
     pub hash: Vec<u8>,
 }
@@ -84,19 +82,12 @@ impl MediaPrep {
         let num_tokens = token_ids.iter().filter(|&&t| t == pad).count() as u64;
         let embeds = features[0].mm_position.num_embeds().map_err(anyhow::Error::msg)? as u64;
         ensure!(num_tokens == embeds, "{num_tokens} placeholders for {embeds} embedding rows");
-        let (items, merged) = merge_media(&features).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let grid = match grid_rows(&merged, grid_name).map_err(|e| anyhow::anyhow!("{e}"))?[..] {
+        let (item, tensors) = media_item(&features[0]).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let grid = match grid_rows(&tensors, grid_name).map_err(|e| anyhow::anyhow!("{e}"))?[..] {
             [grid] => grid.to_vec(),
             ref rows => bail!("{} `{grid_name}` rows for one item", rows.len()),
         };
-        let hash = items.into_iter().next().and_then(|item| item.hash).context("item without a digest")?;
-        let tensors = merged
-            .into_iter()
-            .map(|(tensor, chunks)| {
-                let bytes = if chunks.len() == 1 { chunks.into_iter().next().unwrap() } else { chunks.concat().into() };
-                (tensor, bytes)
-            })
-            .collect();
+        let hash = item.hash.context("item without a digest")?;
         Ok(Prepared { token_ids, num_tokens, grid, tensors, hash })
     }
 }
@@ -188,12 +179,12 @@ mod tests {
             let features = server.mm_features.as_ref().unwrap();
             assert_eq!(features.len(), prepared.len());
             for (feature, item) in features.iter().zip(&prepared) {
-                let (want, merged) = merge_media(&vec![feature.clone()]).unwrap();
-                assert_eq!(want[0].hash.as_ref(), Some(&item.hash));
-                assert_eq!(merged.len(), item.tensors.len());
-                for ((t, chunks), (got, bytes)) in merged.iter().zip(&item.tensors) {
+                let (want, tensors) = media_item(feature).unwrap();
+                assert_eq!(want.hash.as_ref(), Some(&item.hash));
+                assert_eq!(tensors.len(), item.tensors.len());
+                for ((t, want), (got, bytes)) in tensors.iter().zip(&item.tensors) {
                     assert_eq!((&t.name, &t.dtype, &t.shape), (&got.name, &got.dtype, &got.shape));
-                    assert_eq!(chunks.concat(), bytes.to_vec(), "{} bytes", t.name);
+                    assert_eq!(want, bytes, "{} bytes", t.name);
                 }
             }
         }

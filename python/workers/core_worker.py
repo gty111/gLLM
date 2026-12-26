@@ -223,17 +223,6 @@ class CoreWorker(Worker):
         """The media-arena bytes ``reqs`` view, for peers on other nodes."""
         return wire.arena_bytes(reqs)
 
-    def media_layout(self, req):
-        """Run the processors' outputs of a prompt with media through the
-        layout: ``(items, placeholders)`` for the engine core, which caches
-        the items by content, or ``None``."""
-        mr = self.model_runner
-        # Content-derived ids for the prefix cache, so prompts that differ
-        # only in their images never share pages.
-        mr._mm_precompute_hash(req)
-        media = getattr(req, "_media", None)
-        return None if media is None else (media.core_items(), media.core_placeholders())
-
     def grammar(self, req) -> tuple:
         """Compile a request's grammar; ``(done, error)`` so far."""
         future = self.model_runner.grammars.request(req)

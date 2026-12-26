@@ -102,6 +102,11 @@ impl Core {
         self.mm_rows = Some(cfg);
     }
 
+    /// How the runner embeds media, if the model takes any.
+    pub fn mm_rows(&self) -> Option<&MmRowsConfig> {
+        self.mm_rows.as_ref()
+    }
+
     /// Rows `[0, rows)` of media item `idx` of request `seq_id` landed
     /// from an outside encoder (`done`: all of them); its prefill may go up
     /// to the first row still missing. Unknown requests are ignored: the

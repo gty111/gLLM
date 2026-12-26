@@ -83,8 +83,8 @@ def test_steps_without_media_skip_the_host_pass():
     from gllm.multimodal.mixin import MmMixin
 
     owner = _text_owner()
-    media = SimpleNamespace(seq_id=1, _media=object(), disagg_items=None)
-    text = SimpleNamespace(seq_id=2, _media=None, disagg_items=None)
+    media = SimpleNamespace(seq_id=1, has_media=True)
+    text = SimpleNamespace(seq_id=2, has_media=False)
     rows = SimpleNamespace(qsl=torch.tensor([0, 2, 9, 14]), mm=None,
                            ids=torch.zeros(14, dtype=torch.long), dev_ids=None)
     # A media request's decode row does not count.

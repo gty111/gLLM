@@ -19,7 +19,6 @@ from gllm.models.weight_loader import (
     run_vision_loader,
 )
 from gllm.layers.linear import ColumnParallelLinear, RowParallelLinear
-from gllm.multimodal.batching import MediaLayout
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank, is_last_pp_rank
 
 from .mixins import NestedLanguageModelMixin
@@ -28,7 +27,7 @@ from .qwen2_5_vl import (MultiModalEmbeddings, Qwen2_5_VLVideoEmbeddingInputs, Q
                          Qwen2_5_VisionAttention, Qwen2_5_VisionPatchEmbed,
                          Qwen2_5_VisionRotaryEmbedding,
                          Qwen2_5_VLImageInputs, Qwen2_5_VLImagePixelInputs,
-                         Qwen2_5_VLImageEmbeddingInputs, qwen_media_layout)
+                         Qwen2_5_VLImageEmbeddingInputs)
 from .qwen3 import Qwen3ForCausalLM
 
 
@@ -714,12 +713,6 @@ class Qwen3VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
 
         embeddings_tuple = tuple(multimodal_embeddings)
         return embeddings_tuple
-
-    def multimodal_batch_layout(self, mm_input: dict) -> list[MediaLayout]:
-        return qwen_media_layout(
-            self._parse_and_validate_multimodal_inputs(**mm_input),
-            self.visual.spatial_merge_size,
-        )
 
     def _compute_deepstack_embeds(
         self,

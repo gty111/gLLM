@@ -3,10 +3,11 @@
 
 use std::time::Instant;
 
+use gllm_protocol::media::media_key;
 use tracing::{debug, error};
 
 use super::request::{Marks, num_pages};
-use super::{Coordinator, Events, media_key};
+use super::{Coordinator, Events};
 use crate::wire::Key;
 
 impl Coordinator {

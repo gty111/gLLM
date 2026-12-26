@@ -3,10 +3,10 @@
 
 use std::time::Instant;
 
-use gllm_protocol::media::media_id;
+use gllm_protocol::media::{media_id, media_key};
 use gllm_protocol::mrope::{self, Mrope, MropeSpec};
 
-use super::{Admit, Events, Settings, media_key};
+use super::{Admit, Events, Settings};
 
 /// Pages for `num_tokens` rows.
 pub(super) fn num_pages(num_tokens: u64, rows_per_page: u64) -> usize {

@@ -6,7 +6,6 @@ Method bodies here were moved verbatim out of ``gllm.runtime.model_runner``;
 original meaning.
 """
 
-import hashlib
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
@@ -14,9 +13,7 @@ import torch
 
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
 from gllm.disagg.paging import PagedRows
-from gllm.multimodal.batching import pack_media_items, split_media_items
 from gllm.multimodal.common import media_row_width, profile_images
-from gllm.multimodal.media import local_media
 from gllm.runtime.core_plan import MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, MM_STRAY, MM_WAITING
 from gllm._worker import Request
 
@@ -45,9 +42,9 @@ def _leaf_rows(embeddings):
 class MmMixin:
     # Arena slots holding encoded media rows (``mm_attach_arena``): the
     # ``[slots, rows, width]`` view and rows per slot. Each plan names the
-    # media items to encode (``_mm_encodes``: ``(seq, item, slots)``),
-    # replaced with each plan, never mutated; its media rows say where every
-    # prefill row reads them.
+    # media items to encode (``_mm_encodes``: per encoder call, its items as
+    # ``(seq, item, rows, slots)``), replaced with each plan, never mutated;
+    # its media rows say where every prefill row reads them.
     _mm_pool: Optional[torch.Tensor] = None
     _mm_rows_per_slot = 0
     _mm_encodes: List = []
@@ -69,11 +66,7 @@ class MmMixin:
             return None
         vision = self.model_loader.config.vision_config
         one = profile_images(vision, self.mm_max_pixels, 1)
-        describe = getattr(self.model, "multimodal_batch_layout", None)
-        count = 1
-        if describe is not None:
-            rows = sum(sum(layout.costs) for layout in describe(one))
-            count = max(1, self.max_num_batched_tokens // max(rows, 1))
+        count = max(1, self.max_num_batched_tokens // one["pixel_values"].shape[0])
         mm_input = profile_images(vision, self.mm_max_pixels, count)
         out = self.model.embed_multimodal(**mm_input)
         torch.cuda.synchronize()
@@ -169,8 +162,7 @@ class MmMixin:
         ctx = {"encodes": encodes, "ids": ids[num_decode_tokens:int(rows.qsl[-1])],
                "mm": mm, "mrope_positions": None, "num_decode_tokens": num_decode_tokens}
         if mm is None:
-            if encodes or any(getattr(seq, "_media", None) is not None or seq.disagg_items
-                              for seq in seqs[num_decodes:]):
+            if encodes or any(seq.has_media for seq in seqs[num_decodes:]):
                 raise RuntimeError("media prefill rows without the plan's media rows")
             if self.uses_mrope:
                 # The forward embeds every token from its id and derives
@@ -204,161 +196,24 @@ class MmMixin:
                 device=self.input_hidden_states.device)
         return ids
 
-    def _mm_placeholder_mask(self, input_ids_cpu: torch.Tensor) -> torch.Tensor:
-        """Which of ``input_ids_cpu`` are multimodal placeholders (on CPU)."""
-        placeholder_token_id_cpu = torch.tensor(
-            self.model.get_mm_placeholder_token_ids(), device="cpu"
-        )
-        return torch.isin(input_ids_cpu, placeholder_token_id_cpu)
-
-    def _mm_run_processor(
-        self, seq: Request
-    ) -> Tuple[Dict, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """The prompt's processor outputs ``(mm_input, image_grid_thw,
-        video_grid_thw)``: the front end (or the encoder service's front
-        end) ran the image/video processors and expanded the placeholders;
-        the worker never decodes raw media itself."""
-        preprocessed = (seq.mm_contents or {}).get("preprocessed")
-        if preprocessed is None:
-            raise RuntimeError(f"seq {seq.seq_id}: media must arrive preprocessed by the front end")
-        mm_input = dict(preprocessed)
-        return mm_input, mm_input.get("image_grid_thw"), mm_input.get("video_grid_thw")
-
-    def _mm_build_is_multimodal_cpu(
-        self, seq: Request, start: int = 0, end: Optional[int] = None
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Build CPU IDs and placeholder mask for the requested token span.
-
-        Explicitly CPU-side: the repo sets the default device to CUDA
-        via ``ModelLoader``, so a bare ``torch.tensor(...)`` would
-        silently allocate on GPU and the ``torch.isin`` below would
-        launch a kernel on the default stream -- defeating overlap with
-        the previous batch's forward.
-        """
-        input_ids_cpu = torch.tensor(seq.token_ids[start:end], device="cpu")
-        return input_ids_cpu, self._mm_placeholder_mask(input_ids_cpu)
-
-    def _mm_precompute_hash(self, seq: Request) -> None:
-        """Run the processors and lay out the prompt's media items before
-        the engine core admits it.
-
-        The core hashes ``seq.hash_token_ids`` for its prefix cache when
-        present and otherwise ``seq.token_ids``; without content-derived
-        placeholder ids every image-bearing prompt would share pages over
-        its image span (wrong-image answers).
-
-        The front end sends each item's content digest and the prompt with
-        those keys spliced over the placeholders (``seq.hash_token_ids``);
-        a request without them is refused.
-
-        Side effects:
-            * ``seq._mm_precomputed`` keeps the processor outputs and the
-              placeholder mask, to encode the prompt's items whenever the
-              core names them (again after a recompute).
-            * ``seq._media`` lays out the prompt's media items
-              (:class:`~gllm.multimodal.media.PromptMedia`) and
-              ``seq._mm_parts`` their encoder inputs.
-        """
-        if not self.use_mm:
-            return
-        if seq.mm_contents is None:
-            return
-        if getattr(seq, "_mm_precomputed", None) is not None:
-            return  # already built (e.g. preemption + re-schedule).
-
-        # The front end keys each item by content (prompt order) and
-        # splices those keys into ``hash_token_ids``.
-        item_hashes = getattr(seq, "mm_item_hashes", None)
-        if not item_hashes or seq.hash_token_ids is None:
-            raise RuntimeError(f"seq {seq.seq_id}: the front end sent no media keys")
-        mm_input, image_grid_thw, video_grid_thw = self._mm_run_processor(seq)
-        input_ids_cpu, is_multimodal_cpu = self._mm_build_is_multimodal_cpu(seq)
-
-        if self.uses_mrope and seq.mrope is None:
-            raise RuntimeError(f"seq {seq.seq_id}: the front end sent no rotary table")
-        seq._mm_precomputed = {
-            "mm_input": mm_input,
-            "image_grid_thw": image_grid_thw,
-            "video_grid_thw": video_grid_thw,
-            "input_ids_cpu": input_ids_cpu,
-            "is_multimodal_cpu": is_multimodal_cpu,
-            "mm_bundle_key": hashlib.sha256(b"".join(item_hashes)).digest(),
+    def _mm_encode(self, call) -> None:
+        """Encode the media items of one encoder call into their slots."""
+        inputs = [seq.mm_contents[item] for seq, item, _, _ in call]
+        batch = inputs[0] if len(inputs) == 1 else {
+            name: torch.cat([one[name] for one in inputs]) for name in inputs[0]
         }
-        self._mm_layout(seq, item_hashes)
-
-    def _mm_layout(self, seq, item_hashes) -> None:
-        """Split the prompt's media into items the core caches by content:
-        one per image or video when the model describes its encoder inputs
-        per item, else the whole prompt's media as one."""
-        pre = seq._mm_precomputed
-        mm_input = pre["mm_input"]
-        describe = getattr(self.model, "multimodal_batch_layout", None)
-        parts = split_media_items(mm_input, describe(mm_input)) if describe and mm_input else None
-        config = self.model.config
-        modality_ids = {}
-        for modality in {part.modality for part in parts or ()}:
-            token = getattr(config, f"{modality}_token_id", None)
-            if token is None:
-                parts = None
-                break
-            modality_ids[modality] = int(token)
-        bundle = pre["mm_bundle_key"] or hashlib.sha256(
-            f"request:{seq.seq_id}".encode()).digest()
-        seq._media = local_media(
-            pre["input_ids_cpu"], pre["is_multimodal_cpu"], modality_ids,
-            [(part.modality, part.cost) for part in parts] if parts else None,
-            item_hashes or [], bundle)
-        seq._mm_parts = parts if seq._media is not None and seq._media.encode != [None] else None
-
-    def _mm_run_encodes(self, encodes) -> None:
-        """Encode the media items the plan named into their slots, packing
-        compatible items (across requests) into shared encoder calls."""
-        if not encodes:
-            return
-        singles = []
-        pending = []
-        for seq, idx, slots in encodes:
-            media = seq._media
-            part = media.encode[idx] if media.encode is not None else None
-            if part is None or seq._mm_parts is None:
-                singles.append((seq, idx, slots))
-            else:
-                pending.append((seq._mm_parts[part], slots, media.rows[idx]))
-        for seq, idx, slots in singles:
-            # The whole prompt's media as one item.
-            out = self.model.embed_multimodal(**seq._mm_precomputed["mm_input"])
-            self._mm_store_rows(() if out is None else out, slots, seq._media.rows[idx])
-        pending.sort(key=lambda entry: entry[0].modality)
-        group = []
-        cost = 0
-        for entry in pending:
-            item = entry[0]
-            if group and (
-                not group[0][0].compatible_with(item)
-                or cost + item.cost > self.max_num_batched_tokens
-            ):
-                self._mm_encode_group(group)
-                group = []
-                cost = 0
-            group.append(entry)
-            cost += item.cost
-        if group:
-            self._mm_encode_group(group)
-
-    def _mm_encode_group(self, group) -> None:
         try:
-            encoded = self.model.embed_multimodal(
-                **pack_media_items([item for item, _, _ in group]))
+            encoded = self.model.embed_multimodal(**batch)
         except torch.OutOfMemoryError:
             # A single rank in a TP group cannot retry independently.
-            if get_tp_size() != 1 or len(group) == 1:
+            if get_tp_size() != 1 or len(call) == 1:
                 raise
-            for entry in group:
-                self._mm_encode_group([entry])
+            for one in call:
+                self._mm_encode([one])
             return
-        if encoded is None or len(encoded) != len(group):
-            raise RuntimeError("Batched media encoder returned the wrong number of items")
-        for (_, slots, rows), embedding in zip(group, encoded):
+        if encoded is None or len(encoded) != len(call):
+            raise RuntimeError("the media encoder returned the wrong number of items")
+        for (_, _, rows, slots), embedding in zip(call, encoded):
             self._mm_store_rows(embedding, slots, rows)
 
     @torch.inference_mode()
@@ -377,7 +232,8 @@ class MmMixin:
         # Forward-stream-owned, consumed by the MTP KV refresh before the
         # next GPU prep.
         self._mtp_prefill_visual = None
-        self._mm_run_encodes(ctx["encodes"])
+        for call in ctx["encodes"]:
+            self._mm_encode(call)
         num_decode_tokens = ctx["num_decode_tokens"]
         # Leading tokens the forward embeds from their ids: the decode rows,
         # or every row of a step without media.

@@ -122,7 +122,7 @@ def _lm_rows(lm, page, rows):
 def _tensor(name, t, offset=None):
     """A front-end wire tensor; at ``offset`` of the arena, else inline."""
     data = b"" if offset is not None else t.numpy().tobytes()
-    return [name, str(t.dtype).removeprefix("torch."), list(t.shape), False, data, offset]
+    return [name, str(t.dtype).removeprefix("torch."), list(t.shape), data, offset]
 
 
 def test_image_from_the_arena_lands_in_the_target_pages(worker):
@@ -132,7 +132,7 @@ def test_image_from_the_arena_lands_in_the_target_pages(worker):
     tensors = [_tensor("pixel_values", pixels, 256),
                _tensor("image_grid_thw", torch.tensor([[1, 1, 3]])),
                _tensor("image_sizes", torch.tensor([[1, 3]]))]
-    worker.send("encode", _job(7, 0, "image"), 3, [1, 1, 3], b"h", tensors, 41)
+    worker.send("encode", _job(7, 0, "image"), 3, [1, 1, 3], 104, tensors, 41)
     assert worker.events(1) == [["consumed", 41]]
     worker.send("target", 7, 0, [5, 2])
     assert worker.events(1) == [["done", 7, 0]]
@@ -140,7 +140,7 @@ def test_image_from_the_arena_lands_in_the_target_pages(worker):
     assert torch.equal(_lm_rows(worker.lm, 5, 2)[:, 0], torch.tensor([1.0, 2.0]))
     assert torch.equal(_lm_rows(worker.lm, 2, 1)[:, 0], torch.tensor([3.0]))
     # The same content again is sent from the staging pages that kept it.
-    worker.send("encode", _job(8, 0, "image"), 3, [1, 1, 3], b"h", tensors, 42)
+    worker.send("encode", _job(8, 0, "image"), 3, [1, 1, 3], 104, tensors, 42)
     assert worker.events(1) == [["consumed", 42]]
     worker.send("target", 8, 0, [0, 7])
     assert worker.events(1) == [["done", 8, 0]]
@@ -155,7 +155,7 @@ def test_video_streams_in_segments_of_whole_groups(worker):
     tensors = [_tensor("pixel_values_videos", pixels, 0),
                _tensor("video_grid_thw", torch.tensor([[3, 1, 2]]))]
     worker.arena[0:pixels.numel() * 4] = pixels.numpy().tobytes()
-    worker.send("encode", _job(8, 1, "video"), 6, [3, 1, 2], b"v", tensors, 5)
+    worker.send("encode", _job(8, 1, "video"), 6, [3, 1, 2], 118, tensors, 5)
     assert worker.events(1) == [["consumed", 5]]
     worker.send("target", 8, 1, [3, 4, 6])
     assert worker.events(1) == [["done", 8, 1]]
@@ -165,7 +165,7 @@ def test_video_streams_in_segments_of_whole_groups(worker):
     notifs = [m for _, m in worker.w.nixl.notifs]
     assert notifs[-1] == emb_notif(8, 1) and len(notifs) >= 2
     # Cached in its segments' pages: sent again segment by segment.
-    worker.send("encode", _job(9, 0, "video"), 6, [3, 1, 2], b"v", tensors, 6)
+    worker.send("encode", _job(9, 0, "video"), 6, [3, 1, 2], 118, tensors, 6)
     assert worker.events(1) == [["consumed", 6]]
     worker.send("target", 9, 0, [0, 1, 2])
     assert worker.events(1) == [["done", 9, 0]]
@@ -177,7 +177,7 @@ def test_bad_inputs_fail_the_item_and_free_the_tensors(worker):
     worker.send("connect", "lm", [b"lm-0"])
     tensors = [_tensor("pixel_values", torch.zeros(4, 4)),
                _tensor("image_grid_thw", torch.tensor([[1, 2, 2]]))]
-    worker.send("encode", _job(9, 0, "image"), 3, [1, 2, 2], b"x", tensors, 7)
+    worker.send("encode", _job(9, 0, "image"), 3, [1, 2, 2], 120, tensors, 7)
     assert sorted(worker.events(2)) == [["consumed", 7], ["failed", 9, 0]]
     assert worker.w.nixl.notifs == [("lm-0", emb_fail_notif(9, 0))]
 
@@ -186,7 +186,7 @@ def test_cancel_drops_the_item_and_fail_only_tells_the_lm(worker):
     worker.send("connect", "lm", [b"lm-0"])
     tensors = [_tensor("pixel_values", torch.zeros(4, 4)),
                _tensor("image_grid_thw", torch.tensor([[1, 2, 2]]))]
-    worker.send("encode", _job(9, 0, "image"), 4, [1, 2, 2], b"c", tensors, 3)
+    worker.send("encode", _job(9, 0, "image"), 4, [1, 2, 2], 99, tensors, 3)
     assert worker.events(1) == [["consumed", 3]]
     worker.send("cancel", 9, 0)
     worker.send("target", 9, 0, [1, 2])

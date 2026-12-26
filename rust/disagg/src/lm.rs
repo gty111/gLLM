@@ -202,8 +202,10 @@ mod tests {
     use tokio::sync::{mpsc, watch};
     use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 
+    use gllm_protocol::media::media_key;
+
     use super::*;
-    use crate::coordinator::{Region, media_key};
+    use crate::coordinator::Region;
     use crate::{discovery, registry};
     use crate::wire::JobMessage;
 

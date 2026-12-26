@@ -21,9 +21,10 @@ use gllm_protocol::stage::{self, Command, DpStep, StageLogprobs, StageMessage, S
 use gllm_protocol::{Control, Output};
 
 use crate::disagg::DisaggControl;
-use crate::engine::{EngineCore, MediaPlacement, PyRunner, finish, resolve};
+use crate::engine::{EngineCore, PyRunner, finish, resolve};
 use crate::intake::{Applied, Grammar, Input, Pending, Waiting};
 use crate::link::{Pull, Push};
+use crate::media::MediaPlacement;
 use crate::ports::{IDLE_WAIT, PyPull, PyPush, bad_message, link_error, run_command};
 use crate::record::Request;
 
@@ -101,7 +102,7 @@ impl StageRunner<'_, '_> {
     fn start(&mut self, plan: &BatchPlan) -> PyResult<()> {
         let obj = self.inner.obj;
         let py = obj.py();
-        let (released, admitted, rows, encodes) = resolve(py, self.inner.records, plan)?;
+        let (released, admitted, rows, encodes) = resolve(py, self.inner.records, plan, self.inner.encode_budget)?;
         self.released.extend(released.iter().map(|&(seq_id, _)| seq_id));
         self.launched = true;
         let dp = if self.dp {
@@ -246,7 +247,6 @@ fn command(runner: &Bound<'_, PyAny>, control: Control) -> PyResult<Option<Comma
 ///
 /// * `prepare(record, arena)`: give a decoded request its output constraint
 ///   and media inputs; `grammar(record) -> (done, error)`: compile it;
-/// * `media_layout(record)`: where its media go, or `None`;
 /// * `release([(request id, slot or None)])`: forget requests;
 /// * `run_state_ops(ops)`, `mm_zero_slots(slots)`: run now what a plan would
 ///   run before its forward;
@@ -422,7 +422,7 @@ impl FirstStage {
             self.answer(&Output { finished: aborted, ..Default::default() })?;
         }
         for record in admitted {
-            self.admit(py, runner, record)?;
+            self.admit(py, record)?;
         }
         if let Some(events) = decisions.events {
             self.apply_events(py, runner, events)?;
@@ -451,7 +451,7 @@ impl FirstStage {
 
     /// Hand a request to the core, or one whose media an encoder service
     /// prepares to the control plane, which admits it once they are known.
-    fn admit(&mut self, py: Python<'_>, runner: &Bound<'_, PyAny>, record: Py<Request>) -> PyResult<()> {
+    fn admit(&mut self, py: Python<'_>, record: Py<Request>) -> PyResult<()> {
         let mut r = record.borrow_mut(py);
         let seq_id = r.req.seq_id;
         if self.disagg && let Some(items) = r.req.disagg_items.as_mut().filter(|items| !items.is_empty()) {
@@ -472,18 +472,10 @@ impl FirstStage {
             self.pending.insert(seq_id, record);
             return Ok(());
         }
-        let shows_media = r.req.media.as_ref().is_some_and(|m| !m.is_empty());
-        let mrope = r.req.mrope.clone();
+        let mut core = self.core.borrow_mut(py);
+        let placement = MediaPlacement::of(&r.req, core.core.mm_rows()).map_err(bad_message)?;
         drop(r);
-        let mut placement = MediaPlacement { mrope_delta: mrope.as_ref().map_or(0, |m| m.delta), ..Default::default() };
-        if shows_media
-            && let Some((items, placeholders)) = runner.call_method1("media_layout", (&record,))?.extract()?
-        {
-            placement.items = items;
-            placement.placeholders = placeholders;
-            placement.segments = mrope.map_or_else(Vec::new, |m| m.table);
-        }
-        self.core.borrow_mut(py).admit(py, record, placement)
+        core.admit(py, record, placement)
     }
 
     fn apply_events(&mut self, py: Python<'_>, runner: &Bound<'_, PyAny>, events: Events) -> PyResult<()> {
@@ -563,9 +555,9 @@ impl FirstStage {
     /// Run the core once; whether it launched a step.
     fn tick(&mut self, py: Python<'_>, runner: &Bound<'_, PyAny>) -> PyResult<bool> {
         let mut core = self.core.borrow_mut(py);
-        let EngineCore { core, records, .. } = &mut *core;
+        let EngineCore { core, records, encode_budget, .. } = &mut *core;
         let mut rn = StageRunner {
-            inner: PyRunner { obj: runner, records, failure: None },
+            inner: PyRunner { obj: runner, records, encode_budget: *encode_budget, failure: None },
             pipeline: &mut self.pipeline,
             dp: self.dp,
             released: Vec::new(),

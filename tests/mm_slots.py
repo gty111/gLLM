@@ -1,9 +1,37 @@
 """Media rows in arena slots, as a plan names them, for runner tests."""
-import torch
+from dataclasses import dataclass
+from typing import List, Tuple
 
 import numpy as np
+import torch
 
-from gllm.multimodal.media import PromptMedia, media_key
+
+def media_key(digest: bytes) -> int:
+    """The engine core's key for an item (``gllm_protocol::media``)."""
+    return int.from_bytes(digest[:8], "big") & ((1 << 63) - 1)
+
+
+@dataclass
+class PromptMedia:
+    """A prompt's media items in prompt order: ``mask`` marks its
+    placeholders, the ``k``-th of which is row ``row_of[k]`` of item
+    ``item_of[k]``."""
+
+    keys: List[int]
+    rows: List[int]
+    spans: List[Tuple[int, int]]
+    mask: torch.Tensor
+    item_of: np.ndarray
+    row_of: np.ndarray
+
+    def core_items(self):
+        """``(key, rows, start, end)`` per item, for the engine core."""
+        return [(k, r, s, e) for k, r, (s, e) in zip(self.keys, self.rows, self.spans)]
+
+    def core_placeholders(self):
+        """Each placeholder's prompt position, item and row in the item."""
+        return (np.flatnonzero(self.mask.numpy()).tolist(), self.item_of.tolist(),
+                self.row_of.tolist())
 
 
 def remote_media(mask, spans, digests):
