@@ -106,7 +106,7 @@ from gllm.models.weight_loader import (
     h_gate_up,
     h_proj_dim0,
     h_proj_dim1,
-    h_qkv_proj_gated,
+    h_qkv_proj_gqa,
     make_gdn_pre_pass,
     run_weight_loader,
 )
@@ -2061,18 +2061,24 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
         num_q_rows = num_q_heads * (
             2 if (attn is not None and attn.attn_output_gate) else 1
         )
+        extra = {"num_q_rows": num_q_rows, "_attn_ref": attn}
+        if attn is not None:
+            proj = attn.qkv_proj
+            extra["num_kv_head_replicas"] = proj.num_kv_head_replicas
+            if hasattr(proj, "weight_block_size"):
+                extra["qkv_block_n"] = proj.weight_block_size[0]
         return LoadContext(
             weights=weights,
             num_heads=num_q_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
-            extra={"num_q_rows": num_q_rows, "_attn_ref": attn},
+            extra=extra,
         )
 
     def weight_rules(self):
         return [
             WeightRule(
-                contains("self_attn.qkv_proj"), h_qkv_proj_gated, "qkv_proj"
+                contains("self_attn.qkv_proj"), h_qkv_proj_gqa, "qkv_proj"
             ),
             WeightRule(contains("self_attn.o_proj"), h_proj_dim1, "o_proj"),
             WeightRule(contains("gate_up_proj"), h_gate_up, "gate_up_proj"),
