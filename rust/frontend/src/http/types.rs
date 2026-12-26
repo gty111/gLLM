@@ -82,13 +82,97 @@ pub struct ChatCompletionRequest {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 pub enum CompletionPrompt {
     Text(String),
     Texts(Vec<String>),
     Tokens(Vec<u32>),
     TokenLists(Vec<Vec<u32>>),
+}
+
+// Decode arrays directly into their final representation. Invalid values must
+// still consume the complete JSON value before reporting the untagged error.
+enum PromptValue {
+    Id(u32),
+    Prompt(CompletionPrompt),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for PromptValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = PromptValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a completion prompt")
+            }
+
+            fn visit_u64<E>(self, n: u64) -> Result<Self::Value, E> {
+                Ok(u32::try_from(n).map_or(PromptValue::Invalid, PromptValue::Id))
+            }
+
+            fn visit_i64<E>(self, n: i64) -> Result<Self::Value, E> {
+                Ok(u32::try_from(n).map_or(PromptValue::Invalid, PromptValue::Id))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PromptValue::Invalid)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PromptValue::Invalid)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PromptValue::Invalid)
+            }
+
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(PromptValue::Prompt(CompletionPrompt::Text(s.to_owned())))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<String, PromptValue>()?.is_some() {}
+                Ok(PromptValue::Invalid)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                use CompletionPrompt::{Text, Texts, TokenLists, Tokens};
+                use PromptValue::{Id, Invalid, Prompt};
+
+                // An empty nested array is a token list. Only the outer [] resolves to Texts.
+                let mut result = match seq.next_element::<PromptValue>()? {
+                    None => return Ok(Prompt(Tokens(Vec::new()))),
+                    Some(Id(x)) => Prompt(Tokens(vec![x])),
+                    Some(Prompt(Text(s))) => Prompt(Texts(vec![s])),
+                    Some(Prompt(Tokens(ids))) => Prompt(TokenLists(vec![ids])),
+                    _ => Invalid,
+                };
+                while let Some(item) = seq.next_element::<PromptValue>()? {
+                    match (&mut result, item) {
+                        (Prompt(Tokens(v)), Id(x)) => v.push(x),
+                        (Prompt(Texts(v)), Prompt(Text(s))) => v.push(s),
+                        (Prompt(TokenLists(v)), Prompt(Tokens(ids))) => v.push(ids),
+                        _ => result = Invalid,
+                    }
+                }
+                Ok(result)
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for CompletionPrompt {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match PromptValue::deserialize(d)? {
+            PromptValue::Prompt(Self::Tokens(v)) if v.is_empty() => Ok(Self::Texts(Vec::new())),
+            PromptValue::Prompt(p) => Ok(p),
+            _ => Err(serde::de::Error::custom("data did not match any variant of untagged enum CompletionPrompt")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -196,6 +280,66 @@ pub struct PromptTopLogprob {
     pub token: String,
     pub logprob: f32,
     pub bytes: Vec<u8>,
+}
+
+#[cfg(test)]
+mod completion_prompt_tests {
+    use super::{CompletionPrompt, CompletionRequest};
+
+    fn parse(json: &str) -> CompletionPrompt {
+        serde_json::from_str::<CompletionRequest>(&format!(r#"{{"prompt":{json}}}"#)).unwrap().prompt
+    }
+
+    #[test]
+    fn accepts_all_prompt_shapes() {
+        use CompletionPrompt::*;
+        assert!(matches!(parse(r#""hello\nworld""#), Text(s) if s == "hello\nworld"));
+        assert!(matches!(parse(r#"["a","b"]"#), Texts(v) if v == ["a", "b"]));
+        assert!(matches!(parse("[0,4294967295]"), Tokens(v) if v == [0, u32::MAX]));
+        assert!(matches!(parse("[[1,2],[],[3]]"), TokenLists(v) if v == [vec![1, 2], vec![], vec![3]]));
+    }
+
+    #[test]
+    fn preserves_empty_array_precedence() {
+        assert!(matches!(parse("[]"), CompletionPrompt::Texts(v) if v.is_empty()));
+        assert!(matches!(parse("[[]]"), CompletionPrompt::TokenLists(v) if v == [Vec::<u32>::new()]));
+    }
+
+    #[test]
+    fn reports_invalid_shapes_at_the_end_of_the_prompt() {
+        let prefix = "  \"prompt\": ";
+        for value in [
+            "1",
+            "null",
+            "true",
+            "{}",
+            "[-1]",
+            "[4294967296]",
+            "[1.0]",
+            "[1,2,-1]",
+            r#"[1,"two",3]"#,
+            r#"["one",2]"#,
+            "[[1],2]",
+            "[[[0]]]",
+            "[[],[false]]",
+        ] {
+            let json = format!("{{\n{prefix}{value},\n  \"stream\": true\n}}");
+            let error = serde_json::from_str::<CompletionRequest>(&json).unwrap_err();
+            assert!(error.is_data(), "{value}: {error}");
+            assert_eq!(error.line(), 2);
+            assert_eq!(error.column(), prefix.len() + value.len());
+            assert!(error.to_string().starts_with("data did not match any variant of untagged enum CompletionPrompt"));
+        }
+    }
+
+    #[test]
+    fn syntax_errors_take_precedence_over_invalid_elements() {
+        for json in [r#"{"prompt":[-1,]}"#, r#"{"prompt":[false,{"key": }]}"#, r#"{"prompt":["x",1,"#] {
+            let expected = serde_json::from_str::<serde_json::Value>(json).unwrap_err();
+            let actual = serde_json::from_str::<CompletionRequest>(json).unwrap_err();
+            assert_eq!(actual.to_string(), expected.to_string());
+        }
+    }
 }
 
 #[cfg(test)]
