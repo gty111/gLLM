@@ -18,9 +18,10 @@ from gllm.workers.core_worker import CoreWorker
 class PDWorker(CoreWorker):
     """A single-rank worker driven by its caller, one handoff at a time."""
 
-    def __init__(self, config, model_runner, emit: Callable[[bytes], None]):
+    def __init__(self, config, model_runner, emit: Callable[[bytes], None], *, staging_bytes: int = 0):
         super().__init__(config, model_runner, 0, 0, 0, None, None, [0], None)
         self.emit = emit
+        self.staging_bytes = staging_bytes
 
     def _connect(self) -> Links:
         return Links()  # no front end, no other rank
@@ -36,7 +37,7 @@ class PDWorker(CoreWorker):
             raise ValueError("PD handoff requires a dedicated plain GQA worker")
         if mr.model_loader.load_format != "auto":
             raise ValueError("PD requires checkpoint weights, not dummy loading")
-        self.connector = PDConnector(mm.segment)
+        self.connector = PDConnector(mm.segment, staging_bytes=self.staging_bytes)
         self.compatibility = compatibility_id(mr)
 
     def _publish(self) -> None:
@@ -93,7 +94,8 @@ class PDWorker(CoreWorker):
                 raise ValueError("incompatible model or KV layout")
             self._check_budget(prompt.prompt_len, prompt.output_len)
 
-        committed = manager.receive(self.core, self.connector.reserve, validate=validate)
+        committed = manager.receive(self.core, self.connector.reserve, validate=validate,
+                                    finish=self.connector.finish)
         if committed:
             self._publish()  # the first token, before any decode step
             while not self.core.idle():
@@ -101,8 +103,11 @@ class PDWorker(CoreWorker):
         return committed
 
 
-def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
+def build_pd_worker(config, emit: Callable[[bytes], None], *, staging_bytes: int = 0) -> PDWorker:
     """Initialize one offline worker in a process with one visible GPU.
+
+    On decode, staging_bytes optionally reserves a GPU receive buffer.
+    Larger prompts and the default zero capacity use direct arena writes.
 
     Call on each side before starting the handoff timeout. The caller owns
     process lifetime and collects the encoded output messages via ``emit``.
@@ -122,6 +127,6 @@ def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
 
     from gllm.runtime.model_runner import OverlapModelRunner
 
-    worker = PDWorker(config, OverlapModelRunner(config), emit)
+    worker = PDWorker(config, OverlapModelRunner(config), emit, staging_bytes=staging_bytes)
     worker.init()
     return worker

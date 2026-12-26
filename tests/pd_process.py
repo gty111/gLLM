@@ -80,21 +80,24 @@ class FakeAgent:
 
     def __init__(self, name, config):
         self.name = name
+        self.regions = {}
         self.done = False
 
     def register_memory(self, tensor, kind):
-        self.tensor = tensor if tensor.is_cuda else tensor.share_memory_()
+        if not tensor.is_cuda:
+            tensor.share_memory_()
+        self.regions[tensor.data_ptr()] = tensor
 
     def get_agent_metadata(self):
         # Only the storage handle crosses processes. Descriptors use the
         # owner's address, which need not equal the mapping on the writer.
-        info = self.name, self.tensor.data_ptr(), self.tensor
-        return info if self.tensor.is_cuda else bytes(mp.reduction.ForkingPickler.dumps(info))
+        info = self.name, self.regions
+        return info if next(iter(self.regions.values())).is_cuda else bytes(mp.reduction.ForkingPickler.dumps(info))
 
     def add_remote_agent(self, metadata):
         if isinstance(metadata, bytes):
             metadata = mp.reduction.ForkingPickler.loads(metadata)
-        name, self.base, self.target = metadata
+        name, self.targets = metadata
         return name
 
     def get_xfer_descs(self, pieces, kind):
@@ -110,12 +113,17 @@ class FakeAgent:
         return "PROC"
 
     def check_xfer_state(self, handle):
+        def view(regions, addr, size):
+            for base, tensor in regions.items():
+                if base <= addr and addr + size <= base + tensor.nbytes:
+                    return tensor[addr-base:addr-base+size]
+            raise AssertionError("unregistered descriptor")
+
         # Delay the copy until wait polls, so early publication cannot pass.
         for (src, n, _), (dst, m, _) in zip(*handle, strict=True):
             assert n == m
-            i, j = src - self.tensor.data_ptr(), dst - self.base
-            self.target[j:j+n].copy_(self.tensor[i:i+n])
-        if self.tensor.is_cuda:
+            view(self.targets, dst, n).copy_(view(self.regions, src, n))
+        if next(iter(self.regions.values())).is_cuda:
             import torch
             torch.cuda.synchronize()
         self.done = True

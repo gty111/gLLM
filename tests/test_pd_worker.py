@@ -65,7 +65,7 @@ def _segment(pages, page_size=PAGE_SIZE):
     return Segment(2, page_size, 2, 8, False, caches[layout.name])
 
 
-def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto"):
+def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", staging_bytes=0):
     runner = sim._Runner(pages)
     runner.enable_prefix_caching = False
     runner.model_path = model_path
@@ -77,6 +77,7 @@ def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto"):
     mm.segment = _segment(pages)
     runner.kv = _TensorKV(mm.segment)
     w = PDWorker.__new__(PDWorker)
+    w.staging_bytes = staging_bytes
     w.model_runner, w.schedule_method = runner, "chunked_prefill"
     w.links, w.sent = Links(), []
     w.emit = lambda data: w.sent.append(decode_output(data))
@@ -113,10 +114,15 @@ def _decode_child(endpoint, prompt, mode):
     with pytest.MonkeyPatch.context() as patch:
         _patch(patch)
         worker = _worker(3 if mode in ("short", "stall") else 5, dummy=2,
+                         staging_bytes=16384 if mode in ("staged", "scatter_error", "cancelled") else 0,
                          model_path="other" if mode == "model" else "checkpoint")
         if mode == "context":
             worker.model_runner.model_max_length = len(prompt) + 1
-        if mode == "unknown":
+        if mode in ("scatter_error", "cancelled"):
+            def fail(*args):
+                raise RuntimeError("injected local copy failure")
+            patch.setattr(worker.connector, "finish", fail)
+        if mode in ("unknown", "scatter_error"):
             with pytest.raises(HandoffUnknown):
                 worker.decode(endpoint)
             assert not worker.sent and not worker.core.num_records()
@@ -141,7 +147,7 @@ def _decode_child(endpoint, prompt, mode):
             last = worker.sent[-1]
             assert len(worker.sent) == 3 and last.finished == [7]
             assert "Insufficient cache" in last.errors[7]
-        elif mode == "commit":
+        elif mode in ("commit", "staged"):
             assert accepted is True
             assert _outputs(worker) == (oracle(prompt, 3), [7])
             assert worker.model_runner.freed == [7]
@@ -205,6 +211,22 @@ def test_retry_and_decode(monkeypatch):
     assert not worker.sent and len(worker.model_runner.forwards) == 1
     assert worker.model_runner.freed == [7] and req.slot is None
     _drained(worker)
+
+
+def test_staged_decode():
+    worker = _worker(4)
+    prompt = list(range(11, 43))
+    assert _attempt(worker, _greedy(prompt, 3), prompt, "staged")
+    _drained(worker)
+
+
+def test_local_copy_failure_is_not_retryable():
+    worker = _worker(4)
+    prompt = list(range(11, 44))
+    with pytest.raises(HandoffUnknown):
+        _attempt(worker, _greedy(prompt, 3), prompt, "scatter_error")
+    assert worker.core.pd_ready() is None and worker.core.num_free_pages() == 0
+    assert not worker.sent and not worker.model_runner.freed
 
 
 def test_failure_before_the_write_can_retry(monkeypatch):

@@ -34,7 +34,8 @@ def pd_transport(monkeypatch):
 
 
 @pytest.mark.parametrize("length", [1, 4, 5, 8])
-def test_write_preserves_tail_and_padding(length, pd_transport):
+@pytest.mark.parametrize("staged", [False, True])
+def test_write_preserves_tail_and_padding(length, staged, pd_transport):
     src, dst = _segment(), _segment(padding=64)
     count = -(-length // 4)
     source, target = [4, 0][:count], [1, 3][:count]
@@ -47,10 +48,31 @@ def test_write_preserves_tail_and_padding(length, pd_transport):
         for pos in range(length):
             page, row = divmod(pos, 4)
             reference[target[page], row].copy_(original[source[page], row])
-    target = pd_transport(dst).reserve(target, length, 4, 6)
+    receiver = pd_transport(dst, staging_bytes=length * 128 if staged else 0)
+    pages = target
+    target = receiver.reserve(pages, length, 4, 6)
     assert sum(size for _, size, _ in target.pieces) == 2 * 2 * length * 2 * 8 * 2
     pd_transport(src).write(source, length, 4, target, 1)
+    if staged:
+        assert torch.all(dst.cache.arena.backing == 37)
+    receiver.finish(target, pages, length, 4)
     assert torch.equal(dst.cache.arena.backing, expected.cache.arena.backing)
+
+
+def test_staging_reuse_and_direct_fallback(pd_transport):
+    src, dst = _segment(), _segment()
+    writer, receiver = pd_transport(src), pd_transport(dst, staging_bytes=512)
+    for length in (4, 5, 3):
+        pages = [1, 3] if length == 5 else [1]
+        src.cache.arena.backing.fill_(length)
+        target = receiver.reserve(pages, length, 4, 6)
+        assert (target.region is receiver.region) == (length == 5)
+        writer.write(pages, length, 4, target, 1)
+        receiver.finish(target, pages, length, 4)
+        for bank in dst.k_cache + dst.v_cache:
+            assert torch.all(bank[1, :length].view(torch.uint8) == length)
+    with pytest.raises(ValueError, match="negative"):
+        pd_transport(dst, staging_bytes=-1)
 
 
 @pytest.mark.parametrize("change", ["dtype", "heads", "length", "size", "grid",

@@ -121,7 +121,7 @@ class PDManager:
         with self._take_endpoint():
             self.conn.send((None, None))
 
-    def receive(self, core, reserve, *, validate=None) -> Optional[bool]:
+    def receive(self, core, reserve, *, validate=None, finish=None) -> Optional[bool]:
         """D: reserve first, commit only after P confirms write completion."""
         with self._take_endpoint():
             key, prompt = self._recv()
@@ -151,6 +151,8 @@ class PDManager:
                     reply = self._recv(2 * self.timeout)
                     if reply not in ((key, "cancel"), (key, "written")):
                         raise ValueError("unexpected write completion")
+                    if reply[1] == "written" and finish is not None:
+                        finish(target, pages, n, size)
                 except BaseException as exc:
                     # PyO3 rolls back any other exception, including interrupts.
                     # Even a failed send may have exposed the descriptors.

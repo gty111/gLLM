@@ -38,7 +38,9 @@ class Destination:
 class PDConnector:
     """The dedicated worker's arena, registered with NIXL for its lifetime."""
 
-    def __init__(self, segment: Segment):
+    def __init__(self, segment: Segment, *, staging_bytes: int = 0):
+        if staging_bytes < 0:
+            raise ValueError("negative staging capacity")
         self.segment = segment
         self.cache = segment.cache
         self.layout = self.cache.layout.tensors
@@ -46,6 +48,12 @@ class PDConnector:
             raise ValueError("KV handoff requires plain GQA key and value banks")
         self.endpoint = NixlEndpoint(f"pd-{uuid4().hex}")
         self.region = self.endpoint.region(self.endpoint.register(self.cache.arena.mapped))
+        # Register before publishing metadata: P caches the peer across requests.
+        self.staging = None
+        self.staging_region = None
+        if staging_bytes:
+            self.staging = torch.empty(staging_bytes, dtype=torch.uint8, device=self.cache.arena.mapped.device)
+            self.staging_region = self.endpoint.region(self.endpoint.register(self.staging))
         self.peer = None
         self.pending = None
 
@@ -63,20 +71,40 @@ class PDConnector:
         if backing.is_cuda:
             torch.cuda.synchronize(backing.device)
 
-        # Layers are strided across pages. Transfer only the dense, computed
-        # rows in each page, never padding or the first decode row.
-        pieces = []
+        return [(row.data_ptr(), row.nbytes, self.region.dev_id) for row in self._rows(pages, n, size)]
+
+    def _rows(self, pages, n, size):
+        # Skip padding and the first decode row, including on the last page.
         for bank in self.segment.k_cache + self.segment.v_cache:
             for i, page in enumerate(pages):
                 rows = bank[page, :min(size, n - i * size)]
                 if not rows.is_contiguous():
                     raise ValueError("non-contiguous KV page")
-                pieces.append((rows.data_ptr(), rows.nbytes, self.region.dev_id))
-        return pieces
+                yield rows
 
     def reserve(self, pages, n, size, capacity):
         pieces = self._pieces(pages, n, size, capacity)
-        return Destination(self.region, self.endpoint.local_meta(), self.layout, pieces)
+        region = self.region
+        if self.staging_region is not None and sum(p[1] for p in pieces) <= self.staging_region.length:
+            region = self.staging_region
+            addr = region.base_addr
+            for i, (_, length, dev) in enumerate(pieces):
+                pieces[i] = (addr, length, dev)
+                addr += length
+        return Destination(region, self.endpoint.local_meta(), self.layout, pieces)
+
+    def finish(self, target, pages, n, size):
+        """Drain local copies before Rust can publish the reserved pages."""
+        if target.region is self.region:
+            return
+        offset = 0
+        for rows in self._rows(pages, n, size):
+            end = offset + rows.nbytes
+            data = self.staging[offset:end].view(rows.dtype).view_as(rows)
+            rows.copy_(data, non_blocking=True)
+            offset = end
+        if self.staging.is_cuda:
+            torch.cuda.synchronize(self.staging.device)
 
     def _prepare(self, pages, n, size, target):
         local = self._pieces(pages, n, size, self.cache.num_slots)
