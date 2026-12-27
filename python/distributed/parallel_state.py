@@ -430,6 +430,39 @@ def dp_local_slice(x_global: torch.Tensor, counts) -> torch.Tensor:
     return x_global[start:end]
 
 
+_MAX_RAGGED_RS_BYTES = 128 * 1024 * 1024
+
+
+def _should_pad_routed(counts, rows: int, row_bytes: int) -> bool:
+    # Every rank must choose the same collective. Use shared layout metadata
+    # only, even when the available device memory differs between ranks.
+    dp = len(counts)
+    total = sum(counts)
+    padded = dp * rows
+    # Ring traffic is proportional to 2 * total for all-reduce and padded
+    # for reduce-scatter. Require at least 25% savings (padding ratio <= 1.5)
+    # and enough bytes saved to amortize packing small batches.
+    return (
+        0 not in counts
+        and 2 * padded <= 3 * total
+        and (2 * total - padded) * row_bytes >= dp * 256 * 1024
+        and (padded + rows) * row_bytes <= _MAX_RAGGED_RS_BYTES
+    )
+
+
+def _pack_routed(x: torch.Tensor, counts, rows: int) -> torch.Tensor:
+    # Reuse one zero slab for all short shards. It goes out of scope before
+    # allocating the local output, so the peak is at most (dp + 1) * rows
+    # beyond the caller's input.
+    zeros = x.new_zeros((rows - min(counts), x.shape[1]))
+    parts = []
+    for shard, count in zip(x.split(counts), counts):
+        parts.append(shard)
+        if count < rows:
+            parts.append(zeros[: rows - count])
+    return torch.cat(parts, dim=0)
+
+
 def dp_reduce_routed(x: torch.Tensor, counts) -> torch.Tensor:
     """Sum DP+EP expert contributions and return this replica's token rows.
 
@@ -442,15 +475,10 @@ def dp_reduce_routed(x: torch.Tensor, counts) -> torch.Tensor:
 
     rows = counts[0]
     if not _dp_counts_uniform(counts):
-        # Pack only when the average payload is at least 256 KiB per
-        # replica and the largest shard is at most twice the smallest.
         rows = max(counts)
-        if min(counts) * 2 < rows or x.nbytes < _DP_SIZE * 256 * 1024:
+        if not _should_pad_routed(counts, rows, x.shape[1] * x.element_size()):
             return dp_local_slice(ep_all_reduce(x), counts)
-        padded = x.new_zeros((_DP_SIZE, rows, x.shape[1]))
-        for dst, src in zip(padded, x.split(counts)):
-            dst[: src.shape[0]].copy_(src)
-        x = padded.flatten(0, 1)
+        x = _pack_routed(x, counts, rows)
 
     local = x.new_empty((rows, x.shape[1]))
     dist.reduce_scatter_single(local, x.contiguous(), group=_EP_GROUP)

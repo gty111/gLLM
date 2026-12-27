@@ -11,6 +11,12 @@ import gllm.distributed.parallel_state as parallel_state
         ([64, 96], 1, True),
         ([128, 64], 1, True),
         ([72, 80, 64], 1, True),
+        ([192, 64], 1, True),  # padding ratio 1.5, 256 KiB saved per replica
+        ([193, 64], 1, False),
+        ([96, 48], 1, False),  # too little traffic saved after padding
+        ([128, 96, 112, 80], 1, True),
+        ([512] + [256] * 7, 1, False),
+        ([128, 128, 128, 0], 1, False),
         ([4, 3], 1, False),
         ([1, 256], 1, False),
         ([256, 0], 1, False),
@@ -36,6 +42,7 @@ def test_dp_reduce_routed_returns_only_local_rows(monkeypatch, counts, tp, scatt
         shards = packed.view(len(counts), max(counts), -1)
         for shard, source in zip(shards, x.split(counts)):
             torch.testing.assert_close(shard[: len(source)], source)
+            assert not shard[len(source) :].count_nonzero()
         out.copy_(shards[rank] + 1)
         calls.append("scatter")
 
@@ -50,6 +57,18 @@ def test_dp_reduce_routed_returns_only_local_rows(monkeypatch, counts, tp, scatt
         monkeypatch.setattr(ps, "_DP_RANK", rank)
         torch.testing.assert_close(ps.dp_reduce_routed(x.clone(), counts), want)
     assert calls == ["scatter" if scatter else "all_reduce"] * len(counts)
+
+
+def test_ragged_reduce_scatter_budget_includes_output(monkeypatch):
+    counts = [512, 448, 416, 384]
+    row_bytes = 4096 * 2
+    budget = (len(counts) + 1) * max(counts) * row_bytes
+    ps = parallel_state
+    assert not ps._should_pad_routed([8192] + [7168] * 7, 8192, row_bytes)
+    monkeypatch.setattr(ps, "_MAX_RAGGED_RS_BYTES", budget)
+    assert ps._should_pad_routed(counts, max(counts), row_bytes)
+    monkeypatch.setattr(ps, "_MAX_RAGGED_RS_BYTES", budget - 1)
+    assert not ps._should_pad_routed(counts, max(counts), row_bytes)
 
 
 def test_ep_all_reduce_reuses_tp_fast_path_without_dp(monkeypatch):
