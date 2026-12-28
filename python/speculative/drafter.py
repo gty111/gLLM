@@ -16,7 +16,7 @@ target's own MTP head) and :class:`gllm.speculative.dspark_drafter.DSparkDrafter
 """
 
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 import torch
 
@@ -42,6 +42,9 @@ class DraftRequest:
     sampled: bool = False
     # TP-synchronized generator of this step (sampled requests only).
     gen: Optional[torch.Generator] = None
+    # Stages the rows' facts for a graph bucket and returns the GPU prep;
+    # ``None``: the rows are the staged step's verify rows.
+    prepare: Optional[Callable] = None
 
 
 @dataclass

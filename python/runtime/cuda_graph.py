@@ -370,10 +370,13 @@ class CudaGraphMixin:
         Returns ``True`` only after producing ``output_hidden_states``. Every
         unsupported shape or request type is a non-fatal eager fallback.
         """
+        return self._piecewise_generic_on and self._run_piecewise_forward(num_tokens)
+
+    def _run_piecewise_forward(self, num_tokens: int) -> bool:
+        """:meth:`_run_generic_piecewise_forward`, whatever batches the
+        configuration sends there."""
         runner = self._piecewise_runner
-        if not self._piecewise_generic_on or runner is None or num_tokens <= 0:
-            return False
-        if not runner.can_run(num_tokens):
+        if runner is None or num_tokens <= 0 or not runner.can_run(num_tokens):
             return False
         # Media runs on the graphs too: visual embeddings are merged into the
         # input before them, and deepstack residuals sit in a fixed buffer

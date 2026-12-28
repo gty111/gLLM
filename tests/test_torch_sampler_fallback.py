@@ -283,6 +283,30 @@ def test_target_accept_draws_from_the_residual_in_every_chunk(k, chunk_requests)
         assert (weights.gather(1, tokens[:, None]) > 0).all()
 
 
+def test_certain_drafts_accept_as_a_one_hot_proposal():
+    """Without q each draft was certain: accepted with the target's own
+    probability of it, and never drawn again after its rejection."""
+    from gllm.speculative.mtp import MtpMixin
+    from gllm.layers.sampling_kernels import ProposalDist
+
+    n, k, vocab = 64, 3, 5
+    generator = torch.Generator().manual_seed(5)
+    logits = torch.randn(n * (k + 1), vocab, generator=generator)
+    temps, ps = torch.ones(n * (k + 1)), torch.ones(n * (k + 1))
+    ks = torch.full((n * (k + 1),), vocab)
+    drafts = logits.view(n, k + 1, vocab)[:, :k].argmax(-1)
+    u = torch.rand((n, k), generator=generator)
+    onehot = ProposalDist(torch.nn.functional.one_hot(drafts.t(), vocab).float(),
+                          torch.zeros(n, k), torch.ones(n, k))
+    expected_na, weights = reference_accept(logits, temps, ks, ps, drafts, onehot, u)
+    for _ in range(10):
+        accepted, tokens = MtpMixin()._mtp_target_accept(logits, temps, ks, ps, drafts, None, u)
+        assert torch.equal(accepted, expected_na)
+        assert (weights.gather(1, tokens[:, None]) > 0).all()
+        rejected = accepted < k
+        assert (tokens[rejected] != drafts[rejected, accepted[rejected]]).all()
+
+
 @pytest.mark.parametrize("dtype,direction", [
     (torch.float32, -1), (torch.bfloat16, 0), (torch.float32, 1),
 ])

@@ -176,9 +176,8 @@ class CoreWorker(Worker):
         pp = get_pp_size()
         # The core names each running request's device page-table row.
         tables = mr.input_data.page_tables
-        # Pipelines and DP attention never speculate.
-        spec_k = (mr.speculative_num_draft_tokens
-                  if mr.mtp_enabled and pp == 1 and not self._dp else 0)
+        # DP attention never speculates.
+        spec_k = mr.speculative_num_draft_tokens if mr.mtp_enabled and not self._dp else 0
         self.core = EngineCore(
             vocab_size=mm.vocab_size,
             page_size=mm.page_size,
@@ -200,6 +199,8 @@ class CoreWorker(Worker):
             spec_k=spec_k,
             spec_max_batch=max(int(getattr(mr, "_mtp_max_batch", 0)), 0),
             table_rows=tables.capacity,
+            # Bounds the pages reserved for a pipeline's drafts.
+            max_len=mr.model_max_length if mr.mtp_ahead else 0,
             **hybrid,
         )
         self._page_tables = tables
@@ -364,7 +365,7 @@ class CoreWorker(Worker):
         mr = self.model_runner
         for slot, seq in admitted:
             mr.sampler.bind(slot, seq)
-            if mr.mtp_enabled:
+            if mr.mtp_enabled and not mr.mtp_ahead:
                 mr._mtp_seeds.admit(slot)
         # In order before the forward: zero released media slots, apply the
         # state ops, then (in the multimodal prep) encode the named items
@@ -407,7 +408,9 @@ class CoreWorker(Worker):
         if not seqs:
             raise RuntimeError(f"engine core launched empty step {plan.step}")
         num_decode = plan.num_decode
-        if plan.decode_width > 1:
+        if self.model_runner.mtp_ahead:
+            entry = self._launch_ahead(plan, seqs)
+        elif plan.decode_width > 1:
             entry = self._launch_speculative(plan, seqs, num_decode)
         else:
             entry = self._launch_plain(plan, seqs, num_decode, dp)
@@ -444,6 +447,14 @@ class CoreWorker(Worker):
         copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, dp)
         return _Launched(
             plan.step, copy_done, batch_size, buf_idx, lp_k, seqs,
+            plan.view("samples").tolist(), *self._row_logprobs(plan),
+        )
+
+    def _launch_ahead(self, plan, seqs) -> _Launched:
+        """A step of a pipeline whose last stage drafts ahead."""
+        copy_done, buf_idx, lp_k = self.model_runner.run_ahead(seqs, plan, self._upload(plan))
+        return _Launched(
+            plan.step, copy_done, len(seqs), buf_idx, lp_k, seqs,
             plan.view("samples").tolist(), *self._row_logprobs(plan),
         )
 
@@ -486,6 +497,9 @@ class CoreWorker(Worker):
     def _collect_plain(self, entry: _Launched):
         entry.copy_done.synchronize()
         mr = self.model_runner
+        if mr.mtp_ahead:
+            # Logprobs come from the last stage, as below.
+            return mr.ahead_records(entry.buf_idx, entry.batch_size)
         # The core reads the host buffer's int64 bytes itself.
         tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].numpy().tobytes()
         # A pipelined step's logprobs come from the last stage.
@@ -574,15 +588,23 @@ class CoreWorker(Worker):
         self.release(released)
         for slot, seq in admitted:
             mr.sampler.bind(slot, seq)
-        self._stage_follower(seqs, plan)
-        self._prepare_input()
-        copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, dp)
+        if plan.view("state_ops").shape[0]:
+            self.run_state_ops(plan["state_ops"])
+        step = self._upload(plan)
+        if mr.mtp_ahead:
+            copy_done, buf_idx, lp_k = mr.run_ahead(seqs, plan, step)
+        else:
+            mr.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
+            mr.future_map.set_rows_device(
+                plan.view("req").tolist(), step.slots, mr.forward_stream)
+            self._prepare_input()
+            copy_done, _, _, buf_idx, lp_k = self._run_dp(mr, dp)
         self._in_flight.append(copy_done)
         report = None
         tops, prompt_tops = plan.view("logprobs"), plan.view("prompt_logprobs")
         if is_output_rank() and ((tops >= 0).any() or (prompt_tops >= 0).any()):
             copy_done.synchronize()
-            report = self._step_logprobs(plan, batch_size, buf_idx, lp_k)
+            report = self._step_logprobs(plan, len(seqs), buf_idx, lp_k)
         self._retire(self._lag)
         return report
 
@@ -606,15 +628,6 @@ class CoreWorker(Worker):
             if data is not None:
                 prompts[req] = data
         return rows, prompts
-
-    def _stage_follower(self, seqs, plan) -> None:
-        mr = self.model_runner
-        if plan.view("state_ops").shape[0]:
-            self.run_state_ops(plan["state_ops"])
-        reqs = plan.view("req").tolist()
-        step = self._upload(plan)
-        mr.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
-        mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
 
     def _retire(self, keep: int) -> None:
         """The last stage reuses an output buffer only after its copy."""

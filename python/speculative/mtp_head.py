@@ -90,18 +90,19 @@ class MtpHeadDrafter(Drafter):
         if getattr(r.model, "mtp", None) is None:
             return False
         visual = getattr(r, "_mtp_prefill_visual", None)
-        if input_data.media_rows and (
-            not is_first_pp_rank()
-            or not getattr(r.model.mtp, "supports_visual_inputs", False)
+        # A later pipeline stage has no media embeddings. Its head reads the
+        # placeholder ids instead: the drafts are worse there, but no entry
+        # keeps what another request left on the page.
+        if input_data.media_rows and is_first_pp_rank() and (
+            not getattr(r.model.mtp, "supports_visual_inputs", False)
             or (visual is not None and not visual.ready)
         ):
-            # The last PP rank must own the shifted visual rows. Partial
-            # encoder delivery may also lack the next chunk's first row.
+            # Partial encoder delivery may lack the next chunk's first row.
             if not r._mtp_kv_sync_mm_warned:
                 r._mtp_kv_sync_mm_warned = True
                 logger.warning(
                     "MTP head KV sync lacks shifted visual embeddings for this "
-                    "backend, pipeline stage, or partial encoder result."
+                    "backend or partial encoder result."
                 )
             return False
         return True
@@ -361,7 +362,8 @@ class MtpHeadDrafter(Drafter):
         # Fill the static draft-input buffers IN PLACE for this step (the captured
         # graph reads these exact buffers). Padded rows [nd:bucket] are written
         # as dummy rows by the GPU prep (no throwaway records).
-        gp = r._mtp_gpu_prep_batch(decode_seqs, x1, bucket)
+        gp = (req.prepare(bucket) if req.prepare is not None
+              else r._mtp_gpu_prep_batch(decode_seqs, x1, bucket))
         gp.prepare_draft(self.input, decode_seqs)
         self._d_nd = bucket
         # x1 already sits in the staged metadata on the device -> D2D copy

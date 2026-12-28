@@ -63,6 +63,9 @@ class MtpMixin:
     # ``(plan, DeviceStep)`` of a speculative step the engine core staged,
     # set by the worker for the duration of its launch.
     _mtp_staged_step = None
+    # The last of several pipeline stages drafts right after it samples
+    # (``gllm.speculative.pipeline``) instead of when the next step starts.
+    mtp_ahead = False
 
     def mtp_speculate_batch(self, num_decodes: int) -> bool:
         """Should this step speculate, given the decode batch size?
@@ -176,7 +179,7 @@ class MtpMixin:
         resume without another target forward. The rows come from the
         engine core's plan.
         """
-        if not self.mtp_enabled or not is_last_pp_rank():
+        if not self.mtp_enabled or self.mtp_ahead or not is_last_pp_rank():
             return
         reqs = getattr(input_data, "row_req_cpu", None)
         if reqs is None:
@@ -398,7 +401,7 @@ class MtpMixin:
             del logits
         yield
         v_logits = torch.zeros((rows, vocab), dtype=dtype, device=dev)
-        if q is not None:
+        if q is not None or self.mtp_ahead:
             self._mtp_target_accept(
                 v_logits, *params(rows),
                 torch.zeros((nd, k), dtype=torch.int64, device=dev), q,
@@ -440,7 +443,8 @@ class MtpMixin:
 
         ``logits`` holds ``1 + k`` verify rows per request and ``drafts``
         ``[nd, k]`` tokens drawn from ``q``: accept each with probability
-        ``min(1, p/q)`` (``u`` holds the uniforms). Returns the accepted count
+        ``min(1, p/q)`` (``u`` holds the uniforms), or with ``p`` when ``q``
+        is None: each draft was the head's argmax, not a draw. Returns the accepted count
         ``[nd]`` and the token drawn after the accepted drafts ``[nd]``, from
         the residual ``(p-q)+`` of the first rejection or from p.
         """
@@ -460,7 +464,7 @@ class MtpMixin:
             )
             accept_and_draw(
                 probs, cutoff, mass, greedy_ids, drafts[a:b],
-                q.rows(a, b) if k else None, u[a:b], seeds[a:b], accepted[a:b], tokens[a:b],
+                q.rows(a, b) if q is not None and k else None, u[a:b], seeds[a:b], accepted[a:b], tokens[a:b],
             )
             del probs, cutoff, mass, greedy_ids
         return accepted, tokens
@@ -551,8 +555,8 @@ class MtpMixin:
 
     def _capture_verify_head_kv(self, bucket: int, qlen: int) -> None:
         """Fold the drafter's KV write for this verify batch into its graph."""
-        if qlen < 2:
-            return
+        if qlen < 2 or self._drafter is None:
+            return  # an earlier pipeline stage holds no head
         self._drafter.capture_verify_kv(
             self.input_data, self.output_hidden_states, bucket, qlen
         )
@@ -722,6 +726,27 @@ class MtpMixin:
             return [[] for _ in range(nd)]
         return dg[:nd, :kk].tolist()
 
+    def _mtp_sample_tail(self, logits, seqs, nd: int) -> torch.Tensor:
+        """One token for each of ``seqs``, the prompt rows after the ``nd``
+        verify rows of the staged step. Leaves ``input_data.seqs`` narrowed
+        to them."""
+        data = self.input_data
+        data.seqs = seqs
+        data.sample_first_row = nd
+        plan = self._mtp_staged(nd)[0]
+        n, end = plan.num_rows, nd + len(seqs)
+        if ((plan.sampling[2 * n + nd:2 * n + end] == 1).all()
+                and (plan.penalty[nd:end] == 1.0).all()):
+            data.prepare_sample_flags(first_row=nd)
+            data.needs_repetition_penalty = False
+        else:
+            data.prepare_sample(first_row=nd)
+        tokens = self.sampler.forward_gpu(logits, data)
+        if get_tp_size() > 1:
+            self._mtp_bcast_tp(tokens)
+        self.sampler.stage_structured_feedback(tokens, stream=self.copy_stream)
+        return tokens
+
     @torch.inference_mode()
     def _mtp_verify_target(
         self,
@@ -839,29 +864,9 @@ class MtpMixin:
             verify_logits = selected_logits[:num_verify_tokens]
             prefill_logits = selected_logits[num_verify_tokens:]
 
-            self.input_data.seqs = extra_prefill_seqs
-            # The prefill rows follow the ``nd`` verify rows.
-            self.input_data.sample_first_row = nd
+            prefill_tokens_gpu = self._mtp_sample_tail(prefill_logits, extra_prefill_seqs, nd)
             plan = self._mtp_staged(nd)[0]
             num_rows = nd + len(extra_prefill_seqs)
-            n = plan.num_rows
-            mixed_greedy = bool(
-                (plan.sampling[2 * n + nd:2 * n + num_rows] == 1).all()
-                and (plan.penalty[nd:num_rows] == 1.0).all()
-            )
-            if mixed_greedy:
-                self.input_data.prepare_sample_flags(first_row=nd)
-                self.input_data.needs_repetition_penalty = False
-            else:
-                self.input_data.prepare_sample(first_row=nd)
-            prefill_tokens_gpu = self.sampler.forward_gpu(
-                prefill_logits, self.input_data
-            )
-            if get_tp_size() > 1:
-                self._mtp_bcast_tp(prefill_tokens_gpu)
-            self.sampler.stage_structured_feedback(
-                prefill_tokens_gpu, stream=self.copy_stream,
-            )
 
             # The prefill rows whose prompt completes sample a token; the
             # plan's rows after the ``nd`` verify rows name them.

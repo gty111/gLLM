@@ -58,6 +58,7 @@ from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.backend import select_speculative_backend
 from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
+from gllm.speculative.pipeline import MtpPipelineMixin
 from gllm.speculative.staging import MtpStagingBuffers
 from gllm.speculative.relay import DraftSeeds
 from gllm.structured_output import Grammars
@@ -223,10 +224,13 @@ class ModelRunner(
         self.speculative_num_draft_tokens = config.resolve_num_draft_tokens(
             "dspark" if self.dspark_enabled else "mtp" if resolved_mtp_enabled else "none"
         )
-        if resolved_mtp_enabled and get_pp_size() > 1:
-            # Steps of a pipeline never speculate; a head on the last stage
-            # would only take memory and give it another step layout.
-            logger.info("MTP needs a single pipeline stage: decoding without it.")
+        # Several pipeline stages speculate too: see ``gllm.speculative.pipeline``.
+        # The process groups do not exist yet: only the config knows the stages.
+        self.mtp_ahead = bool(resolved_mtp_enabled and config.pp_size > 1)
+        if self.mtp_ahead and (config.disable_cuda_graph or config.dp_size > 1):
+            logger.info("MTP across pipeline stages needs CUDA graphs and no DP "
+                        "attention: decoding without it.")
+            self.mtp_ahead = False
             resolved_mtp_enabled, self.speculative_num_draft_tokens = False, 0
         self._mtp_max_batch_cfg = config.mtp_max_batch
         self.model_loader.config.mtp_enabled = resolved_mtp_enabled
@@ -563,14 +567,18 @@ class ModelRunner(
             )
         # MTP speculative decoding: number of draft tokens per step (k). Active
         # only when the model built an MTP head (mtp_enabled + nextn layers).
-        if not self.dspark_enabled and getattr(self.model, "mtp", None) is None:
+        has_head = getattr(self.model, "mtp", None) is not None
+        if self.mtp_ahead:
+            # The head is on the last stage, but every stage verifies.
+            heads = [None] * dist.get_world_size()
+            dist.all_gather_object(heads, has_head)
+            has_head = self.mtp_ahead = any(heads)
+        if not self.dspark_enabled and not has_head:
             self.speculative_num_draft_tokens = 0
         # The one authoritative runtime capability flag. The earlier resolved
         # preference only controls whether the loader constructs the MTP head;
         # after loading, availability additionally requires a positive k.
-        self.mtp_enabled = bool(
-            self.speculative_num_draft_tokens > 0 and getattr(self.model, "mtp", None) is not None
-        )
+        self.mtp_enabled = has_head and self.speculative_num_draft_tokens > 0
         # The drafter behind the shared speculative pipeline: DSpark, or the
         # target's own MTP head.
         self._drafter = None
@@ -592,7 +600,7 @@ class ModelRunner(
                 taps=taps,
             )
             self._drafter.attach(self)
-        elif self.mtp_enabled:
+        elif self.mtp_enabled and is_last_pp_rank():
             self._drafter = MtpHeadDrafter(self)
         if self.config.speculative_backend == "mtp" and not self.mtp_enabled:
             raise ValueError("mtp requires a loaded compatible MTP head")
@@ -832,7 +840,7 @@ class ModelRunner(
             )
         self._mtp_seeds = DraftSeeds(
             self.max_running_seqs, self.output_hidden_states.device,
-            self.output_hidden_states.shape[-1] if self.mtp_enabled else 0,
+            self.output_hidden_states.shape[-1] if self.mtp_enabled and not self.mtp_ahead else 0,
             self.output_hidden_states.dtype,
         )
         # Set only while the worker launches a greedy MTP step.  The accept
@@ -889,7 +897,8 @@ class ModelRunner(
         # (TP-synced per-step
         # seed) + broadcasting drawn tokens, since independent per-rank sampling
         # would otherwise diverge the KV caches.
-        self._mtp_can_sample = self.mtp_enabled
+        # A pipeline's drafts are never drawn (``gllm.speculative.pipeline``).
+        self._mtp_can_sample = self.mtp_enabled and not self.mtp_ahead
         self._mtp_rng = None  # lazily built on the compute device
         self._mtp_step = 0
         # Persistent staging for the ragged prefill suffix of a mixed MTP
@@ -1295,11 +1304,11 @@ class ModelRunner(
             self.sampler.release(req)
             self._prompt_logprobs.pop(req, None)
             self._prompt_logprobs_ready.pop(req, None)
-            if self.mtp_enabled:
+            if self.mtp_enabled and not self.mtp_ahead:
                 self._mtp_seeds.release(req)
 
 
-class OverlapModelRunner(ModelRunner):
+class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
     """ModelRunner with FutureMap-based overlap scheduling across TP and PP."""
 
     def init(self, mp_load_progress=None):
@@ -1426,11 +1435,19 @@ class OverlapModelRunner(ModelRunner):
             )
             for _ in range(self._num_output_bufs)
         ]
+        if self.mtp_ahead:
+            self._init_ahead_buffers()
         logger.info(
             "Overlap scheduling enabled: future_limit=%s tp_size=%s",
             self.future_map.future_limit,
             get_tp_size(),
         )
+
+    def _next_output_buf(self) -> int:
+        """The host output slot of the step about to launch."""
+        idx = self._next_tokens_buf_idx
+        self._next_tokens_buf_idx = (idx + 1) % self._num_output_bufs
+        return idx
 
     def _run_forward_on_stream(
         self, num_cal_tokens: int, dp_padded_size: Optional[int] = None
@@ -1474,8 +1491,7 @@ class OverlapModelRunner(ModelRunner):
         """
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         batch_size = len(self.input_data.seqs)
-        buf_idx = self._next_tokens_buf_idx
-        self._next_tokens_buf_idx = (buf_idx + 1) % self._num_output_bufs
+        buf_idx = self._next_output_buf()
         next_tokens_cpu = self._next_tokens_bufs[buf_idx]
 
         # ``future_slot_ids`` is purely a CPU concept (used by the scheduler
@@ -1563,9 +1579,12 @@ class OverlapModelRunner(ModelRunner):
                 # batch -- its NCCL kernel then spun ~one forward and the
                 # driver's ``copy_done.synchronize()`` paid for it, no matter
                 # how deep the collect lag was.
-                copy_done = self.complete_pp_token_feedback(
-                    future_slot_ids, batch_size, buf_idx
-                )
+                if self.mtp_ahead:
+                    copy_done = self._recv_ahead(batch_size, buf_idx)
+                else:
+                    copy_done = self.complete_pp_token_feedback(
+                        future_slot_ids, batch_size, buf_idx
+                    )
                 return copy_done, batch_size, future_slot_ids, buf_idx, None
 
             hidden = self.output_hidden_states[:num_cal_tokens]
@@ -1599,6 +1618,9 @@ class OverlapModelRunner(ModelRunner):
                 # The current forward is already enqueued. Advance grammar
                 # from the previous authoritative D2H result while it runs;
                 # only mask application and sampling follow on the GPU stream.
+                if self.mtp_ahead and self.sampler._structured is not None:
+                    # What a request's last verify step accepted.
+                    self.sampler._structured.finish_speculative(self.input_data.seqs)
                 structured = self.sampler.prepare_structured(logits, self.input_data)
                 tops = self.input_data.row_logprobs_cpu
                 if is_output_rank() and (tops >= 0).any():
@@ -1667,8 +1689,11 @@ class OverlapModelRunner(ModelRunner):
                         tail_next_tokens=next_tokens_gpu,
                     )
             self._mtp_record_relay(self.input_data, hidden)
-            self.future_map.store_to_map(future_indices, next_tokens_gpu)
-            if get_pp_size() > 1:
+            if self.mtp_ahead:
+                self.publish_ahead(self.input_data.seqs, next_tokens_gpu, hidden)
+            else:
+                self.future_map.store_to_map(future_indices, next_tokens_gpu)
+            if get_pp_size() > 1 and not self.mtp_ahead:
                 # Issue the feedback broadcast on ``feedback_stream``, not on
                 # ``forward_stream``. ``Work.wait()`` blocks the issuing stream
                 # until the collective completes, and a broadcast completes

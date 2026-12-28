@@ -225,6 +225,7 @@ class _Runner:
         self.memory_manager._device_page_tables = _Tables()
         self.input_data = _InputData(self.memory_manager)
         self.mtp_enabled = spec_k > 0
+        self.mtp_ahead = False
         self.speculative_num_draft_tokens = spec_k
         self._mtp_max_batch = 0
         # Device state per request slot: tokens in the KV cache, and the

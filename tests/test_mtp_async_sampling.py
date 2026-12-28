@@ -515,6 +515,24 @@ def test_target_accept_matches_reference_over_a_real_vocabulary(limits, dtype):
 
 
 @cuda
+def test_certain_drafts_match_a_one_hot_proposal():
+    n, k, vocab = 32, 3, 151936
+    generator = torch.Generator(device="cuda").manual_seed(41)
+    logits = torch.randn(n * (k + 1), vocab, device="cuda", generator=generator) * 2.5
+    logits[:, :4] += 12
+    ks = torch.full((n * (k + 1),), 20, dtype=torch.int32, device="cuda")
+    ones = torch.ones(n * (k + 1), device="cuda")
+    drafts = logits.view(n, k + 1, vocab)[:, :k].argmax(-1)
+    onehot = _proposal(torch.zeros((n, k, vocab), device="cuda").scatter_(2, drafts[..., None], 1.))
+    u = torch.rand((n, k), device="cuda", generator=generator)
+    got = [MtpMixin()._mtp_target_accept(
+        logits, ones, ks, ones, drafts, q, u, generator=torch.Generator("cuda").manual_seed(3))
+        for q in (None, onehot)]
+    assert torch.equal(got[0][0], got[1][0]) and 0 < int(got[0][0].sum()) < n * k
+    assert torch.equal(got[0][1], got[1][1])
+
+
+@cuda
 def test_vanished_residual_falls_back_to_the_target():
     """p == q leaves no residual; a rejection there is rounding, and the token
     comes from p."""
