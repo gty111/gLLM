@@ -13,7 +13,7 @@ use crate::kv::KvCache;
 use crate::mm_rows::MmRowsConfig;
 use crate::plan::{BatchPlan, Collected};
 use crate::request::Request;
-use crate::{bail, Result};
+use crate::Result;
 
 mod batch;
 mod cancel;
@@ -21,6 +21,7 @@ mod check;
 mod collect;
 pub mod handoff;
 mod launch;
+mod pipeline;
 mod preempt;
 mod requests;
 mod reserve;
@@ -152,7 +153,8 @@ pub struct Core {
 
     /// Launched one-token steps, oldest first.
     in_flight: VecDeque<Launched>,
-    /// Launched speculative steps, oldest first. Never both kinds at once.
+    /// Launched speculative steps, oldest first; every step of a pipeline
+    /// that speculates. Never both kinds at once.
     spec_flight: VecDeque<Launched>,
     pending_frees: Vec<u32>,
     next_step: u64,
@@ -171,9 +173,6 @@ pub struct Core {
 impl Core {
     pub fn new(cfg: Config) -> Result<Self> {
         let kv = KvCache::new(&cfg)?;
-        if cfg.spec_k > 0 && cfg.pp_size > 1 {
-            bail!("speculative decoding requires pp_size 1");
-        }
         let table_rows = cfg.table_rows;
         let free_rows = (0..table_rows as u32).rev().collect();
         Ok(Self {
@@ -219,6 +218,9 @@ impl Core {
     /// steps beyond the collect lag, and schedule the next step.
     pub fn tick(&mut self, rn: &mut dyn Runner) -> Result<()> {
         self.check_aborts(rn)?;
+        if self.cfg.drafts_ahead() {
+            return self.tick_pipeline(rn);
+        }
         if self.running.is_empty() {
             self.build(rn)?;
         }

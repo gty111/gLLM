@@ -89,6 +89,9 @@ pub struct Request {
     pub tokens: Vec<i32>,
     /// Output tokens launched but not yet completed. They follow `tokens`.
     pub pending: usize,
+    /// Drafts of the tokens after the last one, when the runner drafts
+    /// ahead of the next step; empty if it made none.
+    pub drafts: Vec<i32>,
     /// Prompt length at admission; output accounting is relative to it.
     pub raw_prompt_len: usize,
     /// Prefill boundary. Grows to the whole history on preemption, which is
@@ -234,6 +237,7 @@ impl Request {
             seq_id,
             tokens,
             pending: 0,
+            drafts: Vec::new(),
             raw_prompt_len: n,
             prompt_len: n,
             output_len,
@@ -352,6 +356,7 @@ impl Request {
         self.shared_prefix_end = 0;
         self.spec_pending = false;
         self.pending_boundary = None;
+        self.drafts.clear();
     }
 }
 

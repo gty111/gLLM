@@ -134,6 +134,7 @@ impl Core {
                 self.reqs[r as usize] = Some(req);
                 res?;
             }
+            self.grow_for_drafts(r, ctx + to_compute)?;
             resident_work = true;
             let chunk = ctx + to_compute < self.rq(r).prompt_len;
             if chunk {
@@ -245,17 +246,23 @@ impl Core {
     ) -> Result<(Vec<Row>, usize)> {
         let page_size = self.cfg.page_size;
         let mut lookahead;
+        let max_len = self.cfg.max_len;
+        // The pages a row of `len` tokens takes with `ahead` more behind it.
+        let reach = |len: usize, ahead: usize| match max_len {
+            0 => len + ahead,
+            max => (len + ahead).min(max.max(len)),
+        };
         loop {
             let candidates = budget.min(self.decode.len());
             let width = self.cfg.reservation_width(candidates);
-            lookahead = if width > 1 { width } else { 0 };
+            lookahead = if width > 1 { self.verify_reach(width) } else { 0 };
             let needed: usize = self
                 .decode
                 .iter()
                 .take(budget)
                 .map(|&r| {
                     let req = self.rq(r);
-                    (req.len() + lookahead).div_ceil(page_size).saturating_sub(req.page_table.len())
+                    reach(req.len(), lookahead).div_ceil(page_size).saturating_sub(req.page_table.len())
                 })
                 .sum();
             if self.kv.num_free() >= needed || self.decode.is_empty() {
@@ -287,13 +294,13 @@ impl Core {
             // step could otherwise take the pages.
             for row in &rows {
                 let mut req = self.reqs[row.req as usize].take().unwrap();
-                let len = req.len() + lookahead;
+                let len = reach(req.len(), lookahead);
                 let res = self.kv.grow(&mut req, len, false);
                 self.reqs[row.req as usize] = Some(req);
                 res?;
             }
         }
-        let width = if lookahead > 0 && !rows.is_empty() { lookahead } else { 1 };
+        let width = if lookahead > 0 && !rows.is_empty() { 1 + self.cfg.spec_k } else { 1 };
         Ok((rows, width))
     }
 
@@ -399,6 +406,8 @@ impl Core {
                 && !self.blocked.is_empty()
                 && self.num_preempted == preempted_before
                 && self.barrier_epoch == barrier_epoch
+                // A launched step of a pipeline returns its rows first.
+                && (!self.cfg.drafts_ahead() || self.spec_flight.is_empty())
             {
                 self.recover_stalled_prefills(rn)?;
             }
