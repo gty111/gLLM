@@ -25,6 +25,7 @@ from gllm.distributed.parallel_state import (
     get_dp_size,
     get_local_rank,
     is_dp_attn,
+    is_first_pp_rank,
     set_dp_forward_counts,
 )
 from gllm._worker import Request
@@ -226,18 +227,16 @@ class CudaGraphMixin:
                 # shaped activation. Skip token embedding, multimodal prep,
                 # and backend metadata construction for the synthetic row.
                 self.input_data.stage_and_set_input([seq], ([0], [[1] * bucket]))
-                capture_hidden = self.input_hidden_states[:bucket]
-                capture_hidden.zero_()
-                runner.capture_bucket(
-                    self.input_data,
-                    capture_hidden,
-                )
+                inputs = self._stage_inputs(bucket)
+                for value in inputs:
+                    value.zero_()
+                runner.capture_bucket(self.input_data, *inputs)
                 if follower is None and drafter is not None:
                     follower = drafter.follow_piecewise(runner) or False
                 if follower:
                     # The draft head's KV refresh, replayed right after.
                     follower.capture_bucket(
-                        self.input_data, runner.static_output[:bucket]
+                        self.input_data, runner.static_outputs[0][:bucket]
                     )
 
         if stream is not None:
@@ -323,6 +322,14 @@ class CudaGraphMixin:
         )
         return layout
 
+    def _stage_inputs(self, num_tokens: int) -> tuple[torch.Tensor, ...]:
+        """The rows this pipeline stage's layers start from: the embeddings on
+        the first stage, what the previous stage sent on later ones."""
+        inputs = (self.input_hidden_states[:num_tokens],)
+        if not is_first_pp_rank():
+            inputs += (self.input_residual[:num_tokens],)
+        return inputs
+
     def _piecewise_input_embeddings(self, num_tokens: int) -> Optional[torch.Tensor]:
         """Return explicit model inputs for a piecewise forward.
 
@@ -372,14 +379,17 @@ class CudaGraphMixin:
         # input before them, and deepstack residuals sit in a fixed buffer
         # the forward reads in place (zero on rows without media).
         self._prepare_attention_metadata(self.input_data)
-        hidden_states = self._piecewise_input_embeddings(num_tokens)
-        if hidden_states is None:
-            return False
+        if is_first_pp_rank():
+            inputs = (self._piecewise_input_embeddings(num_tokens),)
+            if inputs[0] is None:
+                return False
+        else:
+            inputs = self._stage_inputs(num_tokens)
         with torch.profiler.record_function("gllm::generic_piecewise_forward"):
-            output = runner.run(self.input_data, hidden_states)
+            output = runner.run(self.input_data, *inputs)
         if output is None:
             return False
-        self.output_hidden_states[:num_tokens].copy_(output)
+        self._store_output(output, num_tokens)
         return True
 
     def dp_select_bucket(self, max_tokens: int) -> Optional[int]:

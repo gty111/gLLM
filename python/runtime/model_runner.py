@@ -223,6 +223,11 @@ class ModelRunner(
         self.speculative_num_draft_tokens = config.resolve_num_draft_tokens(
             "dspark" if self.dspark_enabled else "mtp" if resolved_mtp_enabled else "none"
         )
+        if resolved_mtp_enabled and get_pp_size() > 1:
+            # Steps of a pipeline never speculate; a head on the last stage
+            # would only take memory and give it another step layout.
+            logger.info("MTP needs a single pipeline stage: decoding without it.")
+            resolved_mtp_enabled, self.speculative_num_draft_tokens = False, 0
         self._mtp_max_batch_cfg = config.mtp_max_batch
         self.model_loader.config.mtp_enabled = resolved_mtp_enabled
         # Nested text config (Qwen3.5-VL wrapper) reads ``mtp_enabled`` off its
@@ -764,8 +769,10 @@ class ModelRunner(
         # Attention/SSM boundaries. ``auto`` (None) preserves the historical
         # behavior by enabling them only for MTP mixed forwards; explicit True
         # promotes the same runner to ordinary prefill and mixed batches.
-        # PP and DP need a coordinated cross-rank segment protocol, so they
-        # remain eager until that protocol exists.
+        # Pipeline stages exchange activations outside the forward and see the
+        # same rows, so each runs its own graphs. DP replicas gather MoE
+        # batches inside the forward and would have to agree on a bucket, so
+        # they stay eager.
         piecewise_requested = (
             self.mtp_enabled
             if self._piecewise_cuda_graph_cfg is None
@@ -780,8 +787,6 @@ class ModelRunner(
             and piecewise_model_supported
             and not self.disable_cuda_graph
             and not is_dp_attn()
-            and is_first_pp_rank()
-            and is_last_pp_rank()
         )
         self._piecewise_generic_on = (
             self._piecewise_cuda_graph_on and self._piecewise_cuda_graph_cfg is True
@@ -1111,11 +1116,7 @@ class ModelRunner(
             if is_first_pp_rank():
                 self.model(self.input_data)
             else:
-                self.model(
-                    self.input_data,
-                    self.input_hidden_states[:num_cal_tokens],
-                    self.input_residual[:num_cal_tokens],
-                )
+                self.model(self.input_data, *self._stage_inputs(num_cal_tokens))
         self.input_data.full_width_selection = False
         # Wait for the dummy forward to finish before returning so all lazy
         # init has completed (required by the capture-stream warmup) and the
@@ -1144,20 +1145,18 @@ class ModelRunner(
         elif is_first_pp_rank():
             output = self.model(self.input_data)
         else:
-            output = self.model(
-                self.input_data,
-                self.input_hidden_states[:num_cal_tokens],
-                self.input_residual[:num_cal_tokens],
-            )
+            output = self.model(self.input_data, *self._stage_inputs(num_cal_tokens))
+        self._store_output(output, num_cal_tokens)
+
+    def _store_output(self, output, num_tokens: int) -> None:
+        """Keep a forward's output: the final hidden states, or the pair the
+        next pipeline stage continues from."""
         if isinstance(output, tuple):
-            assert len(output) == 2
-            (
-                self.output_hidden_states[:num_cal_tokens],
-                self.output_residual[:num_cal_tokens],
-            ) = output
+            hidden_states, residual = output
+            self.output_residual[:num_tokens] = residual
         else:
-            assert isinstance(output, torch.Tensor)
-            self.output_hidden_states[:num_cal_tokens] = output
+            hidden_states = output
+        self.output_hidden_states[:num_tokens] = hidden_states
 
     def _prepare_attention_metadata(self, input_data: InputData) -> None:
         """Prepare backend metadata through the current forward-level plan."""

@@ -13,6 +13,7 @@ from gllm.runtime.piecewise_cuda_graph import (
     PausedGC,
     PiecewiseCapture,
     PiecewiseGraphRunner,
+    piecewise_dynamic_tensor,
 )
 
 
@@ -169,24 +170,53 @@ def test_follower_reads_the_leader_output_in_place(monkeypatch):
     assert follower.capture_sizes == leader.capture_sizes
     assert follower.graph_pool is leader.graph_pool
     assert follower.break_buffers is leader.break_buffers
-    assert follower.static_input is leader.static_output
-    follower.capture_bucket(data, leader.static_output[:8])
+    assert follower.static_inputs is leader.static_outputs
+    follower.capture_bucket(data, leader.static_outputs[0][:8])
     leader.capture_bucket(data, torch.ones(4, 3))
-    follower.capture_bucket(data, leader.static_output[:4])
+    follower.capture_bucket(data, leader.static_outputs[0][:4])
     # The capture saw the leader's buffer itself, not a copy of it.
-    assert all(h.data_ptr() == leader.static_output.data_ptr() for h in seen)
+    assert all(h.data_ptr() == leader.static_outputs[0].data_ptr() for h in seen)
 
     out = leader.run(data, torch.full((3, 3), 5.0))
-    assert out.data_ptr() == leader.static_output.data_ptr()
-    before = leader.static_output.clone()
+    assert out.data_ptr() == leader.static_outputs[0].data_ptr()
+    before = leader.static_outputs[0].clone()
     assert follower.run(data, out) is True
     # In place: the follower neither copied nor zeroed the padding row.
-    assert torch.equal(leader.static_output, before)
+    assert torch.equal(leader.static_outputs[0], before)
     # Padding rows skip the cache write.
     assert data.slot_mapping[3:4].tolist() == [-1]
     # An eager leader's output is copied in.
     assert follower.run(data, torch.full((2, 3), 7.0)) is True
-    assert leader.static_output[:2].eq(7).all() and leader.static_output[2:4].eq(0).all()
+    assert leader.static_outputs[0][:2].eq(7).all() and leader.static_outputs[0][2:4].eq(0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_pipeline_stage_replays_hidden_states_and_residual():
+    """A stage reads and returns the (hidden, residual) pair, across an eager
+    break, for a batch smaller than its bucket."""
+    def stage(input_data, hidden, residual):
+        hidden, residual = piecewise_dynamic_tensor(
+            lambda x: x + input_data.offset, hidden * 2, residual + hidden
+        )
+        return hidden - residual, residual
+
+    data = SimpleNamespace(offset=0.0, slot_mapping=torch.zeros(8, dtype=torch.int64))
+    runner, stream = PiecewiseGraphRunner(stage, [4, 8]), torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for bucket in (8, 4):
+            zeros = torch.zeros(bucket, 3, device="cuda")
+            runner.capture_bucket(data, zeros, zeros.clone())
+        for n, data.offset in ((3, 1.0), (7, 2.0)):
+            hidden, residual = torch.rand(2, n, 3, device="cuda")
+            expected = stage(data, hidden, residual)
+            actual = runner.run(data, hidden, residual)
+            assert len(actual) == 2
+            for got, want in zip(actual, expected):
+                torch.testing.assert_close(got, want)
+    # The stage's output buffers are its own, not the received activations.
+    assert not {t.data_ptr() for t in runner.static_inputs} & {
+        t.data_ptr() for t in runner.static_outputs}
 
 
 def _backend_validation_runner(requested):
