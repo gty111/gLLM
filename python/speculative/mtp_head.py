@@ -377,7 +377,7 @@ class MtpHeadDrafter(Drafter):
         if sampled:
             # Copy the plan's sampling inputs, already on the device, into the
             # static buffers the graph reads.
-            _temps, _top_ks, _top_ps = r._mtp_sample_params(nd)
+            _temps, _top_ks, _top_ps = req.sampling or r._mtp_sample_params(nd)
             self._d_temp[:nd].copy_(_temps)
             self._d_topk[:nd].copy_(_top_ks)
             self._d_topp[:nd].copy_(_top_ps)

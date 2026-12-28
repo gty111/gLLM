@@ -284,7 +284,7 @@ def test_target_accept_draws_from_the_residual_in_every_chunk(k, chunk_requests)
 
 
 def test_certain_drafts_accept_as_a_one_hot_proposal():
-    """Without q each draft was certain: accepted with the target's own
+    """A row without a stored q had certain drafts: accepted with the target's own
     probability of it, and never drawn again after its rejection."""
     from gllm.speculative.mtp import MtpMixin
     from gllm.layers.sampling_kernels import ProposalDist
@@ -299,8 +299,10 @@ def test_certain_drafts_accept_as_a_one_hot_proposal():
     onehot = ProposalDist(torch.nn.functional.one_hot(drafts.t(), vocab).float(),
                           torch.zeros(n, k), torch.ones(n, k))
     expected_na, weights = reference_accept(logits, temps, ks, ps, drafts, onehot, u)
+    store = ProposalDist(torch.zeros(k, 1, vocab), torch.zeros(1, k), torch.zeros(1, k),
+                         torch.full((n,), -1))
     for _ in range(10):
-        accepted, tokens = MtpMixin()._mtp_target_accept(logits, temps, ks, ps, drafts, None, u)
+        accepted, tokens = MtpMixin()._mtp_target_accept(logits, temps, ks, ps, drafts, store, u)
         assert torch.equal(accepted, expected_na)
         assert (weights.gather(1, tokens[:, None]) > 0).all()
         rejected = accepted < k
@@ -321,3 +323,23 @@ def test_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction):
     expected = reference_target_probs(logits, temps, ks, ps)
     assert torch.equal(actual > 0, expected > 0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_draft_store_hands_rows_from_draft_to_verify():
+    from gllm.speculative.pipeline import DraftStore
+    from gllm.layers.sampling_kernels import ProposalDist
+
+    k, vocab = 2, 5
+    store = DraftStore(3, k, vocab, torch.float32, torch.device("cpu"))
+    q = lambda *v: ProposalDist(  # noqa: E731
+        torch.tensor(v).view(1, -1, 1).expand(k, -1, vocab),
+        torch.tensor(v).view(-1, 1).expand(-1, k), torch.ones(len(v), k))
+    store.put([7, 9], q(1., 2.))
+    rows = store.take([9, 4, 7])
+    assert rows[1] == -1 and store.room() == 3
+    picked = store.select(rows)
+    assert picked.probs[:, picked.index[0]].eq(2).all() and picked.cutoff[picked.index[2]].eq(1).all()
+    # Taken once: a later step of the same request finds none.
+    assert store.take([7, 9]) == [-1, -1]
+    store.put([1, 2, 3], q(3., 4., 5.))
+    assert store.room() == 0 and len(set(store.take([1, 2, 3]))) == 3

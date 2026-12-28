@@ -401,7 +401,7 @@ class MtpMixin:
             del logits
         yield
         v_logits = torch.zeros((rows, vocab), dtype=dtype, device=dev)
-        if q is not None or self.mtp_ahead:
+        if q is not None:
             self._mtp_target_accept(
                 v_logits, *params(rows),
                 torch.zeros((nd, k), dtype=torch.int64, device=dev), q,
@@ -443,8 +443,7 @@ class MtpMixin:
 
         ``logits`` holds ``1 + k`` verify rows per request and ``drafts``
         ``[nd, k]`` tokens drawn from ``q``: accept each with probability
-        ``min(1, p/q)`` (``u`` holds the uniforms), or with ``p`` when ``q``
-        is None: each draft was the head's argmax, not a draw. Returns the accepted count
+        ``min(1, p/q)`` (``u`` holds the uniforms). Returns the accepted count
         ``[nd]`` and the token drawn after the accepted drafts ``[nd]``, from
         the residual ``(p-q)+`` of the first rejection or from p.
         """

@@ -176,6 +176,8 @@ class CudaGraphMixin:
                     self._drafter.capture_graphs(memory_pool, stream)
                 if self._mtp_verify_graph:
                     self._capture_verify_graphs(memory_pool, stream)
+                if self.mtp_ahead:
+                    self._capture_accept_graphs(memory_pool, stream)
                 if self._piecewise_runner is not None:
                     self._capture_piecewise_graphs(stream)
         finally:

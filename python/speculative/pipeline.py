@@ -14,10 +14,9 @@ The record a step returns has one row per request::
 with drafts of -1 for a row that got none (its pages or the context limit do
 not hold them, or it does not sample).
 
-Drafts are the head's argmax, for sampled requests too: q is certain of each,
-so a draft is accepted with the target's own probability of it and a rejected
-one leaves the target distribution without it. That stays lossless and needs
-no draft distribution to be kept until the next step.
+Sampled requests get sampled drafts. The distributions q they were drawn from
+stay on the last stage, in a :class:`DraftStore`, until the request's next step
+accepts against them; only tokens travel.
 """
 
 from dataclasses import dataclass, field
@@ -36,6 +35,7 @@ from gllm.distributed.parallel_state import (
     send_pp_data_async,
     send_pp_tokens_to_previous_stages,
 )
+from gllm.layers.sampling_kernels import ProposalDist
 from gllm.runtime.input_kernels import RowField
 from gllm.speculative.drafter import DraftRequest
 from gllm.speculative.repetition_penalty import SpeculativeRepetitionPenalty
@@ -65,6 +65,48 @@ class AheadCompletion:
         return [r[1] for r in self._read()]
 
 
+class DraftStore:
+    """The distributions q of drafts whose verify step has not launched yet,
+    one row per sampled request.
+
+    Rows are assigned in launch order on the host, and every read and write of
+    them is enqueued on the forward stream in that order, so a row can be
+    assigned again as soon as the step that reads it is enqueued."""
+
+    def __init__(self, rows: int, k: int, vocab: int, dtype, device):
+        self.dist = ProposalDist.zeros(rows, k, vocab, dtype, device)
+        self._free = list(range(rows))
+        self._row_of = {}  # request slot -> row
+
+    def take(self, reqs) -> list:
+        """The rows the requests' drafts were drawn from, -1 for certain
+        drafts. Whatever step a request launches in ends its drafts' use."""
+        rows = [self._row_of.pop(req, -1) for req in reqs]
+        self._free.extend(r for r in rows if r >= 0)
+        return rows
+
+    def room(self) -> int:
+        return len(self._free)
+
+    def put(self, reqs, q: ProposalDist) -> None:
+        """Keep ``q``, whose rows are those of ``reqs``."""
+        rows = [self._free.pop() for _ in reqs]
+        self._row_of.update(zip(reqs, rows))
+        at = async_tensor_h2d(rows, torch.int64, q.probs.device, q.probs.is_cuda)
+        self.dist.probs.index_copy_(1, at, q.probs)
+        self.dist.cutoff.index_copy_(0, at, q.cutoff)
+        self.dist.mass.index_copy_(0, at, q.mass)
+
+    def dist_at(self, index: torch.Tensor) -> ProposalDist:
+        """q of the requests whose rows (or -1) ``index`` holds."""
+        return ProposalDist(self.dist.probs, self.dist.cutoff, self.dist.mass, index)
+
+    def select(self, rows) -> ProposalDist:
+        """q of the requests that :meth:`take` gave ``rows``."""
+        return self.dist_at(async_tensor_h2d(
+            rows, torch.int64, self.dist.probs.device, self.dist.probs.is_cuda))
+
+
 class MtpPipelineMixin:
     """Drafting ahead, mixed into ``OverlapModelRunner``."""
 
@@ -83,10 +125,66 @@ class MtpPipelineMixin:
             for _ in range(self._num_output_bufs)
         ]
 
+    # Beyond this many requests a step's own work outlasts the launches a
+    # graph saves, and the logits it would pin are large.
+    _ACCEPT_GRAPH_MAX = 128
+
+    @torch.inference_mode()
+    def _capture_accept_graphs(self, memory_pool, stream) -> None:
+        """Set up what the last stage accepts with: the draft store, and a
+        graph per bucket from a verify forward's hidden states to its records
+        and draft seeds. Eagerly that is some fifty launches, more than a
+        small model's stage takes on the device."""
+        self._draft_store = None
+        self._accept_graphs = {}
+        if not is_last_pp_rank():
+            return
+        k = self.speculative_num_draft_tokens
+        width, hidden, dev = 1 + k, self.output_hidden_states, self.output_hidden_states.device
+        self._draft_store = DraftStore(
+            self.max_running_seqs, k, self.memory_manager.vocab_size, hidden.dtype, dev)
+        buckets = [b for b in self._verify_capture_sizes() if b <= self._ACCEPT_GRAPH_MAX]
+        if not buckets:
+            return
+        rows = max(buckets)
+        # What a step does not fill stays valid: padding rows accept something
+        # nobody reads.
+        self._accept_ids = torch.zeros((rows, width), dtype=torch.int64, device=dev)
+        self._accept_params = torch.ones((3, rows), dtype=torch.int32, device=dev)
+        self._accept_params[:2].view(torch.float32).fill_(1.0)
+        self._accept_index = torch.full((rows,), -1, dtype=torch.int64, device=dev)
+        self._accept_record = torch.zeros((rows, 2 + width), dtype=torch.int64, device=dev)
+        self._accept_seeds = torch.zeros((rows, hidden.shape[-1]), dtype=hidden.dtype, device=dev)
+
+        def accept(b, sampled):
+            verified = hidden[: b * width]
+            record, seeds = self._accept_rows(
+                self.model.logits_from_hidden(verified), verified, self._accept_ids[:b],
+                self._accept_params[:, :b],
+                self._draft_store.dist_at(self._accept_index[:b]) if sampled else None)
+            self._accept_record[:b].copy_(record)
+            self._accept_seeds[:b].copy_(seeds)
+
+        for b in buckets:
+            for sampled in (True, False):
+                accept(b, sampled)  # compiles kernels outside the capture
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(cuda_graph=graph, pool=memory_pool, stream=stream):
+                    accept(b, sampled)
+                self._accept_graphs[b, sampled] = graph
+
+    def release_ahead(self, req: int) -> None:
+        """A request ended: its drafts are never verified."""
+        if self._draft_store is not None:
+            self._draft_store.take([req])
+
     def run_ahead(self, seqs, plan, step):
         """Launch this stage's part of a step on the forward stream; returns
         ``(done, buf_idx, lp_k)`` as :meth:`run_batch_async` does."""
         self._mtp_staged_step = (plan, step)
+        if self._draft_store is not None:
+            self._draft_rows = self._draft_store.take(plan.view("req").tolist())
         if plan.decode_width > 1:
             done, buf_idx = self._run_verify_ahead(seqs, plan, step)
             lp_k = None
@@ -155,7 +253,7 @@ class MtpPipelineMixin:
         """Sample a verify step on the last stage: accept the verify rows'
         drafts, sample the prompts beside them, and draft ahead for all."""
         nd, width, n = plan.num_decode, plan.decode_width, plan.num_rows
-        k, num_verify = width - 1, nd * width
+        num_verify = nd * width
         hidden = self.output_hidden_states[: plan.ids.shape[0]]
         verify_hidden = hidden[:num_verify]
         candidates = step.ids[:num_verify].view(nd, width)
@@ -163,72 +261,101 @@ class MtpPipelineMixin:
             self.memory_manager.penalty_pool, seqs[:nd], plan.view("seq")[:nd],
             plan.penalty_row[:nd], plan.penalty[:nd])
 
-        tail_tokens = tail_hidden = None
+        structured = self.sampler.any_structured(plan.view("req")[:nd])
+        sampled = self._mtp_any_sampled(nd)
+        params = step.sampling[:3 * n].view(3, n)[:, :nd]
+        bucket = None
+        if penalties is None and not structured:
+            # Nothing changes the logits before the accept.
+            bucket = min((b for b, _ in self._accept_graphs if b >= nd), default=None)
+
+        tail_tokens = tail_hidden = logits = None
         if n > nd:
             tail_hidden = self._last_token_hidden(hidden, nd, n)
+        if bucket is None:
             # Project only the verify rows and each prompt's last token.
-            logits = self.model.logits_from_hidden(torch.cat((verify_hidden, tail_hidden)))
-            tail_tokens = self._mtp_sample_tail(logits[num_verify:], seqs[nd:], nd)
-            logits = logits[:num_verify]
-        else:
-            logits = self.model.logits_from_hidden(verify_hidden)
+            logits = self.model.logits_from_hidden(
+                verify_hidden if n == nd else torch.cat((verify_hidden, tail_hidden)))
+            tail_logits, logits = logits[num_verify:], logits[:num_verify]
+        elif n > nd:
+            tail_logits = self.model.logits_from_hidden(tail_hidden)
+        if n > nd:
+            tail_tokens = self._mtp_sample_tail(tail_logits, seqs[nd:], nd)
         if not graphed:
             # A verify graph refreshes the head's KV itself.
             self.input_data.seqs = seqs
             self._mtp_sync_kv(self.input_data, hidden, tail_seqs=seqs[nd:],
                               tail_next_tokens=tail_tokens, num_verify_rows=nd)
 
-        if penalties is not None:
-            penalties.verify(logits, candidates)
         grammars = []
-        if self.sampler.any_structured(plan.view("req")[:nd]):
-            grammars = self.sampler._structured.mask_speculative(
-                logits, seqs[:nd], plan.meta[:nd, RowField.CTX].tolist(),
-                plan.ids[:num_verify].reshape(nd, width).tolist())
-        drafts = candidates[:, 1:]
         with torch.profiler.record_function("gllm::mtp_accept"):
-            if self._mtp_any_sampled(nd):
-                temps, top_ks, top_ps, has_greedy = self._mtp_target_sampling(nd)
-                generator = self._mtp_rng_step(logits.device)
-                accepted, bonus = self._mtp_target_accept(
-                    logits, temps.repeat_interleave(width), top_ks.repeat_interleave(width),
-                    top_ps.repeat_interleave(width), drafts, None,
-                    torch.rand((nd, k), generator=generator, device=logits.device),
-                    generator=generator, has_greedy=has_greedy,
-                )
-                if get_tp_size() > 1:
-                    accepted, bonus = self._mtp_bcast_tp(
-                        torch.stack((accepted, bonus))).unbind(0)
+            if bucket is not None:
+                self._accept_ids[:nd].copy_(candidates)
+                if sampled:
+                    self._accept_params[:, :nd].copy_(params)
+                    index = torch.tensor(self._draft_rows[:nd], pin_memory=True)
+                    self._accept_index[:nd].copy_(index, non_blocking=True)
+                self._accept_graphs[bucket, sampled].replay()
+                accepts, seeds = self._accept_record[:nd], self._accept_seeds[:nd]
             else:
-                target = logits.argmax(dim=-1).view(nd, width)
-                accepted = (target[:, :k] == drafts).long().cumprod(1).sum(1)
-                bonus = target.gather(1, accepted[:, None]).squeeze(1)
-            if penalties is not None:
-                penalties.commit(candidates, accepted)
-            cols = torch.arange(width, device=logits.device)
+                if penalties is not None:
+                    penalties.verify(logits, candidates)
+                if structured:
+                    grammars = self.sampler._structured.mask_speculative(
+                        logits, seqs[:nd], plan.meta[:nd, RowField.CTX].tolist(),
+                        plan.ids[:num_verify].reshape(nd, width).tolist())
+                accepts, seeds = self._accept_rows(
+                    logits, verify_hidden, candidates, params,
+                    self._draft_store.select(self._draft_rows[:nd]) if sampled else None)
             record = torch.full((n, self._ahead_width), -1, dtype=torch.int64,
-                                device=logits.device)
-            record[:nd, 0] = accepted + 1
-            record[:nd, 1] = candidates[:, 0]
-            # Accepted drafts, then the target's own token.
-            tokens = record[:nd, 2:2 + width]
-            tokens[:, :k] = torch.where(cols[:k] < accepted[:, None], drafts, -1)
-            tokens.scatter_(1, accepted[:, None], bonus[:, None])
+                                device=hidden.device)
+            record[:nd, :2 + width] = accepts
+            if penalties is not None:
+                penalties.commit(candidates, record[:nd, 0] - 1)
 
         ctx = step.meta[:, RowField.CTX] + step.meta[:, RowField.QLEN]
-        ctx[:nd] = step.meta[:nd, RowField.CTX] + accepted + 1
-        rows = torch.arange(nd, device=logits.device) * width + accepted
-        seeds = verify_hidden.index_select(0, rows)
-        newest = bonus
+        ctx[:nd] = step.meta[:nd, RowField.CTX] + record[:nd, 0]
+        # The last token of each row, where the accepted ones end.
+        newest = record[:nd].gather(1, record[:nd, :1] + 1).squeeze(1)
         if tail_tokens is not None:
             record[nd:, 0] = 1
             record[nd:, 2] = tail_tokens
             seeds = torch.cat((seeds, tail_hidden))
-            newest = torch.cat((bonus, tail_tokens.to(torch.int64)))
+            newest = torch.cat((newest, tail_tokens.to(torch.int64)))
         if grammars:
             self.sampler._structured.record_speculative(grammars, self._copy_ahead(record[:nd]))
         self._draft_ahead(seqs, newest, seeds, ctx, record[:, 2 + width:])
         self._send_ahead(record)
+
+    def _accept_rows(self, logits, hidden, candidates, params, q):
+        """Accept each request's drafts against the ``width`` rows of
+        ``logits`` that verified ``candidates`` ``[x1, drafts]``: by argmax
+        without ``q``, else against the target under the bits of ``params``
+        (temperature, top-p, top-k). Returns the leading columns of the
+        requests' records and the hidden state behind each newest token.
+        Reads nothing on the host, so CUDA graphs capture it."""
+        nd, width = candidates.shape
+        k, drafts = width - 1, candidates[:, 1:]
+        if q is not None:
+            temps, top_ps = params[0].view(torch.float32), params[1].view(torch.float32)
+            accepted, bonus = self._mtp_target_accept(
+                logits, temps.repeat_interleave(width), params[2].repeat_interleave(width),
+                top_ps.repeat_interleave(width), drafts, q,
+                torch.rand((nd, k), device=logits.device))
+            if get_tp_size() > 1:
+                accepted, bonus = self._mtp_bcast_tp(torch.stack((accepted, bonus))).unbind(0)
+        else:
+            target = logits.argmax(dim=-1).view(nd, width)
+            accepted = (target[:, :k] == drafts).long().cumprod(1).sum(1)
+            bonus = target.gather(1, accepted[:, None]).squeeze(1)
+        cols = torch.arange(k, device=logits.device)
+        # Accepted drafts, then the target's own token.
+        tokens = torch.full((nd, width), -1, dtype=torch.int64, device=logits.device)
+        tokens[:, :k] = torch.where(cols < accepted[:, None], drafts, -1)
+        tokens.scatter_(1, accepted[:, None], bonus[:, None])
+        rows = torch.arange(nd, device=logits.device) * width + accepted
+        return (torch.cat((accepted[:, None] + 1, candidates[:, :1], tokens), 1),
+                hidden.index_select(0, rows))
 
     def _last_token_hidden(self, hidden, start: int, stop: int):
         """The hidden state of the last token of rows ``[start, stop)``."""
@@ -264,12 +391,22 @@ class MtpPipelineMixin:
     def _draft_ahead(self, seqs, tokens, hidden, ctx, out) -> None:
         """Draft the ``k`` tokens after each row's newest one, ``tokens`` at
         position ``ctx`` predicted by ``hidden``, into ``out`` ``[rows, k]``.
-        Runs on the head's captured chains, in as many as the rows need."""
+        Runs on the head's captured chains, in as many as the rows need.
+
+        A batch with sampled rows draws its drafts. Those the store has no
+        room for (preempted requests can hold some rows) take the argmax: it
+        is certain, and as lossless."""
         plan, step = self._mtp_staged_step
         rows = self._can_draft_ahead(plan)
         most = max(self._drafter.greedy_graphs)
-        for at in range(0, len(rows), most):
-            part = rows[at:at + most]
+        n, reqs = plan.num_rows, plan.view("req")
+        any_sampled = bool((plan.sampling[2 * n:3 * n][rows] != 1).any())
+        drawn = min(len(rows), self._draft_store.room()) if any_sampled else 0
+        params = (step.sampling[:n].view(torch.float32), step.sampling[2 * n:3 * n],
+                  step.sampling[n:2 * n].view(torch.float32))
+        for part, sampled in [(group[at:at + most], sampled)
+                              for group, sampled in ((rows[:drawn], True), (rows[drawn:], False))
+                              for at in range(0, len(group), most)]:
             pick = None
             if len(part) != plan.num_rows:
                 pick = async_tensor_h2d(part.tolist(), torch.int64, tokens.device, True)
@@ -294,11 +431,15 @@ class MtpPipelineMixin:
                 return self._mtp_gpu_prep
 
             with torch.profiler.record_function("gllm::mtp_draft_chain"):
-                drafts = self._drafter.draft_step(DraftRequest(
+                proposal = self._drafter.draft_step(DraftRequest(
                     seqs=chosen, ctx_lens=[], x1=[], x1_tokens=newest, x1_gpu=newest,
                     x1_is_gpu=True, hidden=take(hidden), k=out.shape[1], nd=len(part),
-                    prepare=prepare,
-                )).drafts_gpu
+                    prepare=prepare, sampled=sampled,
+                    sampling=tuple(map(take, params)),
+                ))
+                drafts = proposal.drafts_gpu
+                if sampled:
+                    self._draft_store.put(reqs[part].tolist(), proposal.q)
             if pick is None:
                 out.copy_(drafts)
             else:

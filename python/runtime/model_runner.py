@@ -897,8 +897,7 @@ class ModelRunner(
         # (TP-synced per-step
         # seed) + broadcasting drawn tokens, since independent per-rank sampling
         # would otherwise diverge the KV caches.
-        # A pipeline's drafts are never drawn (``gllm.speculative.pipeline``).
-        self._mtp_can_sample = self.mtp_enabled and not self.mtp_ahead
+        self._mtp_can_sample = self.mtp_enabled
         self._mtp_rng = None  # lazily built on the compute device
         self._mtp_step = 0
         # Persistent staging for the ragged prefill suffix of a mixed MTP
@@ -1304,7 +1303,9 @@ class ModelRunner(
             self.sampler.release(req)
             self._prompt_logprobs.pop(req, None)
             self._prompt_logprobs_ready.pop(req, None)
-            if self.mtp_enabled and not self.mtp_ahead:
+            if self.mtp_ahead:
+                self.release_ahead(req)
+            elif self.mtp_enabled:
                 self._mtp_seeds.release(req)
 
 

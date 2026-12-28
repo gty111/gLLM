@@ -13,6 +13,7 @@ distinct values the kernels build on.
 """
 
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import triton
@@ -35,6 +36,11 @@ _ROW_BLOCK = 4096
 _BINS = 2048
 _DRAW_BINS = 4096
 _HIST_BLOCK = 8192
+# A few rows leave most of the GPU idle while one program each reads them
+# through, so up to ``_SPLIT_ROWS`` rows are first counted in parts of
+# ``_PART_BLOCKS`` blocks. More rows fill the GPU by themselves.
+_PART_BLOCKS = 4
+_SPLIT_ROWS = 128
 # Bit pattern of 1.0. A positive probability's pattern, read as an integer,
 # lies in [1, _ONE] and orders like its value.
 _ONE = {torch.bfloat16: 0x3F80, torch.float16: 0x3C00}
@@ -93,16 +99,39 @@ def scaled_softmax(logits, temps, out=None):
     return out
 
 
+@triton.jit
+def _count_kernel(bits, stride, hists, sums, VOCAB, ONE: tl.constexpr, BF16: tl.constexpr,
+                  BINS: tl.constexpr, BLOCK: tl.constexpr, PART_BLOCKS: tl.constexpr):
+    """The first pass of :func:`_cutoff_kernel` over one part of a row: how
+    often each of the ``BINS`` largest values occurs, and the part's sum."""
+    row = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    base = bits + row * stride
+    hist = tl.zeros([BINS], tl.int32)
+    total = tl.zeros([BLOCK], tl.float32)
+    for block in range(0, PART_BLOCKS):
+        offs = (part * PART_BLOCKS + block) * BLOCK + tl.arange(0, BLOCK)
+        word = tl.load(base + offs, offs < VOCAB, other=0)
+        total += _from_bits(word, BF16)
+        x = word.to(tl.int32)
+        hist += tl.histogram(ONE - x, BINS, mask=x > 0)
+    at = row * tl.num_programs(1) + part
+    tl.store(hists + at * BINS + tl.arange(0, BINS), hist)
+    tl.store(sums + at, tl.sum(total, 0))
+
+
 @triton.jit(do_not_specialize_on_alignment=["top_ks", "top_ps"])
-def _cutoff_kernel(bits, stride, top_ks, top_ps, cutoff, mass, VOCAB, ONE: tl.constexpr,
-                   BF16: tl.constexpr, BINS: tl.constexpr, BLOCK: tl.constexpr):
+def _cutoff_kernel(bits, stride, hists, sums, PARTS, top_ks, top_ps, cutoff, mass, VOCAB,
+                   ONE: tl.constexpr, BF16: tl.constexpr, BINS: tl.constexpr,
+                   BLOCK: tl.constexpr):
     """Per row: the cutoff and the kept mass, exactly.
 
     A 16-bit probability takes so few values that a histogram can hold one
     bin per value. Each pass counts the next ``BINS`` values in descending
     order and stops at the first one where the running count reaches top-k
     or the running mass reaches top-p: the last tie group kept. The first
-    pass nearly always finds it."""
+    pass nearly always finds it; ``hists`` and ``sums`` (or None) hold it,
+    as :func:`_count_kernel` made it."""
     row = tl.program_id(0).to(tl.int64)
     base = bits + row * stride
     k = tl.load(top_ks + row)
@@ -121,10 +150,17 @@ def _cutoff_kernel(bits, stride, top_ks, top_ps, cutoff, mass, VOCAB, ONE: tl.co
             if found == 0:
                 top = ONE - step * BINS
                 hist = tl.zeros([BINS], tl.int32)
-                for start in range(0, VOCAB, BLOCK):
-                    offs = start + tl.arange(0, BLOCK)
-                    x = tl.load(base + offs, offs < VOCAB, other=0).to(tl.int32)
-                    hist += tl.histogram(top - x, BINS, mask=x > 0)
+                counted = 0
+                if hists is not None:
+                    if step == 0:
+                        counted = 1
+                        for part in range(0, PARTS):
+                            hist += tl.load(hists + (row * PARTS + part) * BINS + bins)
+                if counted == 0:
+                    for start in range(0, VOCAB, BLOCK):
+                        offs = start + tl.arange(0, BLOCK)
+                        x = tl.load(base + offs, offs < VOCAB, other=0).to(tl.int32)
+                        hist += tl.histogram(top - x, BINS, mask=x > 0)
                 values = _from_bits(tl.maximum(top - bins, 0), BF16)
                 masses = hist.to(tl.float32) * values
                 counts = count + tl.cumsum(hist, 0)
@@ -136,11 +172,15 @@ def _cutoff_kernel(bits, stride, top_ks, top_ps, cutoff, mass, VOCAB, ONE: tl.co
                     found = 1
                     cut = tl.sum(tl.where(bins == last, values, 0.), 0)
     else:
-        total = tl.zeros([BLOCK], tl.float32)
-        for start in range(0, VOCAB, BLOCK):
-            offs = start + tl.arange(0, BLOCK)
-            total += _from_bits(tl.load(base + offs, offs < VOCAB, other=0), BF16)
-        kept = tl.sum(total, 0)
+        if sums is not None:
+            for part in range(0, PARTS):
+                kept += tl.load(sums + row * PARTS + part)
+        else:
+            total = tl.zeros([BLOCK], tl.float32)
+            for start in range(0, VOCAB, BLOCK):
+                offs = start + tl.arange(0, BLOCK)
+                total += _from_bits(tl.load(base + offs, offs < VOCAB, other=0), BF16)
+            kept = tl.sum(total, 0)
     tl.store(cutoff + row, cut)
     tl.store(mass + row, kept)
 
@@ -174,10 +214,9 @@ def _pick(block, index, at):
 
 
 @triton.jit
-def _nth_equal(base, value, nth, VOCAB, BLOCK: tl.constexpr):
-    """The ``nth`` (from 1) token of a row whose bits equal ``value``."""
+def _nth_equal(base, value, nth, start, VOCAB, BLOCK: tl.constexpr):
+    """The ``nth`` (from 1) token from ``start`` on whose bits equal ``value``."""
     token = 0
-    start = 0
     while (nth > 0) & (start < VOCAB):
         offs = start + tl.arange(0, BLOCK)
         x = tl.load(base + offs, offs < VOCAB, other=0).to(tl.int32)
@@ -193,10 +232,10 @@ def _nth_equal(base, value, nth, VOCAB, BLOCK: tl.constexpr):
 
 @triton.jit(do_not_specialize=["seed0", "seed1"],
             do_not_specialize_on_alignment=["top_ks", "top_ps"])
-def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, seed0, seed1, cutoff, mass,
+def _cutoff_draw_kernel(bits, stride, hists, sums, PARTS, top_ks, top_ps, seeds, seed0, seed1, cutoff, mass,
                         tokens, VOCAB,
                         ONE: tl.constexpr, BF16: tl.constexpr, BINS: tl.constexpr,
-                        BLOCK: tl.constexpr, STATS: tl.constexpr):
+                        BLOCK: tl.constexpr, PART_BLOCKS: tl.constexpr, STATS: tl.constexpr):
     """:func:`_cutoff_kernel` and a token drawn from what each row keeps.
 
     The draw inverts the running mass of the same histogram, which gives a
@@ -204,7 +243,8 @@ def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, seed0, seed1, cutof
     a row. The first pass nearly always settles both, but for a large top-k
     whose last tokens hold next to nothing. Without ``STATS`` only the token
     is wanted, and a pass ends the search once the mass still below it could
-    not change the drawn value.
+    not change the drawn value. ``hists`` and ``sums`` (or None) hold the
+    first pass, as :func:`_count_kernel` made it.
 
     A row's random numbers come from its entry of ``seeds``, or without them
     from its counters under the key ``seed0``, ``seed1``."""
@@ -236,14 +276,24 @@ def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, seed0, seed1, cutof
     ties = 0
     while state < 2:
         hist = tl.zeros([BINS], tl.int32)
-        row_sum = tl.zeros([BLOCK], tl.float32)
-        for start in range(0, VOCAB, BLOCK):
-            offs = start + tl.arange(0, BLOCK)
-            word = tl.load(base + offs, offs < VOCAB, other=0)
-            row_sum += _from_bits(word, BF16)
-            x = word.to(tl.int32)
-            here = (x > 0) & (x <= top) & (x > top - BINS)
-            hist += tl.histogram(tl.where(here, top - x, 0), BINS, mask=here)
+        whole = 0.
+        counted = 0
+        if hists is not None:
+            if top == ONE:
+                counted = 1
+                for part in range(0, PARTS):
+                    hist += tl.load(hists + (row * PARTS + part) * BINS + bins)
+                    whole += tl.load(sums + row * PARTS + part)
+        if counted == 0:
+            row_sum = tl.zeros([BLOCK], tl.float32)
+            for start in range(0, VOCAB, BLOCK):
+                offs = start + tl.arange(0, BLOCK)
+                word = tl.load(base + offs, offs < VOCAB, other=0)
+                row_sum += _from_bits(word, BF16)
+                x = word.to(tl.int32)
+                here = (x > 0) & (x <= top) & (x > top - BINS)
+                hist += tl.histogram(tl.where(here, top - x, 0), BINS, mask=here)
+            whole = tl.sum(row_sum, 0)
         values = _from_bits(tl.maximum(top - bins, 0), BF16)
         totals = above + tl.cumsum(hist.to(tl.float32) * values, 0)
         end = _pick(totals, bins, BINS - 1)
@@ -261,13 +311,13 @@ def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, seed0, seed1, cutof
                     kept = end
                     state = 1
             else:
-                kept = tl.sum(row_sum, 0)
+                kept = whole
                 state = 1
             if not STATS:
                 if (state == 0) & (u * end >= above):
                     # The kept mass lies between what is counted and the whole
                     # row's, widened by the rounding of the two sums.
-                    most = tl.maximum(tl.sum(row_sum, 0), end) * 1.00001
+                    most = tl.maximum(whole, end) * 1.00001
                     low = tl.min(tl.where((totals >= u * end) & (hist > 0), bins, BINS), 0)
                     high = tl.min(tl.where((totals >= u * most) & (hist > 0), bins, BINS), 0)
                     if (low == high) & (high < BINS):
@@ -299,7 +349,21 @@ def _cutoff_draw_kernel(bits, stride, top_ks, top_ps, seeds, seed0, seed1, cutof
     if STATS:
         tl.store(cutoff + row, cut)
         tl.store(mass + row, kept)
-    tl.store(tokens + row, _nth_equal(base, value, nth, VOCAB, BLOCK).to(tl.int64))
+    start = 0
+    if hists is not None:
+        # The counts name the part that holds the token.
+        at = ONE - value
+        if at < BINS:
+            found = 0
+            for part in range(0, PARTS):
+                here = tl.load(hists + (row * PARTS + part) * BINS + at)
+                if found == 0:
+                    if nth > here:
+                        nth -= here
+                        start += PART_BLOCKS * BLOCK
+                    else:
+                        found = 1
+    tl.store(tokens + row, _nth_equal(base, value, nth, start, VOCAB, BLOCK).to(tl.int64))
 
 
 @triton.jit
@@ -340,29 +404,32 @@ def _kept(row, offs, valid, cut, mass):
 @triton.jit
 def _accept_kernel(probs, stride, cutoff, mass, greedy, drafts, drafts_stride,
                    q, q_pos_stride, q_row_stride, q_cutoff, q_mass, q_stride, u, u_stride,
-                   accepted, best, K, HAS_GREEDY: tl.constexpr, HAS_Q: tl.constexpr,
+                   q_index, accepted, best, K, HAS_GREEDY: tl.constexpr, INDEXED: tl.constexpr,
                    BLOCK_K: tl.constexpr):
     """Per request: accept draft ``j`` with probability ``min(1, p/q)``;
     the accepted count is the leading run of acceptances. Opens ``best`` for
-    the offers of the token after them. Without ``HAS_Q``, q is certain of
-    each draft."""
+    the offers of the token after them. With ``INDEXED``, ``q_index`` names
+    the row of q of each request, or -1 where q was certain of each draft."""
     seq = tl.program_id(0).to(tl.int64)
     j = tl.arange(0, BLOCK_K)
     valid = j < K
     first = seq * (K + 1)
     row = first + j
-    at = seq * q_stride + j
     draft = tl.load(drafts + seq * drafts_stride + j, valid, other=0)
     p_d = _kept(probs, row * stride + draft, valid, tl.load(cutoff + row, valid, other=1.),
                 tl.load(mass + row, valid, other=1.))
+    source = tl.load(q_index + seq) if INDEXED else seq
+    q_row = tl.maximum(source, 0)
+    at = q_row * q_stride + j
+    q_d = _kept(q, j.to(tl.int64) * q_pos_stride + q_row * q_row_stride + draft, valid,
+                tl.load(q_cutoff + at, valid, other=1.), tl.load(q_mass + at, valid, other=1.))
+    ratio = tl.where(q_d > 0, tl.minimum(p_d / tl.maximum(q_d, 1e-30), 1.), 1.)
+    if INDEXED:
+        ratio = tl.where(source >= 0, ratio, p_d)
     if HAS_GREEDY:
+        # Whatever q was, a greedy row accepts its one token and no other.
         token = tl.load(greedy + row, valid, other=-1)
-        p_d = tl.where(token >= 0, (draft == token).to(tl.float32), p_d)
-    ratio = p_d
-    if HAS_Q:
-        q_d = _kept(q, j.to(tl.int64) * q_pos_stride + seq * q_row_stride + draft, valid,
-                    tl.load(q_cutoff + at, valid, other=1.), tl.load(q_mass + at, valid, other=1.))
-        ratio = tl.where(q_d > 0, tl.minimum(p_d / tl.maximum(q_d, 1e-30), 1.), 1.)
+        ratio = tl.where(token >= 0, (draft == token).to(tl.float32), ratio)
     accept = tl.load(u + seq * u_stride + j, valid, other=0.) < ratio
     pos = tl.min(tl.where(valid & ~accept, j, K), 0)
     tl.store(accepted + seq, pos.to(tl.int64))
@@ -377,8 +444,8 @@ def _accept_kernel(probs, stride, cutoff, mass, greedy, drafts, drafts_stride,
 
 @triton.jit
 def _bonus_kernel(probs, stride, cutoff, mass, accepted, drafts, drafts_stride,
-                  q, q_pos_stride, q_row_stride, q_cutoff, q_mass, q_stride, seeds, best,
-                  K, VOCAB, HAS_Q: tl.constexpr, BLOCK: tl.constexpr):
+                  q, q_pos_stride, q_row_stride, q_cutoff, q_mass, q_stride, q_index, seeds,
+                  best, K, VOCAB, INDEXED: tl.constexpr, BLOCK: tl.constexpr):
     """Offer the token after a request's accepted drafts: from the residual
     ``max(p - q, 0)`` where a draft was rejected, from p when all were
     accepted. Residual offers outrank the others, so a residual that vanished
@@ -391,12 +458,14 @@ def _bonus_kernel(probs, stride, cutoff, mass, accepted, drafts, drafts_stride,
                     tl.load(mass + row))
     rank = tl.full([], 0, tl.int64)
     if pos < K:
-        if HAS_Q:
-            at = seq * q_stride + pos
-            residual = weights - _kept(q, pos * q_pos_stride + seq * q_row_stride + offs,
-                                       offs < VOCAB, tl.load(q_cutoff + at), tl.load(q_mass + at))
-        else:
-            residual = tl.where(offs == tl.load(drafts + seq * drafts_stride + pos), 0., weights)
+        source = tl.load(q_index + seq) if INDEXED else seq
+        q_row = tl.maximum(source, 0)
+        at = q_row * q_stride + pos
+        residual = weights - _kept(q, pos * q_pos_stride + q_row * q_row_stride + offs,
+                                   offs < VOCAB, tl.load(q_cutoff + at), tl.load(q_mass + at))
+        if INDEXED:
+            draft = tl.load(drafts + seq * drafts_stride + pos)
+            residual = tl.where(source >= 0, residual, tl.where(offs == draft, 0., weights))
         if tl.max(residual, 0) > 0:
             weights = residual
             rank = tl.full([], 1, tl.int64)
@@ -420,6 +489,21 @@ def _cutoff_mass_torch(probs, top_ks, top_ps):
             torch.where(keep, values, 0.).sum(1))
 
 
+def _count(probs, bins):
+    """The first pass over each of a few rows: ``(hists, sums, parts)``."""
+    rows, vocab = probs.shape
+    if rows > _SPLIT_ROWS:
+        return None, None, 0
+    parts = triton.cdiv(vocab, _PART_BLOCKS * _HIST_BLOCK)
+    hists = torch.empty((rows, parts, bins), dtype=torch.int32, device=probs.device)
+    sums = torch.empty((rows, parts), dtype=torch.float32, device=probs.device)
+    _count_kernel[(rows, parts)](
+        probs.view(torch.int16), probs.stride(0), hists, sums, vocab, ONE=_ONE[probs.dtype],
+        BF16=probs.dtype == torch.bfloat16, BINS=bins, BLOCK=_HIST_BLOCK,
+        PART_BLOCKS=_PART_BLOCKS)
+    return hists, sums, parts
+
+
 def cutoff_mass(probs, top_ks, top_ps):
     """``(cutoff, mass)`` (``[rows]``, f32) of each row of ``probs`` under its
     joint top-k / top-p limits. A top-k outside ``(0, vocab)`` or a top-p
@@ -430,8 +514,9 @@ def cutoff_mass(probs, top_ks, top_ps):
     cutoff = torch.empty(rows, dtype=torch.float32, device=probs.device)
     mass = torch.empty_like(cutoff)
     _cutoff_kernel[(rows,)](
-        probs.view(torch.int16), probs.stride(0), top_ks, top_ps, cutoff, mass, vocab,
-        ONE=_ONE[probs.dtype], BF16=probs.dtype == torch.bfloat16, BINS=_BINS, BLOCK=_HIST_BLOCK)
+        probs.view(torch.int16), probs.stride(0), *_count(probs, _BINS), top_ks, top_ps, cutoff,
+        mass, vocab, ONE=_ONE[probs.dtype], BF16=probs.dtype == torch.bfloat16, BINS=_BINS,
+        BLOCK=_HIST_BLOCK)
     return cutoff, mass
 
 
@@ -442,16 +527,18 @@ def cutoff_mass_draw(probs, top_ks, top_ps, seeds):
         return cutoff, mass, draw(probs, cutoff, seeds)
     cutoff = torch.empty(probs.shape[0], dtype=torch.float32, device=probs.device)
     mass = torch.empty_like(cutoff)
-    return cutoff, mass, _cutoff_draw(probs, top_ks, top_ps, seeds, (0, 0), cutoff, mass)
+    return cutoff, mass, _cutoff_draw(
+        probs, top_ks, top_ps, seeds, (0, 0), cutoff, mass, first=_count(probs, _DRAW_BINS))
 
 
-def _cutoff_draw(probs, top_ks, top_ps, seeds, key, cutoff=None, mass=None):
+def _cutoff_draw(probs, top_ks, top_ps, seeds, key, cutoff=None, mass=None,
+                 first=(None, None, 0)):
     rows, vocab = probs.shape
     tokens = torch.empty(rows, dtype=torch.int64, device=probs.device)
     _cutoff_draw_kernel[(rows,)](
-        probs.view(torch.int16), probs.stride(0), top_ks, top_ps, seeds, *key, cutoff, mass,
-        tokens, vocab, ONE=_ONE[probs.dtype], BF16=probs.dtype == torch.bfloat16,
-        BINS=_DRAW_BINS, BLOCK=_HIST_BLOCK, STATS=cutoff is not None)
+        probs.view(torch.int16), probs.stride(0), *first, top_ks, top_ps, seeds, *key, cutoff,
+        mass, tokens, vocab, ONE=_ONE[probs.dtype], BF16=probs.dtype == torch.bfloat16,
+        BINS=_DRAW_BINS, BLOCK=_HIST_BLOCK, PART_BLOCKS=_PART_BLOCKS, STATS=cutoff is not None)
     return tokens
 
 
@@ -492,11 +579,14 @@ def draw(probs, cutoff, seeds):
 @dataclass
 class ProposalDist:
     """The distributions q a draft chain drew from: ``probs`` ``[k, n,
-    vocab]`` before filtering, ``cutoff`` and ``mass`` ``[n, k]``."""
+    vocab]`` before filtering, ``cutoff`` and ``mass`` ``[n, k]``. ``index``
+    (or None: in order) names the row of each request an accept looks at, -1
+    for one whose drafts were certain: its argmax, not draws."""
 
     probs: torch.Tensor
     cutoff: torch.Tensor
     mass: torch.Tensor
+    index: Optional[torch.Tensor] = None
 
     @classmethod
     def zeros(cls, n, k, vocab, dtype, device):
@@ -505,7 +595,10 @@ class ProposalDist:
                    torch.zeros((n, k), dtype=torch.float32, device=device))
 
     def rows(self, start, stop, k=None):
-        """The first ``k`` positions of some rows, as views."""
+        """The first ``k`` positions of some requests, as views."""
+        if self.index is not None:
+            return ProposalDist(self.probs[:k], self.cutoff[:, :k], self.mass[:, :k],
+                                self.index[start:stop])
         return ProposalDist(self.probs[:k, start:stop], self.cutoff[start:stop, :k],
                             self.mass[start:stop, :k])
 
@@ -523,8 +616,19 @@ class ProposalDist:
 
     def at(self, drafts):
         """q of each draft token ``[n, k]``."""
-        weights = self.probs.gather(2, drafts.t().unsqueeze(-1)).squeeze(-1).t().float()
-        return torch.where(weights >= self.cutoff, weights / self.mass, 0.)
+        return self.dense(drafts).gather(2, drafts.unsqueeze(-1)).squeeze(-1)
+
+    def dense(self, drafts):
+        """q ``[n, k, vocab]`` of the requests that drew ``drafts``."""
+        index = self.index
+        rows = slice(None) if index is None else index.clamp_min(0)
+        cutoff, mass = self.cutoff[rows, :, None], self.mass[rows, :, None]
+        probs = self.probs[:, rows].transpose(0, 1).float()
+        q = torch.where(probs >= cutoff, probs / mass, 0.)
+        if index is None:
+            return q
+        certain = torch.zeros_like(q).scatter_(2, drafts.unsqueeze(-1), 1.)
+        return torch.where(index[:, None, None] >= 0, q, certain)
 
 
 def accept_and_draw(probs, cutoff, mass, greedy, drafts, q, u, seeds, accepted, tokens):
@@ -534,8 +638,7 @@ def accept_and_draw(probs, cutoff, mass, greedy, drafts, q, u, seeds, accepted, 
     per request, and ``greedy`` (or None) the one token of greedy rows (-1
     elsewhere). Writes the count of leading drafts accepted, each with
     probability ``min(1, p/q)``, into ``accepted``, and the token drawn after
-    them into ``tokens``. ``q`` is None when there are no drafts, or when each
-    was certain (its row's argmax, not a draw)."""
+    them into ``tokens``. ``q`` is None when there are no drafts."""
     n, k = drafts.shape
     if k == 0:
         accepted.zero_()
@@ -554,21 +657,20 @@ def _accept_on_cuda(probs, cutoff, mass, greedy, drafts, q, u, seeds, accepted, 
     n, k = drafts.shape
     vocab = probs.shape[1]
     drafts, u = _unit_stride(drafts), _unit_stride(u)
-    proposal = (None, 0, 0, None, None, 0)
-    if q is not None:
-        q_cutoff, q_mass = q.cutoff, q.mass
-        if q_cutoff.stride() != q_mass.stride() or q_cutoff.stride(-1) != 1:
-            q_cutoff, q_mass = q_cutoff.contiguous(), q_mass.contiguous()
-        proposal = (q.probs, q.probs.stride(0), q.probs.stride(1), q_cutoff, q_mass,
-                    q_cutoff.stride(0))
+    q_cutoff, q_mass = q.cutoff, q.mass
+    if q_cutoff.stride() != q_mass.stride() or q_cutoff.stride(-1) != 1:
+        q_cutoff, q_mass = q_cutoff.contiguous(), q_mass.contiguous()
+    proposal = (q.probs, q.probs.stride(0), q.probs.stride(1), q_cutoff, q_mass,
+                q_cutoff.stride(0))
+    indexed = q.index is not None
     # ``tokens`` collects the offers, then sheds their rank and score.
     _accept_kernel[(n,)](
         probs, probs.stride(0), cutoff, mass, greedy, drafts, drafts.stride(0), *proposal,
-        u, u.stride(0), accepted, tokens, k, HAS_GREEDY=greedy is not None, HAS_Q=q is not None,
+        u, u.stride(0), q.index, accepted, tokens, k, HAS_GREEDY=greedy is not None, INDEXED=indexed,
         BLOCK_K=triton.next_power_of_2(k))
     _bonus_kernel[(n, triton.cdiv(vocab, _ROW_BLOCK))](
         probs, probs.stride(0), cutoff, mass, accepted, drafts, drafts.stride(0), *proposal,
-        seeds, tokens, k, vocab, HAS_Q=q is not None, BLOCK=_ROW_BLOCK)
+        q.index, seeds, tokens, k, vocab, INDEXED=indexed, BLOCK=_ROW_BLOCK)
     tokens.bitwise_and_(0x7FFFFFFF)
 
 
@@ -576,22 +678,15 @@ def _accept_and_draw_torch(probs, cutoff, mass, greedy, drafts, q, u, accepted, 
     n, k = drafts.shape
     p = torch.where(probs >= cutoff[:, None], probs / mass[:, None], 0.).float().view(n, k + 1, -1)
     p_d = p[:, :k].gather(2, drafts.unsqueeze(-1)).squeeze(-1)
+    q_d = q.at(drafts)
+    ratio = torch.where(q_d > 0, (p_d / q_d.clamp_min(1e-30)).clamp_max(1.0), 1.)
     if greedy is not None:
         best = greedy.view(n, k + 1)[:, :k]
-        p_d = torch.where(best >= 0, (drafts == best).float(), p_d)
-    ratio = p_d
-    if q is not None:
-        q_d = q.at(drafts)
-        ratio = torch.where(q_d > 0, (p_d / q_d.clamp_min(1e-30)).clamp_max(1.0), 1.)
+        ratio = torch.where(best >= 0, (drafts == best).float(), ratio)
     accepted.copy_(torch.cumprod((u < ratio).to(torch.int32), dim=1).sum(dim=1))
     index = torch.arange(n, device=probs.device)
     p = p[index, accepted]
     pos = accepted.clamp(max=k - 1)
-    if q is None:
-        residual = p.scatter(1, drafts[index, pos, None], 0.)
-    else:
-        y = q.probs[pos, index].float()
-        q_row = torch.where(y >= q.cutoff[index, pos, None], y / q.mass[index, pos, None], 0.)
-        residual = (p - q_row).clamp_min(0)
+    residual = (p - q.dense(drafts)[index, pos]).clamp_min(0)
     residual = torch.where((residual.sum(1) > 0)[:, None] & (accepted < k)[:, None], residual, p)
     tokens.copy_(torch.multinomial(residual, 1).squeeze(1))

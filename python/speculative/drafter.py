@@ -45,6 +45,8 @@ class DraftRequest:
     # Stages the rows' facts for a graph bucket and returns the GPU prep;
     # ``None``: the rows are the staged step's verify rows.
     prepare: Optional[Callable] = None
+    # ``(temps, top_ks, top_ps)`` of the rows; ``None`` as for ``prepare``.
+    sampling: Optional[tuple] = None
 
 
 @dataclass
