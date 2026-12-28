@@ -22,6 +22,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::backend::EngineReady;
+use crate::cpu_bind::Cpus;
 
 /// Grace period for the workers after SIGTERM.
 const STOP_GRACE: Duration = Duration::from_secs(30);
@@ -114,6 +115,10 @@ impl Launcher {
         };
         // Dropped, and so stopped, once the workers are ready or failed.
         let _prefetch = crate::prefetch::start(&self.model_path, &self.engine_args);
+        let cpus = Cpus::for_workers(topology.num_workers);
+        if let Some(cpus) = &cpus {
+            info!("workers run on one CPU socket: {} CPUs from CPU {}", cpus.len(), cpus.first());
+        }
         let mut children: Vec<Child> = Vec::with_capacity(topology.num_workers);
         let mut group = 0;
         for index in 0..topology.num_workers {
@@ -131,6 +136,10 @@ impl Launcher {
             }
             if let Some(checkpoint) = &checkpoint {
                 checkpoint.set_library_path(&mut command);
+            }
+            if let Some(cpus) = cpus.clone() {
+                // SAFETY: `bind` only makes a system call.
+                unsafe { command.pre_exec(move || cpus.bind()) };
             }
             let spawned = command
                 .stdout(Stdio::piped())
