@@ -127,7 +127,7 @@ class CudaGraphMixin:
             warmup_per_bucket = False
         # In DP+EP every group captures each bucket with a uniform global batch
         # (``dp_size * size``): publish ``[size] * dp_size`` so the MoE layer's
-        # gather/all-reduce is baked at the right static shape (SGLang MAX_LEN).
+        # gather and output reduction use the right static shape (SGLang MAX_LEN).
         dp_size = get_dp_size() if is_dp_attn() else 1
 
         def _set_dp_counts(size: int) -> None:

@@ -164,10 +164,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         Attention already ran data-parallel (this replica holds only its own
         tokens). The routed experts are EP-sharded across the whole DP/TP group,
         so the routed core all-gathers the global batch, runs the local shard,
-        EP-all-reduces, and slices this replica's rows back out (see
+        and reduces the contributions for this replica's rows (see
         :func:`dp_ep_moe_routed`). The dense shared expert runs on local tokens;
         under TP its ``down_proj`` was built with ``reduce_results=False`` so we
-        sum its partials over the TP subgroup here (the routed leg's EP all-reduce
+        sum its partials over the TP subgroup here (the routed leg's EP reduction
         replaces the block's usual trailing TP all-reduce).
         """
         num_tokens = hidden_states.shape[0]

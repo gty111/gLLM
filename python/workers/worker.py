@@ -426,8 +426,8 @@ class Worker(TorchProfilerMixin):
 
         Every replica schedules its *own* shard independently, so the batches
         (and even whether a replica has any work) differ per replica. But the
-        MoE layers run a collective (all-gather + all-reduce) over the whole DP
-        group, so all replicas must enter -- and stay in -- the forward
+        EP MoE layers gather inputs and reduce outputs across replicas,
+        so all replicas must enter -- and stay in -- the forward
         together. We enforce that with a single unconditional all-gather of the
         per-replica token count each iteration.
 
@@ -448,7 +448,7 @@ class Worker(TorchProfilerMixin):
           group publishes one common bucket (the smallest captured bucket
           ``>= max`` over the groups) so the global MoE batch is a static
           ``dp_size * bucket`` (SGLang's MAX_LEN mode) that the captured
-          gather/all-reduce can replay.
+          gather and output reduction can replay.
         * **Any prefill / mixed / bucket-miss** -> eager, variable-length
           gather (SGLang's SUM_LEN mode); no graph. Idle groups publish their
           1-token dummy size.

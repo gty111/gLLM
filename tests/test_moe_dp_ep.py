@@ -9,7 +9,7 @@ from torch import nn
 from gllm.distributed import parallel_state as ps
 from gllm.layers.fused_allreduce_norm import defer_reduce, link_fused_reduces
 from gllm.layers.moe import determine_expert_map
-from gllm.models import deepseek_v2, mixtral, qwen2_moe
+from gllm.models import deepseek_v2, mixtral, qwen2_moe, utils
 from gllm.models.weight_utils import load_fused_w13_per_expert, load_w2_per_expert
 
 pytestmark = pytest.mark.core
@@ -22,6 +22,38 @@ class _Experts(nn.Module):
 
     def forward(self, hidden_states, router_logits):
         return hidden_states
+
+
+@pytest.mark.parametrize("counts", [None, [3, 3]])
+def test_dp_ep_chunked_routes_reduce_once(monkeypatch, counts):
+    """Both graph warmup and real batches reduce after joining the chunks."""
+    monkeypatch.setattr(ps, "_DP_SIZE", 2)
+    monkeypatch.setattr(ps, "_DP_RANK", 1)
+    monkeypatch.setattr(ps, "_TP_SIZE", 1)
+    monkeypatch.setattr(ps, "_USE_EP", True)
+    monkeypatch.setattr(ps, "_DP_FWD_COUNTS", counts)
+    monkeypatch.setenv("GLLM_FUSED_MOE_CHUNK_SIZE", "4")
+    rows = torch.arange(24, dtype=torch.float32).view(6, 4)
+    calls = []
+
+    def gather(out, local, group):
+        torch.testing.assert_close(local, rows[3:])
+        out.copy_(rows)
+
+    def experts(hidden_states, router_logits):
+        calls.append(len(hidden_states))
+        return hidden_states + router_logits
+
+    def scatter(out, packed, group):
+        calls.append("reduce")
+        torch.testing.assert_close(packed, rows * 2)
+        out.copy_(packed[3:] + 1)
+
+    monkeypatch.setattr(ps.dist, "all_gather_single", gather)
+    monkeypatch.setattr(ps.dist, "reduce_scatter_single", scatter)
+    result = utils.dp_ep_moe_routed(experts, nn.Identity(), rows[3:], 3)
+    torch.testing.assert_close(result, rows[3:] * 2 + 1)
+    assert calls == [4, 2, "reduce"]
 
 
 @pytest.mark.parametrize(
