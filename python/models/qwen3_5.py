@@ -50,7 +50,6 @@ import torch
 from torch import nn
 
 from gllm.distributed.parallel_state import (
-    get_dp_size,
     get_pp_layers,
     get_pp_size,
     get_tp_rank,
@@ -1489,11 +1488,11 @@ class Qwen3_5Model(nn.Module):
 
         Pure-text requests are packed in InputData query order. The caller
         splits the owned taps with the same query offsets; the leading one
-        dimension is retained for the draft context interface. TP=PP=DP=1;
+        dimension is retained for the draft context interface. TP=PP=1;
         this does not select accepted rows or advance any draft history.
         """
-        if (get_tp_size(), get_pp_size(), get_dp_size()) != (1, 1, 1):
-            raise ValueError("Qwen3.5 hidden taps require TP=PP=DP=1")
+        if (get_tp_size(), get_pp_size()) != (1, 1):
+            raise ValueError("Qwen3.5 hidden taps require TP=PP=1")
         if not input_data.seqs or any(
             seq.mm_contents is not None for seq in input_data.seqs
         ):
@@ -1535,8 +1534,8 @@ class Qwen3_5Model(nn.Module):
         ``layer_ids`` order, as in :meth:`forward_with_hidden_taps`.
         """
         layer_ids = tuple(layer_ids)
-        if (get_tp_size(), get_pp_size(), get_dp_size()) != (1, 1, 1):
-            raise ValueError("Qwen3.5 hidden taps require TP=PP=DP=1")
+        if (get_tp_size(), get_pp_size()) != (1, 1):
+            raise ValueError("Qwen3.5 hidden taps require TP=PP=1")
         if (
             not layer_ids or len(set(layer_ids)) != len(layer_ids)
             or any(not self.start_layer <= i < self.end_layer for i in layer_ids)

@@ -140,9 +140,10 @@ class EngineConfig:
         if backend == "mtp" and self.mtp_enabled is False:
             raise ValueError("mtp conflicts with mtp_enabled=False")
         if backend == "dspark":
-            # Target hidden taps (the draft's input) are single-GPU for now.
+            # Target hidden taps (the draft's input) come from one GPU for now,
+            # which a DP replica of the whole model is.
             required = {
-                "tp_size": 1, "pp_size": 1, "dp_size": 1,
+                "tp_size": 1, "pp_size": 1,
                 "schedule_method": "chunked_prefill", "load_format": "auto",
             }
             for name, value in required.items():

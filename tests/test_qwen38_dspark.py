@@ -685,7 +685,7 @@ def test_target_taps_reject_unsupported_parallelism_before_forward(monkeypatch, 
 
     wrapper, model, data = _target_tap_fixture()
     monkeypatch.setattr(qwen3_5, f"get_{dimension}_size", lambda: 2)
-    with pytest.raises(ValueError, match="TP=PP=DP=1"):
+    with pytest.raises(ValueError, match="TP=PP=1"):
         wrapper.forward_with_hidden_taps(data, target_layer_ids=(5,))
     assert all(layer.calls == 0 for layer in model.layers)
 

@@ -39,12 +39,12 @@ def load_dspark_draft(
     BF16 embedding/head and FP32 temporal/BF16 conv configuration are required
     here; no second tokenizer, embedding, or LM head is constructed.
     """
-    from gllm.distributed.parallel_state import get_dp_size, get_pp_size, get_tp_size
+    from gllm.distributed.parallel_state import get_pp_size, get_tp_size
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
     from gllm.models.qwen38_dspark import Qwen38DSpark, Qwen38DSparkConfig
 
-    if (get_tp_size(), get_pp_size(), get_dp_size()) != (1, 1, 1):
-        raise ValueError("DSpark requires TP=PP=DP=1")
+    if (get_tp_size(), get_pp_size()) != (1, 1):
+        raise ValueError("DSpark requires TP=PP=1")
     text = getattr(target, "language_model", target)
     if not isinstance(text, Qwen3_5ForCausalLM) or getattr(text, "mtp", None) is not None:
         raise ValueError("DSpark requires a Qwen3.5 text target without an MTP head")
