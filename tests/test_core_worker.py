@@ -253,7 +253,7 @@ class _Runner:
         self.next_tokens_bufs = [torch.zeros(64, dtype=torch.long) for _ in range(4)]
         self._buf = 0
         self.freed = []
-        # Graph bucket per forward (DP attention), and filler steps run.
+        # What the DP replicas run, per forward, and filler steps run.
         self.forwards = []
         self.dummies = 0
 
@@ -424,12 +424,12 @@ class _Runner:
         seqs = [Request(i, [1, 2], [], output_len=1) for i in range(size)]
         return seqs, ([1] * size, [[2]] * size)
 
-    def run_batch_async(self, dp_padded_size=None):
+    def run_batch_async(self, dp=None):
         seqs = self.input_data.seqs
         rows = self.future_map.rows
         assert rows is not None and len(rows) == len(seqs)
         self.future_map.rows = None
-        self.forwards.append(dp_padded_size)
+        self.forwards.append(dp)
         buf = self._buf
         if rows == [-1]:
             # A DP filler step: the dummy page, and a sample nobody reads.
@@ -508,7 +508,7 @@ class _FirstStage(_Runner):
         self.uses_mrope = False
         self.pending_bufs = deque()
 
-    def run_batch_async(self):
+    def run_batch_async(self, dp=None):
         seqs = self.input_data.seqs
         rows, self.future_map.rows = self.future_map.rows, None
         assert rows is not None and len(rows) == len(seqs)
@@ -535,7 +535,7 @@ class _LastStage(_Runner):
         self.steps = 0
         self.logprobs = False
 
-    def run_batch_async(self):
+    def run_batch_async(self, dp=None):
         seqs = self.input_data.seqs
         rows, self.future_map.rows = self.future_map.rows, None
         assert rows is not None and len(rows) == len(seqs)
@@ -880,20 +880,23 @@ def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path):
     mr = w.model_runner
     joined, others = [], [True]
 
-    def dp_join(tokens, decode, idle):
+    def dp_join(tokens, decodes, prefills, idle):
         joined.append((tokens, idle))
         if not (tokens or others[0]):
             return None, idle
-        return ([max(tokens, 1), 4], 8 if decode else None), False
+        return [(tokens, decodes, prefills) if tokens else (1, 1, 0), (4, 4, 0)], False
 
     w.dp_join = dp_join
     for _ in range(5):
         w.loop.step(w)
-    assert mr.dummies == 5 and joined == [(0, True)] * 5 and mr.forwards == [8] * 5
+    assert mr.dummies == 5 and joined == [(0, True)] * 5 and mr.forwards == [[(1, 1, 0), (4, 4, 0)]] * 5
     specs = workload(4, num_requests=8)
     aborts = _run(w, specs)
-    # One forward per barrier, with its bucket only for pure decode.
-    assert len(joined) == len(mr.forwards) and None in mr.forwards
+    # One forward per barrier, told what every replica runs.
+    assert len(joined) == len(mr.forwards)
+    own = [step[0] for step in mr.forwards]
+    assert any(prefills for _, _, prefills in own)
+    assert all(tokens >= decodes + prefills > 0 for tokens, decodes, prefills in own)
     fillers = mr.dummies
     others[0] = False
     for _ in range(3):

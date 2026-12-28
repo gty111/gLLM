@@ -8,7 +8,7 @@ import torch
 import gllm.runtime.model_runner as model_runner_module
 from gllm.entrypoints.cli_args import engine_argv
 from gllm.entrypoints.cli_args import add_runtime_args
-from gllm.runtime.model_runner import ModelRunner
+from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 from gllm.runtime.graph_capture import GraphBuckets, GraphRecording, PausedGC
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner, piecewise_dynamic_tensor
 
@@ -230,6 +230,30 @@ def test_pipeline_stage_replays_hidden_states_and_residual():
     # The stage's output buffers are its own, not the received activations.
     assert not {t.data_ptr() for t in runner.static_inputs} & {
         t.data_ptr() for t in runner.static_outputs}
+
+
+def test_dp_replicas_choose_one_graph_from_the_same_rows():
+    """Every replica replays the same graph or none does: a pure decode step
+    of all of them the decode graph, else a piecewise bucket that takes each
+    replica's rows."""
+    runner = PiecewiseGraphRunner(None, [8, 16, 32])
+    runner.size_to_graph = {8: object(), 16: object(), 32: object()}
+    layout = SimpleNamespace(fits=lambda bucket, tokens, decodes, prefills: prefills <= 2)
+    runner.mixed_graph = layout
+    mr = SimpleNamespace(
+        decode_graphs=GraphBuckets({4: object()}),
+        _piecewise_generic_on=True, _piecewise_runner=runner,
+    )
+    plan = lambda *rows: OverlapModelRunner.plan_dp_step(mr, rows)
+    idle = (1, 1, 0)
+    assert plan((3, 3, 0), idle) == ("decode", 4)
+    assert plan((6, 6, 0), idle) == ("piecewise", 8)
+    assert plan((3, 3, 0), (20, 0, 1)) == plan((20, 0, 1), (3, 3, 0)) == ("piecewise", 32)
+    assert plan((20, 0, 3), idle) is None  # too many prefill rows for one replica
+    assert plan((1, 0, 1), idle) is None  # a lone one-token prompt
+    assert plan((33, 0, 1), idle) is None
+    mr._piecewise_generic_on = False
+    assert plan((20, 0, 1), idle) is None
 
 
 def _backend_validation_runner(requested):

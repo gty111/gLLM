@@ -11,6 +11,7 @@ from gllm.distributed.parallel_state import (
     tensor_model_parallel_all_reduce,
 )
 from gllm import _custom_ops as ops
+from gllm.layers.moe.batch_rows import moe_batch_rows
 from gllm.layers.moe.fused_moe_triton.fused_moe import (
     fused_experts,
     get_config_dtype_str,
@@ -76,7 +77,8 @@ class FusedMoEMethod(torch.nn.Module):
         if runtime is None:
             return None
         buffers = runtime.buffers
-        workspace_tokens = buffers.max_tokens
+        batch_rows = moe_batch_rows(buffers.token_sizes)
+        workspace_tokens = batch_rows[-1]
         key = (
             workspace_tokens,
             x.shape[-1],
@@ -92,7 +94,7 @@ class FusedMoEMethod(torch.nn.Module):
             global_num_experts,
             use_fp8_w8a8,
             tuple(block_shape or ()),
-            buffers.token_sizes,
+            tuple(batch_rows),
         )
         # Piecewise segments and transformer layers replay serially on one
         # stream. A shape-compatible MoE scratch allocation can therefore be
@@ -117,7 +119,7 @@ class FusedMoEMethod(torch.nn.Module):
                 global_num_experts=global_num_experts,
                 config_dtype=config_dtype,
                 block_shape=block_shape,
-                token_counts=buffers.token_sizes,
+                token_counts=batch_rows,
             )
             buffers.workspaces[key] = workspace
         return workspace

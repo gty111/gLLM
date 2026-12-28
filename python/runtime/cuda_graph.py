@@ -16,11 +16,13 @@ from logger import logger
 from gllm._worker import Request
 from gllm.distributed import get_custom_allreduce
 from gllm.distributed.parallel_state import (
+    DpPadding,
     get_dp_size,
     is_dp_attn,
     is_first_pp_rank,
     set_dp_forward_counts,
 )
+from gllm.layers.moe import FusedMoE
 from gllm.layers.quantization.fp8 import fp8_backend_requires_bucket_warmup
 from gllm.runtime.graph_capture import (
     PausedGC,
@@ -85,6 +87,8 @@ class CudaGraphMixin:
         capture_ctx = car.capture() if car is not None else _nullcontext()
         pool = torch.cuda.graph_pool_handle()
         release_capture_scratch()
+        if is_dp_attn():
+            self._dp_padding = self._make_dp_padding()
         try:
             with PausedGC(), capture_ctx, torch.cuda.stream(stream):
                 if self._full_cuda_graph_on:
@@ -109,6 +113,22 @@ class CudaGraphMixin:
         if torch.distributed.is_initialized():
             torch.distributed.barrier(device_ids=[torch.cuda.current_device()])
 
+    def _make_dp_padding(self) -> Optional[DpPadding]:
+        expert_map = next(
+            (m.expert_map for m in self.model.modules() if isinstance(m, FusedMoE)), None
+        )
+        sizes = list(self.capture_sizes) if self._full_cuda_graph_on else []
+        if self._piecewise_runner is not None:
+            sizes += self._piecewise_runner.capture_sizes
+        if expert_map is None or not sizes:
+            return None
+        return DpPadding(max(sizes), expert_map)
+
+    def _set_dp_capture(self, size: int) -> None:
+        """Every replica captures a bucket with a uniform global batch, so the
+        MoE layer's gather and output reduction get static shapes."""
+        set_dp_forward_counts([size] * get_dp_size(), self._dp_padding)
+
     def _capture_decode_graphs(self, pool) -> None:
         # Some FP8 backends (DeepGEMM, and FlashInfer's swapAB for M<32) JIT-
         # compile a distinct kernel per decode M-bucket on first use, which is
@@ -120,9 +140,7 @@ class CudaGraphMixin:
             if self.uses_mrope:
                 self.input_data.set_mrope_position(torch.zeros((3, size), device="cpu"))
             if is_dp_attn():
-                # Every group captures each bucket with a uniform global batch,
-                # so the MoE layer's gather and output reduction get static shapes.
-                set_dp_forward_counts([size] * get_dp_size())
+                self._set_dp_capture(size)
             if warmup:
                 self.forward()
             self.decode_graphs.capture(size, self.forward, pool)
@@ -149,11 +167,13 @@ class CudaGraphMixin:
             # shaped activation. Skip token embedding, multimodal prep,
             # and backend metadata construction for the synthetic row.
             self.input_data.stage_and_set_input([seq], ([0], [[1] * bucket]))
+            if is_dp_attn():
+                self._set_dp_capture(bucket)
             inputs = self._stage_inputs(bucket)
             for value in inputs:
                 value.zero_()
             runner.capture_bucket(self.input_data, *inputs)
-            if follower is None and self._drafter is not None:
+            if follower is None and self._drafter is not None and not is_dp_attn():
                 follower = self._drafter.follow_piecewise(runner) or False
             if follower:
                 # The draft head's KV refresh, replayed right after.
@@ -178,6 +198,9 @@ class CudaGraphMixin:
         gdn_layers = [m for m in self.model.modules() if hasattr(m, "_forward_core_graph")]
         gdn = (
             bool(gdn_layers)
+            # Its checkpoint offsets can refuse a step the other DP replicas
+            # have already agreed to replay.
+            and not is_dp_attn()
             and all(m.supports_gdn_graph for m in gdn_layers)
             and getattr(data, "recurrent_state_slot_per_seq", None) is not None
             and (not self.mtp_enabled or getattr(data, "ssm_block_table_2d", None) is not None)
@@ -202,7 +225,7 @@ class CudaGraphMixin:
                 logger.info("Mixed steps: eager %s", ", ".join(eager))
             return None
         width = 1
-        if self.mtp_enabled:
+        if self.mtp_enabled and not is_dp_attn():
             width += int(getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
         layout = MixedGraphLayout(
             max_tokens=max_tokens,
@@ -278,9 +301,9 @@ class CudaGraphMixin:
         """
         return self._piecewise_generic_on and self._run_piecewise_forward(num_tokens)
 
-    def _run_piecewise_forward(self, num_tokens: int) -> bool:
+    def _run_piecewise_forward(self, num_tokens: int, bucket: Optional[int] = None) -> bool:
         """:meth:`_run_generic_piecewise_forward`, whatever batches the
-        configuration sends there."""
+        configuration sends there, on ``bucket`` if one is given."""
         runner = self._piecewise_runner
         if runner is None or num_tokens <= 0 or not runner.can_run(num_tokens):
             return False
@@ -295,7 +318,7 @@ class CudaGraphMixin:
         else:
             inputs = self._stage_inputs(num_tokens)
         with torch.profiler.record_function("gllm::generic_piecewise_forward"):
-            output = runner.run(self.input_data, *inputs)
+            output = runner.run(self.input_data, *inputs, bucket=bucket)
         if output is None:
             return False
         self._store_output(output, num_tokens)

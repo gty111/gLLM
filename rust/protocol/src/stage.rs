@@ -8,13 +8,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{LogprobRow, PromptLogprob, Register};
 
-/// How every replica of a DP group runs one step: each replica's token count
-/// and, when all of them replay a CUDA graph, its bucket.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub struct DpStep {
-    pub counts: Vec<i64>,
-    pub padded: Option<i64>,
-}
+/// What every replica of a DP group runs in one step: its tokens, decode rows
+/// and prefill rows. Each rank decides from it which graph they all replay.
+pub type DpStep = Vec<(i64, i64, i64)>;
 
 /// A command every rank of a replica runs.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -89,7 +85,7 @@ mod tests {
             repetition_penalty: 1.1,
             structured: None,
         };
-        let dp = DpStep { counts: vec![4, 1], padded: Some(8) };
+        let dp: DpStep = vec![(40, 2, 1), (1, 1, 0)];
         for msg in [
             StageMessage::Step(Step {
                 plan: vec![1, 0, 255],

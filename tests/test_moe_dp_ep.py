@@ -9,6 +9,7 @@ from torch import nn
 from gllm.distributed import parallel_state as ps
 from gllm.layers.fused_allreduce_norm import defer_reduce, link_fused_reduces
 from gllm.layers.moe import determine_expert_map
+from gllm.layers.moe.batch_rows import moe_batch_rows
 from gllm.models import deepseek_v2, mixtral, qwen2_moe, utils
 from gllm.models.weight_utils import load_fused_w13_per_expert, load_w2_per_expert
 
@@ -54,6 +55,33 @@ def test_dp_ep_chunked_routes_reduce_once(monkeypatch, counts):
     result = utils.dp_ep_moe_routed(experts, nn.Identity(), rows[3:], 3)
     torch.testing.assert_close(result, rows[3:] * 2 + 1)
     assert calls == [4, 2, "reduce"]
+
+
+def test_padding_rows_route_to_other_ranks(monkeypatch):
+    """A captured step's padding rows reach no expert of this rank, and real
+    rows keep their logits."""
+    monkeypatch.setattr(ps, "_DP_SIZE", 2)
+    # Four experts; this rank holds the last two.
+    padding = ps.DpPadding(8, torch.tensor([-1, -1, 0, 1]))
+    logits = torch.arange(32, dtype=torch.float32).view(8, 4)
+    padding.set([3, 4], 4)
+    masked = padding.apply(logits)
+    real = [0, 1, 2, 4, 5, 6, 7]
+    torch.testing.assert_close(masked[real], logits[real])
+    assert sorted(masked[3].topk(2).indices.tolist()) == [0, 1]
+    # The next step leaves no trace of this one.
+    padding.set([1, 1], 1)
+    torch.testing.assert_close(padding.apply(logits[:2]), logits[:2])
+
+
+def test_scratch_covers_every_replica(monkeypatch):
+    monkeypatch.setenv("GLLM_FUSED_MOE_CHUNK_SIZE", "1024")
+    monkeypatch.setattr(ps, "_USE_EP", True)
+    monkeypatch.setattr(ps, "_DP_SIZE", 1)
+    assert moe_batch_rows([64, 256]) == [64, 256]
+    monkeypatch.setattr(ps, "_DP_SIZE", 2)
+    # 2 x 768 rows run as one chunk of 1024 and one of 512.
+    assert moe_batch_rows([64, 256, 768]) == [128, 512, 1024]
 
 
 @pytest.mark.parametrize(

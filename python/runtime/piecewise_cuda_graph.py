@@ -373,6 +373,20 @@ class PiecewiseGraphRunner:
     def can_run(self, num_tokens: int) -> bool:
         return self.bucket_for(num_tokens) is not None
 
+    def fits(self, steps) -> bool:
+        """Whether one captured bucket holds each of ``steps``, given as
+        ``(tokens, decode rows, prefill rows)``, so that :meth:`run` takes it
+        with that bucket."""
+        bucket = self.bucket_for(max(tokens for tokens, _, _ in steps))
+        if bucket not in self.size_to_graph:
+            return False
+        layout = self.mixed_graph
+        # ``prepare`` leaves a batch of one-token prompts to the eager path.
+        return layout is None or all(
+            (decodes or tokens > prefills) and layout.fits(bucket, tokens, decodes, prefills)
+            for tokens, decodes, prefills in steps
+        )
+
     def _static_like(self, value: torch.Tensor) -> torch.Tensor:
         return torch.zeros(
             (self.capture_sizes[-1], *value.shape[1:]), dtype=value.dtype, device=value.device
@@ -440,11 +454,13 @@ class PiecewiseGraphRunner:
         return graph.rows(n)
 
     @torch.inference_mode()
-    def run(self, input_data, *inputs: torch.Tensor):
-        """Replay the bucket holding ``inputs``; ``None`` means the caller must
-        run eagerly. A forward without output returns ``True``."""
+    def run(self, input_data, *inputs: torch.Tensor, bucket: Optional[int] = None):
+        """Replay ``bucket``, by default the smallest holding ``inputs``;
+        ``None`` means the caller must run eagerly. A forward without output
+        returns ``True``."""
         n = int(inputs[0].shape[0])
-        bucket = self.bucket_for(n)
+        if bucket is None:
+            bucket = self.bucket_for(n)
         if bucket is None:
             return None
         graph = self.size_to_graph.get(bucket)

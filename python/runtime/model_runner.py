@@ -22,6 +22,7 @@ from gllm.distributed.parallel_state import (
     is_first_pp_rank,
     is_last_pp_rank,
     is_output_rank,
+    set_dp_forward_counts,
     recv_pp_data_async,
     recv_pp_tokens_from_last_stage,
     send_pp_data_async,
@@ -779,9 +780,9 @@ class ModelRunner(
         # behavior by enabling them only for MTP mixed forwards; explicit True
         # promotes the same runner to ordinary prefill and mixed batches.
         # Pipeline stages exchange activations outside the forward and see the
-        # same rows, so each runs its own graphs. DP replicas gather MoE
-        # batches inside the forward and would have to agree on a bucket, so
-        # they stay eager.
+        # same rows, so each runs its own graphs. DP replicas gather their MoE
+        # batches inside the forward, so they agree on a bucket first
+        # (``plan_dp_step``).
         piecewise_requested = (
             self.mtp_enabled
             if self._piecewise_cuda_graph_cfg is None
@@ -795,11 +796,14 @@ class ModelRunner(
             piecewise_requested
             and piecewise_model_supported
             and not self.disable_cuda_graph
-            and not is_dp_attn()
         )
         self._piecewise_generic_on = (
             self._piecewise_cuda_graph_on and self._piecewise_cuda_graph_cfg is True
         )
+        if is_dp_attn():
+            # Speculation is off, so only ordinary steps could use them.
+            self._piecewise_cuda_graph_on = self._piecewise_generic_on
+        self._dp_padding = None
         if (
             piecewise_requested
             and not self.disable_cuda_graph
@@ -1451,33 +1455,69 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         self._next_tokens_buf_idx = (idx + 1) % self._num_output_bufs
         return idx
 
-    def _run_forward_on_stream(
-        self, num_cal_tokens: int, dp_padded_size: Optional[int] = None
-    ) -> int:
-        # DP+EP replays the bucket the driver agreed on for all groups, so the
-        # captured global ``dp_size * bucket`` MoE batch matches; without one
-        # (prefill / mixed / bucket miss) it runs eagerly, never on a bucket
-        # picked locally.
-        bucket = dp_padded_size
-        if not is_dp_attn() and self.check_decode_batch():
+    def _run_forward_on_stream(self, num_cal_tokens: int, dp=None) -> int:
+        if dp is not None:
+            return self._run_dp_forward(num_cal_tokens, dp)
+        bucket = None
+        if self.check_decode_batch():
             bucket = self.decode_graphs.bucket_for(num_cal_tokens)
         if bucket is not None:
-            num_cal_tokens = self.input_data.pad_for_cuda_graph(bucket)
-            self.decode_graphs[bucket].replay()
-        elif is_dp_attn() or not self._run_generic_piecewise_forward(num_cal_tokens):
+            return self._replay_decode(bucket)
+        if not self._run_generic_piecewise_forward(num_cal_tokens):
             self.forward()
+        return num_cal_tokens
+
+    def _replay_decode(self, bucket: int) -> int:
+        num_cal_tokens = self.input_data.pad_for_cuda_graph(bucket)
+        self.decode_graphs[bucket].replay()
+        return num_cal_tokens
+
+    def plan_dp_step(self, rows):
+        """Which graph the DP replicas replay for a step: ``("decode",
+        bucket)``, ``("piecewise", bucket)``, or ``None`` to run eagerly.
+
+        ``rows`` is each replica's ``(tokens, decode rows, prefill rows)``.
+        The captured MoE collectives have a bucket's fixed shape and may use
+        buffers NCCL registered for that very graph, so every replica has to
+        replay the same one: the decision depends on nothing but ``rows``.
+        """
+        widest = max(tokens for tokens, _, _ in rows)
+        if not any(prefills for _, _, prefills in rows):
+            bucket = self.decode_graphs.bucket_for(widest)
+            if bucket is not None:
+                return "decode", bucket
+        if self._piecewise_generic_on and self._piecewise_runner.fits(rows):
+            return "piecewise", self._piecewise_runner.bucket_for(widest)
+        return None
+
+    def _run_dp_forward(self, num_cal_tokens: int, rows) -> int:
+        counts = [tokens for tokens, _, _ in rows]
+        graph = self.plan_dp_step(rows)
+        if graph is None:
+            # Each replica's exact rows, gathered at their real lengths.
+            set_dp_forward_counts(counts)
+            self.forward()
+            set_dp_forward_counts(None)
+            return num_cal_tokens
+        kind, bucket = graph
+        if self._dp_padding is not None:
+            self._dp_padding.set(counts, bucket)
+        if kind == "decode":
+            return self._replay_decode(bucket)
+        if not self._run_piecewise_forward(num_cal_tokens, bucket):
+            # Running eagerly here would leave the other replicas waiting in
+            # their graph's collectives.
+            raise RuntimeError(f"DP step {rows} did not run on piecewise bucket {bucket}")
         return num_cal_tokens
 
     @torch.inference_mode()
     def run_batch_async(
-        self, dp_padded_size: Optional[int] = None
+        self, dp: Optional[list] = None
     ) -> Tuple[Optional[torch.cuda.Event], int, List[int], int, Optional[int]]:
         """Launch one pipeline stage on ``forward_stream`` without host waits.
 
-        ``dp_padded_size`` (DP+EP only) forces the graph bucket agreed on by the
-        driver across all DP groups, keeping the captured MoE collectives'
-        shapes identical world-wide; ``None`` runs eager (prefill/mixed) or the
-        normal local bucket selection (non-DP).
+        ``dp`` (DP attention only) is what every replica runs this step, as
+        the replicas' barrier gathered it; see :meth:`plan_dp_step`.
         """
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         batch_size = len(self.input_data.seqs)
@@ -1543,9 +1583,7 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
             if self.use_mm:
                 self._fixup_vl_decode_embeddings()
 
-            num_cal_tokens = self._run_forward_on_stream(
-                num_cal_tokens, dp_padded_size=dp_padded_size
-            )
+            num_cal_tokens = self._run_forward_on_stream(num_cal_tokens, dp)
 
             if not is_last_pp_rank():
                 # The input metadata may be overwritten as soon as this stage's

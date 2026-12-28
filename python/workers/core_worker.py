@@ -53,7 +53,6 @@ from gllm.distributed.parallel_state import (
     is_first_pp_rank,
     is_last_pp_rank,
     is_output_rank,
-    set_dp_forward_counts,
 )
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
@@ -267,11 +266,11 @@ class CoreWorker(Worker):
     #
     # Each DP replica runs its own core on its own requests, but the MoE
     # layers run collectives over every replica. Every tick therefore joins
-    # one barrier that gathers each replica's token count: the replica that
+    # one barrier that gathers each replica's rows: the replica that
     # launches a step joins it from ``launch``; one that does not joins after
     # the tick and, if any other replica has work, runs a one-token filler
-    # step whose sample is discarded. The barrier also decides whether the
-    # whole world replays a CUDA graph and at which bucket.
+    # step whose sample is discarded. From the same rows every rank decides
+    # which CUDA graph, if any, all of them replay.
 
     def _retire_dummies(self, keep: int) -> None:
         """Filler steps share the runner's output buffers with real steps:
@@ -284,7 +283,7 @@ class CoreWorker(Worker):
     def _num_in_flight(self) -> int:
         return len(self._launched) if is_first_pp_rank() else len(self._in_flight)
 
-    def filler(self, counts, padded) -> None:
+    def filler(self, dp) -> None:
         """Launch a one-token step whose sample nobody reads."""
         mr = self.model_runner
         first = is_first_pp_rank()
@@ -294,7 +293,7 @@ class CoreWorker(Worker):
         # Slot 0 of ``last_token`` is never read: the filler samples into it.
         mr.future_map.set_rows([-1], mr.forward_stream)
         self._prepare_input()
-        copy_done = self._run_dp(mr, (counts, padded))[0]
+        copy_done = mr.run_batch_async(dp)[0]
         if first:
             self._dummies.append(copy_done)
         else:
@@ -307,17 +306,6 @@ class CoreWorker(Worker):
         mr = self.model_runner
         seqs, rows = mr.create_dummy_seqs(1)
         mr.input_data.stage_sequences(seqs, rows, num_decodes=1, stream=mr.forward_stream)
-
-    @staticmethod
-    def _run_dp(mr, dp):
-        if dp is None:
-            return mr.run_batch_async()
-        counts, padded = dp
-        set_dp_forward_counts(counts)
-        try:
-            return mr.run_batch_async(dp_padded_size=padded)
-        finally:
-            set_dp_forward_counts(None)
 
     def log_stats(self) -> None:
         core = self.core
@@ -444,7 +432,7 @@ class CoreWorker(Worker):
         mr.input_data.stage_plan(seqs, plan, step, num_decodes=num_decode)
         mr.future_map.set_rows_device(plan.view("req").tolist(), step.slots, mr.forward_stream)
         self._prepare_input()
-        copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, dp)
+        copy_done, batch_size, _, buf_idx, lp_k = mr.run_batch_async(dp)
         return _Launched(
             plan.step, copy_done, batch_size, buf_idx, lp_k, seqs,
             plan.view("samples").tolist(), *self._row_logprobs(plan),
@@ -598,7 +586,7 @@ class CoreWorker(Worker):
             mr.future_map.set_rows_device(
                 plan.view("req").tolist(), step.slots, mr.forward_stream)
             self._prepare_input()
-            copy_done, _, _, buf_idx, lp_k = self._run_dp(mr, dp)
+            copy_done, _, _, buf_idx, lp_k = mr.run_batch_async(dp)
         self._in_flight.append(copy_done)
         report = None
         tops, prompt_tops = plan.view("logprobs"), plan.view("prompt_logprobs")

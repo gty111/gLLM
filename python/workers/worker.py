@@ -21,7 +21,7 @@ from logger import logger
 
 from gllm.distributed import comm, wire
 from gllm.distributed.parallel_state import (
-    dp_all_gather_meta,
+    dp_all_gather_rows,
     get_pp_group,
     get_pp_size,
     get_rank,
@@ -407,52 +407,28 @@ class Worker(TorchProfilerMixin):
             ack.update(bytes=nbytes, seconds=elapsed)
         return ack
 
-    def dp_join(self, real_ntok: int, is_decode: bool, idle: bool = False):
-        """Cross-DP lockstep barrier: agree on who runs + the graph decision.
+    def dp_join(self, tokens: int, decodes: int, prefills: int, idle: bool = False):
+        """Cross-DP lockstep barrier: agree on who runs.
 
         Every replica schedules its *own* shard independently, so the batches
         (and even whether a replica has any work) differ per replica. But the
         EP MoE layers gather inputs and reduce outputs across replicas,
         so all replicas must enter -- and stay in -- the forward
-        together. We enforce that with a single unconditional all-gather of the
-        per-replica token count each iteration.
+        together. We enforce that with a single unconditional all-gather of
+        what each replica runs, once per iteration.
 
-        ``is_decode`` must mark this group's step as pure decode; idle groups
-        pass ``True`` so they don't veto the graph path (their 1-token dummy is
-        a decode step).
-
-        ``idle`` marks a group with nothing left to run (see
-        ``dp_all_gather_meta``). Returns ``(step, all_idle)``: ``step`` is
-        ``(counts_to_publish, padded_size)``, or ``None`` when no group has
-        tokens -- the caller then skips the forward in unison (a lone MoE
-        collective would hang). ``counts_to_publish`` is what
-        ``set_dp_forward_counts`` (and, under PP, the schedule payload) should
-        carry. The published counts tell each MoE layer how to size / slice the
-        gather, in two shapes:
-
-        * **Pure decode across *all* groups** -> the CUDA-graph path: every
-          group publishes one common bucket (the smallest captured bucket
-          ``>= max`` over the groups) so the global MoE batch is a static
-          ``dp_size * bucket`` (SGLang's MAX_LEN mode) that the captured
-          gather and output reduction can replay.
-        * **Any prefill / mixed / bucket-miss** -> eager, variable-length
-          gather (SGLang's SUM_LEN mode); no graph. Idle groups publish their
-          1-token dummy size.
+        ``idle`` marks a replica with nothing left to run (see
+        ``dp_all_gather_rows``). Returns ``(step, all_idle)``: ``step`` is each
+        replica's ``(tokens, decode rows, prefill rows)``, or ``None`` when no
+        replica has tokens -- the caller then skips the forward in unison (a
+        lone MoE collective would hang). A replica without work runs a
+        one-token decode filler and counts as such. Every rank decides from
+        these same rows how the step runs (``ModelRunner.plan_dp_step``).
         """
-        real_counts, decode_flags, all_idle = dp_all_gather_meta(real_ntok, is_decode, idle)
-        if sum(real_counts) == 0:
+        rows, all_idle = dp_all_gather_rows(tokens, decodes, prefills, idle)
+        if not any(row[0] for row in rows):
             return None, all_idle
-        # Idle replicas pad to a 1-token dummy so all kernels see >=1 token.
-        fwd_counts = [c if c > 0 else 1 for c in real_counts]
-        # Graph only when *every* group is a pure-decode (or idle-dummy) step
-        # and a common captured bucket covers the largest group.
-        padded_size = None
-        if all(bool(d) for d in decode_flags):
-            padded_size = self.model_runner.decode_graphs.bucket_for(max(fwd_counts))
-        counts_to_publish = (
-            [padded_size] * self.dp_size if padded_size is not None else fwd_counts
-        )
-        return (counts_to_publish, padded_size), all_idle
+        return [row if row[0] else (1, 1, 0) for row in rows], all_idle
 
     def handle_keyboardInterrupt(self):
         # Same rationale as ``handle_exception``: on shutdown do not call the

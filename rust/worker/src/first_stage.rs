@@ -107,7 +107,8 @@ impl StageRunner<'_, '_> {
         self.launched = true;
         let dp = if self.dp {
             let tokens = plan.qlen.iter().map(|&q| i64::from(q)).sum();
-            join(obj, tokens, plan.num_decode == plan.num_rows(), false)?.0
+            let prefills = plan.num_rows() - plan.num_decode;
+            join(obj, (tokens, plan.num_decode as i64, prefills as i64), false)?.0
         } else {
             None
         };
@@ -132,7 +133,6 @@ impl StageRunner<'_, '_> {
                 });
             }
         }
-        let dp = dp.map(|d| (d.counts, d.padded));
         obj.call_method1("launch", (py_plan, released, admitted, rows, encodes, dp)).map(|_| ())
     }
 }
@@ -158,16 +158,12 @@ impl Runner for StageRunner<'_, '_> {
     }
 }
 
-/// What `runner.dp_join` agrees on: `(token counts, bucket)`, if any replica
-/// has tokens, and whether all of them are idle.
-type Joined = (Option<(Vec<i64>, Option<i64>)>, bool);
-
 /// Join the DP replicas' barrier, which every one of them does once per
-/// iteration: how to run this step (`None`: no replica has work), and
-/// whether all of them are idle.
-fn join(runner: &Bound<'_, PyAny>, tokens: i64, decode: bool, idle: bool) -> PyResult<(Option<DpStep>, bool)> {
-    let (step, all_idle): Joined = runner.call_method1("dp_join", (tokens, decode, idle))?.extract()?;
-    Ok((step.map(|(counts, padded)| DpStep { counts, padded }), all_idle))
+/// iteration, with this one's `(tokens, decode rows, prefill rows)`: what
+/// each replica runs (`None`: no replica has work), and whether all of them
+/// are idle.
+fn join(runner: &Bound<'_, PyAny>, own: (i64, i64, i64), idle: bool) -> PyResult<(Option<DpStep>, bool)> {
+    runner.call_method1("dp_join", (own.0, own.1, own.2, idle))?.extract()
 }
 
 /// How far a request's grammar is; `None` without a constraint.
@@ -252,7 +248,7 @@ fn command(runner: &Bound<'_, PyAny>, control: Control) -> PyResult<Option<Comma
 ///   run before its forward;
 /// * `profile(directory or None)`, `memory(name, tags)`: run a command;
 ///   `settle()` waits for every launched step first;
-/// * `dp_join(tokens, decode, idle)`, `filler(counts, padded)`: a DP
+/// * `dp_join(tokens, decodes, prefills, idle)`, `filler(dp)`: a DP
 ///   replica's barrier, and its step when only others have work;
 /// * `media_bytes(records)`: media-arena bytes for peers on other nodes;
 /// * `log_stats()`.
@@ -677,11 +673,11 @@ impl FirstStage {
             // The replicas' MoE layers run collectives together: join the
             // barrier, and a filler step if any other replica has work.
             let idle = self.waiting.is_empty() && self.no_steps(py);
-            let (step, all_idle) = join(runner, 0, true, idle)?;
+            let (step, all_idle) = join(runner, (0, 0, 0), idle)?;
             self.dp_idle = all_idle;
             if let Some(step) = step {
                 self.pipeline.send(&StageMessage::Filler(step.clone()))?;
-                runner.call_method1("filler", (step.counts, step.padded))?;
+                runner.call_method1("filler", (step,))?;
             }
         }
         self.publish(py, runner)
