@@ -17,13 +17,16 @@ use gllm_disagg::coordinator::{Budget, Events};
 use gllm_disagg::lm::Claim;
 use gllm_engine_core::plan::{BatchPlan, Collected};
 use gllm_engine_core::sched::Runner;
-use gllm_protocol::stage::{self, Command, DpStep, StageLogprobs, StageMessage, Step};
+use gllm_protocol::stage::{
+    self, Command, DRAFT_PENALIZED, DRAFT_SAMPLED, DpStep, ReplicaStep, StageLogprobs, StageMessage, Step,
+};
 use gllm_protocol::{Control, Output};
 
 use crate::disagg::DisaggControl;
-use crate::engine::{EngineCore, MediaPlacement, PyRunner, finish, resolve};
+use crate::engine::{EngineCore, PyRunner, finish, resolve};
 use crate::intake::{Applied, Grammar, Input, Pending, Waiting};
 use crate::link::{Pull, Push};
+use crate::media::MediaPlacement;
 use crate::ports::{IDLE_WAIT, PyPull, PyPush, bad_message, link_error, run_command};
 use crate::record::Request;
 
@@ -92,6 +95,8 @@ struct StageRunner<'a, 'py> {
     inner: PyRunner<'a, 'py>,
     pipeline: &'a mut Pipeline,
     dp: bool,
+    /// The last pipeline stage drafts for the rows that sample, after the step.
+    drafts_ahead: bool,
     /// Requests whose slots the launched plans released.
     released: Vec<u64>,
     launched: bool,
@@ -101,12 +106,11 @@ impl StageRunner<'_, '_> {
     fn start(&mut self, plan: &BatchPlan) -> PyResult<()> {
         let obj = self.inner.obj;
         let py = obj.py();
-        let (released, admitted, rows, encodes) = resolve(py, self.inner.records, plan)?;
+        let (released, admitted, rows, encodes) = resolve(py, self.inner.records, plan, self.inner.encode_budget)?;
         self.released.extend(released.iter().map(|&(seq_id, _)| seq_id));
         self.launched = true;
         let dp = if self.dp {
-            let tokens = plan.qlen.iter().map(|&q| i64::from(q)).sum();
-            join(obj, tokens, plan.num_decode == plan.num_rows(), false)?.0
+            join(obj, replica_step(plan, self.drafts_ahead), false)?.0
         } else {
             None
         };
@@ -131,7 +135,6 @@ impl StageRunner<'_, '_> {
                 });
             }
         }
-        let dp = dp.map(|d| (d.counts, d.padded));
         obj.call_method1("launch", (py_plan, released, admitted, rows, encodes, dp)).map(|_| ())
     }
 }
@@ -157,16 +160,28 @@ impl Runner for StageRunner<'_, '_> {
     }
 }
 
-/// What `runner.dp_join` agrees on: `(token counts, bucket)`, if any replica
-/// has tokens, and whether all of them are idle.
-type Joined = (Option<(Vec<i64>, Option<i64>)>, bool);
+/// What the other DP replicas have to know of a plan. A verify step drafts for
+/// its verify rows first. A pipeline drafts after each step (`ahead`), for at
+/// most the rows that sample.
+fn replica_step(plan: &BatchPlan, ahead: bool) -> ReplicaStep {
+    let tokens = plan.qlen.iter().map(|&q| i64::from(q)).sum();
+    let prefills = (plan.num_rows() - plan.num_decode) as i64;
+    let leading = plan.num_decode as i64;
+    let (decodes, verifies) = if plan.decode_width > 1 { (0, leading) } else { (leading, 0) };
+    let (mut drafts, mut mode) = (0, 0);
+    for i in (0..plan.num_rows()).filter(|&i| if ahead { plan.samples[i] } else { (i as i64) < verifies }) {
+        drafts += 1;
+        mode |= if plan.sampling[i].2 != 1 { DRAFT_SAMPLED } else { 0 };
+        mode |= if f32::from_bits(plan.penalty[i]) != 1.0 { DRAFT_PENALIZED } else { 0 };
+    }
+    [tokens, decodes, verifies, prefills, drafts, mode]
+}
 
 /// Join the DP replicas' barrier, which every one of them does once per
-/// iteration: how to run this step (`None`: no replica has work), and
-/// whether all of them are idle.
-fn join(runner: &Bound<'_, PyAny>, tokens: i64, decode: bool, idle: bool) -> PyResult<(Option<DpStep>, bool)> {
-    let (step, all_idle): Joined = runner.call_method1("dp_join", (tokens, decode, idle))?.extract()?;
-    Ok((step.map(|(counts, padded)| DpStep { counts, padded }), all_idle))
+/// iteration, with what this one runs: what each replica runs (`None`: no
+/// replica has work), and whether all of them are idle.
+fn join(runner: &Bound<'_, PyAny>, own: ReplicaStep, idle: bool) -> PyResult<(Option<DpStep>, bool)> {
+    runner.call_method1("dp_join", (own, idle))?.extract()
 }
 
 /// How far a request's grammar is; `None` without a constraint.
@@ -246,13 +261,12 @@ fn command(runner: &Bound<'_, PyAny>, control: Control) -> PyResult<Option<Comma
 ///
 /// * `prepare(record, arena)`: give a decoded request its output constraint
 ///   and media inputs; `grammar(record) -> (done, error)`: compile it;
-/// * `media_layout(record)`: where its media go, or `None`;
 /// * `release([(request id, slot or None)])`: forget requests;
 /// * `run_state_ops(ops)`, `mm_zero_slots(slots)`: run now what a plan would
 ///   run before its forward;
 /// * `profile(directory or None)`, `memory(name, tags)`: run a command;
 ///   `settle()` waits for every launched step first;
-/// * `dp_join(tokens, decode, idle)`, `filler(counts, padded)`: a DP
+/// * `dp_join(step, idle)`, `filler(dp)`: a DP
 ///   replica's barrier, and its step when only others have work;
 /// * `media_bytes(records)`: media-arena bytes for peers on other nodes;
 /// * `log_stats()`.
@@ -422,7 +436,7 @@ impl FirstStage {
             self.answer(&Output { finished: aborted, ..Default::default() })?;
         }
         for record in admitted {
-            self.admit(py, runner, record)?;
+            self.admit(py, record)?;
         }
         if let Some(events) = decisions.events {
             self.apply_events(py, runner, events)?;
@@ -451,7 +465,7 @@ impl FirstStage {
 
     /// Hand a request to the core, or one whose media an encoder service
     /// prepares to the control plane, which admits it once they are known.
-    fn admit(&mut self, py: Python<'_>, runner: &Bound<'_, PyAny>, record: Py<Request>) -> PyResult<()> {
+    fn admit(&mut self, py: Python<'_>, record: Py<Request>) -> PyResult<()> {
         let mut r = record.borrow_mut(py);
         let seq_id = r.req.seq_id;
         if self.disagg && let Some(items) = r.req.disagg_items.as_mut().filter(|items| !items.is_empty()) {
@@ -472,18 +486,10 @@ impl FirstStage {
             self.pending.insert(seq_id, record);
             return Ok(());
         }
-        let shows_media = r.req.media.as_ref().is_some_and(|m| !m.is_empty());
-        let mrope = r.req.mrope.clone();
+        let mut core = self.core.borrow_mut(py);
+        let placement = MediaPlacement::of(&r.req, core.core.mm_rows()).map_err(bad_message)?;
         drop(r);
-        let mut placement = MediaPlacement { mrope_delta: mrope.as_ref().map_or(0, |m| m.delta), ..Default::default() };
-        if shows_media
-            && let Some((items, placeholders)) = runner.call_method1("media_layout", (&record,))?.extract()?
-        {
-            placement.items = items;
-            placement.placeholders = placeholders;
-            placement.segments = mrope.map_or_else(Vec::new, |m| m.table);
-        }
-        self.core.borrow_mut(py).admit(py, record, placement)
+        core.admit(py, record, placement)
     }
 
     fn apply_events(&mut self, py: Python<'_>, runner: &Bound<'_, PyAny>, events: Events) -> PyResult<()> {
@@ -563,11 +569,13 @@ impl FirstStage {
     /// Run the core once; whether it launched a step.
     fn tick(&mut self, py: Python<'_>, runner: &Bound<'_, PyAny>) -> PyResult<bool> {
         let mut core = self.core.borrow_mut(py);
-        let EngineCore { core, records, .. } = &mut *core;
+        let EngineCore { core, records, encode_budget, .. } = &mut *core;
+        let drafts_ahead = core.config().drafts_ahead();
         let mut rn = StageRunner {
-            inner: PyRunner { obj: runner, records, failure: None },
+            inner: PyRunner { obj: runner, records, encode_budget: *encode_budget, failure: None },
             pipeline: &mut self.pipeline,
             dp: self.dp,
+            drafts_ahead,
             released: Vec::new(),
             launched: false,
         };
@@ -685,11 +693,11 @@ impl FirstStage {
             // The replicas' MoE layers run collectives together: join the
             // barrier, and a filler step if any other replica has work.
             let idle = self.waiting.is_empty() && self.no_steps(py);
-            let (step, all_idle) = join(runner, 0, true, idle)?;
+            let (step, all_idle) = join(runner, ReplicaStep::default(), idle)?;
             self.dp_idle = all_idle;
             if let Some(step) = step {
                 self.pipeline.send(&StageMessage::Filler(step.clone()))?;
-                runner.call_method1("filler", (step.counts, step.padded))?;
+                runner.call_method1("filler", (step,))?;
             }
         }
         self.publish(py, runner)
@@ -701,5 +709,36 @@ impl FirstStage {
             self.step(py, runner)?;
             py.check_signals()?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row of `qlen` tokens with a top-k and a penalty; whether it samples.
+    fn plan(num_decode: usize, width: usize, rows: &[(u32, i32, f32, bool)]) -> BatchPlan {
+        BatchPlan {
+            num_decode,
+            decode_width: width,
+            req: (0..rows.len() as u32).collect(),
+            qlen: rows.iter().map(|r| r.0).collect(),
+            sampling: rows.iter().map(|r| (0, 0, r.1)).collect(),
+            penalty: rows.iter().map(|r| r.2.to_bits()).collect(),
+            samples: rows.iter().map(|r| r.3).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_step_names_the_rows_it_drafts_for() {
+        let verify = plan(2, 4, &[(4, 1, 1.0, true), (4, 20, 1.0, true), (9, 1, 1.5, true), (7, 5, 1.0, false)]);
+        // Before the forward: the verify rows alone.
+        assert_eq!(replica_step(&verify, false), [24, 0, 2, 2, 2, DRAFT_SAMPLED]);
+        // After it: every row that samples.
+        assert_eq!(replica_step(&verify, true), [24, 0, 2, 2, 3, DRAFT_SAMPLED | DRAFT_PENALIZED]);
+        let plain = plan(1, 1, &[(1, 1, 1.0, true), (5, 1, 1.0, false)]);
+        assert_eq!(replica_step(&plain, false), [6, 1, 0, 1, 0, 0]);
+        assert_eq!(replica_step(&plain, true), [6, 1, 0, 1, 1, 0]);
     }
 }

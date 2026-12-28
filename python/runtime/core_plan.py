@@ -32,7 +32,7 @@ class MmRows(NamedTuple):
 
     ``mask`` holds a byte per prefill token: ``MASK_MEDIA`` for a
     placeholder that takes a media row, ``MASK_STRAY`` for a placeholder id
-    in a prompt without media (embedded as id 0). Per placeholder, in batch
+    no media item covers (embedded as id 0). Per placeholder, in batch
     order, ``slot`` (-1 when its item holds no slots) and ``off`` locate
     its encoded row; per MTP placeholder, ``mtp_idx`` is its batch position
     in the MTP input (each row's tokens one on). These are host arrays or,

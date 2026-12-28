@@ -35,12 +35,11 @@ def _media_frame(seq_id, offset):
     """A front-end frame with one image whose pixels sit in the arena."""
     request = frontend_wire.Request(
         seq_id, [1, 126, 126, 2], [0], 4, None, 16, False, 0.0, 1.0, 0, 1.0,
-        media=[frontend_wire.MediaItem("image")],
-        media_tensors=[
-            frontend_wire.Tensor("pixel_values", "float32", [2, 3], False, b"", offset),
-            frontend_wire.Tensor("image_grid_thw", "int64", [1, 3], False,
-                        bytes(memoryview(array("q", [1, 1, 2])).cast("B"))),
-        ],
+        media=[frontend_wire.MediaItem("image", tensors=[
+            frontend_wire.Tensor("pixel_values", "float32", [2, 3], b"", offset),
+            frontend_wire.Tensor("image_grid_thw", "int64", [1, 3],
+                                 bytes(memoryview(array("q", [1, 1, 2])).cast("B"))),
+        ])],
     )
     return msgspec.msgpack.encode(frontend_wire.Input([request]))
 
@@ -55,12 +54,12 @@ def test_peers_on_other_nodes_get_the_arenas_bytes(monkeypatch):
     media = wire.arena_bytes([driver])
     assert [(at, len(data)) for at, data in media] == [(256, 24)]
     wire.prepare(driver)
-    assert torch.equal(driver.mm_contents["preprocessed"]["pixel_values"], pixels)
+    assert torch.equal(driver.mm_contents[0]["pixel_values"], pixels)
 
     arena[256:256 + 24] = bytes(24)  # the bytes travel in the message
     monkeypatch.setattr(wire, "_arena", None)  # a peer on another node
     (peer,) = Request.decode(frame)
     wire.prepare(peer, {at: bytearray(data) for at, data in media})
-    got = peer.mm_contents["preprocessed"]
+    (got,) = peer.mm_contents
     assert torch.equal(got["pixel_values"], pixels)
     assert got["image_grid_thw"].tolist() == [[1, 1, 2]]

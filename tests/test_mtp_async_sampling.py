@@ -9,6 +9,7 @@ from gllm.layers import sampling_kernels as kernels
 from gllm.layers.sampler import Sampler
 from gllm._worker import sampling_params
 from gllm.speculative import mtp as mtp_module
+from gllm.runtime.graph_capture import GraphBuckets
 from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
@@ -172,8 +173,8 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     # Only greedy graphs are available. Sampled rows must not chain through them.
     runner._drafter = (DSparkDrafter(None, kv_base_layer=0, taps=None) if dspark
                        else MtpHeadDrafter(runner))
-    runner._drafter.greedy_graphs = {4: object()}
-    runner._verify_size_to_graph = {4: object()}
+    runner._drafter.graphs(sampled=False)[4] = object()
+    runner.verify_graphs = GraphBuckets({4: object()})
     flags = sample_rows(seqs)["sample_flags"]
     # The engine core passes each row's top-k as the plan stages it.
     top_ks = [sampling_params(seq, 1024)[2] for seq in seqs]
@@ -512,6 +513,81 @@ def test_target_accept_matches_reference_over_a_real_vocabulary(limits, dtype):
     expected = reference_target_probs(logits, temps, ks, ps)
     assert torch.equal(actual > 0, expected > 0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=2e-6)
+
+
+@cuda
+def test_certain_drafts_match_a_one_hot_proposal():
+    n, k, vocab = 32, 3, 151936
+    generator = torch.Generator(device="cuda").manual_seed(41)
+    logits = torch.randn(n * (k + 1), vocab, device="cuda", generator=generator) * 2.5
+    logits[:, :4] += 12
+    ks = torch.full((n * (k + 1),), 20, dtype=torch.int32, device="cuda")
+    ones = torch.ones(n * (k + 1), device="cuda")
+    drafts = logits.view(n, k + 1, vocab)[:, :k].argmax(-1)
+    onehot = _proposal(torch.zeros((n, k, vocab), device="cuda").scatter_(2, drafts[..., None], 1.))
+    u = torch.rand((n, k), device="cuda", generator=generator)
+    store = ProposalDist(onehot.probs[:, :1], onehot.cutoff[:1], onehot.mass[:1],
+                         torch.full((n,), -1, device="cuda"))
+    got = [MtpMixin()._mtp_target_accept(
+        logits, ones, ks, ones, drafts, q, u, generator=torch.Generator("cuda").manual_seed(3))
+        for q in (store, onehot)]
+    assert torch.equal(got[0][0], got[1][0]) and 0 < int(got[0][0].sum()) < n * k
+    assert torch.equal(got[0][1], got[1][1])
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("sharpness", [.2, 1., 4., 12.])
+@pytest.mark.parametrize("top_k,top_p", [(1, 1.), (20, .95), (20, 1.), (5000, 1.), (-1, .95), (-1, 1.)])
+def test_counting_in_parts_changes_nothing(monkeypatch, dtype, sharpness, top_k, top_p):
+    """Few rows count their first pass in parts: same cutoff, and the same
+    token but where the rounding of a differently ordered sum decides."""
+    rows, vocab = 128, 151937
+    generator = torch.Generator("cuda").manual_seed(23)
+    probs = (torch.randn(rows, vocab, device="cuda", generator=generator)
+             * sharpness).to(dtype).softmax(-1)
+    ks = torch.full((rows,), top_k, dtype=torch.int32, device="cuda")
+    ps = torch.full((rows,), top_p, device="cuda")
+    seeds = draw_seeds(rows, "cuda", generator)
+    assert kernels._count(probs, 2048)[0] is not None
+    parts = *cutoff_mass(probs, ks, ps), *cutoff_mass_draw(probs, ks, ps, seeds)
+    monkeypatch.setattr(kernels, "_SPLIT_ROWS", 0)
+    whole = *cutoff_mass(probs, ks, ps), *cutoff_mass_draw(probs, ks, ps, seeds)
+    for at in (0, 2):
+        assert torch.equal(parts[at], whole[at])
+        torch.testing.assert_close(parts[at + 1], whole[at + 1], rtol=1e-4, atol=0)
+    assert (parts[4] == whole[4]).float().mean() > .98
+
+
+@cuda
+def test_stored_proposals_accept_as_those_in_order():
+    """An index picks each request's q from a store of more rows; a greedy
+    request accepts by its one token whatever q its row names."""
+    n, k, vocab = 32, 3, 151936
+    generator = torch.Generator(device="cuda").manual_seed(43)
+    logits = torch.randn(n * (k + 1), vocab, device="cuda", generator=generator).bfloat16() * 2.5
+    logits[:, :6] += 12
+    ks = torch.full((n * (k + 1),), 20, dtype=torch.int32, device="cuda")
+    ks[-4 * (k + 1):] = 1
+    ones = torch.ones(n * (k + 1), device="cuda")
+    q = ProposalDist.zeros(n, k, vocab, torch.bfloat16, "cuda")
+    drafts = torch.stack([
+        q.draw(j, logits.view(n, k + 1, vocab)[:, j] + 0.5 * torch.randn(
+            (n, vocab), dtype=torch.bfloat16, device="cuda", generator=generator), ones[:n], ks[::k + 1], ones[:n],
+            generator=generator) for j in range(k)], 1)
+    drafts[-4:-2] = logits.view(n, k + 1, vocab)[-4:-2, :k].argmax(-1)
+    at = torch.randperm(2 * n, device="cuda", generator=generator)[:n]
+    store = ProposalDist.zeros(2 * n, k, vocab, torch.bfloat16, "cuda")
+    store.probs[:, at], store.cutoff[at], store.mass[at] = q.probs, q.cutoff, q.mass
+    store.index = at.clone()
+    store.index[-4:] = torch.tensor([-1, at[0], -1, at[0]])
+    u = torch.rand((n, k), device="cuda", generator=generator)
+    got = [MtpMixin()._mtp_target_accept(
+        logits, ones, ks, ones, drafts, x, u, generator=torch.Generator("cuda").manual_seed(3))
+        for x in (store, q)]
+    assert torch.equal(got[0][0], got[1][0]) and 0 < int(got[0][0][:-4].sum()) < (n - 4) * k
+    assert torch.equal(got[0][1], got[1][1])
+    assert (got[0][0][-4:-2] == k).all()
 
 
 @cuda

@@ -21,7 +21,7 @@ from logger import logger
 
 from gllm.distributed import comm, wire
 from gllm.distributed.parallel_state import (
-    dp_all_gather_meta,
+    dp_all_gather_rows,
     get_pp_group,
     get_pp_size,
     get_rank,
@@ -35,7 +35,7 @@ from gllm.distributed.parallel_state import (
     warmup_pp_communicators,
 )
 from gllm.runtime.config import EngineConfig
-from gllm.runtime.input_data import InputData
+from gllm.runtime.dp_step import ReplicaStep, filler_step
 from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
 
@@ -279,25 +279,6 @@ class Worker(TorchProfilerMixin):
     def _init_role_state(self):
         """Set up what this rank's pipeline stage needs, before it serves."""
 
-    def _build_dummy_input(self, size: int = 1) -> InputData:
-        """Build a throwaway ``size``-token decode batch for an idle DP group.
-
-        Idle groups must still enter the forward (its MoE layers run a
-        collective over the whole DP/EP world), so they ride along with a dummy
-        batch whose sampled tokens are discarded. The dummy references the
-        memory manager's dummy pages, so it never touches real KV state.
-        """
-        mm = self.model_runner.memory_manager
-        seqs, rows = self.model_runner.create_dummy_seqs(size)
-        # Host staging puts the rows on the page table's dummy row.
-        dummy = InputData(
-            use_buffer=False,
-            memory_manager=mm,
-            max_seq_length=self.model_runner.model_max_length,
-        )
-        dummy.stage_sequences(seqs, rows, num_decodes=size, stream=self.model_runner.forward_stream)
-        return dummy
-
     def _is_driver(self) -> bool:
         """Whether this rank talks to the front end: TP rank 0 of the first
         stage, one per DP replica."""
@@ -427,52 +408,30 @@ class Worker(TorchProfilerMixin):
             ack.update(bytes=nbytes, seconds=elapsed)
         return ack
 
-    def dp_join(self, real_ntok: int, is_decode: bool, idle: bool = False):
-        """Cross-DP lockstep barrier: agree on who runs + the graph decision.
+    def dp_join(self, step, idle: bool = False):
+        """Cross-DP lockstep barrier: agree on who runs.
 
         Every replica schedules its *own* shard independently, so the batches
         (and even whether a replica has any work) differ per replica. But the
         EP MoE layers gather inputs and reduce outputs across replicas,
         so all replicas must enter -- and stay in -- the forward
-        together. We enforce that with a single unconditional all-gather of the
-        per-replica token count each iteration.
+        together. We enforce that with a single unconditional all-gather of
+        what each replica runs (a :class:`ReplicaStep`), once per iteration.
 
-        ``is_decode`` must mark this group's step as pure decode; idle groups
-        pass ``True`` so they don't veto the graph path (their 1-token dummy is
-        a decode step).
-
-        ``idle`` marks a group with nothing left to run (see
-        ``dp_all_gather_meta``). Returns ``(step, all_idle)``: ``step`` is
-        ``(counts_to_publish, padded_size)``, or ``None`` when no group has
-        tokens -- the caller then skips the forward in unison (a lone MoE
-        collective would hang). ``counts_to_publish`` is what
-        ``set_dp_forward_counts`` (and, under PP, the schedule payload) should
-        carry. The published counts tell each MoE layer how to size / slice the
-        gather, in two shapes:
-
-        * **Pure decode across *all* groups** -> the CUDA-graph path: every
-          group publishes one common bucket (the smallest captured bucket
-          ``>= max`` over the groups) so the global MoE batch is a static
-          ``dp_size * bucket`` (SGLang's MAX_LEN mode) that the captured
-          gather and output reduction can replay.
-        * **Any prefill / mixed / bucket-miss** -> eager, variable-length
-          gather (SGLang's SUM_LEN mode); no graph. Idle groups publish their
-          1-token dummy size.
+        ``idle`` marks a replica with nothing left to run (see
+        ``dp_all_gather_rows``). Returns ``(steps, all_idle)``: ``steps`` is
+        every replica's step, or ``None`` when no replica has tokens -- the
+        caller then skips the forward in unison (a lone MoE collective would
+        hang). A replica without work runs a filler step and counts as such.
+        Every rank decides from these same steps how they run
+        (``ModelRunner.plan_dp_step``).
         """
-        real_counts, decode_flags, all_idle = dp_all_gather_meta(real_ntok, is_decode, idle)
-        if sum(real_counts) == 0:
+        rows, all_idle = dp_all_gather_rows(step, idle)
+        busy = [ReplicaStep(*row) for row in rows if row[0]]
+        if not busy:
             return None, all_idle
-        # Idle replicas pad to a 1-token dummy so all kernels see >=1 token.
-        fwd_counts = [c if c > 0 else 1 for c in real_counts]
-        # Graph only when *every* group is a pure-decode (or idle-dummy) step
-        # and a common captured bucket covers the largest group.
-        padded_size = None
-        if all(bool(d) for d in decode_flags):
-            padded_size = self.model_runner.dp_select_bucket(max(fwd_counts))
-        counts_to_publish = (
-            [padded_size] * self.dp_size if padded_size is not None else fwd_counts
-        )
-        return (counts_to_publish, padded_size), all_idle
+        filler = filler_step(busy, self.model_runner.verify_width)
+        return [row if row[0] else filler for row in rows], all_idle
 
     def handle_keyboardInterrupt(self):
         # Same rationale as ``handle_exception``: on shutdown do not call the

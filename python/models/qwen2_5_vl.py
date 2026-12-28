@@ -26,7 +26,6 @@ from gllm.layers.linear import (
 )
 from gllm.utils import cast_overflow_tensors
 from gllm.layers.rotary_embedding import pack_vision_qkv
-from gllm.multimodal.batching import MediaField, MediaLayout
 
 from .mixins import NestedLanguageModelMixin
 from .qwen2 import Qwen2ForCausalLM
@@ -704,33 +703,6 @@ The output embeddings must be one of the following formats:
 """
 
 
-def qwen_media_layout(
-    inputs_by_modality: dict, spatial_merge_size: int
-) -> list[MediaLayout]:
-    layouts = []
-    for modality, inputs in inputs_by_modality.items():
-        grid_name = f"{modality}_grid_thw"
-        grid = inputs[grid_name]
-        if not isinstance(grid, torch.Tensor) or grid.device.type != "cpu":
-            return []
-        if grid.ndim != 2 or grid.shape[1] != 3 or not grid.shape[0]:
-            return []
-        patches = grid.prod(-1).tolist()
-        if any(size <= 0 for size in patches):
-            return []
-        data_name = inputs["type"]
-        sizes = (
-            tuple(size // spatial_merge_size**2 for size in patches)
-            if data_name.endswith("_embeds")
-            else tuple(patches)
-        )
-        layouts.append(MediaLayout(modality, sizes, {
-            data_name: MediaField("concat", sizes),
-            grid_name: MediaField("stack"),
-        }))
-    return layouts
-
-
 class Qwen2_5_VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
 
     def __init__(self, config):
@@ -970,12 +942,6 @@ class Qwen2_5_VLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
                 video_embeddings = self._process_video_input(multimodal_input)
                 multimodal_embeddings += video_embeddings
         return multimodal_embeddings
-
-    def multimodal_batch_layout(self, mm_input: dict) -> list[MediaLayout]:
-        return qwen_media_layout(
-            self._parse_and_validate_multimodal_inputs(**mm_input),
-            self.visual.spatial_merge_size,
-        )
 
     def embed_multimodal_single(self, **mm_input) -> torch.Tensor:
         """Encode exactly one mm item and return its raw visual embedding.

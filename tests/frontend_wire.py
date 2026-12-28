@@ -23,9 +23,8 @@ class Structured(msgspec.Struct, array_like=True):
 class Tensor(msgspec.Struct, array_like=True):
     name: str  # processor output name, e.g. pixel_values / image_grid_thw
     dtype: str  # torch dtype name without the "torch." prefix
+    # Items encoded together concatenate on dim 0.
     shape: List[int]
-    # True: one row per item (stacked across items); False: concatenated on dim 0.
-    batched: bool
     data: bytes
     # Set when the bytes live in the media arena (shared memory) instead of
     # ``data``: their offset there. The tensor is a view, not a copy.
@@ -41,6 +40,8 @@ class MediaItem(msgspec.Struct, array_like=True):
     tensors: Optional[List[Tensor]] = None
     # Digest of the item's processor outputs, from the front end.
     hash: Optional[bytes] = None
+    # The prompt positions its encoded rows take, as (first, count) runs.
+    embeds: List[Tuple[int, int]] = []
 
 
 class Mrope(msgspec.Struct, array_like=True):
@@ -70,9 +71,6 @@ class Request(msgspec.Struct, array_like=True):
     # Encoder disaggregation: prompt-ordered raw items for the encoder; the
     # token ids are then a skeleton with one sentinel per item.
     disagg_items: Optional[List[MediaItem]] = None
-    # Processor outputs of all ``media`` items, already merged per name in
-    # prompt order (the items then carry only their modality).
-    media_tensors: Optional[List[Tensor]] = None
     # The prompt as the prefix cache keys it (media positions carry ids
     # derived from their item's digest), from the front end.
     hash_token_ids: Optional[List[int]] = None

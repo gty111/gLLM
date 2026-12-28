@@ -77,15 +77,6 @@ pub struct Settings {
     pub mrope: Option<MropeSpec>,
 }
 
-/// The engine core's key for an item's content digest.
-pub fn media_key(digest: &[u8]) -> u64 {
-    let mut key = 0u64;
-    for b in digest.iter().take(8) {
-        key = (key << 8) | u64::from(*b);
-    }
-    key & ((1 << 63) - 1)
-}
-
 /// Why a request was given up before admission: an error code for its
 /// client (`invalid_request` for a request the deployment cannot serve) and
 /// a message.

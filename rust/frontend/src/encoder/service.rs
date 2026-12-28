@@ -25,9 +25,11 @@ use tracing::{debug, error, info, warn};
 use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
 
 use gllm_disagg::discovery::{self, Change};
-use super::prep::{MediaPrep, Prepared};
 use gllm_disagg::wire::{Command, Event, Job, JobMessage, Key, MmItemMeta};
-use crate::arena::{MediaArena, Range};
+use gllm_protocol::media::media_key;
+
+use super::prep::{MediaPrep, Prepared};
+use crate::arena::{INLINE_MAX, MediaArena, Range};
 
 /// Jobs that arrive before the LM is known wait this long for it.
 const LM_WAIT: Duration = Duration::from_secs(5);
@@ -35,10 +37,6 @@ const LM_WAIT: Duration = Duration::from_secs(5);
 const SEND_WAIT: Duration = Duration::from_secs(5);
 /// Finished items remembered to drop duplicate jobs.
 const FINISHED_CAP: usize = 4096;
-/// Tensors this large go to the worker through the media arena; smaller
-/// ones (grids) ride in the command.
-const INLINE_MAX: usize = 64 << 10;
-
 pub struct Config {
     pub model_path: PathBuf,
     pub encoder_id: String,
@@ -234,27 +232,13 @@ impl Service {
     /// has room.
     async fn dispatch(&mut self, done: PrepDone) -> Result<()> {
         let Ok(prepared) = &done.result else { unreachable!("dispatch takes a prepared item") };
-        let mut ranges = Vec::new();
-        let mut tensors = Vec::with_capacity(prepared.tensors.len());
-        for (tensor, bytes) in &prepared.tensors {
-            let mut tensor = tensor.clone();
-            if bytes.len() < INLINE_MAX {
-                tensor.data = bytes.to_vec();
-            } else if let Some(range) = self.arena.write(bytes, Duration::ZERO).await {
-                tensor.offset = Some(range.offset);
-                ranges.push(range);
-            } else {
-                for range in ranges {
-                    self.arena.release(range);
-                }
-                if self.parked.is_empty() {
-                    info!("[encoder {}] media arena full; items wait for the worker to read tensors", self.cfg.encoder_id);
-                }
-                self.parked.push_front(done);
-                return Ok(());
+        let Some((tensors, ranges)) = self.arena.stage(&prepared.tensors, Duration::ZERO).await else {
+            if self.parked.is_empty() {
+                info!("[encoder {}] media arena full; items wait for the worker to read tensors", self.cfg.encoder_id);
             }
-            tensors.push(tensor);
-        }
+            self.parked.push_front(done);
+            return Ok(());
+        };
         let PrepDone { key, modality, job, result, received, started, prepared, .. } = done;
         let prep_ms = prepared.duration_since(started).as_millis();
         let Ok(Prepared { token_ids, num_tokens, grid, hash, .. }) = result else { unreachable!() };
@@ -286,7 +270,7 @@ impl Service {
             job: ByteBuf::from(job),
             num_tokens,
             grid,
-            content_hash: ByteBuf::from(hash),
+            key: media_key(&hash),
             tensors,
             token: self.token,
         })

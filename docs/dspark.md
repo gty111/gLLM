@@ -16,8 +16,8 @@ gllm-frontend --model-path Qwen/Qwen3.8-27B -- \
     [--speculative-num-draft-tokens K]   # 1..7, default 7
 ```
 
-* Single GPU only for now (TP = PP = DP = 1): the draft reads the target's
-  hidden taps on the same device.
+* One GPU per replica for now (TP = PP = 1): the draft reads the target's
+  hidden taps on the same device. `--dp` replicas speculate independently.
 * Attention backend `fa3`, `flashinfer` (default) or `fa4`, chosen
   explicitly; a startup fallback to another backend is an error.
 * Greedy and sampled requests both speculate. Sampled requests draw each
@@ -88,7 +88,7 @@ speedup flattens at `k = 5` and its concurrency-16 throughput drops at
 
 ## Limitations
 
-* TP/PP/DP = 1.
+* TP = PP = 1.
 * Only the Qwen3.8 DSpark checkpoint layout is supported
   (`models/qwen38_dspark.py`). `models/deepseek_v4_dspark.py` is modeled but
   not wired to the runtime.

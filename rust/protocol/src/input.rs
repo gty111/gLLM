@@ -22,7 +22,8 @@ pub struct Structured {
     pub prefix_tail: Vec<u32>,
 }
 
-/// One processor output of one media item, or of all of a prompt's items.
+/// One processor output of one media item. Items encoded together
+/// concatenate theirs on dim 0, so a per-item value has a leading 1.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Tensor {
     /// The processor's name for it, such as `pixel_values`.
@@ -30,8 +31,6 @@ pub struct Tensor {
     /// The torch dtype's name.
     pub dtype: String,
     pub shape: Vec<usize>,
-    /// One row per item (stacked) rather than concatenated on dim 0.
-    pub batched: bool,
     #[serde(with = "serde_bytes")]
     pub data: Vec<u8>,
     /// Offset in the media arena when the bytes live there.
@@ -51,6 +50,35 @@ pub struct MediaItem {
     /// Digest that identifies the item's content.
     #[serde(default, with = "serde_bytes")]
     pub hash: Option<Vec<u8>>,
+    /// The prompt positions its encoded rows take, in order, as `(first,
+    /// count)` runs.
+    #[serde(default)]
+    pub embeds: Vec<(usize, usize)>,
+}
+
+impl MediaItem {
+    /// Its encoded rows.
+    pub fn rows(&self) -> usize {
+        self.embeds.iter().map(|&(_, n)| n).sum()
+    }
+
+    /// The item without its tensors' bytes.
+    pub fn outline(&self) -> Self {
+        let tensor = |t: &Tensor| Tensor {
+            name: t.name.clone(),
+            dtype: t.dtype.clone(),
+            shape: t.shape.clone(),
+            data: Vec::new(),
+            offset: t.offset,
+        };
+        Self {
+            modality: self.modality.clone(),
+            reference: None,
+            tensors: self.tensors.as_ref().map(|ts| ts.iter().map(tensor).collect()),
+            hash: self.hash.clone(),
+            embeds: self.embeds.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -74,15 +102,13 @@ pub struct Request {
     pub prompt_logprobs: Option<u32>,
     #[serde(default)]
     pub structured: Option<Structured>,
+    /// Preprocessed items, in prompt order.
     #[serde(default)]
     pub media: Option<Vec<MediaItem>>,
     /// Raw items for an encoder service, in prompt order; `token_ids` then
     /// has one placeholder per item.
     #[serde(default)]
     pub disagg_items: Option<Vec<MediaItem>>,
-    /// The tensors of all `media`, merged per name in prompt order.
-    #[serde(default)]
-    pub media_tensors: Option<Vec<Tensor>>,
     /// The prompt as the prefix cache keys it: each media item's embedded
     /// positions carry an id derived from its digest ([`crate::media::media_id`]).
     #[serde(default)]

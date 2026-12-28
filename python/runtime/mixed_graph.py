@@ -237,6 +237,22 @@ class MixedGraphLayout:
             prefills = min(prefills, max(16, bucket // ATTENTION_TOKENS_PER_PREFILL))
         return min(bucket // self.width, self.max_rows), min(prefills, bucket)
 
+    def fits(self, bucket: int, tokens: int, prefixes: int, prefills: int) -> bool:
+        """Whether ``bucket`` holds a step of ``prefixes`` fixed-width rows and
+        ``prefills`` prefill rows with ``tokens`` tokens in all."""
+        R_bound, P_bound = self.bounds(bucket)
+        return tokens <= bucket and prefixes <= R_bound and prefills <= P_bound
+
+    def takes(self, bucket: int, step) -> bool:
+        """Whether :meth:`prepare` will accept a step known by its row counts
+        (a :class:`~gllm.runtime.dp_step.ReplicaStep`)."""
+        prefixes, others = step.decodes, step.verifies
+        if self.width > 1:
+            prefixes, others = others, prefixes
+        # It leaves a batch of one-token prompts to the eager path.
+        return not others and bool(prefixes or step.tokens > step.prefills) and (
+            self.fits(bucket, step.tokens, prefixes, step.prefills))
+
     def positions(self, input_data, rows: int) -> torch.Tensor:
         """The RoPE positions a captured layer reads (both buffers are filled
         before every step; multimodal models fill the 3-D one)."""
@@ -326,10 +342,10 @@ class MixedGraphLayout:
                 return False
             if R == 0 and (decodes or getattr(input_data, "max_query_len", 0) <= 1):
                 return False
-            if R > R_bound or (R and int(qsl[R]) != R * self.width):
+            if R and int(qsl[R]) != R * self.width:
                 return False
         P = n - R
-        if P > P_bound or int(qsl[n]) > bucket:
+        if not self.fits(bucket, int(qsl[n]), R, P):
             return False
 
         slot = self._host_next

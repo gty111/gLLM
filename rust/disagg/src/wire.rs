@@ -130,7 +130,8 @@ pub enum Command {
         job: ByteBuf,
         num_tokens: u64,
         grid: Vec<i64>,
-        content_hash: ByteBuf,
+        /// The key of its content (see [`gllm_protocol::media::media_key`]).
+        key: u64,
         tensors: Vec<gllm_protocol::Tensor>,
         token: u64,
     },
@@ -145,8 +146,8 @@ impl Command {
         let out = match self {
             Self::Connect { identity, metas } => rmp_serde::to_vec(&("connect", identity, metas)),
             Self::Disconnect { identity } => rmp_serde::to_vec(&("disconnect", identity)),
-            Self::Encode { job, num_tokens, grid, content_hash, tensors, token } => {
-                rmp_serde::to_vec(&("encode", job, num_tokens, grid, content_hash, tensors, token))
+            Self::Encode { job, num_tokens, grid, key, tensors, token } => {
+                rmp_serde::to_vec(&("encode", job, num_tokens, grid, key, tensors, token))
             }
             Self::Fail { job } => rmp_serde::to_vec(&("fail", job)),
             Self::Target { key, pages } => rmp_serde::to_vec(&("target", key.0, key.1, pages)),

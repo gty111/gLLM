@@ -963,6 +963,9 @@ class Qwen4ExpMTP(nn.Module):
         streams = self._input_streams(prev_hidden, input_ids, visual_inputs)
         return self.mtp_block(input_data, streams)
 
+    # Writes the caches without the attention's forward.
+    write_kv_is_forward = False
+
     def write_kv(self, input_data, prev_hidden, input_ids, *, visual_inputs=None):
         # The single draft block is QSA-only with no PLE. Once its attention
         # caches have been written, the rest of the block has no state to update.

@@ -1,5 +1,6 @@
 import argparse
 import gc
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -8,12 +9,12 @@ import torch
 import gllm.runtime.model_runner as model_runner_module
 from gllm.entrypoints.cli_args import engine_argv
 from gllm.entrypoints.cli_args import add_runtime_args
-from gllm.runtime.model_runner import ModelRunner
-from gllm.runtime.piecewise_cuda_graph import (
-    PausedGC,
-    PiecewiseCapture,
-    PiecewiseGraphRunner,
-)
+from gllm.runtime.dp_step import DraftGraph, ReplicaStep, filler_step
+from gllm.runtime.graph_capture import GraphBuckets, GraphRecording, PausedGC
+from gllm.runtime.mixed_graph import MixedGraphLayout
+from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
+from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner, piecewise_dynamic_tensor
+from gllm.speculative.drafter import Drafter
 
 
 def test_capture_sizes_preserve_dense_padding_policy():
@@ -107,24 +108,15 @@ def test_capture_registers_eager_break_without_executing_it(monkeypatch):
             return "pool"
 
     monkeypatch.setattr(torch.cuda, "CUDAGraph", _Graph)
-    capture = PiecewiseCapture()
-    capture._begin()
     eager_calls = []
-    placeholder = torch.zeros(2, 4)
-
-    result = capture.add_eager(
-        lambda: eager_calls.append("eager"),
-        capture_result=placeholder,
-    )
-
-    assert result is placeholder
-    assert eager_calls == []
-    assert capture.num_eager_breaks == 1
-    capture._end()
+    with GraphRecording("pool") as recording:
+        recording.add_eager(lambda: eager_calls.append("eager"))
+        assert eager_calls == []
+    assert (recording.num_graphs, recording.num_eager_breaks) == (2, 1)
     # Capture must not replay graph segments before the outer custom-AR
     # context has registered their cross-rank buffers.
-    assert [event[0] for event in events] == ["begin", "end", "begin", "end"]
-    capture.replay()
+    assert events == [("begin", "pool"), ("end", None)] * 2
+    recording.replay()
     assert eager_calls == ["eager"]
     assert [event[0] for event in events] == [
         "begin",
@@ -135,6 +127,32 @@ def test_capture_registers_eager_break_without_executing_it(monkeypatch):
         "graph",
     ]
 
+
+
+def test_full_graph_buckets_share_a_pool_and_pick_the_smallest_fit(monkeypatch):
+    pools = []
+
+    class _Graph:
+        def capture_begin(self, pool=None):
+            pools.append(pool)
+
+        def capture_end(self):
+            pass
+
+        def replay(self):
+            replayed.append(len(pools))
+
+    replayed, forwards = [], []
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _Graph)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    graphs = GraphBuckets()
+    assert graphs.bucket_for(1) is None
+    for size in (20, 16, 8):
+        graphs.capture(size, lambda: forwards.append(size), "pool")
+    assert forwards == [20, 16, 8] and pools == ["pool"] * 3
+    assert [graphs.bucket_for(n) for n in (1, 8, 9, 17, 21)] == [8, 8, 16, 20, None]
+    graphs[8].replay()
+    assert len(replayed) == 1
 
 
 def test_follower_reads_the_leader_output_in_place(monkeypatch):
@@ -167,26 +185,142 @@ def test_follower_reads_the_leader_output_in_place(monkeypatch):
     leader.capture_bucket(data, torch.ones(8, 3))
     follower = PiecewiseGraphRunner.follow(leader, lambda _d, h: seen.append(h))
     assert follower.capture_sizes == leader.capture_sizes
-    assert follower.graph_pool is leader.graph_pool
-    assert follower.break_buffers is leader.break_buffers
-    assert follower.static_input is leader.static_output
-    follower.capture_bucket(data, leader.static_output[:8])
+    assert follower.pool is leader.pool
+    assert follower.buffers is leader.buffers
+    assert follower.static_inputs is leader.static_outputs
+    follower.capture_bucket(data, leader.static_outputs[0][:8])
     leader.capture_bucket(data, torch.ones(4, 3))
-    follower.capture_bucket(data, leader.static_output[:4])
+    follower.capture_bucket(data, leader.static_outputs[0][:4])
     # The capture saw the leader's buffer itself, not a copy of it.
-    assert all(h.data_ptr() == leader.static_output.data_ptr() for h in seen)
+    assert all(h.data_ptr() == leader.static_outputs[0].data_ptr() for h in seen)
 
     out = leader.run(data, torch.full((3, 3), 5.0))
-    assert out.data_ptr() == leader.static_output.data_ptr()
-    before = leader.static_output.clone()
+    assert out.data_ptr() == leader.static_outputs[0].data_ptr()
+    before = leader.static_outputs[0].clone()
     assert follower.run(data, out) is True
     # In place: the follower neither copied nor zeroed the padding row.
-    assert torch.equal(leader.static_output, before)
+    assert torch.equal(leader.static_outputs[0], before)
     # Padding rows skip the cache write.
     assert data.slot_mapping[3:4].tolist() == [-1]
     # An eager leader's output is copied in.
     assert follower.run(data, torch.full((2, 3), 7.0)) is True
-    assert leader.static_output[:2].eq(7).all() and leader.static_output[2:4].eq(0).all()
+    assert leader.static_outputs[0][:2].eq(7).all() and leader.static_outputs[0][2:4].eq(0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_pipeline_stage_replays_hidden_states_and_residual():
+    """A stage reads and returns the (hidden, residual) pair, across an eager
+    break, for a batch smaller than its bucket."""
+    def stage(input_data, hidden, residual):
+        hidden, residual = piecewise_dynamic_tensor(
+            lambda x: x + input_data.offset, hidden * 2, residual + hidden
+        )
+        return hidden - residual, residual
+
+    data = SimpleNamespace(offset=0.0, slot_mapping=torch.zeros(8, dtype=torch.int64))
+    runner, stream = PiecewiseGraphRunner(stage, [4, 8]), torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for bucket in (8, 4):
+            zeros = torch.zeros(bucket, 3, device="cuda")
+            runner.capture_bucket(data, zeros, zeros.clone())
+        for n, data.offset in ((3, 1.0), (7, 2.0)):
+            hidden, residual = torch.rand(2, n, 3, device="cuda")
+            expected = stage(data, hidden, residual)
+            actual = runner.run(data, hidden, residual)
+            assert len(actual) == 2
+            for got, want in zip(actual, expected):
+                torch.testing.assert_close(got, want)
+    # The stage's output buffers are its own, not the received activations.
+    assert not {t.data_ptr() for t in runner.static_inputs} & {
+        t.data_ptr() for t in runner.static_outputs}
+
+
+def test_dp_replicas_choose_one_graph_from_the_same_rows():
+    """Every replica replays the same graph or none does: a pure decode step
+    of all of them the decode graph, else a piecewise bucket that takes each
+    replica's rows."""
+    runner = PiecewiseGraphRunner(None, [8, 16, 32])
+    runner.size_to_graph = {8: object(), 16: object(), 32: object()}
+    layout = object.__new__(MixedGraphLayout)
+    layout.width, layout.bounds = 1, lambda bucket: (bucket, 2)
+    runner.mixed_graph = layout
+    mr = object.__new__(OverlapModelRunner)
+    vars(mr).update(
+        decode_graphs=GraphBuckets({4: object()}), verify_graphs=GraphBuckets(),
+        _piecewise_generic_on=True, _piecewise_runner=runner, mtp_enabled=False,
+    )
+
+    def plan(*rows):
+        planned = mr.plan_dp_step([(tokens, decodes, 0, prefills) for tokens, decodes, prefills in rows])
+        assert planned.drafts == ()
+        return planned.target and planned.target[:2]
+
+    idle = (1, 1, 0)
+    assert plan((3, 3, 0), idle) == ("decode", 4)
+    assert plan((6, 6, 0), idle) == ("piecewise", 8)
+    assert plan((3, 3, 0), (20, 0, 1)) == plan((20, 0, 1), (3, 3, 0)) == ("piecewise", 32)
+    assert plan((20, 0, 3), idle) is None  # too many prefill rows for one replica
+    assert plan((1, 0, 1), idle) is None  # a lone one-token prompt
+    assert plan((33, 0, 1), idle) is None
+    mr._piecewise_generic_on = False
+    assert plan((20, 0, 1), idle) is None
+
+
+def test_dp_replicas_speculate_on_graphs_they_all_hold():
+    k, sampled, penalized = 3, 1, 2
+    runner = PiecewiseGraphRunner(None, [32, 64])
+    runner.size_to_graph = {32: object(), 64: object()}
+    layout = object.__new__(MixedGraphLayout)
+    layout.width, layout.bounds = 1 + k, lambda bucket: (bucket // (1 + k), 8)
+    runner.mixed_graph = layout
+    drafter = Drafter()
+    drafter.runs_experts = True
+    for mode in product((False, True), repeat=2):
+        drafter.graphs(sampled=mode[0], penalized=mode[1]).update({4: object(), 8: object()})
+    mr = object.__new__(OverlapModelRunner)
+    vars(mr).update(
+        decode_graphs=GraphBuckets({4: object(), 8: object()}),
+        verify_graphs=GraphBuckets({4: object()}), _drafter=drafter,
+        _piecewise_generic_on=False, _piecewise_runner=runner, mtp_enabled=True,
+        speculative_num_draft_tokens=k,
+    )
+    verify = lambda n, mode=0: ReplicaStep(n * (1 + k), verifies=n, drafts=n, mode=mode)
+    decode = lambda n: ReplicaStep(n, decodes=n)
+    prompt = ReplicaStep(20, prefills=1)
+
+    def plan(*steps):
+        # An idle replica runs what fits next to the others.
+        steps = [step or filler_step([s for s in steps if s], mr.verify_width) for step in steps]
+        planned = mr.plan_dp_step(steps)
+        assert planned == mr.plan_dp_step(steps[::-1])._replace(steps=planned.steps)
+        return planned.drafts, planned.target
+
+    greedy, none = (DraftGraph(4, False, False),), ()
+    assert plan(verify(3), verify(1)) == (greedy, ("verify", 4, 16))
+    assert plan(verify(3), None) == (greedy, ("verify", 4, 16))
+    # One mode for all of them, the union of what their rows need.
+    assert plan(verify(1, sampled), verify(5, penalized)) == (
+        (DraftGraph(8, True, True),), ("piecewise", 32, 32))
+    assert plan(verify(2), prompt) == (greedy, ("piecewise", 32, 32))
+    # The mixed graphs take no plain decode rows next to verify rows.
+    assert plan(verify(2), decode(3)) == (greedy, None)
+    assert plan(decode(3), None) == (none, ("decode", 4, 4))
+    # Only steps that verify use the piecewise graphs unless asked to.
+    assert plan(prompt, None) == (none, None)
+    mr._piecewise_generic_on = True
+    assert plan(prompt, None) == (none, ("piecewise", 32, 32))
+    # A pipeline's last stage drafts for more rows than its graphs hold in
+    # several chains; the masks count each replica's rows of every one.
+    mr._dp_padding = SimpleNamespace(set=lambda counts, bucket: marked.append((counts, bucket)))
+    many = decode(8)._replace(drafts=11), decode(2)._replace(drafts=2, mode=sampled)
+    planned, marked = mr.plan_dp_step(many), []
+    assert planned.drafts == (DraftGraph(8, True, False), DraftGraph(4, True, False))
+    assert [mr._enter_dp_draft(planned, i) for i in range(2)] == list(planned.drafts)
+    assert marked == [([8, 2], 8), ([3, 0], 4)]
+    # A drafter without experts needs no replica but its own.
+    drafter.runs_experts = False
+    assert plan(verify(3), verify(1)) == (none, ("verify", 4, 16))
 
 
 def _backend_validation_runner(requested):

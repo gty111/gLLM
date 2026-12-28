@@ -38,6 +38,11 @@ impl Core {
                 reserve += self.seq_reserve_pages(r, ratio);
             }
         }
+        for r in self.returning() {
+            if seen.insert(self.rq(r).seq_id) {
+                reserve += self.seq_reserve_pages(r, ratio);
+            }
+        }
         for batch in &self.running {
             for row in &batch.rows {
                 if seen.insert(row.seq_id) && !row.chunk {
@@ -52,8 +57,18 @@ impl Core {
         }
     }
 
+    /// Requests that decode again once their launched step is collected (in
+    /// other modes a launched request is back in the decode queue).
+    fn returning(&self) -> impl Iterator<Item = u32> + '_ {
+        let ahead = self.cfg.drafts_ahead();
+        self.spec_flight.iter().filter(move |_| ahead).flat_map(|l| &l.deferred)
+            .filter(|d| self.live(d.req, d.seq_id)).map(|d| d.req)
+    }
+
     pub(super) fn num_decode_seqs(&self) -> usize {
-        self.decode.len() + self.running.iter().map(|b| b.rows.len()).sum::<usize>()
+        self.decode.len()
+            + self.running.iter().map(|b| b.rows.len()).sum::<usize>()
+            + self.returning().count()
     }
 
     pub(super) fn decay_token_ratio(&mut self) {
@@ -62,7 +77,7 @@ impl Core {
     }
 
     pub(super) fn balanced_decode_budget(&mut self, num_decode: usize) -> usize {
-        let cohorts = self.cfg.pp_size.max(1);
+        let cohorts = self.cfg.cohorts();
         let budget = if num_decode < cohorts {
             1
         } else {

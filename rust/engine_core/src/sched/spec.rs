@@ -158,7 +158,6 @@ impl Core {
         }
         let batch = self.running.pop_front().unwrap();
         let deferred = self.spec_deferred(&batch.rows, verify, width);
-        debug_assert!(snapshots.is_empty(), "pipelines do not speculate");
         self.spec_flight.push_back(Launched { step, rows: batch.rows, deferred, release_after, snapshots, cohort });
         self.build(rn)
     }

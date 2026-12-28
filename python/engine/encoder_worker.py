@@ -42,8 +42,7 @@ from gllm.disagg import protocol
 from gllm.disagg.paging import num_pages, rows_per_page
 from gllm.disagg.protocol import emb_fail_notif, emb_notif, emb_partial_notif
 from gllm.multimodal.common import media_row_width
-from gllm.multimodal.media import media_key
-from gllm.distributed.wire import MODEL_INPUTS, decode_tensor
+from gllm.distributed.wire import decode_tensor
 from gllm.engine.encoder_pipeline import (
     EncoderPipeline,
     PagedStaging,
@@ -181,12 +180,11 @@ class EncoderWorker:
     # ------------------------------------------------------------------
     def _encode_item(self, cmd: list) -> WorkItem:
         """A work item for an item the encoder preprocessed."""
-        _, raw, num_tokens, _grid, chash, tensors, token = cmd
+        _, raw, num_tokens, _grid, key, tensors, token = cmd
         job = protocol.decode_job(raw)
-        key = media_key(chash) if chash else None
         w = WorkItem(order=0, job=job, num_tokens=num_tokens, key=key,
                      t_arrive=time.monotonic())
-        hit = self.staging.lookup(key) if key is not None else None
+        hit = self.staging.lookup(key)
         if hit is not None:
             # Staged already: sent from its pages, nothing to encode.
             w.cached, segments = hit
@@ -198,12 +196,9 @@ class EncoderWorker:
                 raise ValueError(f"{w.seg_rows[-1][1]} cached rows for {num_tokens} tokens")
             self._consumed.put(token)
         else:
-            w.kept = {} if key is not None else None
+            w.kept = {}
             w.on_consumed = lambda: self._consumed.put(token)
-            mm_input = {
-                t[0]: decode_tensor(t, self.media_arena)
-                for t in tensors if t[0] in MODEL_INPUTS
-            }
+            mm_input = {t[0]: decode_tensor(t, self.media_arena) for t in tensors}
             w.segments, w.seg_rows = split_segments(
                 mm_input, self.runner.spatial_merge_size,
                 self.video_segments if job.modality == "video" else 1,

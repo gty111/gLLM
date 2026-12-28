@@ -21,7 +21,7 @@ def _input_data(max_rows=8, max_len=4096, use_mla=False):
         dtype=torch.bfloat16, vocab_size=1000, requires_mrope_buffer=True,
         penalty_pool=SimpleNamespace(gather=lambda seqs, ids, rows, penalties: None),
     )
-    return InputData(True, mm, max_len, max_running_seqs=max_rows)
+    return InputData(mm, max_len, max_running_seqs=max_rows)
 
 
 class _Seq:
@@ -195,7 +195,6 @@ class _CoreRunner:
 
     def launch(self, data, *_):
         from gllm.runtime.core_plan import PlanStaging
-        from gllm.runtime.input_data import InputData
 
         if not hasattr(self, "staging"):
             self.staging = PlanStaging("cuda")
@@ -216,9 +215,8 @@ class _CoreRunner:
             seq.computed_token_num = ctx
             seq.to_compute_token_num = qlen
             seqs.append(seq)
-        view = InputData(False, self.idata.memory_manager, 4096)
-        view.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
-        self.idata.set_input_from_prebuilt(view)
+        self.idata.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
+        self.idata.copy_to_input_buffer()
         torch.cuda.synchronize()
         pos, slots, seq_lens, bt = _reference(seqs)
         assert self.idata.get_position().tolist() == pos

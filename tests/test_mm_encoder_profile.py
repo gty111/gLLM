@@ -1,25 +1,21 @@
 """The startup encoder profile packs images at the pixel bound up to one
-encoder call's row budget."""
+encoder call's budget of patches."""
 import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from gllm.multimodal.batching import MediaLayout
 from gllm.multimodal.common import image_pixel_limit, profile_images
 from gllm.multimodal.mixin import MmMixin
 
 VISION = SimpleNamespace(patch_size=14, spatial_merge_size=2, temporal_patch_size=2, in_channels=3)
 MAX_PIXELS = (28 * 10) ** 2
 ROWS_PER_IMAGE = 100
+PATCHES_PER_IMAGE = 4 * ROWS_PER_IMAGE
 
 
 class _Model:
-    def multimodal_batch_layout(self, mm_input):
-        n = len(mm_input["image_grid_thw"])
-        return [MediaLayout("image", (ROWS_PER_IMAGE,) * n, {})]
-
     def embed_multimodal(self, pixel_values, image_grid_thw):
         assert pixel_values.shape[0] == int(image_grid_thw.prod(-1).sum())
         return tuple(torch.zeros(ROWS_PER_IMAGE, 8) for _ in image_grid_thw)
@@ -32,8 +28,8 @@ def _profile(budget, monkeypatch, max_pixels=MAX_PIXELS):
         model_loader=SimpleNamespace(config=SimpleNamespace(vision_config=VISION))))
 
 
-def test_packs_images_up_to_the_row_budget(monkeypatch):
-    assert _profile(350, monkeypatch) == 3 * ROWS_PER_IMAGE
+def test_packs_images_up_to_the_budget(monkeypatch):
+    assert _profile(3 * PATCHES_PER_IMAGE + 50, monkeypatch) == 3 * ROWS_PER_IMAGE
 
 
 def test_one_image_larger_than_the_budget(monkeypatch):

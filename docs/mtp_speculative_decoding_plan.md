@@ -601,12 +601,8 @@ MTP verify runs as a **synchronous** draft→verify→accept block
 in-flight overlapped batch is drained first so committed token_ids have no
 `-future_slot_id` placeholders. Seqs freed under us mid-step (EOS/max_len from
 the drained batch) are marked `_overlap_freed` and filtered out of both the
-forward batch and the `batch_running` entry (double-free fix). DP+EP is out of
-scope for the sync path: replicas still need a global MTP/bootstrap decision, a
-common sequence bucket, and phase-specific collective row counts for padded
-bootstrap (`B*(1+k)`), each draft step (`B`), and verify (`B*(1+k)`). Until that
-protocol is implemented, ModelRunner explicitly declines MTP under DP-attention
-and runs ordinary decode instead.
+forward batch and the `batch_running` entry (double-free fix). DP attention with
+EP speculates too: see "Speculative decoding" in `dp_attention_design.md`.
 
 ### 10.8 Validation results (auto-detect path, no MTP env vars)
 

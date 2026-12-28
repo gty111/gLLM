@@ -40,6 +40,8 @@ class DeepseekMTP(nn.Module):
     paged KV / index cache in the MemoryManager.
     """
 
+    write_kv_is_forward = True
+
     def __init__(self, config, layer_id: int):
         super().__init__()
         self.config = config
@@ -77,13 +79,21 @@ class DeepseekMTP(nn.Module):
         *next* token we are drafting. ``input_ids``: the already-known token id
         at each of those positions (the token the draft is conditioned on).
         """
-        e = self.enorm(self.embed_tokens(input_ids))
-        h = self.hnorm(prev_hidden)
-        x = self.eh_proj(torch.cat([e, h], dim=-1))
+        x = self._fused_input(prev_hidden, input_ids)
         # mtp_block is a standard decoder layer: (input_data, hidden, residual).
         x, residual = self.mtp_block(input_data, x, None)
         x = residual + x
         return self.shared_head_norm(x)
+
+    def write_kv(self, input_data, prev_hidden, input_ids) -> None:
+        """:meth:`forward` for its cache writes alone."""
+        x = self._fused_input(prev_hidden, input_ids)
+        self.mtp_block(input_data, x, None, cache_only=True)
+
+    def _fused_input(self, prev_hidden, input_ids) -> torch.Tensor:
+        e = self.enorm(self.embed_tokens(input_ids))
+        h = self.hnorm(prev_hidden)
+        return self.eh_proj(torch.cat([e, h], dim=-1))
 
     def logits_from_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.shared_head(hidden_states)

@@ -1,34 +1,34 @@
-"""CUDA graph capture and bucket-selection logic for the model runner.
+"""Which CUDA graphs the model runner captures, and in which order.
 
-Method bodies here were moved verbatim out of ``gllm.runtime.model_runner``;
-:class:`CudaGraphMixin` is mixed into ``ModelRunner`` (and thereby
-``OverlapModelRunner``) so every ``self`` reference and call site keeps its
-original meaning.
-
-Boundary with :mod:`gllm.runtime.piecewise_cuda_graph`: that module is the
-piecewise compiler/runner proper (segment splitting, ``capture_bucket``,
-``run``); this mixin owns the runner-side orchestration -- per-bucket decode
-full-graph capture, piecewise bucket capture, bucket-size computation, and
-bucket selection for DP decode replay. MTP draft/verify graph capture lives in
-``gllm.speculative.mtp`` (:class:`MtpMixin`).
+:class:`CudaGraphMixin` is mixed into ``ModelRunner``. The recording itself is
+in :mod:`gllm.runtime.graph_capture`; this mixin owns the bucket sizes, the
+dummy batches, and the startup capture of every graph family: decode, the
+drafter's graphs and the MTP verify forward (``speculative/``), and the
+piecewise graphs of prefill and mixed batches.
 """
 
-import gc
 from contextlib import nullcontext as _nullcontext
 from typing import Optional
 
 import torch
 from logger import logger
-from tqdm import tqdm
 
+from gllm._worker import Request
+from gllm.distributed import get_custom_allreduce
 from gllm.distributed.parallel_state import (
+    DpPadding,
     get_dp_size,
-    get_local_rank,
     is_dp_attn,
+    is_first_pp_rank,
     set_dp_forward_counts,
 )
-from gllm._worker import Request
-from gllm.runtime.piecewise_cuda_graph import PausedGC
+from gllm.layers.moe import FusedMoE
+from gllm.layers.quantization.fp8 import fp8_backend_requires_bucket_warmup
+from gllm.runtime.graph_capture import (
+    PausedGC,
+    capture_sizes_progress,
+    release_capture_scratch,
+)
 
 
 class CudaGraphMixin:
@@ -56,50 +56,15 @@ class CudaGraphMixin:
 
     @torch.inference_mode()
     def capture_graph(self, stream: Optional[torch.cuda.Stream] = None):
-        """Capture per-bucket decode CUDA graphs.
+        """Capture every graph family of this runner on ``stream``.
 
-        ``stream`` controls which CUDA stream the graph is captured on.
-        ``torch.cuda.graph`` otherwise allocates a brand-new private stream
-        each call, which is fine for kernels but interacts poorly with
-        captured NCCL ops if replay later happens on a *different* stream
-        (capture/replay stream mismatch lets TP ranks drift over long runs).
-        Subclasses that replay on a known stream (e.g.
-        ``OverlapModelRunner.forward_stream``) should pass that same stream
-        here so capture and replay agree.
+        Runners that replay on a known stream (``OverlapModelRunner``) pass
+        that same stream: captured NCCL ops replayed on a different one let TP
+        ranks drift over long runs.
         """
-        # Raw ``CUDAGraph.capture_begin`` (used by the piecewise segment
-        # runner) is illegal on CUDA's default stream. The overlap runner
-        # supplies its persistent forward stream; the ordinary runner creates
-        # one persistent capture stream and reuses it for every graph family.
-        # Replaying the resulting graphs on the caller's current stream is
-        # supported by PyTorch.
+        # A capture is illegal on CUDA's default stream.
         if stream is None:
-            stream = getattr(self, "_cuda_graph_capture_stream", None)
-            if stream is None:
-                stream = torch.cuda.Stream(device=torch.cuda.current_device())
-                self._cuda_graph_capture_stream = stream
-
-        iterator = self.capture_sizes if self._full_cuda_graph_on else []
-        if get_local_rank() == 0 and self._full_cuda_graph_on:
-            logger.info(
-                f"Capturing decode full CUDA graphs for bucket sizes: {list(reversed(self.capture_sizes))}"
-            )
-            iterator = tqdm(
-                self.capture_sizes, desc="Capturing Decode Full Graphs", ncols=100
-            )
-        memory_pool = torch.cuda.graph_pool_handle()
-
-        # If the custom NVLink-P2P all-reduce is active, wrap the whole
-        # capture in its ``capture()`` context so that, after all buckets
-        # are captured, it broadcasts the per-rank IPC handles for the
-        # buffers that ended up baked into the graphs. Without this,
-        # graph replay on any rank-N>0 would try to dereference a local
-        # pointer baked at capture time on rank 0 and crash. With NCCL
-        # AR there's nothing to do (NCCL kernels handle their own IPC
-        # internally), so a missing/disabled custom AR is a no-op.
-        from gllm.distributed import get_custom_allreduce
-
-        car = get_custom_allreduce()
+            stream = torch.cuda.Stream(device=torch.cuda.current_device())
 
         # Warm up lazy cuBLAS/Triton init on the capture stream. cuBLAS creates
         # its handle and per-stream workspace on first use; if that happens
@@ -111,80 +76,78 @@ class CudaGraphMixin:
         with self.flashinfer_autotune():
             self.profile_run(stream=stream)
 
-        # Some FP8 backends (DeepGEMM, and FlashInfer's swapAB for M<32) JIT-
-        # compile a distinct kernel per decode M-bucket on first use. That
-        # compilation issues an implicit cudaMalloc, which is illegal mid-capture
-        # and aborts the graph with cudaErrorStreamCaptureInvalidated. Run one
-        # eager forward per bucket (outside the capture context) so every such
-        # kernel is compiled *before* we capture it.
+        # If the custom NVLink-P2P all-reduce is active, wrap the whole
+        # capture in its ``capture()`` context so that, after all buckets
+        # are captured, it broadcasts the per-rank IPC handles for the
+        # buffers that ended up baked into the graphs. Without this,
+        # graph replay on any rank-N>0 would try to dereference a local
+        # pointer baked at capture time on rank 0 and crash. NCCL kernels
+        # handle their own IPC internally.
+        car = get_custom_allreduce()
+        capture_ctx = car.capture() if car is not None else _nullcontext()
+        pool = torch.cuda.graph_pool_handle()
+        release_capture_scratch()
+        if is_dp_attn():
+            self._dp_padding = self._make_dp_padding()
         try:
-            from gllm.layers.quantization.fp8 import fp8_backend_requires_bucket_warmup
-
-            warmup_per_bucket = fp8_backend_requires_bucket_warmup(
-                self.model_loader.quantization_config
-            )
-        except Exception:  # noqa: BLE001
-            warmup_per_bucket = False
-        # In DP+EP every group captures each bucket with a uniform global batch
-        # (``dp_size * size``): publish ``[size] * dp_size`` so the MoE layer's
-        # gather and output reduction use the right static shape (SGLang MAX_LEN).
-        dp_size = get_dp_size() if is_dp_attn() else 1
-
-        def _set_dp_counts(size: int) -> None:
-            if is_dp_attn():
-                set_dp_forward_counts([size] * dp_size)
-
-        try:
-            if self._full_cuda_graph_on and warmup_per_bucket:
-                for size in self.capture_sizes:
-                    self.input_data.stage_and_set_input(
-                        *self.create_dummy_seqs(size), num_decodes=size)
-                    if self.uses_mrope:
-                        self.input_data.set_mrope_position(
-                            torch.zeros((3, size), device="cpu")
-                        )
-                    _set_dp_counts(size)
-                    self.forward()
-                torch.cuda.synchronize()
-
-            capture_ctx = car.capture() if car is not None else _nullcontext()
-            with PausedGC(), capture_ctx:
+            with PausedGC(), capture_ctx, torch.cuda.stream(stream):
                 if self._full_cuda_graph_on:
-                    for size in iterator:
-                        self.input_data.stage_and_set_input(
-                            *self.create_dummy_seqs(size), num_decodes=size)
-                        if self.uses_mrope:
-                            self.input_data.set_mrope_position(
-                                torch.zeros((3, size), device="cpu")
-                            )
-                        _set_dp_counts(size)
-                        g = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(
-                            cuda_graph=g, pool=memory_pool, stream=stream
-                        ):
-                            self.forward()
-                        self.size_to_graph[size] = g
-                # MTP: the drafter's graphs, then the full verify forward per
-                # bucket -- the order a speculative step replays them in, on
-                # the same stream/pool (inside the custom-AR capture context)
-                # so replays agree on stream + IPC handles. Each drafter
-                # decides which graphs it can use. Verify is the dominant MTP
-                # cost; replay in ``_mtp_decode`` collapses the ~250ms eager
-                # forward to a graph.
-                if getattr(self, "_drafter", None) is not None:
-                    self._drafter.capture_graphs(memory_pool, stream)
+                    self._capture_decode_graphs(pool)
+                # The drafter's graphs, then the full verify forward: the order
+                # a speculative step replays them in.
+                if self._drafter is not None:
+                    self._drafter.capture_graphs(pool)
                 if self._mtp_verify_graph:
-                    self._capture_verify_graphs(memory_pool, stream)
+                    self._capture_verify_graphs(pool)
+                if self.mtp_ahead:
+                    self._capture_accept_graphs(pool)
                 if self._piecewise_runner is not None:
-                    self._capture_piecewise_graphs(stream)
+                    self._capture_piecewise_graphs(pool)
         finally:
             if is_dp_attn():
                 set_dp_forward_counts(None)
+        stream.synchronize()
+        # The graphs keep their blocks in the pool; the cached rest is one-time
+        # scratch that must not count against the steady-state server.
+        release_capture_scratch()
         if torch.distributed.is_initialized():
             torch.distributed.barrier(device_ids=[torch.cuda.current_device()])
 
-    @torch.inference_mode()
-    def _capture_piecewise_graphs(self, stream: Optional[torch.cuda.Stream]) -> None:
+    def _make_dp_padding(self) -> Optional[DpPadding]:
+        expert_map = next(
+            (m.expert_map for m in self.model.modules() if isinstance(m, FusedMoE)), None
+        )
+        sizes = list(self.capture_sizes) if self._full_cuda_graph_on else []
+        if self._mtp_verify_graph:
+            sizes += [size * self.verify_width for size in self._verify_capture_sizes()]
+        if self._piecewise_runner is not None:
+            sizes += self._piecewise_runner.capture_sizes
+        if expert_map is None or not sizes:
+            return None
+        return DpPadding(max(sizes), expert_map)
+
+    def _set_dp_capture(self, size: int) -> None:
+        """Every replica captures a bucket with a uniform global batch, so the
+        MoE layer's gather and output reduction get static shapes."""
+        set_dp_forward_counts([size] * get_dp_size(), self._dp_padding)
+
+    def _capture_decode_graphs(self, pool) -> None:
+        # Some FP8 backends (DeepGEMM, and FlashInfer's swapAB for M<32) JIT-
+        # compile a distinct kernel per decode M-bucket on first use, which is
+        # illegal mid-capture. Run those buckets eagerly once before capture.
+        warmup = fp8_backend_requires_bucket_warmup(self.model_loader.quantization_config)
+        for size in capture_sizes_progress("decode", self.capture_sizes):
+            self.input_data.stage_and_set_input(
+                *self.create_dummy_seqs(size), num_decodes=size)
+            if self.uses_mrope:
+                self.input_data.set_mrope_position(torch.zeros((3, size), device="cpu"))
+            if is_dp_attn():
+                self._set_dp_capture(size)
+            if warmup:
+                self.forward()
+            self.decode_graphs.capture(size, self.forward, pool)
+
+    def _capture_piecewise_graphs(self, pool) -> None:
         """Capture every configured mixed-forward bucket during startup.
 
         Unlike decode, a piecewise graph's eager Attention/GDN breaks need real
@@ -194,65 +157,29 @@ class CudaGraphMixin:
         batch and its freshly prepared metadata.
         """
         runner = self._piecewise_runner
-        if runner is None or not runner.capture_sizes:
+        if not runner.capture_sizes:
             return
+        runner.pool = pool
         runner.mixed_graph = self._mixed_graph_layout(runner.capture_sizes[-1])
-
-        sizes = list(reversed(runner.capture_sizes))
-        iterator = sizes
-        if get_local_rank() == 0:
-            logger.info(
-                "Capturing piecewise CUDA graphs for token bucket sizes: %s",
-                list(reversed(sizes)),
-            )
-            iterator = tqdm(
-                sizes,
-                desc="Capturing Piecewise Graphs",
-                ncols=100,
-            )
-
-        # Do allocator cleanup once. Per-bucket empty_cache/gc defeats graph
-        # pool reuse and makes startup scale linearly with Python GC work.
-        gc.collect()
-        torch.cuda.empty_cache()
-        drafter = getattr(self, "_drafter", None)
         follower = None
-        stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullcontext()
-        with stream_ctx:
-            for bucket in iterator:
-                seq = Request(1_000_000 + bucket, [1] * bucket, [], output_len=1)
-                # Dynamic Attention/SSM boundaries are not executed while
-                # capturing, so graph-resident regions only need a correctly
-                # shaped activation. Skip token embedding, multimodal prep,
-                # and backend metadata construction for the synthetic row.
-                self.input_data.stage_and_set_input([seq], ([0], [[1] * bucket]))
-                capture_hidden = self.input_hidden_states[:bucket]
-                capture_hidden.zero_()
-                runner.capture_bucket(
-                    self.input_data,
-                    capture_hidden,
-                )
-                if follower is None and drafter is not None:
-                    follower = drafter.follow_piecewise(runner) or False
-                if follower:
-                    # The draft head's KV refresh, replayed right after.
-                    follower.capture_bucket(
-                        self.input_data, runner.static_output[:bucket]
-                    )
-
-        if stream is not None:
-            stream.synchronize()
-        else:
-            torch.cuda.synchronize()
-
-        # Bucket capture creates short-lived warmup activations and temporary
-        # allocator blocks.  The graph-owned blocks remain pinned by the
-        # shared graph pool, but returning unrelated cached blocks here avoids
-        # charging one-time capture scratch to the steady-state server.  Do
-        # this once after the whole family (never per bucket), so startup time
-        # and graph-pool reuse are unaffected in the hot capture loop.
-        gc.collect()
-        torch.cuda.empty_cache()
+        for bucket in capture_sizes_progress("piecewise", runner.capture_sizes[::-1]):
+            seq = Request(1_000_000 + bucket, [1] * bucket, [], output_len=1)
+            # Dynamic Attention/SSM boundaries are not executed while
+            # capturing, so graph-resident regions only need a correctly
+            # shaped activation. Skip token embedding, multimodal prep,
+            # and backend metadata construction for the synthetic row.
+            self.input_data.stage_and_set_input([seq], ([0], [[1] * bucket]))
+            if is_dp_attn():
+                self._set_dp_capture(bucket)
+            inputs = self._stage_inputs(bucket)
+            for value in inputs:
+                value.zero_()
+            runner.capture_bucket(self.input_data, *inputs)
+            if follower is None and self._drafter is not None:
+                follower = self._drafter.follow_piecewise(runner) or False
+            if follower:
+                # The draft head's KV refresh, replayed right after.
+                follower.capture_bucket(self.input_data, runner.static_outputs[0][:bucket])
 
     def _mixed_graph_layout(self, max_tokens: int):
         """Capture GDN and attention cores in mixed buckets where they can be.
@@ -323,6 +250,14 @@ class CudaGraphMixin:
         )
         return layout
 
+    def _stage_inputs(self, num_tokens: int) -> tuple[torch.Tensor, ...]:
+        """The rows this pipeline stage's layers start from: the embeddings on
+        the first stage, what the previous stage sent on later ones."""
+        inputs = (self.input_hidden_states[:num_tokens],)
+        if not is_first_pp_rank():
+            inputs += (self.input_residual[:num_tokens],)
+        return inputs
+
     def _piecewise_input_embeddings(self, num_tokens: int) -> Optional[torch.Tensor]:
         """Return explicit model inputs for a piecewise forward.
 
@@ -363,41 +298,32 @@ class CudaGraphMixin:
         Returns ``True`` only after producing ``output_hidden_states``. Every
         unsupported shape or request type is a non-fatal eager fallback.
         """
+        return self._piecewise_generic_on and self._run_piecewise_forward(num_tokens)
+
+    def _run_piecewise_forward(self, num_tokens: int, bucket: Optional[int] = None) -> bool:
+        """:meth:`_run_generic_piecewise_forward`, whatever batches the
+        configuration sends there, on ``bucket`` if one is given."""
+        output = self._piecewise_forward(num_tokens, bucket)
+        if output is None:
+            return False
+        self._store_output(output, num_tokens)
+        return True
+
+    def _piecewise_forward(self, num_tokens: int, bucket: Optional[int] = None):
+        """The output of the staged batch's rows, in the graphs' own buffer;
+        ``None`` if no piecewise graph takes the batch."""
         runner = self._piecewise_runner
-        if not self._piecewise_generic_on or runner is None or num_tokens <= 0:
-            return False
-        if not runner.can_run(num_tokens):
-            return False
+        if runner is None or num_tokens <= 0 or not runner.can_run(num_tokens):
+            return None
         # Media runs on the graphs too: visual embeddings are merged into the
         # input before them, and deepstack residuals sit in a fixed buffer
         # the forward reads in place (zero on rows without media).
         self._prepare_attention_metadata(self.input_data)
-        hidden_states = self._piecewise_input_embeddings(num_tokens)
-        if hidden_states is None:
-            return False
+        if is_first_pp_rank():
+            inputs = (self._piecewise_input_embeddings(num_tokens),)
+            if inputs[0] is None:
+                return None
+        else:
+            inputs = self._stage_inputs(num_tokens)
         with torch.profiler.record_function("gllm::generic_piecewise_forward"):
-            output = runner.run(self.input_data, hidden_states)
-        if output is None:
-            return False
-        self.output_hidden_states[:num_tokens].copy_(output)
-        return True
-
-    def dp_select_bucket(self, max_tokens: int) -> Optional[int]:
-        """Pick the CUDA-graph bucket for a DP decode step, or ``None``.
-
-        In DP+EP the graph bucket must be the *same* on every DP group (the
-        global MoE batch is a static ``dp_size * bucket``), so the driver feeds
-        the group-wide ``max_tokens`` here. Returns the smallest captured bucket
-        ``>= max_tokens``, or ``None`` when graphs are disabled / the batch is
-        larger than any captured bucket (caller then runs eager).
-        """
-        if not self._full_cuda_graph_on:
-            return None
-        padded_size = None
-        for bucket in self.capture_sizes:
-            if bucket >= max_tokens:
-                padded_size = bucket
-        if padded_size is not None and padded_size in self.size_to_graph:
-            return padded_size
-        return None
-
+            return runner.run(self.input_data, *inputs, bucket=bucket)

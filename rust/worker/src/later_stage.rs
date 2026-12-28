@@ -7,7 +7,7 @@ use std::time::Duration;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use gllm_protocol::stage::{self, DpStep, StageLogprobs, StageMessage, Step};
+use gllm_protocol::stage::{self, StageLogprobs, StageMessage, Step};
 use gllm_protocol::{LogprobRow, PromptLogprob};
 
 use crate::link::{Pull, Push};
@@ -23,7 +23,7 @@ type StepLogprobs = (Vec<LogprobRow>, BTreeMap<u32, Vec<PromptLogprob>>);
 ///   request its `structured_output`; `grammar(record)` starts compiling it;
 /// * `follow(plan, released, admitted, rows, dp)` launches a step and returns
 ///   its logprobs when rows asked for any and this rank reports them;
-/// * `filler(counts, padded)` launches an idle DP replica's step;
+/// * `filler(dp)` launches an idle DP replica's step;
 /// * `release([(request id, slot or None)])` forgets requests;
 /// * `settle()` waits for every launched step;
 /// * `profile(directory or None)` and `memory(name, tags)` run commands.
@@ -67,10 +67,9 @@ impl LaterStage {
             .collect::<PyResult<Vec<_>>>()?;
         let admitted = self.admit(py, runner, &mut step)?;
         let rows = step.rows.iter().map(|&slot| self.records.at(py, slot)).collect::<PyResult<Vec<_>>>()?;
-        let dp = step.dp.map(|d| (d.counts, d.padded));
         let plan = PyBytes::new(py, &step.plan);
         let reported: Option<StepLogprobs> =
-            runner.call_method1("follow", (plan, released, admitted, rows, dp))?.extract()?;
+            runner.call_method1("follow", (plan, released, admitted, rows, step.dp))?.extract()?;
         self.busy = true;
         if let (Some((rows, prompts)), Some(link)) = (reported, &self.logprobs) {
             link.send(vec![stage::encode(&StageLogprobs { rows, prompts }).into()]).map_err(link_error)?;
@@ -126,8 +125,8 @@ impl LaterStage {
         };
         match msg {
             StageMessage::Step(step) => self.follow(py, runner, step),
-            StageMessage::Filler(DpStep { counts, padded }) => {
-                runner.call_method1("filler", (counts, padded))?;
+            StageMessage::Filler(dp) => {
+                runner.call_method1("filler", (dp,))?;
                 self.busy = true;
                 Ok(())
             }

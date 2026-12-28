@@ -11,6 +11,7 @@ from gllm.distributed.parallel_state import (
     tensor_model_parallel_all_reduce,
 )
 from gllm import _custom_ops as ops
+from gllm.layers.moe.batch_rows import moe_batch_rows
 from gllm.layers.moe.fused_moe_triton.fused_moe import (
     fused_experts,
     get_config_dtype_str,
@@ -24,7 +25,6 @@ from gllm.utils import set_weight_attrs
 class FusedMoEMethod(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        self._piecewise_workspaces = {}
         self.backend = "triton"
         self._weights_processed = False
 
@@ -76,7 +76,9 @@ class FusedMoEMethod(torch.nn.Module):
         runtime = PiecewiseRuntime.current()
         if runtime is None:
             return None
-        workspace_tokens = runtime.workspace_tokens
+        buffers = runtime.buffers
+        batch_rows = moe_batch_rows(buffers.token_sizes)
+        workspace_tokens = batch_rows[-1]
         key = (
             workspace_tokens,
             x.shape[-1],
@@ -92,17 +94,13 @@ class FusedMoEMethod(torch.nn.Module):
             global_num_experts,
             use_fp8_w8a8,
             tuple(block_shape or ()),
-            runtime.workspace_token_sizes,
+            tuple(batch_rows),
         )
         # Piecewise segments and transformer layers replay serially on one
         # stream. A shape-compatible MoE scratch allocation can therefore be
         # shared across layers instead of retaining one maximum-token workspace
-        # per layer. Standalone callers without a runner-owned registry keep
-        # the historical per-layer cache.
-        workspace_cache = getattr(
-            runtime, "workspaces", self._piecewise_workspaces
-        )
-        workspace = workspace_cache.get(key)
+        # per layer.
+        workspace = buffers.workspaces.get(key)
         if workspace is None:
             workspace_input = x
             if x.shape[0] != workspace_tokens:
@@ -121,9 +119,9 @@ class FusedMoEMethod(torch.nn.Module):
                 global_num_experts=global_num_experts,
                 config_dtype=config_dtype,
                 block_shape=block_shape,
-                token_counts=runtime.workspace_token_sizes,
+                token_counts=batch_rows,
             )
-            workspace_cache[key] = workspace
+            buffers.workspaces[key] = workspace
         return workspace
 
     def create_weights(

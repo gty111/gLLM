@@ -134,8 +134,8 @@ constrained, but these additional strict-shape requirements are not imposed.
 - PP retains its existing in-flight microbatch depth, including mixed batches;
   it does not serialize structured requests. Qwen3.8-27B PP2 has passed the
   online mixed-concurrency suite. PP sampled-token broadcasts require `int64`
-  on both ends, which random samples and greedy argmax both are. PP uses full decode
-  graphs; the existing runner does not enable piecewise prefill graphs with PP.
+  on both ends, which random samples and greedy argmax both are. Every stage uses
+  the decode and piecewise graphs.
 - MTP supports structured output, including greedy and rejection sampling.
   Target logits are grammar-masked at each speculative position before
   temperature/top-k/top-p; the draft remains an unconstrained proposal. A forked
@@ -156,8 +156,7 @@ constrained, but these additional strict-shape requirements are not imposed.
   `tool_choice="none"` to disable offered tools for a structured text response.
 - The existing custom-tool grammar validation is separate and remains post-hoc.
 - DP carries the constraint with each request and uses replica-local grammar
-  state, but structured output has not yet been GPU-validated with DP. MTP is
-  currently disabled under DP-attention independently of structured output.
+  state, but structured output has not yet been GPU-validated with DP.
   Combined PP + DP disables overlap in the existing engine.
 
 ### Overlap ordering

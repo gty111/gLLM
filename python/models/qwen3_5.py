@@ -50,7 +50,6 @@ import torch
 from torch import nn
 
 from gllm.distributed.parallel_state import (
-    get_dp_size,
     get_pp_layers,
     get_pp_size,
     get_tp_rank,
@@ -1306,7 +1305,11 @@ class Qwen3_5DecoderLayer(nn.Module):
         input_data: InputData,
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
+        *,
+        cache_only: bool = False,
     ):
+        """``cache_only`` stops after the attention, which writes the layer's
+        only state, for a caller that does not read the output."""
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -1328,6 +1331,8 @@ class Qwen3_5DecoderLayer(nn.Module):
             hidden_states = self.self_attn(input_data, hidden_states)
         else:
             hidden_states = self.linear_attn(input_data, hidden_states)
+        if cache_only:
+            return None
         hidden_states, residual = maybe_fused_norm(
             hidden_states, residual, self.post_attention_layernorm, self._fuse_attn
         )
@@ -1483,11 +1488,11 @@ class Qwen3_5Model(nn.Module):
 
         Pure-text requests are packed in InputData query order. The caller
         splits the owned taps with the same query offsets; the leading one
-        dimension is retained for the draft context interface. TP=PP=DP=1;
+        dimension is retained for the draft context interface. TP=PP=1;
         this does not select accepted rows or advance any draft history.
         """
-        if (get_tp_size(), get_pp_size(), get_dp_size()) != (1, 1, 1):
-            raise ValueError("Qwen3.5 hidden taps require TP=PP=DP=1")
+        if (get_tp_size(), get_pp_size()) != (1, 1):
+            raise ValueError("Qwen3.5 hidden taps require TP=PP=1")
         if not input_data.seqs or any(
             seq.mm_contents is not None for seq in input_data.seqs
         ):
@@ -1529,8 +1534,8 @@ class Qwen3_5Model(nn.Module):
         ``layer_ids`` order, as in :meth:`forward_with_hidden_taps`.
         """
         layer_ids = tuple(layer_ids)
-        if (get_tp_size(), get_pp_size(), get_dp_size()) != (1, 1, 1):
-            raise ValueError("Qwen3.5 hidden taps require TP=PP=DP=1")
+        if (get_tp_size(), get_pp_size()) != (1, 1):
+            raise ValueError("Qwen3.5 hidden taps require TP=PP=1")
         if (
             not layer_ids or len(set(layer_ids)) != len(layer_ids)
             or any(not self.start_layer <= i < self.end_layer for i in layer_ids)
@@ -1774,6 +1779,7 @@ class Qwen3_5MTP(nn.Module):
     """
 
     supports_visual_inputs = True
+    write_kv_is_forward = True
 
     def __init__(self, config, kv_layer_id: int, parent_model: "Qwen3_5Model"):
         super().__init__()
@@ -1821,6 +1827,20 @@ class Qwen3_5MTP(nn.Module):
         *next* token we are drafting. ``input_ids``: the already-known token id
         at each of those positions (the token the draft is conditioned on).
         """
+        x = self._fused_input(prev_hidden, input_ids, visual_inputs)
+        # mtp_block is a standard decoder layer: (input_data, hidden, residual).
+        x, residual = self.mtp_block(input_data, x, None)
+        x, _ = maybe_fused_norm(
+            x, residual, self.norm, getattr(self.mtp_block, "_fuse_mlp", False)
+        )
+        return x
+
+    def write_kv(self, input_data, prev_hidden, input_ids, *, visual_inputs=None) -> None:
+        """:meth:`forward` for its cache writes alone."""
+        x = self._fused_input(prev_hidden, input_ids, visual_inputs)
+        self.mtp_block(input_data, x, None, cache_only=True)
+
+    def _fused_input(self, prev_hidden, input_ids, visual_inputs) -> torch.Tensor:
         embed = self._embed
         if visual_inputs is not None:
             # Prefill KV refresh pairs target_hidden[p] with the actual input
@@ -1855,13 +1875,7 @@ class Qwen3_5MTP(nn.Module):
             e = self.pre_fc_norm_embedding(embed(input_ids))
             h = self.pre_fc_norm_hidden(prev_hidden)
             eh = torch.cat([e, h], dim=-1)
-        x = self.fc(eh)
-        # mtp_block is a standard decoder layer: (input_data, hidden, residual).
-        x, residual = self.mtp_block(input_data, x, None)
-        x, _ = maybe_fused_norm(
-            x, residual, self.norm, getattr(self.mtp_block, "_fuse_mlp", False)
-        )
-        return x
+        return self.fc(eh)
 
     def logits_from_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # The MTP head shares the base model's (tied) LM head.

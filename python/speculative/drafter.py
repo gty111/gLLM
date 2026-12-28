@@ -16,11 +16,13 @@ target's own MTP head) and :class:`gllm.speculative.dspark_drafter.DSparkDrafter
 """
 
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 import torch
 
 from gllm.layers.sampling_kernels import ProposalDist
+from gllm.runtime.dp_step import DraftGraph
+from gllm.runtime.graph_capture import GraphBuckets
 
 
 @dataclass
@@ -42,6 +44,14 @@ class DraftRequest:
     sampled: bool = False
     # TP-synchronized generator of this step (sampled requests only).
     gen: Optional[torch.Generator] = None
+    # Stages the rows' facts for a graph bucket and returns the GPU prep;
+    # ``None``: the rows are the staged step's verify rows.
+    prepare: Optional[Callable] = None
+    # ``(temps, top_ks, top_ps)`` of the rows; ``None`` as for ``prepare``.
+    sampling: Optional[tuple] = None
+    # The graph all DP replicas replay for this step; ``None``: the drafter
+    # chooses by its own rows.
+    graph: Optional[DraftGraph] = None
 
 
 @dataclass
@@ -57,19 +67,35 @@ class DraftResult:
 class Drafter:
     """Draft model behind the shared speculative pipeline."""
 
+    def __init__(self):
+        self._graphs = {}
+
+    def graphs(self, *, sampled: bool, penalized: bool = False) -> GraphBuckets:
+        """The draft graphs of one mode; empty when it was not captured."""
+        return self._graphs.setdefault((sampled, penalized), GraphBuckets())
+
     def attach(self, runner) -> None:
         """Bind to the model runner that drives the pipeline."""
         self.runner = runner
 
-    def capture_graphs(self, memory_pool, stream) -> None:
+    def capture_graphs(self, pool) -> None:
         """Capture draft graphs; runs before the verify graphs are captured,
         the order a speculative step replays them in."""
 
     def has_graph(self, n: int, *, sampled: bool) -> bool:
         """Whether ``n`` rows draft through a captured graph."""
-        return False
+        return self.graphs(sampled=sampled).bucket_for(n) is not None
+
+    # Whether drafting runs routed experts. With DP attention their
+    # collectives take every replica, whether it has rows to draft for or not.
+    runs_experts = False
 
     def draft_step(self, request: DraftRequest) -> DraftResult:
+        raise NotImplementedError
+
+    def join_chain(self, graph: DraftGraph) -> None:
+        """Replay ``graph`` without rows, next to replicas that draft
+        (:attr:`runs_experts` only)."""
         raise NotImplementedError
 
     def kv_sync_active(self, input_data) -> bool:
@@ -97,8 +123,3 @@ class Drafter:
         right after the target's piecewise forward, or ``None`` to keep it
         eager. Called once while the target's buckets are captured."""
         return None
-
-
-def smallest_bucket(graphs, n: int) -> Optional[int]:
-    """The smallest captured batch size that holds ``n`` rows."""
-    return min((b for b in graphs if b >= n), default=None)

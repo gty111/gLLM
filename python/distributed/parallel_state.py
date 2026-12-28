@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -152,6 +153,8 @@ _DP_SIZE = 1
 # variable-length all-gather. ``None`` outside a driven forward (profile /
 # graph-warmup), where the MoE falls back to a symmetric gather.
 _DP_FWD_COUNTS = None
+# Set while a graph is captured: marks the padding rows (``DpPadding``).
+_DP_PADDING = None
 _ASSIGNED_LAYERS = None
 _TP_GROUP = None
 # One communicator per fixed ``(dp,tp)`` column across pipeline stages.  PP
@@ -189,6 +192,10 @@ def get_tp_rank():
 
 def get_ep_rank():
     return _EP_RANK
+
+
+def get_dp_rank():
+    return _DP_RANK
 
 
 def get_dp_size():
@@ -258,7 +265,7 @@ def init_dp_ep(
       replicated across these ``tp_size`` ranks and sharded across DP groups.
     * **DP subgroups** -- fix ``(pp, tp)``, vary ``dp``. Used by the MoE to
       all-gather tokens across the DP dimension *within a stage*
-      (:func:`dp_gather_hidden`, :func:`dp_all_gather_meta`).
+      (:func:`dp_gather_hidden`, :func:`dp_all_gather_rows`).
     * **Optional EP groups** -- fix ``pp``, all ``(dp, tp)`` (the ``S`` ranks of one
       stage). The routed experts are sharded across a stage's ``S`` ranks;
       :func:`dp_reduce_routed` sums the shards over :func:`get_ep_group`.
@@ -351,37 +358,67 @@ def init_dp_ep(
             _PP_GROUP = g
 
 
-def set_dp_forward_counts(counts):
-    """Publish this forward's per-replica token counts (see ``_DP_FWD_COUNTS``)."""
-    global _DP_FWD_COUNTS
+def set_dp_forward_counts(counts, padding: Optional["DpPadding"] = None):
+    """Publish this forward's per-replica token counts (see ``_DP_FWD_COUNTS``),
+    and what marks the padding rows if a graph is being captured."""
+    global _DP_FWD_COUNTS, _DP_PADDING
     _DP_FWD_COUNTS = counts
+    _DP_PADDING = padding
 
 
 def get_dp_forward_counts():
     return _DP_FWD_COUNTS
 
 
-def dp_all_gather_meta(local_ntok: int, is_decode: bool, idle: bool = False):
-    """All-gather each DP group's ``(token count, is_decode, idle)`` this iteration.
+def get_dp_padding() -> Optional["DpPadding"]:
+    return _DP_PADDING
 
-    A single fixed-size collective (one row per DP group) that doubles as the
-    per-iter lockstep barrier. ``is_decode`` lets the driver decide whether the
-    whole world can take the CUDA-graph path (only when *every* group is a pure
-    decode / idle-dummy step; any prefill forces the eager, variable-length
-    gather). ``idle`` says the group has nothing left to run, so every group
-    may block for input once all of them are. Returns ``(counts,
-    decode_flags, all_idle)``: two lists of length ``dp_size`` and whether
-    every group is idle.
+
+class DpPadding:
+    """Keeps the padding rows of a captured DP step off the experts.
+
+    A graph's global MoE batch has ``bucket`` rows of every replica, however
+    few of them are real. A captured MoE layer lowers the router logits of a
+    padding row for this rank's own experts, so the row routes to experts of
+    other ranks; as every rank does so, nobody computes it. The rows' outputs
+    are never read, so this only saves work.
     """
-    t = torch.tensor(
-        [local_ntok, 1 if is_decode else 0, 1 if idle else 0], dtype=torch.long, device="cuda"
-    )
-    out = torch.empty(_DP_SIZE, 3, dtype=torch.long, device="cuda")
+
+    LOGIT = -1e4
+
+    def __init__(self, max_bucket: int, expert_map: torch.Tensor):
+        self._local = expert_map >= 0
+        self._mask = torch.zeros(
+            (_DP_SIZE * max_bucket, expert_map.shape[0]), dtype=torch.bool,
+            device=expert_map.device,
+        )
+
+    def set(self, counts, bucket: int) -> None:
+        """Mark the padding rows of a step, before its graph replays."""
+        mask = self._mask[: _DP_SIZE * bucket]
+        mask.zero_()
+        for replica, count in enumerate(counts):
+            if count < bucket:
+                mask[replica * bucket + count: (replica + 1) * bucket] = self._local
+
+    def apply(self, router_logits: torch.Tensor) -> torch.Tensor:
+        return router_logits.masked_fill(self._mask[: router_logits.shape[0]], self.LOGIT)
+
+
+def dp_all_gather_rows(row, idle: bool = False):
+    """All-gather what each DP replica runs this iteration.
+
+    A single fixed-size collective (one row per replica) that doubles as the
+    per-iteration lockstep barrier. ``idle`` says the replica has nothing left
+    to run, so every replica may block for input once all of them are. Returns
+    each replica's ``row`` (integers, equally many everywhere) and whether every
+    replica is idle.
+    """
+    t = torch.tensor([*row, int(idle)], dtype=torch.long, device="cuda")
+    out = torch.empty(_DP_SIZE, t.shape[0], dtype=torch.long, device="cuda")
     dist.all_gather_single(out, t, group=_DP_GROUP)
     out = out.tolist()
-    counts = [row[0] for row in out]
-    decode_flags = [row[1] for row in out]
-    return counts, decode_flags, all(row[2] for row in out)
+    return [tuple(row[:-1]) for row in out], all(row[-1] for row in out)
 
 
 def _dp_counts_uniform(counts) -> bool:
@@ -422,8 +459,11 @@ def dp_gather_hidden(x: torch.Tensor, counts) -> torch.Tensor:
 
     max_n = max(counts)
     hidden = x.shape[1]
-    padded = x.new_zeros((max_n, hidden))
-    padded[: x.shape[0]] = x
+    if x.shape[0] == max_n:
+        padded = x.contiguous()
+    else:
+        padded = x.new_zeros((max_n, hidden))
+        padded[: x.shape[0]] = x
     gathered = x.new_empty((_DP_SIZE * max_n, hidden))
     dist.all_gather_single(gathered, padded, group=_DP_GROUP)
     if uniform:

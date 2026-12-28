@@ -113,6 +113,9 @@ impl Core {
     ) -> Result<()> {
         let mut got = rn.collect(launched.step)?;
         let rows = std::mem::take(&mut got.rows);
+        for (page, block) in launched.snapshots {
+            self.kv.publish_snapshot(page, block)?;
+        }
         for r in launched.release_after {
             self.free_pages(r)?;
         }
@@ -135,6 +138,7 @@ impl Core {
                 bail!("request {} completed out of order", d.seq_id);
             }
             req.pending = 0;
+            req.drafts = got.drafts.get_mut(d.idx).map(std::mem::take).unwrap_or_default();
             req.computed -= d.width - 1;
             req.spec_pending = false;
             let successor = req.launches > d.launches;
@@ -181,6 +185,8 @@ impl Core {
                     None => Release::Now,
                 };
                 self.retire(d.req, &mut out, release)?;
+            } else if self.cfg.drafts_ahead() {
+                self.decode.push_back(d.req);
             }
         }
         if !out.is_empty() {

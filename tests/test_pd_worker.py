@@ -26,7 +26,6 @@ from staged_steps import arena_for
 
 def _patch(patch):
     fake_nixl(patch)
-    patch.setattr(core_worker, "InputData", sim._InputData)
     patch.setattr(core_worker, "PlanStaging", sim._CpuStaging)
     patch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
 

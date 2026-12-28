@@ -2,17 +2,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from gllm.runtime.forward_metadata import (
-    ForwardMetadataPlan,
-    MetadataMaterialization,
-)
+from gllm.runtime.forward_metadata import ForwardMetadataPlan
 
 pytestmark = pytest.mark.core
 
 
 def _cpu_plan(query_lens, *, num_decodes=0, num_mtp_verify_rows=0):
     return ForwardMetadataPlan(
-        materialization=MetadataMaterialization.CPU,
         query_lens=tuple(query_lens),
         num_decodes=num_decodes,
         num_mtp_verify_rows=num_mtp_verify_rows,
@@ -21,7 +17,6 @@ def _cpu_plan(query_lens, *, num_decodes=0, num_mtp_verify_rows=0):
 
 def test_cpu_mixed_decode_plan_geometry():
     plan = _cpu_plan([1, 1, 37], num_decodes=2)
-    assert plan.materialization is MetadataMaterialization.CPU
     assert plan.batch_size == 3
     assert plan.num_tokens == 39
     assert plan.fast_path_rows == 2
@@ -30,13 +25,17 @@ def test_cpu_mixed_decode_plan_geometry():
     assert plan.context_max_query_len == 37
 
 
-def test_mtp_mixed_gpu_patch_keeps_one_layout():
+def test_gpu_patch_must_match_the_staged_verify_rows():
+    """The MTP GPU prep rewrites a mixed step's verify rows in place; it may
+    not change how many there are or how long."""
+    from gllm.speculative.gpu_prep import MtpGpuPrep
+
     plan = _cpu_plan([4, 4, 21, 53], num_mtp_verify_rows=2)
-    corrected = plan.with_gpu_patch(num_rows=2, qlen=4)
-    assert corrected.materialization is MetadataMaterialization.CPU_WITH_GPU_PATCH
-    assert corrected.gpu_patch_rows == 2
-    assert corrected.fast_path_tokens == 8
-    assert corrected.context_max_query_len == 53
+    assert plan.fast_path_tokens == 8 and plan.context_max_query_len == 53
+    data = SimpleNamespace(forward_metadata_plan=plan)
+    for nd, qlen in ((1, 4), (2, 3)):
+        with pytest.raises(RuntimeError, match="verify rows"):
+            MtpGpuPrep.patch_verify_rows(SimpleNamespace(nd=nd), data, qlen, None)
 
 
 def test_uniform_gpu_plan_includes_cuda_graph_padding_rows():
@@ -45,7 +44,6 @@ def test_uniform_gpu_plan_includes_cuda_graph_padding_rows():
         qlen=4,
         is_mtp_verify=True,
     )
-    assert plan.materialization is MetadataMaterialization.GPU_UNIFORM
     assert plan.batch_size == 8
     assert plan.num_tokens == 32
     assert plan.fast_path_rows == 8
@@ -56,7 +54,6 @@ def test_uniform_gpu_plan_includes_cuda_graph_padding_rows():
 def test_plan_rejects_nonuniform_attention_fast_prefix():
     try:
         ForwardMetadataPlan(
-            materialization=MetadataMaterialization.CPU,
             query_lens=(1, 2, 8),
             num_decodes=2,
         )

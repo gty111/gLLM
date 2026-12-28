@@ -34,6 +34,9 @@ def config(seed):
     kw = dict(method=rng.choice(METHODS), pp=pp, spec_k=spec[0], spec_max_batch=spec[1],
               prefix=rng.random() < 0.6, pages=rng.choice([10, 12, 16, 24, 40, 400]),
               maxd=rng.choice([1, 2, 4, 8, 16]), maxp=rng.choice([16, 32, 64, 128]))
+    if pp > 1:
+        # Drawn apart so the other seeds keep their configurations.
+        kw["spec_k"], kw["spec_max_batch"] = random.Random(~seed).choice(SPEC)
     if rng.random() < 0.5:
         kw["state"] = rng.choice([1, 2])
         if rng.random() < 0.2:
@@ -86,3 +89,22 @@ def test_random_configuration(seed):
         else:
             assert got == want, (kw, spec.seq_id)
     assert driver.num_free_pages() == free, kw
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("pp", [2, 3])
+@pytest.mark.parametrize("state", [None, 2])
+def test_pipeline_speculates(pp, state):
+    """A pipeline verifies the drafts its last stage returned: fewer steps
+    for the same tokens, with requests that report logprobs beside them."""
+    specs = workload(5, num_requests=12, max_prompt=40, max_output=60)
+    launched = {}
+    for k in (0, 3):
+        driver = RustDriver(pages=400, prefix=False, method="token_throttling", pp=pp,
+                            spec_k=k, state=state, logprobs=[specs[0].seq_id])
+        trace = run(driver, specs)
+        for spec in specs:
+            assert trace.outputs[spec.seq_id] == oracle(spec.model_prompt, spec.output_len)
+        launched[k] = len(trace.plans)
+        assert (driver.spec_steps > 0) == (k > 0)
+    assert launched[3] < launched[0]

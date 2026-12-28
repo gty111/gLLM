@@ -77,27 +77,25 @@ def test_messages_are_plain_msgpack_arrays():
     assert isinstance(raw, list) and raw[0][0][0] == seq.seq_id
 
 
-def test_preprocessed_media_merge_in_prompt_order():
+def test_media_keep_their_tensors_per_item():
     import torch
 
-    def tensor(name, t, batched):
+    def tensor(name, t):
         dtype = str(t.dtype).removeprefix("torch.")
-        return frontend_wire.Tensor(name, dtype, list(t.shape), batched, t.contiguous().view(torch.uint8).numpy().tobytes())
+        return frontend_wire.Tensor(name, dtype, list(t.shape), t.contiguous().view(torch.uint8).numpy().tobytes())
 
-    a, b = torch.randn(8, 6, dtype=torch.bfloat16), torch.randn(4, 6, dtype=torch.bfloat16)
-    v = torch.randn(4, 6, dtype=torch.bfloat16)
+    a, v = torch.randn(8, 6, dtype=torch.bfloat16), torch.randn(4, 6, dtype=torch.bfloat16)
     items = [
-        frontend_wire.MediaItem("image", tensors=[tensor("pixel_values", a, False), tensor("image_grid_thw", torch.tensor([1, 2, 4]), True)]),
-        frontend_wire.MediaItem("video", tensors=[tensor("pixel_values_videos", v, False), tensor("video_grid_thw", torch.tensor([1, 2, 2]), True)]),
-        frontend_wire.MediaItem("image", tensors=[tensor("pixel_values", b, False), tensor("image_grid_thw", torch.tensor([1, 2, 2]), True)]),
+        frontend_wire.MediaItem("image", tensors=[
+            tensor("pixel_values", a), tensor("image_grid_thw", torch.tensor([[1, 2, 4]]))]),
+        frontend_wire.MediaItem("video", tensors=[
+            tensor("pixel_values_videos", v), tensor("video_grid_thw", torch.tensor([[1, 2, 2]]))]),
     ]
     req = frontend_wire.Request(3, [1, 2], [9], 8, 8, 4096, False, 0.0, 1.0, 0, 1.0, media=items)
     seq = decode_requests(msgspec.msgpack.encode(frontend_wire.Input([req])))[0]
-    pre = seq.mm_contents["preprocessed"]
-    assert torch.equal(pre["pixel_values"], torch.cat([a, b]))
-    assert pre["image_grid_thw"].tolist() == [[1, 2, 4], [1, 2, 2]]
-    assert torch.equal(pre["pixel_values_videos"], v)
-    assert pre["video_grid_thw"].tolist() == [[1, 2, 2]]
+    image, video = seq.mm_contents
+    assert torch.equal(image["pixel_values"], a) and image["image_grid_thw"].tolist() == [[1, 2, 4]]
+    assert torch.equal(video["pixel_values_videos"], v) and video["video_grid_thw"].tolist() == [[1, 2, 2]]
 
 
 def test_arena_tensors_are_views_of_shared_memory(tmp_path, monkeypatch):
@@ -111,40 +109,13 @@ def test_arena_tensors_are_views_of_shared_memory(tmp_path, monkeypatch):
     arena.write_bytes(b"\0" * 256 + raw_p + b"\0" * (512 - len(raw_p)) + raw_g + b"\0" * 64)
     monkeypatch.setattr(wire, "_arena", None)
     wire.map_media_arena(str(arena))
-    tensors = [frontend_wire.Tensor("pixel_values", "bfloat16", [6, 4], False, b"", 256),
-               frontend_wire.Tensor("image_grid_thw", "int64", [1, 3], True, b"", 768),
-               frontend_wire.Tensor("patches_per_image", "int64", [1], True, b"", 768)]
+    tensors = [frontend_wire.Tensor("pixel_values", "bfloat16", [6, 4], b"", 256),
+               frontend_wire.Tensor("image_grid_thw", "int64", [1, 3], b"", 768)]
     req = frontend_wire.Request(3, [1, 2], [9], 8, 8, 4096, False, 0.0, 1.0, 0, 1.0,
-                       media=[frontend_wire.MediaItem("image")], media_tensors=tensors)
-    pre = decode_requests(msgspec.msgpack.encode(frontend_wire.Input([req])))[0].mm_contents["preprocessed"]
-    assert set(pre) == {"pixel_values", "image_grid_thw"}
+                       media=[frontend_wire.MediaItem("image", tensors=tensors)])
+    (pre,) = decode_requests(msgspec.msgpack.encode(frontend_wire.Input([req])))[0].mm_contents
     assert torch.equal(pre["pixel_values"], pixels)
     assert pre["image_grid_thw"].tolist() == [[1, 2, 3]]
-
-
-def test_media_arrive_keyed_by_the_front_end():
-    from types import SimpleNamespace
-
-    import pytest
-    import torch
-
-    from gllm.multimodal.mixin import MmMixin
-
-    hashes = [bytes([1] * 32), bytes([2] * 32)]
-    items = [frontend_wire.MediaItem("image", hash=h) for h in hashes]
-    keyed = [1, 1 << 30 | 5, 1 << 30 | 5, 2, 1 << 30 | 6]
-    grids = torch.tensor([[1, 2, 4], [1, 2, 2]])
-    tensors = [frontend_wire.Tensor("image_grid_thw", "int64", [2, 3], False, grids.numpy().tobytes())]
-    req = frontend_wire.Request(3, [1, 9, 9, 2, 9], [9], 8, 8, 4096, False, 0.0, 1.0, 0, 1.0,
-                       media=items, media_tensors=tensors, hash_token_ids=keyed)
-    seq = decode_requests(msgspec.msgpack.encode(frontend_wire.Input([req])))[0]
-    assert seq.mm_item_hashes == hashes and seq.hash_token_ids == keyed
-
-    # The worker never hashes media itself: unkeyed media are refused.
-    runner = SimpleNamespace(use_mm=True)
-    seq.hash_token_ids = None
-    with pytest.raises(RuntimeError, match="no media keys"):
-        MmMixin._mm_precompute_hash(runner, seq)
 
 
 def test_raw_media_references_are_refused():

@@ -47,7 +47,7 @@ impl MediaLayout {
 
 /// A prefill token that takes a media row.
 pub const MEDIA: u8 = 1;
-/// A placeholder id in a prompt without media: no row, embedded as id 0.
+/// A placeholder id no media item covers: no row, embedded as id 0.
 pub const STRAY: u8 = 2;
 
 /// See [`crate::plan::BatchPlan::mm`].
@@ -56,7 +56,7 @@ pub struct MmRows {
     /// `[3, tokens]` rotary positions of every row (with mrope).
     pub positions: Vec<i64>,
     /// Per prefill token: [`MEDIA`] for a placeholder that takes a media
-    /// row, [`STRAY`] for a placeholder id in a prompt without media.
+    /// row, [`STRAY`] for a placeholder id no item covers.
     pub mask: Vec<u8>,
     /// Per prefill row: its placeholders, and those of its MTP input (one
     /// token on; -1 when the MTP head reads no media for the row, -2 while
@@ -192,19 +192,18 @@ pub fn build(
         let layout = &r.req.extras.layout;
         let base = mm.mask.len();
         mm.mask.resize(base + r.qlen, 0);
-        if layout.is_empty() {
-            // A placeholder id in a prompt without media embeds as id 0.
-            for (j, t) in tokens[at..at + r.qlen].iter().enumerate() {
-                if cfg.placeholders.contains(t) {
-                    mm.mask[base + j] = STRAY;
-                }
+        // Text may spell a placeholder: what no item covers embeds as id 0.
+        for (j, t) in tokens[at..at + r.qlen].iter().enumerate() {
+            if cfg.placeholders.contains(t) {
+                mm.mask[base + j] = STRAY;
             }
-            mm.visual.push(0);
-            mm.mtp.push(-1);
-            at += r.qlen;
-            continue;
         }
         at += r.qlen;
+        if layout.is_empty() {
+            mm.visual.push(0);
+            mm.mtp.push(-1);
+            continue;
+        }
         let ks = layout.range(start, end);
         mm.visual.push(ks.len() as i64);
         for k in ks {
