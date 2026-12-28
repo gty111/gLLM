@@ -113,7 +113,8 @@ class MtpHeadDrafter(Drafter):
           Their last position takes the next prompt token at a chunk boundary,
           or the token the target just sampled once the prompt is finished.
 
-        The head's forward output is unused; only its cache updates matter.
+        Only the head's cache updates matter, so it stops at its attention
+        (``write_kv``).
         """
         r = self.runner
         ntok = num_tokens
@@ -163,19 +164,17 @@ class MtpHeadDrafter(Drafter):
             )
 
         head = r.model.mtp
-        write_kv = getattr(head, "write_kv", None)
         visual_inputs = r._mtp_shifted_visual_inputs(input_data)
         r._mtp_prefill_visual = None
         if visual_inputs is None and self._replay_kv(input_data, target_hidden[:ntok]):
             return
-        if write_kv is None:
+        if head.write_kv_is_forward:
             # A replayed graph leaves the Python-side attention plan empty.
             r._prepare_attention_metadata(input_data)
-            write_kv = head.forward
         if visual_inputs is None:
-            write_kv(input_data, target_hidden[:ntok], shifted)
+            head.write_kv(input_data, target_hidden[:ntok], shifted)
         else:
-            write_kv(input_data, target_hidden[:ntok], shifted, visual_inputs=visual_inputs)
+            head.write_kv(input_data, target_hidden[:ntok], shifted, visual_inputs=visual_inputs)
 
     def follow_piecewise(self, target):
         """Capture the KV refresh next to the target's mixed forward.
@@ -184,9 +183,9 @@ class MtpHeadDrafter(Drafter):
         from the fixed ``refresh_tokens`` buffer, so each target bucket gets a
         refresh graph with no copy in between. Heads whose blocks have no
         piecewise boundaries stay eager: their dynamic cores would be baked
-        into the graph. The graph runs the head's full forward, whose layers
-        know how to run under a step layout; a model's ``write_kv`` shortcut
-        may read per-step state, so it stays on the eager path.
+        into the graph. The layers' forward knows how to run under a step
+        layout; a ``write_kv`` that is not made of it may read per-step state,
+        so it stays on the eager path and the graph runs the full forward.
         """
         r = self.runner
         head = getattr(r.model, "mtp", None)
@@ -200,8 +199,10 @@ class MtpHeadDrafter(Drafter):
         # Capture embeds the whole bucket: every id must be in range.
         tokens.zero_()
 
+        write_kv = head.write_kv if head.write_kv_is_forward else head.forward
+
         def forward(input_data, hidden):
-            return head.forward(input_data, hidden, tokens[: hidden.shape[0]])
+            return write_kv(input_data, hidden, tokens[: hidden.shape[0]])
 
         self.kv_runner = PiecewiseGraphRunner.follow(target, forward)
         logger.info("MTP head KV refresh: piecewise graphs follow the mixed buckets")
@@ -237,9 +238,7 @@ class MtpHeadDrafter(Drafter):
         shifted = r._mtp_staging.refresh_tokens[:ntok].view(bucket, qlen)
         shifted[:, :-1].copy_(src[:, 1:])
         shifted[:, -1].fill_(1)
-        head = r.model.mtp
-        write_kv = getattr(head, "write_kv", head.forward)
-        write_kv(input_data, target_hidden[:ntok], shifted.reshape(-1))
+        r.model.mtp.write_kv(input_data, target_hidden[:ntok], shifted.reshape(-1))
 
     # Draft chains
     @torch.inference_mode()

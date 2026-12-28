@@ -434,7 +434,11 @@ class DeepseekV2DecoderLayer(nn.Module):
         input_data: InputData,
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
+        *,
+        cache_only: bool = False,
     ) -> torch.Tensor:
+        """``cache_only`` stops after the attention, which writes the layer's
+        only state, for a caller that does not read the output."""
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -445,6 +449,8 @@ class DeepseekV2DecoderLayer(nn.Module):
         hidden_states, residual = piecewise_dynamic_tensor(
             lambda x: self.self_attn(input_data, x), hidden_states, residual
         )
+        if cache_only:
+            return None
 
         hidden_states, residual = maybe_fused_norm(
             hidden_states, residual, self.post_attention_layernorm, self._fuse_attn
