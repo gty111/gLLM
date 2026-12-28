@@ -9,6 +9,7 @@ logger
 torch==2.14.1+cu130
 torchvision==0.29.1+cu130
 cuda-python>=13
+nccl4py[cu13]==0.7.0
 zmq
 msgspec
 aiohttp

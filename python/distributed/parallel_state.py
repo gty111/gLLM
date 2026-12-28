@@ -388,6 +388,21 @@ def _dp_counts_uniform(counts) -> bool:
     return all(c == counts[0] for c in counts)
 
 
+_RAGGED_OPS = None
+
+
+def init_ragged_collectives():
+    """Share one NCCL communicator across both variable-length operations."""
+    global _RAGGED_OPS
+    if _TP_SIZE != 1 or not is_dp_attn() or not is_use_ep() or torch.version.cuda is None:
+        return
+    from gllm.distributed.ragged_collectives import RaggedCollectives
+
+    # TP=1 gives the DP and EP groups identical rank order within this stage.
+    _RAGGED_OPS = RaggedCollectives(_EP_GROUP)
+    return _RAGGED_OPS
+
+
 def dp_gather_hidden(x: torch.Tensor, counts) -> torch.Tensor:
     """Gather per-replica token rows into the global batch.
 
@@ -398,16 +413,20 @@ def dp_gather_hidden(x: torch.Tensor, counts) -> torch.Tensor:
       the fixed-size all-gather output *is* the contiguous global batch
       ``[dp_size*B, H]`` already, so we return it directly. No ``torch.cat`` ->
       no data-dependent allocation, so this is safe to capture in a CUDA graph.
-    * **Ragged** (variable ``counts`` -- eager prefill / mixed): pad to the max,
-      all-gather, then concatenate the real slices into ``[sum(counts), H]``.
+    * **Ragged** (variable ``counts`` -- eager prefill / mixed): gather directly into
+      compact slices with NCCL4Py, otherwise pad, gather and concatenate.
     """
+    uniform = _dp_counts_uniform(counts)
+    if not uniform and _RAGGED_OPS is not None:
+        return _RAGGED_OPS.all_gatherv(x, counts)
+
     max_n = max(counts)
     hidden = x.shape[1]
     padded = x.new_zeros((max_n, hidden))
     padded[: x.shape[0]] = x
     gathered = x.new_empty((_DP_SIZE * max_n, hidden))
     dist.all_gather_single(gathered, padded, group=_DP_GROUP)
-    if _dp_counts_uniform(counts):
+    if uniform:
         return gathered
     gathered = gathered.view(_DP_SIZE, max_n, hidden)
     parts = [gathered[d, : counts[d]] for d in range(_DP_SIZE)]
@@ -430,39 +449,6 @@ def dp_local_slice(x_global: torch.Tensor, counts) -> torch.Tensor:
     return x_global[start:end]
 
 
-_MAX_RAGGED_RS_BYTES = 128 * 1024 * 1024
-
-
-def _should_pad_routed(counts, rows: int, row_bytes: int) -> bool:
-    # Every rank must choose the same collective. Use shared layout metadata
-    # only, even when the available device memory differs between ranks.
-    dp = len(counts)
-    total = sum(counts)
-    padded = dp * rows
-    # Ring traffic is proportional to 2 * total for all-reduce and padded
-    # for reduce-scatter. Require at least 25% savings (padding ratio <= 1.5)
-    # and enough bytes saved to amortize packing small batches.
-    return (
-        0 not in counts
-        and 2 * padded <= 3 * total
-        and (2 * total - padded) * row_bytes >= dp * 256 * 1024
-        and (padded + rows) * row_bytes <= _MAX_RAGGED_RS_BYTES
-    )
-
-
-def _pack_routed(x: torch.Tensor, counts, rows: int) -> torch.Tensor:
-    # Reuse one zero slab for all short shards. It goes out of scope before
-    # allocating the local output, so the peak is at most (dp + 1) * rows
-    # beyond the caller's input.
-    zeros = x.new_zeros((rows - min(counts), x.shape[1]))
-    parts = []
-    for shard, count in zip(x.split(counts), counts):
-        parts.append(shard)
-        if count < rows:
-            parts.append(zeros[: rows - count])
-    return torch.cat(parts, dim=0)
-
-
 def dp_reduce_routed(x: torch.Tensor, counts) -> torch.Tensor:
     """Sum DP+EP expert contributions and return this replica's token rows.
 
@@ -473,16 +459,14 @@ def dp_reduce_routed(x: torch.Tensor, counts) -> torch.Tensor:
     if _TP_SIZE != 1 or not is_dp_attn() or not is_use_ep():
         return dp_local_slice(ep_all_reduce(x), counts)
 
-    rows = counts[0]
     if not _dp_counts_uniform(counts):
-        rows = max(counts)
-        if not _should_pad_routed(counts, rows, x.shape[1] * x.element_size()):
+        if _RAGGED_OPS is None:
             return dp_local_slice(ep_all_reduce(x), counts)
-        x = _pack_routed(x, counts, rows)
+        return _RAGGED_OPS.reduce_scatterv(x, counts)
 
-    local = x.new_empty((rows, x.shape[1]))
+    local = x.new_empty((counts[0], x.shape[1]))
     dist.reduce_scatter_single(local, x.contiguous(), group=_EP_GROUP)
-    return local if counts[_DP_RANK] == rows else local[: counts[_DP_RANK]]
+    return local
 
 
 def ep_all_reduce(x: torch.Tensor) -> torch.Tensor:
