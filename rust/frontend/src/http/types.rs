@@ -333,6 +333,54 @@ mod completion_prompt_tests {
     }
 
     #[test]
+    fn deeply_nested_invalid_prompts_respect_recursion_limit() {
+        // The enclosing request consumes one level of serde_json's 128-level limit.
+        for (open, close) in [("[", "]"), (r#"{"k":"#, "}")] {
+            for depth in [126, 127] {
+                let json = format!(r#"{{"prompt":{}0{}}}"#, open.repeat(depth), close.repeat(depth));
+                let err = serde_json::from_str::<CompletionRequest>(&json).unwrap_err();
+                if depth == 126 {
+                    assert!(err.is_data(), "{err}");
+                    assert_eq!(err.column(), json.len());
+                } else {
+                    assert!(err.is_syntax(), "{err}");
+                    assert!(err.to_string().starts_with("recursion limit exceeded"), "{err}");
+                }
+            }
+        }
+    }
+
+    // cargo test --release -p gllm-frontend --lib bench_completion_request -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual CPU benchmark"]
+    fn bench_completion_request() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for count in [1024, 4096, 7436] {
+            let ids: Vec<u32> = (0..count).map(|i| i * 7919 % 100_000).collect();
+            let input = serde_json::to_vec(&serde_json::json!({"prompt": ids})).unwrap();
+            let parse_once = || {
+                let request = serde_json::from_slice::<CompletionRequest>(black_box(&input)).unwrap();
+                drop(black_box(request));
+            };
+            for _ in 0..100 {
+                parse_once();
+            }
+            let mut samples = [0.0; 11];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..500 {
+                    parse_once();
+                }
+                *sample = start.elapsed().as_secs_f64() * 1e6 / 500.0;
+            }
+            samples.sort_unstable_by(f64::total_cmp);
+            println!("{count} IDs: {:.2} us/request (median)", samples[samples.len() / 2]);
+        }
+    }
+
+    #[test]
     fn syntax_errors_take_precedence_over_invalid_elements() {
         for json in [r#"{"prompt":[-1,]}"#, r#"{"prompt":[false,{"key": }]}"#, r#"{"prompt":["x",1,"#] {
             let expected = serde_json::from_str::<serde_json::Value>(json).unwrap_err();
