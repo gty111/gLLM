@@ -87,11 +87,13 @@ def test_stale_draft_seed_is_never_a_relay_hit():
 def test_verify_graph_reserves_the_full_qsa_prefix_window():
     from types import SimpleNamespace
 
+    from gllm.runtime.graph_capture import GraphBuckets
+
     sparse_graph, prefix_graph = object(), object()
     runner = SimpleNamespace(
         speculative_num_draft_tokens=3,
-        _verify_size_to_graph={4: sparse_graph, 8: sparse_graph},
-        _verify_prefix_size_to_graph={4: prefix_graph},
+        verify_graphs=GraphBuckets({4: sparse_graph, 8: sparse_graph}),
+        verify_prefix_graphs=GraphBuckets({4: prefix_graph}),
         _verify_prefix_budget=2048,
     )
     select = MtpMixin._select_verify_graph

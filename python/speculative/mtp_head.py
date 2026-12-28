@@ -8,16 +8,14 @@ refreshes after every target forward from the token stream shifted left by
 one.
 """
 
-from typing import Dict
-
 import torch
 from logger import logger
-from tqdm import tqdm
 
-from gllm.distributed.parallel_state import get_local_rank, is_first_pp_rank
+from gllm.distributed.parallel_state import is_first_pp_rank
+from gllm.runtime.graph_capture import capture_sizes_progress
 from gllm.runtime.input_data import InputData, RowLayout
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
-from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter, smallest_bucket
+from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter
 from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import apply_speculative_penalties
 from gllm.layers.sampling_kernels import ProposalDist
@@ -26,14 +24,8 @@ from gllm.layers.sampling_kernels import ProposalDist
 
 class MtpHeadDrafter(Drafter):
     def __init__(self, runner):
+        super().__init__()
         self.attach(runner)
-        # Draft CUDA graphs per decode bucket; every graph holds the whole
-        # k-step chain.
-        self.greedy_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
-        self.sampled_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
-        # The same for batches with a repetition penalty.
-        self.penalty_greedy_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
-        self.penalty_sampled_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
         self._capture_penalty = False
         # Position of ``_d_q`` the sampled step records its q at; fixed per
         # chain step at capture time.
@@ -45,29 +37,20 @@ class MtpHeadDrafter(Drafter):
         self.kv_runner = None
 
     # Pipeline interface
-    def _graphs(self, *, sampled, penalized):
-        if penalized:
-            return self.penalty_sampled_graphs if sampled else self.penalty_greedy_graphs
-        return self.sampled_graphs if sampled else self.greedy_graphs
-
     @property
     def penalty_buffers(self):
         """The ``[rows, vocab]`` history masks and ``[rows]`` penalties that
         captured graphs read. Every use fills them first."""
         return self._d_penalty_history, self._d_penalty_values
 
-    def has_graph(self, n, *, sampled):
-        graphs = self._graphs(sampled=sampled, penalized=False)
-        return self.runner._mtp_draft_graph and smallest_bucket(graphs, n) is not None
-
     def draft_step(self, request: DraftRequest) -> DraftResult:
         r, req = self.runner, request
         # Prefer the captured graph (all k draft forwards, sampling and TP
         # token broadcasts in-graph); fall back to eager when graphs are off
         # or the batch exceeds the largest bucket.
-        graphs = self._graphs(sampled=req.sampled,
-                              penalized=getattr(r, "_mtp_penalties", None) is not None)
-        bucket = smallest_bucket(graphs, req.nd) if r._mtp_draft_graph else None
+        graphs = self.graphs(sampled=req.sampled,
+                             penalized=getattr(r, "_mtp_penalties", None) is not None)
+        bucket = graphs.bucket_for(req.nd)
         if bucket is not None:
             return self._chain_graph(req, bucket, graphs[bucket])
         return self._chain_eager(
@@ -492,78 +475,47 @@ class MtpHeadDrafter(Drafter):
         )
 
     @torch.inference_mode()
-    def capture_graphs(self, memory_pool, stream):
+    def capture_graphs(self, pool):
         """Capture the draft graphs per decode bucket (init-time).
 
-        Mirrors the decode-graph capture: per bucket, set up the draft-input with
-        dummy decode seqs (KV -> dummy page), seed the static ``_d_*`` buffers,
-        warm up eager once (DeepGEMM/FlashInfer JIT), then capture on the
-        shared capture ``stream``/``pool``. Replay (``_chain_graph``) later
-        updates the same buffers in place.
+        Every graph holds the whole k-step chain, sampled drafts included: they
+        broadcast the drawn token across TP inside the graph, on the same
+        communicator as the forward's collectives, so every rank seeds the next
+        step identically. Replay (``_chain_graph``) updates the static ``_d_*``
+        buffers in place.
         """
         r = self.runner
         if not r._mtp_draft_graph:
             return
         self._ensure_buffers()
-        iterator = r.capture_sizes
-        if get_local_rank() == 0:
-            logger.info(
-                f"Capturing MTP draft CUDA graphs for bucket sizes: "
-                f"{list(reversed(r.capture_sizes))}"
-            )
-            iterator = tqdm(
-                r.capture_sizes, desc="Capturing MTP Draft Graphs", ncols=100
-            )
-        vocab = r.memory_manager.vocab_size
-        for bucket in iterator:
+        steps = {False: self._step_forward}
+        if r._mtp_can_sample:
+            steps[True] = self._step_forward_sampled
+        for bucket in capture_sizes_progress("MTP draft", r.capture_sizes):
             seqs, rows = r.create_dummy_seqs(bucket)
             self._d_nd = bucket
-
-            def reset_inputs():
-                # A chain run advances positions / slots / lengths in place;
-                # restart every warm-up and capture from the dummy batch.
-                self.input.stage_and_set_input(seqs, rows, num_decodes=bucket)
-                self._d_tok[:bucket].zero_()
-                self._d_hidden[:bucket].zero_()
-
-            def capture_chain(forward):
-                reset_inputs()
-                # warm up JIT outside capture
-                self._chain_captured(bucket, forward)
-                torch.cuda.synchronize()
-                reset_inputs()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(cuda_graph=graph, pool=memory_pool, stream=stream):
-                    self._chain_captured(bucket, forward)
-                reset_inputs()
-                return graph
-
-            # No draft mode needs host work between positions, so each graph
-            # holds all k steps. Sampled drafts broadcast the drawn token across
-            # TP inside the graph, on the same communicator as the forward's
-            # collectives, so every rank seeds the next step identically.
-            self.greedy_graphs[bucket] = capture_chain(self._step_forward)
-
-            # Also capture the sampled (rejection) draft when enabled, so
-            # sampling requests get a graphed draft too.
-            steps = [(self._step_forward, self.penalty_greedy_graphs)]
-            if r._mtp_can_sample:
-                self._d_temp[:bucket].fill_(1.0)
-                self._d_topk[:bucket].fill_(vocab)
-                self._d_topp[:bucket].fill_(1.0)
-                self.sampled_graphs[bucket] = capture_chain(self._step_forward_sampled)
-                steps.append((self._step_forward_sampled, self.penalty_sampled_graphs))
-
             # Separate graphs leave neutral requests on the original fast path.
             # The penalized variants read fixed-address scratch masks, updated
             # entirely on-device between draft steps and reset per chain.
-            self._capture_penalty = True
-            try:
-                for forward, graphs in steps:
-                    self._d_penalty_history[:bucket].fill_(1.0)
-                    graphs[bucket] = capture_chain(forward)
-            finally:
-                self._capture_penalty = False
+            for penalized in (False, True):
+                self._capture_penalty = penalized
+                for sampled, forward in steps.items():
+                    def chain():
+                        self._chain_captured(bucket, forward)
+
+                    def reset():
+                        # A chain run advances positions / slots / lengths in
+                        # place; start each one from the dummy batch.
+                        self.input.stage_and_set_input(seqs, rows, num_decodes=bucket)
+                        self._d_tok[:bucket].zero_()
+                        self._d_hidden[:bucket].zero_()
+
+                    reset()
+                    chain()  # compile and allocate outside the capture
+                    reset()
+                    self.graphs(sampled=sampled, penalized=penalized).capture(
+                        bucket, chain, pool)
+        self._capture_penalty = False
 
     def _stage_penalties(self, penalties, nd, bucket):
         self._d_penalty_history[:nd].copy_(penalties.history)

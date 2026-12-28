@@ -36,6 +36,7 @@ from gllm.distributed.parallel_state import (
     send_pp_tokens_to_previous_stages,
 )
 from gllm.layers.sampling_kernels import ProposalDist
+from gllm.runtime.graph_capture import GraphBuckets, capture_sizes_progress
 from gllm.runtime.input_kernels import RowField
 from gllm.speculative.drafter import DraftRequest
 from gllm.speculative.repetition_penalty import (
@@ -129,7 +130,7 @@ class MtpPipelineMixin:
     _ACCEPT_BUCKETS = (8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256)
 
     @torch.inference_mode()
-    def _capture_accept_graphs(self, memory_pool, stream) -> None:
+    def _capture_accept_graphs(self, pool) -> None:
         """Set up what the last stage accepts with: the draft store, and a
         graph per bucket from a verify forward's hidden states to its records
         and draft seeds. Eagerly that is some fifty launches, more than a
@@ -138,7 +139,7 @@ class MtpPipelineMixin:
         Greedy batches have their own graph, and so do those with a penalty or
         a grammar, which change the logits first."""
         self._draft_store = None
-        self._accept_graphs = {}
+        self._accept_graphs = {kind: GraphBuckets() for kind in ("greedy", "sampled", "edited")}
         if not is_last_pp_rank():
             return
         k = self.speculative_num_draft_tokens
@@ -173,14 +174,10 @@ class MtpPipelineMixin:
             self._accept_record[:b].copy_(record)
             self._accept_seeds[:b].copy_(seeds)
 
-        for b in buckets:
-            for kind in ("greedy", "sampled", "edited"):
+        for b in capture_sizes_progress("accept", buckets):
+            for kind, graphs in self._accept_graphs.items():
                 accept(b, kind)  # compiles kernels outside the capture
-                torch.cuda.synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(cuda_graph=graph, pool=memory_pool, stream=stream):
-                    accept(b, kind)
-                self._accept_graphs[b, kind] = graph
+                graphs.capture(b, lambda: accept(b, kind), pool)
 
     def release_ahead(self, req: int) -> None:
         """A request ended: its drafts are never verified."""
@@ -341,8 +338,8 @@ class MtpPipelineMixin:
                     self._accept_allowed[: m * width].fill_(-1)
                 else:
                     self._accept_allowed[: m * width].copy_(allowed[tokens], non_blocking=True)
-            bucket = min(b for b, _ in self._accept_graphs if b >= m)
-            self._accept_graphs[bucket, kind].replay()
+            graphs = self._accept_graphs[kind]
+            graphs[graphs.bucket_for(m)].replay()
             record[rows] = self._accept_record[:m]
             seeds.append(self._accept_seeds[:m] if nd <= most else self._accept_seeds[:m].clone())
         return seeds[0] if nd <= most else torch.cat(seeds)
@@ -418,7 +415,7 @@ class MtpPipelineMixin:
         is certain, and as lossless."""
         plan, step = self._mtp_staged_step
         rows = self._can_draft_ahead(plan)
-        most = max(self._drafter.greedy_graphs)
+        most = max(self._drafter.graphs(sampled=False, penalized=False))
         n, reqs = plan.num_rows, plan.view("req")
         any_sampled = bool((plan.sampling[2 * n:3 * n][rows] != 1).any())
         drawn = min(len(rows), self._draft_store.room()) if any_sampled else 0

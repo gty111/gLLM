@@ -448,7 +448,7 @@ class Worker(TorchProfilerMixin):
         # and a common captured bucket covers the largest group.
         padded_size = None
         if all(bool(d) for d in decode_flags):
-            padded_size = self.model_runner.dp_select_bucket(max(fwd_counts))
+            padded_size = self.model_runner.decode_graphs.bucket_for(max(fwd_counts))
         counts_to_publish = (
             [padded_size] * self.dp_size if padded_size is not None else fwd_counts
         )

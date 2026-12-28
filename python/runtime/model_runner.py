@@ -43,6 +43,7 @@ from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.cuda_graph import CudaGraphMixin
+from gllm.runtime.graph_capture import GraphBuckets
 from gllm.runtime.input_data import InputData
 from gllm.runtime.flashinfer_autotune import flashinfer_autotune
 from gllm.runtime.memory_manager import MemoryManager
@@ -292,7 +293,7 @@ class ModelRunner(
             )
             max_cuda_graph_bs = cuda_graph_cap
         self.max_cuda_graph_bs = max_cuda_graph_bs
-        self.size_to_graph: Dict[int, torch.cuda.CUDAGraph] = dict()
+        self.decode_graphs = GraphBuckets()
         # Use power-of-two bucket sizes to reduce the number of captured graphs.
         # At runtime the actual batch is padded up to the nearest bucket.
         self.capture_sizes = self._build_capture_sizes(self.max_cuda_graph_bs)
@@ -765,8 +766,8 @@ class ModelRunner(
             # (incl. the 2D SSM block table + num_accepted static buffers filled
             # by copy_to_input_buffer), so it is graph-capturable for both.
         )
-        self._verify_size_to_graph: Dict[int, torch.cuda.CUDAGraph] = {}
-        self._verify_prefix_size_to_graph: Dict[int, torch.cuda.CUDAGraph] = {}
+        self.verify_graphs = GraphBuckets()
+        self.verify_prefix_graphs = GraphBuckets()
         self._verify_prefix_budget = 0
         # Fused MTP is the only MTP execution mode: one target forward (verify)
         # per step. Every target forward that samples a seq's next token also
@@ -1453,30 +1454,18 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
     def _run_forward_on_stream(
         self, num_cal_tokens: int, dp_padded_size: Optional[int] = None
     ) -> int:
-        if dp_padded_size is not None:
-            # DP+EP graph decode: replay the driver-agreed group-wide bucket so
-            # the captured global ``dp_size * bucket`` MoE batch matches.
-            num_cal_tokens = self.input_data.pad_for_cuda_graph(dp_padded_size)
-            self.size_to_graph[dp_padded_size].replay()
-        elif is_dp_attn():
-            # DP+EP eager path (prefill / mixed / bucket miss): the driver
-            # already made the per-group decision, so never fall into the
-            # local-only bucket selection below.
+        # DP+EP replays the bucket the driver agreed on for all groups, so the
+        # captured global ``dp_size * bucket`` MoE batch matches; without one
+        # (prefill / mixed / bucket miss) it runs eagerly, never on a bucket
+        # picked locally.
+        bucket = dp_padded_size
+        if not is_dp_attn() and self.check_decode_batch():
+            bucket = self.decode_graphs.bucket_for(num_cal_tokens)
+        if bucket is not None:
+            num_cal_tokens = self.input_data.pad_for_cuda_graph(bucket)
+            self.decode_graphs[bucket].replay()
+        elif is_dp_attn() or not self._run_generic_piecewise_forward(num_cal_tokens):
             self.forward()
-        elif self.check_decode_batch():
-            padded_size = None
-            for bucket in self.capture_sizes:
-                if bucket >= num_cal_tokens:
-                    padded_size = bucket
-            if padded_size is not None and padded_size in self.size_to_graph:
-                num_cal_tokens = self.input_data.pad_for_cuda_graph(padded_size)
-                self.size_to_graph[padded_size].replay()
-            else:
-                if not self._run_generic_piecewise_forward(num_cal_tokens):
-                    self.forward()
-        else:
-            if not self._run_generic_piecewise_forward(num_cal_tokens):
-                self.forward()
         return num_cal_tokens
 
     @torch.inference_mode()

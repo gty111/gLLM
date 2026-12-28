@@ -21,6 +21,7 @@ from typing import Any, Callable, List, Optional
 import torch
 
 from gllm.layers.sampling_kernels import ProposalDist
+from gllm.runtime.graph_capture import GraphBuckets
 
 
 @dataclass
@@ -62,17 +63,24 @@ class DraftResult:
 class Drafter:
     """Draft model behind the shared speculative pipeline."""
 
+    def __init__(self):
+        self._graphs = {}
+
+    def graphs(self, *, sampled: bool, penalized: bool = False) -> GraphBuckets:
+        """The draft graphs of one mode; empty when it was not captured."""
+        return self._graphs.setdefault((sampled, penalized), GraphBuckets())
+
     def attach(self, runner) -> None:
         """Bind to the model runner that drives the pipeline."""
         self.runner = runner
 
-    def capture_graphs(self, memory_pool, stream) -> None:
+    def capture_graphs(self, pool) -> None:
         """Capture draft graphs; runs before the verify graphs are captured,
         the order a speculative step replays them in."""
 
     def has_graph(self, n: int, *, sampled: bool) -> bool:
         """Whether ``n`` rows draft through a captured graph."""
-        return False
+        return self.graphs(sampled=sampled).bucket_for(n) is not None
 
     def draft_step(self, request: DraftRequest) -> DraftResult:
         raise NotImplementedError
@@ -102,8 +110,3 @@ class Drafter:
         right after the target's piecewise forward, or ``None`` to keep it
         eager. Called once while the target's buckets are captured."""
         return None
-
-
-def smallest_bucket(graphs, n: int) -> Optional[int]:
-    """The smallest captured batch size that holds ``n`` rows."""
-    return min((b for b in graphs if b >= n), default=None)

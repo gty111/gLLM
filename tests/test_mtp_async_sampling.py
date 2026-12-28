@@ -9,6 +9,7 @@ from gllm.layers import sampling_kernels as kernels
 from gllm.layers.sampler import Sampler
 from gllm._worker import sampling_params
 from gllm.speculative import mtp as mtp_module
+from gllm.runtime.graph_capture import GraphBuckets
 from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
@@ -172,8 +173,8 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     # Only greedy graphs are available. Sampled rows must not chain through them.
     runner._drafter = (DSparkDrafter(None, kv_base_layer=0, taps=None) if dspark
                        else MtpHeadDrafter(runner))
-    runner._drafter.greedy_graphs = {4: object()}
-    runner._verify_size_to_graph = {4: object()}
+    runner._drafter.graphs(sampled=False)[4] = object()
+    runner.verify_graphs = GraphBuckets({4: object()})
     flags = sample_rows(seqs)["sample_flags"]
     # The engine core passes each row's top-k as the plan stages it.
     top_ks = [sampling_params(seq, 1024)[2] for seq in seqs]

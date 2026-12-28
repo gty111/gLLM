@@ -9,12 +9,8 @@ import gllm.runtime.model_runner as model_runner_module
 from gllm.entrypoints.cli_args import engine_argv
 from gllm.entrypoints.cli_args import add_runtime_args
 from gllm.runtime.model_runner import ModelRunner
-from gllm.runtime.piecewise_cuda_graph import (
-    PausedGC,
-    PiecewiseCapture,
-    PiecewiseGraphRunner,
-    piecewise_dynamic_tensor,
-)
+from gllm.runtime.graph_capture import GraphBuckets, GraphRecording, PausedGC
+from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner, piecewise_dynamic_tensor
 
 
 def test_capture_sizes_preserve_dense_padding_policy():
@@ -108,24 +104,15 @@ def test_capture_registers_eager_break_without_executing_it(monkeypatch):
             return "pool"
 
     monkeypatch.setattr(torch.cuda, "CUDAGraph", _Graph)
-    capture = PiecewiseCapture()
-    capture._begin()
     eager_calls = []
-    placeholder = torch.zeros(2, 4)
-
-    result = capture.add_eager(
-        lambda: eager_calls.append("eager"),
-        capture_result=placeholder,
-    )
-
-    assert result is placeholder
-    assert eager_calls == []
-    assert capture.num_eager_breaks == 1
-    capture._end()
+    with GraphRecording("pool") as recording:
+        recording.add_eager(lambda: eager_calls.append("eager"))
+        assert eager_calls == []
+    assert (recording.num_graphs, recording.num_eager_breaks) == (2, 1)
     # Capture must not replay graph segments before the outer custom-AR
     # context has registered their cross-rank buffers.
-    assert [event[0] for event in events] == ["begin", "end", "begin", "end"]
-    capture.replay()
+    assert events == [("begin", "pool"), ("end", None)] * 2
+    recording.replay()
     assert eager_calls == ["eager"]
     assert [event[0] for event in events] == [
         "begin",
@@ -136,6 +123,32 @@ def test_capture_registers_eager_break_without_executing_it(monkeypatch):
         "graph",
     ]
 
+
+
+def test_full_graph_buckets_share_a_pool_and_pick_the_smallest_fit(monkeypatch):
+    pools = []
+
+    class _Graph:
+        def capture_begin(self, pool=None):
+            pools.append(pool)
+
+        def capture_end(self):
+            pass
+
+        def replay(self):
+            replayed.append(len(pools))
+
+    replayed, forwards = [], []
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _Graph)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    graphs = GraphBuckets()
+    assert graphs.bucket_for(1) is None
+    for size in (20, 16, 8):
+        graphs.capture(size, lambda: forwards.append(size), "pool")
+    assert forwards == [20, 16, 8] and pools == ["pool"] * 3
+    assert [graphs.bucket_for(n) for n in (1, 8, 9, 17, 21)] == [8, 8, 16, 20, None]
+    graphs[8].replay()
+    assert len(replayed) == 1
 
 
 def test_follower_reads_the_leader_output_in_place(monkeypatch):
@@ -168,8 +181,8 @@ def test_follower_reads_the_leader_output_in_place(monkeypatch):
     leader.capture_bucket(data, torch.ones(8, 3))
     follower = PiecewiseGraphRunner.follow(leader, lambda _d, h: seen.append(h))
     assert follower.capture_sizes == leader.capture_sizes
-    assert follower.graph_pool is leader.graph_pool
-    assert follower.break_buffers is leader.break_buffers
+    assert follower.pool is leader.pool
+    assert follower.buffers is leader.buffers
     assert follower.static_inputs is leader.static_outputs
     follower.capture_bucket(data, leader.static_outputs[0][:8])
     leader.capture_bucket(data, torch.ones(4, 3))

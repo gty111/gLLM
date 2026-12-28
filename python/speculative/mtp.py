@@ -14,10 +14,8 @@ import torch
 import torch.distributed as dist
 from attr import dataclass
 from logger import logger
-from tqdm import tqdm
 
 from gllm.distributed.parallel_state import (
-    get_local_rank,
     get_rank,
     get_tp_group,
     get_tp_rank,
@@ -26,6 +24,7 @@ from gllm.distributed.parallel_state import (
     is_last_pp_rank,
 )
 from gllm.runtime.core_plan import shared_host_plan_staging
+from gllm.runtime.graph_capture import capture_sizes_progress
 from gllm.runtime.input_data import RowLayout
 from gllm.runtime.input_kernels import RowField
 from gllm._worker import Request
@@ -221,7 +220,7 @@ class MtpMixin:
             and state.batch_size > 0
             and self._mtp_verify_graph
             and self._drafter.has_graph(n, sampled=sampled)
-            and any(b >= n for b in self._verify_size_to_graph)
+            and self.verify_graphs.bucket_for(n) is not None
         )
 
     def mtp_publish_last_tokens(self) -> None:
@@ -500,7 +499,7 @@ class MtpMixin:
         ]
 
     @torch.inference_mode()
-    def _capture_verify_graphs(self, memory_pool, stream):
+    def _capture_verify_graphs(self, pool):
         """Capture the full MTP-verify forward per decode bucket (init-time).
 
         The verify forward (target model over the uniform 1+k query per decode
@@ -515,42 +514,26 @@ class MtpMixin:
         verify_capture_sizes = self._verify_capture_sizes()
         sparse_backend = getattr(self.model, "sparse_attention_backend", None)
         self._verify_prefix_budget = getattr(sparse_backend, "verify_direct_prefix_budget", 0)
-        graph_sets = [(self._verify_size_to_graph, False)]
+        graph_sets = [(self.verify_graphs, False)]
         if self._verify_prefix_budget:
-            graph_sets.append((self._verify_prefix_size_to_graph, True))
-        iterator = verify_capture_sizes
-        if get_local_rank() == 0:
+            graph_sets.append((self.verify_prefix_graphs, True))
             logger.info(
-                f"Capturing MTP verify CUDA graphs (qlen={qlen}) for bucket sizes: "
-                f"{list(reversed(verify_capture_sizes))}"
+                "Capturing direct-prefix QSA verify graphs for up to %d tokens",
+                self._verify_prefix_budget,
             )
-            if self._verify_prefix_budget:
-                logger.info(
-                    "Capturing direct-prefix QSA verify graphs for up to %d tokens",
-                    self._verify_prefix_budget,
-                )
-            iterator = tqdm(
-                verify_capture_sizes,
-                desc="Capturing MTP Verify Graphs",
-                ncols=100,
-            )
-        try:
-            for bucket in iterator:
-                self.input_data.stage_and_set_input(
-                    *self._create_dummy_verify_seqs(bucket, qlen), num_mtp_verify_rows=bucket)
-                for graphs, direct_prefix in graph_sets:
-                    self.input_data.qsa_verify_direct_prefix = direct_prefix
-                    # Warm up the target and the drafter's KV write outside capture.
-                    self.forward()
-                    self._capture_verify_head_kv(bucket, qlen)
-                    torch.cuda.synchronize()
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(cuda_graph=graph, pool=memory_pool, stream=stream):
-                        self.forward()
-                        self._capture_verify_head_kv(bucket, qlen)
-                    graphs[bucket] = graph
-        finally:
-            self.input_data.qsa_verify_direct_prefix = False
+        for bucket in capture_sizes_progress(f"MTP verify (qlen={qlen})", verify_capture_sizes):
+            def verify():
+                self.forward()
+                self._capture_verify_head_kv(bucket, qlen)
+
+            self.input_data.stage_and_set_input(
+                *self._create_dummy_verify_seqs(bucket, qlen), num_mtp_verify_rows=bucket)
+            for graphs, direct_prefix in graph_sets:
+                self.input_data.qsa_verify_direct_prefix = direct_prefix
+                # Warm up the target and the drafter's KV write outside capture.
+                verify()
+                graphs.capture(bucket, verify, pool)
+        self.input_data.qsa_verify_direct_prefix = False
 
     def _capture_verify_head_kv(self, bucket: int, qlen: int) -> None:
         """Fold the drafter's KV write for this verify batch into its graph."""
@@ -563,18 +546,15 @@ class MtpMixin:
     def _select_verify_graph(self, nd, qlen, ctx_lens):
         if qlen != 1 + self.speculative_num_draft_tokens:
             return None
-        for bucket in sorted(self._verify_size_to_graph):
-            if bucket >= nd:
-                graph = self._verify_size_to_graph[bucket]
-                # Host context lengths bound the live device lengths from above
-                # during overlap. Include all candidates in the verify window.
-                if (
-                    self._verify_prefix_budget
-                    and max(ctx_lens) + qlen <= self._verify_prefix_budget
-                ):
-                    graph = self._verify_prefix_size_to_graph.get(bucket, graph)
-                return bucket, graph
-        return None
+        bucket = self.verify_graphs.bucket_for(nd)
+        if bucket is None:
+            return None
+        graph = self.verify_graphs[bucket]
+        # Host context lengths bound the live device lengths from above
+        # during overlap. Include all candidates in the verify window.
+        if self._verify_prefix_budget and max(ctx_lens) + qlen <= self._verify_prefix_budget:
+            graph = self.verify_prefix_graphs.get(bucket, graph)
+        return bucket, graph
 
     @torch.inference_mode()
     def _verify_forward_graph(self, decode_seqs, ctx_lens, x1, drafts, nd, kk):
@@ -762,8 +742,7 @@ class MtpMixin:
         if (
             not extra_prefill_seqs
             and self._mtp_verify_graph
-            and self._verify_size_to_graph
-            and nd <= max(self._verify_size_to_graph.keys())
+            and self.verify_graphs.bucket_for(nd) is not None
         ):
             with torch.profiler.record_function("gllm::mtp_target_verify_graph"):
                 graph_result = self._verify_forward_graph(

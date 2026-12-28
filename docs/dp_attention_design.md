@@ -188,7 +188,7 @@ to check rank ownership and empty shards. Add `--pp 2` to check stage isolation.
 
 - **CUDA graph.** Only taken when *every* replica is a pure-decode (or idle-dummy)
   step (`all(decode_flags)`) and a captured bucket covers the largest replica. Then
-  every replica pads to one common bucket (`dp_select_bucket(max(fwd_counts))`), so the
+  every replica pads to one common bucket (`decode_graphs.bucket_for(max(fwd_counts))`), so the
   global MoE batch is a static `dp_size · bucket` (uniform fixed-length layout) that
   the captured gather and reduction can replay. Any prefill/mixed/bucket-miss → eager,
   variable-length gather. The graph/eager decision is derived from `decode_flags`
