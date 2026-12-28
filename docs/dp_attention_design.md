@@ -36,7 +36,7 @@ EP = DP × TP        (per pipeline stage)
 
 i.e. every GPU in a pipeline stage owns `1/EP` of the experts. Each MoE layer
 gathers the global batch across the DP dimension, runs its local expert shard, and
-all-reduces over the EP group (details in §5).
+sums expert contributions across the EP group (details in §5).
 
 ---
 
@@ -57,7 +57,7 @@ up across ranks):
 |-------|----------------------|----------|
 | **TP** subgroup | fix `(pp, dp)`, vary `tp` | attention heads, embedding/lm-head, o_proj/down_proj all-reduce; MLA latent KV replicated here |
 | **DP** subgroup (`_DP_GROUP`) | fix `(pp, tp)`, vary `dp` | MoE token all-gather across the DP dimension (`dp_gather_hidden`) + the per-iter barrier (`dp_all_gather_meta`) |
-| **EP** group (`_EP_GROUP`) | fix `pp`, all `(dp, tp)` = the `S` ranks of one stage | routed-expert all-reduce (`ep_all_reduce`) |
+| **EP** group (`_EP_GROUP`) | fix `pp`, all `(dp, tp)` = the `S` ranks of one stage | routed-expert reduction (`dp_reduce_routed`) |
 | **PP** | adjacent stages via `rank ± S` | pipeline hidden-state exchange |
 
 Example — `pp1 dp2 tp2` (4 GPUs, `S = 4`):
@@ -156,35 +156,31 @@ see the determinism fixes in §7.
 
 ## 5. MoE forward under DP + EP
 
-`DeepseekV2MOE._forward_dp_ep` (in `python/models/deepseek_v2.py`) implements the
-gather → shard → reduce → slice dance. Per MoE layer:
+The worker publishes the token count for each replica before every forward.
+`dp_ep_moe_routed` gathers tokens in DP order, runs the local experts and sums
+the partial results for the rows owned by this replica. Shared experts still
+run on local tokens.
 
 ```python
-# 1. shared (dense) experts on local tokens; TP-reduce their partials
-shared_output = tensor_model_parallel_all_reduce(self.shared_experts(hidden_states))
-
-# 2. gather every replica's tokens into the global batch (over _DP_GROUP)
-counts = get_dp_forward_counts()          # published by the worker this step
 global_hidden = dp_gather_hidden(hidden_states, counts)
-
-# 3. run this rank's local expert shard over the *global* batch
-routed = self.experts(global_hidden, self.gate(global_hidden))  # reduce_results=False
-
-# 4. all-reduce over the EP group so each token sums all its top-k experts
-routed = ep_all_reduce(routed)            # over _EP_GROUP (the whole stage)
-
-# 5. slice this replica's own rows back out, fold in shared output
-routed = dp_local_slice(routed, counts)
+routed = experts(global_hidden, gate(global_hidden))
+local_output = dp_reduce_routed(routed, counts)
 ```
 
-`set_dp_forward_counts(...)` publishes the agreed per-replica row counts each step so
-every MoE layer sizes/slices its gather identically. Two layouts:
+With TP=1 the stage-local DP and EP groups have the same rank order. For
+uniform counts, including padded decode graph buckets, the worker uses
+fixed-size all-gather and reduce-scatter. For uneven prefill or mixed batches
+on NVIDIA GPUs, the worker uses one NCCL4Py communicator per stage.
 
-- **Uniform** (all counts equal — CUDA-graph decode path): the fixed-size all-gather
-  output *is* the contiguous global batch (`dp_size·B` rows), no data-dependent
-  `cat`/alloc → safe to capture in a graph.
-- **Ragged** (variable counts — eager prefill/mixed): pad to `max`, all-gather, then
-  concatenate the real slices.
+- All-GatherV groups one broadcast per nonempty replica. Each broadcast writes
+  directly to its slice of the compact global tensor.
+- Reduce-ScatterV groups one reduce per nonempty replica at every DP size.
+  Each rank allocates only its own output. With more than two contributors,
+  BF16 summation order can differ from all-reduce and change greedy tokens.
+- TP>1 keeps the padded input gather and the EP all-reduce followed by slicing.
+
+Run `torchrun --standalone --nproc-per-node=4 tests/check_ragged_collectives.py`
+to check rank ownership and empty shards. Add `--pp 2` to check stage isolation.
 
 ---
 
@@ -194,7 +190,7 @@ every MoE layer sizes/slices its gather identically. Two layouts:
   step (`all(decode_flags)`) and a captured bucket covers the largest replica. Then
   every replica pads to one common bucket (`dp_select_bucket(max(fwd_counts))`), so the
   global MoE batch is a static `dp_size · bucket` (uniform fixed-length layout) that
-  the captured gather/all-reduce can replay. Any prefill/mixed/bucket-miss → eager,
+  the captured gather and reduction can replay. Any prefill/mixed/bucket-miss → eager,
   variable-length gather. The graph/eager decision is derived from `decode_flags`
   gathered in the barrier, so it is identical on all ranks.
 - **Overlap (async) scheduling.** The DP path is compatible; the per-iter barrier and

@@ -111,7 +111,11 @@ class Worker(TorchProfilerMixin):
         # DP-attention bookkeeping (set as attributes by the engine's
         # build_worker; default to the single-replica case for any other
         # construction path).
-        from gllm.distributed.parallel_state import init_dp_ep, set_dp_info
+        from gllm.distributed.parallel_state import (
+            init_dp_ep,
+            init_ragged_collectives,
+            set_dp_info,
+        )
 
         self.dp_rank = getattr(self, "dp_rank", 0)
         self.dp_size = getattr(self, "dp_size", 1)
@@ -155,6 +159,8 @@ class Worker(TorchProfilerMixin):
                 )
         self.rank = get_rank()
         torch.cuda.set_device(f"cuda:{self.local_rank}")
+
+        init_ragged_collectives()
 
         self.links = self._connect()
 
