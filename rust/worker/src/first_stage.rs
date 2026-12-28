@@ -95,6 +95,8 @@ struct StageRunner<'a, 'py> {
     inner: PyRunner<'a, 'py>,
     pipeline: &'a mut Pipeline,
     dp: bool,
+    /// The last pipeline stage drafts for the rows that sample, after the step.
+    drafts_ahead: bool,
     /// Requests whose slots the launched plans released.
     released: Vec<u64>,
     launched: bool,
@@ -108,7 +110,7 @@ impl StageRunner<'_, '_> {
         self.released.extend(released.iter().map(|&(seq_id, _)| seq_id));
         self.launched = true;
         let dp = if self.dp {
-            join(obj, replica_step(plan), false)?.0
+            join(obj, replica_step(plan, self.drafts_ahead), false)?.0
         } else {
             None
         };
@@ -159,18 +161,20 @@ impl Runner for StageRunner<'_, '_> {
 }
 
 /// What the other DP replicas have to know of a plan. A verify step drafts for
-/// its verify rows first.
-fn replica_step(plan: &BatchPlan) -> ReplicaStep {
+/// its verify rows first. A pipeline drafts after each step (`ahead`), for at
+/// most the rows that sample.
+fn replica_step(plan: &BatchPlan, ahead: bool) -> ReplicaStep {
     let tokens = plan.qlen.iter().map(|&q| i64::from(q)).sum();
     let prefills = (plan.num_rows() - plan.num_decode) as i64;
-    let decodes = plan.num_decode as i64;
-    if plan.decode_width == 1 {
-        return [tokens, decodes, 0, prefills, 0, 0];
+    let leading = plan.num_decode as i64;
+    let (decodes, verifies) = if plan.decode_width > 1 { (0, leading) } else { (leading, 0) };
+    let (mut drafts, mut mode) = (0, 0);
+    for i in (0..plan.num_rows()).filter(|&i| if ahead { plan.samples[i] } else { (i as i64) < verifies }) {
+        drafts += 1;
+        mode |= if plan.sampling[i].2 != 1 { DRAFT_SAMPLED } else { 0 };
+        mode |= if f32::from_bits(plan.penalty[i]) != 1.0 { DRAFT_PENALIZED } else { 0 };
     }
-    let sampled = plan.sampling[..plan.num_decode].iter().any(|&(_, _, top_k)| top_k != 1);
-    let penalized = plan.penalty[..plan.num_decode].iter().any(|&p| f32::from_bits(p) != 1.0);
-    let mode = if sampled { DRAFT_SAMPLED } else { 0 } | if penalized { DRAFT_PENALIZED } else { 0 };
-    [tokens, 0, decodes, prefills, decodes, mode]
+    [tokens, decodes, verifies, prefills, drafts, mode]
 }
 
 /// Join the DP replicas' barrier, which every one of them does once per
@@ -566,10 +570,12 @@ impl FirstStage {
     fn tick(&mut self, py: Python<'_>, runner: &Bound<'_, PyAny>) -> PyResult<bool> {
         let mut core = self.core.borrow_mut(py);
         let EngineCore { core, records, encode_budget, .. } = &mut *core;
+        let drafts_ahead = core.config().drafts_ahead();
         let mut rn = StageRunner {
             inner: PyRunner { obj: runner, records, encode_budget: *encode_budget, failure: None },
             pipeline: &mut self.pipeline,
             dp: self.dp,
+            drafts_ahead,
             released: Vec::new(),
             launched: false,
         };
@@ -703,5 +709,36 @@ impl FirstStage {
             self.step(py, runner)?;
             py.check_signals()?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row of `qlen` tokens with a top-k and a penalty; whether it samples.
+    fn plan(num_decode: usize, width: usize, rows: &[(u32, i32, f32, bool)]) -> BatchPlan {
+        BatchPlan {
+            num_decode,
+            decode_width: width,
+            req: (0..rows.len() as u32).collect(),
+            qlen: rows.iter().map(|r| r.0).collect(),
+            sampling: rows.iter().map(|r| (0, 0, r.1)).collect(),
+            penalty: rows.iter().map(|r| r.2.to_bits()).collect(),
+            samples: rows.iter().map(|r| r.3).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_step_names_the_rows_it_drafts_for() {
+        let verify = plan(2, 4, &[(4, 1, 1.0, true), (4, 20, 1.0, true), (9, 1, 1.5, true), (7, 5, 1.0, false)]);
+        // Before the forward: the verify rows alone.
+        assert_eq!(replica_step(&verify, false), [24, 0, 2, 2, 2, DRAFT_SAMPLED]);
+        // After it: every row that samples.
+        assert_eq!(replica_step(&verify, true), [24, 0, 2, 2, 3, DRAFT_SAMPLED | DRAFT_PENALIZED]);
+        let plain = plan(1, 1, &[(1, 1, 1.0, true), (5, 1, 1.0, false)]);
+        assert_eq!(replica_step(&plain, false), [6, 1, 0, 1, 0, 0]);
+        assert_eq!(replica_step(&plain, true), [6, 1, 0, 1, 1, 0]);
     }
 }

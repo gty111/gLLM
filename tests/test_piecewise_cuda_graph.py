@@ -253,7 +253,7 @@ def test_dp_replicas_choose_one_graph_from_the_same_rows():
 
     def plan(*rows):
         planned = mr.plan_dp_step([(tokens, decodes, 0, prefills) for tokens, decodes, prefills in rows])
-        assert planned.draft is None
+        assert planned.drafts == ()
         return planned.target and planned.target[:2]
 
     idle = (1, 1, 0)
@@ -294,25 +294,33 @@ def test_dp_replicas_speculate_on_graphs_they_all_hold():
         steps = [step or filler_step([s for s in steps if s], mr.verify_width) for step in steps]
         planned = mr.plan_dp_step(steps)
         assert planned == mr.plan_dp_step(steps[::-1])._replace(steps=planned.steps)
-        return planned.draft, planned.target
+        return planned.drafts, planned.target
 
-    greedy = DraftGraph(4, False, False)
+    greedy, none = (DraftGraph(4, False, False),), ()
     assert plan(verify(3), verify(1)) == (greedy, ("verify", 4, 16))
     assert plan(verify(3), None) == (greedy, ("verify", 4, 16))
     # One mode for all of them, the union of what their rows need.
     assert plan(verify(1, sampled), verify(5, penalized)) == (
-        DraftGraph(8, True, True), ("piecewise", 32, 32))
+        (DraftGraph(8, True, True),), ("piecewise", 32, 32))
     assert plan(verify(2), prompt) == (greedy, ("piecewise", 32, 32))
     # The mixed graphs take no plain decode rows next to verify rows.
     assert plan(verify(2), decode(3)) == (greedy, None)
-    assert plan(decode(3), None) == (None, ("decode", 4, 4))
+    assert plan(decode(3), None) == (none, ("decode", 4, 4))
     # Only steps that verify use the piecewise graphs unless asked to.
-    assert plan(prompt, None) == (None, None)
+    assert plan(prompt, None) == (none, None)
     mr._piecewise_generic_on = True
-    assert plan(prompt, None) == (None, ("piecewise", 32, 32))
+    assert plan(prompt, None) == (none, ("piecewise", 32, 32))
+    # A pipeline's last stage drafts for more rows than its graphs hold in
+    # several chains; the masks count each replica's rows of every one.
+    mr._dp_padding = SimpleNamespace(set=lambda counts, bucket: marked.append((counts, bucket)))
+    many = decode(8)._replace(drafts=11), decode(2)._replace(drafts=2, mode=sampled)
+    planned, marked = mr.plan_dp_step(many), []
+    assert planned.drafts == (DraftGraph(8, True, False), DraftGraph(4, True, False))
+    assert [mr._enter_dp_draft(planned, i) for i in range(2)] == list(planned.drafts)
+    assert marked == [([8, 2], 8), ([3, 0], 4)]
     # A drafter without experts needs no replica but its own.
     drafter.runs_experts = False
-    assert plan(verify(3), verify(1)) == (None, ("verify", 4, 16))
+    assert plan(verify(3), verify(1)) == (none, ("verify", 4, 16))
 
 
 def _backend_validation_runner(requested):

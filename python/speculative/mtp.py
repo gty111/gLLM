@@ -94,7 +94,9 @@ class MtpMixin:
         )
         fits_perf_gate = self._mtp_max_batch <= 0 or num_decodes <= self._mtp_max_batch
         # DP replicas draft on one graph: each of them has to fit the largest.
-        drafts_together = not is_dp_attn() or self._drafter.has_graph(num_decodes, sampled=False)
+        # Drafting ahead takes as many chains as the rows need.
+        drafts_together = (not is_dp_attn() or self.mtp_ahead
+                           or self._drafter.has_graph(num_decodes, sampled=False))
         dec = fits_token_budget and fits_perf_gate and drafts_together
         self._mtp_spec_decision = (num_decodes, dec)
         return dec
@@ -746,10 +748,11 @@ class MtpMixin:
                 and self.verify_graphs.bucket_for(nd) is not None
             )
         else:
-            self._enter_dp_target(dp)
             target = dp.target
             on_verify_graph = target is not None and target.kind == "verify"
         if on_verify_graph:
+            if dp is not None:
+                self._enter_dp_target(dp)
             with torch.profiler.record_function("gllm::mtp_target_verify_graph"):
                 graph_result = self._verify_forward_graph(
                     decode_seqs, ctx_lens, x1_tokens, drafts, nd, kk,
@@ -883,45 +886,21 @@ class MtpMixin:
         """The target's hidden states of the staged verify rows and any other
         rows after them, on a piecewise graph if one takes the batch (under
         DP attention if ``dp`` says so)."""
-        if dp is None or dp.target is not None:
-            hidden = self._piecewise_forward(num_tokens, None if dp is None else dp.target.bucket)
-            if hidden is not None:
-                return hidden
-            if dp is not None:
-                # The other replicas wait in this graph's collectives.
-                raise RuntimeError(f"DP step {dp} did not run on its graph")
-        with torch.profiler.record_function("gllm::mtp_target_mixed_eager"):
-            if dp is None:
+        if dp is not None:
+            self._run_dp_target(num_tokens, dp)
+            return self.output_hidden_states[:num_tokens]
+        hidden = self._piecewise_forward(num_tokens)
+        if hidden is None:
+            with torch.profiler.record_function("gllm::mtp_target_mixed_eager"):
                 self.forward()
-            else:
-                self._dp_forward_eager()
-        return self.output_hidden_states[:num_tokens]
+            hidden = self.output_hidden_states[:num_tokens]
+        return hidden
 
-    @torch.inference_mode()
-    def run_verify_filler(self, rows) -> torch.cuda.Event:
-        """Join a step the other DP replicas speculate in, or compute prompts
-        in, without a request of this one: one dummy verify row, whose output
-        nobody reads. Returns the event after it."""
-        dp = self.plan_dp_step(rows)
-        width, data = self.verify_width, self.input_data
-        default_stream = torch.cuda.current_stream()
-        done = torch.cuda.Event()
-        with torch.cuda.stream(self.forward_stream):
-            self.forward_stream.wait_stream(default_stream)
-            self._join_dp_draft(dp)
-            self._enter_dp_target(dp)
-            if dp.target is not None and dp.target.kind == "verify":
-                bucket, gp = dp.target.bucket, self._mtp_gpu_prep
-                gp.push_padding(bucket, self.memory_manager.dummy_page)
-                gp.prepare_verify(data, [], width, data.tokens.new_zeros((0, width - 1)))
-                self.verify_graphs[bucket].replay()
-            else:
-                data.stage_sequences(*self._create_dummy_verify_seqs(1, width),
-                                     num_mtp_verify_rows=1)
-                self.prepare_input()
-                self._verify_forward_mixed(width, dp)
-            done.record()
-        return done
+    def _stage_padding_verify(self, bucket: int) -> None:
+        """Fill the device inputs of a verify graph without a real row."""
+        prep, data, k = self._mtp_gpu_prep, self.input_data, self.speculative_num_draft_tokens
+        prep.push_padding(bucket, self.memory_manager.dummy_page)
+        prep.prepare_verify(data, [], 1 + k, data.tokens.new_zeros((0, k)))
 
     @torch.inference_mode()
     def _mtp_decode(
@@ -1008,9 +987,7 @@ class MtpMixin:
         # broadcast their tokens, so they don't consume ``gen``.)
         gen = self._mtp_rng_step(dev) if _use_rej else None
         dp = self._mtp_dp
-        draft_graph = None if dp is None else dp.draft
-        if draft_graph is not None:
-            self._enter_dp_draft(dp)
+        draft_graph = self._enter_dp_draft(dp, 0) if dp is not None and dp.drafts else None
         with torch.profiler.record_function("gllm::mtp_draft_chain"):
             proposal = self._drafter.draft_step(DraftRequest(
                 seqs=decode_seqs, ctx_lens=ctx_lens, x1=x1, x1_tokens=x1_tokens,

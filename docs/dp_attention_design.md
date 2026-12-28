@@ -215,8 +215,9 @@ to check rank ownership and empty shards. Add `--pp 2` to check stage isolation.
     decode rows is eager.
 
   An idle replica's filler is then one dummy verify row. The refresh of the draft head's
-  KV stops after its attention and needs no agreement. Speculation with DP needs CUDA
-  graphs, and it does not run with DP and pipeline stages together.
+  KV stops after its attention and needs no agreement. With pipeline stages the last one
+  drafts after it samples, in as many chains as the replica with the most rows needs.
+  Speculation with DP needs CUDA graphs.
 - **Overlap (async) scheduling.** The DP path is compatible; the per-iter barrier and
   the gathered rows flow through the same stage message (`DpStep` in
   `rust/protocol/src/stage.rs`). For `pp > 1` they ride the message to the later stages,

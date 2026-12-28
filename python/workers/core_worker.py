@@ -285,32 +285,18 @@ class CoreWorker(Worker):
         return len(self._launched) if is_first_pp_rank() else len(self._in_flight)
 
     def filler(self, dp) -> None:
-        """Launch a step on the dummy page whose output nobody reads: one
-        verify row or one decode row, as ``dp`` counts this replica."""
+        """Launch a one-row step on the dummy page, as ``dp`` counts this
+        replica, whose output nobody reads."""
         mr = self.model_runner
         first = is_first_pp_rank()
         if first:
             self._retire_dummies(mr.overlap_depth)
-        if ReplicaStep(*dp[get_dp_rank()]).verifies:
-            self._dummies.append(mr.run_verify_filler(dp))
-            return
-        self._stage_filler()
-        # Slot 0 of ``last_token`` is never read: the filler samples into it.
-        mr.future_map.set_rows([-1], mr.forward_stream)
-        self._prepare_input()
-        copy_done = mr.run_batch_async(dp)[0]
+        done = mr.run_filler(mr.plan_dp_step(dp), ReplicaStep(*dp[get_dp_rank()]))
         if first:
-            self._dummies.append(copy_done)
+            self._dummies.append(done)
         else:
-            self._in_flight.append(copy_done)
+            self._in_flight.append(done)
             self._retire(self._lag)
-
-    def _stage_filler(self) -> None:
-        """Stage one dummy decode row, on the page table's dummy row: it
-        never touches a request's KV pages or state."""
-        mr = self.model_runner
-        seqs, rows = mr.create_dummy_seqs(1)
-        mr.input_data.stage_sequences(seqs, rows, num_decodes=1, stream=mr.forward_stream)
 
     def log_stats(self) -> None:
         core = self.core
@@ -401,8 +387,11 @@ class CoreWorker(Worker):
         if not seqs:
             raise RuntimeError(f"engine core launched empty step {plan.step}")
         num_decode = plan.num_decode
+        if dp is not None:
+            self._retire_dummies(self.model_runner.overlap_depth)
+            dp = self.model_runner.plan_dp_step(dp)
         if self.model_runner.mtp_ahead:
-            entry = self._launch_ahead(plan, seqs)
+            entry = self._launch_ahead(plan, seqs, dp)
         elif plan.decode_width > 1:
             entry = self._launch_speculative(plan, seqs, num_decode, dp)
         else:
@@ -431,8 +420,6 @@ class CoreWorker(Worker):
         if mr.mtp_enabled:
             # Clears the speculation decision the core may have asked for.
             mr.mtp_begin_iter(None)
-        if dp is not None:
-            self._retire_dummies(mr.overlap_depth)
         step = self._upload(plan)
         mr.input_data.stage_plan(seqs, plan, step, num_decodes=num_decode)
         mr.future_map.set_rows_device(plan.view("req").tolist(), step.slots, mr.forward_stream)
@@ -443,9 +430,10 @@ class CoreWorker(Worker):
             plan.view("samples").tolist(), *self._row_logprobs(plan),
         )
 
-    def _launch_ahead(self, plan, seqs) -> _Launched:
+    def _launch_ahead(self, plan, seqs, dp) -> _Launched:
         """A step of a pipeline whose last stage drafts ahead."""
-        copy_done, buf_idx, lp_k = self.model_runner.run_ahead(seqs, plan, self._upload(plan))
+        copy_done, buf_idx, lp_k = self.model_runner.run_ahead(
+            seqs, plan, self._upload(plan), dp)
         return _Launched(
             plan.step, copy_done, len(seqs), buf_idx, lp_k, seqs,
             plan.view("samples").tolist(), *self._row_logprobs(plan),
@@ -454,9 +442,7 @@ class CoreWorker(Worker):
     def _launch_speculative(self, plan, seqs, num_decode, dp) -> _Launched:
         """A verify step for the decode prefix, with any prefill rows fused."""
         mr = self.model_runner
-        if dp is not None:
-            self._retire_dummies(mr.overlap_depth)
-            mr._mtp_dp = mr.plan_dp_step(dp)
+        mr._mtp_dp = dp
         decode, prefill = seqs[:num_decode], seqs[num_decode:]
         default_stream = torch.cuda.current_stream()
         forward_stream = mr.forward_stream
@@ -587,8 +573,10 @@ class CoreWorker(Worker):
         if plan.view("state_ops").shape[0]:
             self.run_state_ops(plan["state_ops"])
         step = self._upload(plan)
+        if dp is not None:
+            dp = mr.plan_dp_step(dp)
         if mr.mtp_ahead:
-            copy_done, buf_idx, lp_k = mr.run_ahead(seqs, plan, step)
+            copy_done, buf_idx, lp_k = mr.run_ahead(seqs, plan, step, dp)
         else:
             mr.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
             mr.future_map.set_rows_device(

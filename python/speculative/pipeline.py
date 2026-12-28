@@ -184,10 +184,11 @@ class MtpPipelineMixin:
         if self._draft_store is not None:
             self._draft_store.take([req])
 
-    def run_ahead(self, seqs, plan, step):
+    def run_ahead(self, seqs, plan, step, dp=None):
         """Launch this stage's part of a step on the forward stream; returns
-        ``(done, buf_idx, lp_k)`` as :meth:`run_batch_async` does."""
-        self._mtp_staged_step = (plan, step)
+        ``(done, buf_idx, lp_k)`` as :meth:`run_batch_async` does, which also
+        describes ``dp``."""
+        self._mtp_staged_step, self._mtp_dp = (plan, step), dp
         if self._draft_store is not None:
             self._draft_rows = self._draft_store.take(plan.view("req").tolist())
         if plan.decode_width > 1:
@@ -199,8 +200,8 @@ class MtpPipelineMixin:
                 plan.view("req").tolist(), step.slots, self.forward_stream)
             with torch.cuda.stream(self.forward_stream):
                 self.prepare_input()
-            done, _, _, buf_idx, lp_k = self.run_batch_async()
-        self._mtp_staged_step = None
+            done, _, _, buf_idx, lp_k = self.run_batch_async(dp)
+        self._mtp_staged_step = self._mtp_dp = None
         return done, buf_idx, lp_k
 
     def ahead_records(self, buf_idx: int, num_rows: int):
@@ -213,7 +214,11 @@ class MtpPipelineMixin:
     @torch.inference_mode()
     def _run_verify_ahead(self, seqs, plan, step):
         num_tokens, buf_idx = int(plan.ids.shape[0]), self._next_output_buf()
+        dp, default_stream = self._mtp_dp, torch.cuda.current_stream()
         with torch.cuda.stream(self.forward_stream):
+            if dp is not None:
+                # The replicas' barrier ran there.
+                self.forward_stream.wait_stream(default_stream)
             graph = self._stage_verify_ahead(seqs, plan, step)
             if not is_first_pp_rank():
                 recv_pp_data_async(
@@ -221,7 +226,9 @@ class MtpPipelineMixin:
                     self.input_residual, self.model.ret_residual,
                 )
             with torch.profiler.record_function("gllm::mtp_target_verify"):
-                if graph is not None:
+                if dp is not None:
+                    self._run_dp_target(num_tokens, dp)
+                elif graph is not None:
                     graph.replay()
                 elif not self._run_piecewise_forward(num_tokens):
                     self.forward()
@@ -241,9 +248,15 @@ class MtpPipelineMixin:
         holds its forward, if one does."""
         nd, width = plan.num_decode, plan.decode_width
         self._mtp_prep_epoch += 1
-        selected = None
-        if self._mtp_verify_graph and nd == plan.num_rows:
-            selected = self._select_verify_graph(nd, width, plan.meta[:, RowField.CTX].tolist())
+        dp, selected = self._mtp_dp, None
+        if dp is not None:
+            on_graph = dp.target is not None and dp.target.kind == "verify"
+        else:
+            on_graph = self._mtp_verify_graph and nd == plan.num_rows
+        if on_graph:
+            selected = self._select_verify_graph(
+                nd, width, plan.meta[:, RowField.CTX].tolist(),
+                None if dp is None else dp.target.bucket)
         if selected is None:
             self.input_data.stage_plan(
                 seqs, plan, step, num_decodes=0, num_mtp_verify_rows=nd)
@@ -412,18 +425,24 @@ class MtpPipelineMixin:
 
         A batch with sampled rows draws its drafts. Those the store has no
         room for (preempted requests can hold some rows) take the argmax: it
-        is certain, and as lossless."""
+        is certain, and as lossless. With DP attention the replicas replay
+        the chains together, some of them perhaps without rows."""
         plan, step = self._mtp_staged_step
         rows = self._can_draft_ahead(plan)
         most = max(self._drafter.graphs(sampled=False, penalized=False))
         n, reqs = plan.num_rows, plan.view("req")
         any_sampled = bool((plan.sampling[2 * n:3 * n][rows] != 1).any())
-        drawn = min(len(rows), self._draft_store.room()) if any_sampled else 0
+        room = self._draft_store.room() if any_sampled else 0
         params = (step.sampling[:n].view(torch.float32), step.sampling[2 * n:3 * n],
                   step.sampling[n:2 * n].view(torch.float32))
-        for part, sampled in [(group[at:at + most], sampled)
-                              for group, sampled in ((rows[:drawn], True), (rows[drawn:], False))
-                              for at in range(0, len(group), most)]:
+        dp = self._mtp_dp
+        chains = 0 if dp is None else len(dp.drafts)
+        for chain in range(max(chains, -(-len(rows) // most))):
+            part = rows[chain * most:(chain + 1) * most]
+            graph = self._enter_dp_draft(dp, chain) if chains else None
+            if not len(part):
+                self._drafter.join_chain(graph)
+                continue
             pick = None
             if len(part) != plan.num_rows:
                 pick = async_tensor_h2d(part.tolist(), torch.int64, tokens.device, True)
@@ -437,6 +456,12 @@ class MtpPipelineMixin:
                 self.memory_manager.penalty_pool, chosen, plan.view("seq")[part],
                 plan.penalty_row[part], plan.penalty[part])
             self._mtp_prep_epoch += 1
+            temps, top_ks, top_ps = map(take, params)
+            drawn = min(len(part), room) if any_sampled else 0
+            room -= drawn
+            if any_sampled and drawn < len(part):
+                top_ks = top_ks.clone()
+                top_ks[drawn:] = 1
 
             def prepare(bucket):
                 self._mtp_gpu_prep.push_meta(
@@ -451,12 +476,12 @@ class MtpPipelineMixin:
                 proposal = self._drafter.draft_step(DraftRequest(
                     seqs=chosen, ctx_lens=[], x1=[], x1_tokens=newest, x1_gpu=newest,
                     x1_is_gpu=True, hidden=take(hidden), k=out.shape[1], nd=len(part),
-                    prepare=prepare, sampled=sampled,
-                    sampling=tuple(map(take, params)),
+                    prepare=prepare, sampled=any_sampled,
+                    sampling=(temps, top_ks, top_ps), graph=graph,
                 ))
                 drafts = proposal.drafts_gpu
-                if sampled:
-                    self._draft_store.put(reqs[part].tolist(), proposal.q)
+                if drawn:
+                    self._draft_store.put(reqs[part[:drawn]].tolist(), proposal.q.rows(0, drawn))
             if pick is None:
                 out.copy_(drafts)
             else:

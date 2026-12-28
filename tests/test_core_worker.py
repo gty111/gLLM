@@ -309,7 +309,8 @@ class _Runner:
     def plan_dp_step(self, dp):
         return dp
 
-    def run_verify_filler(self, dp):
+    def run_filler(self, dp, own):
+        assert tuple(own) == tuple(dp[0])
         self.forwards.append(dp)
         self.dummies += 1
         return _Event()
@@ -432,10 +433,6 @@ class _Runner:
                 self.future_map.last[req] = tok
         return tok
 
-    def create_dummy_seqs(self, size):
-        seqs = [Request(i, [1, 2], [], output_len=1) for i in range(size)]
-        return seqs, ([1] * size, [[2]] * size)
-
     def run_batch_async(self, dp=None):
         seqs = self.input_data.seqs
         rows = self.future_map.rows
@@ -443,12 +440,6 @@ class _Runner:
         self.future_map.rows = None
         self.forwards.append(dp)
         buf = self._buf
-        if rows == [-1]:
-            # A DP filler step: the dummy page, and a sample nobody reads.
-            assert [self._pages(s) for s in seqs] == [[self.dummy]]
-            self._buf = (buf + 1) % len(self.next_tokens_bufs)
-            self.dummies += 1
-            return _Event(), 1, [], buf, None
         self._buf = (buf + 1) % len(self.next_tokens_bufs)
         # Ordinary input prep reads the host relay; speculative device state
         # must have been materialized first.

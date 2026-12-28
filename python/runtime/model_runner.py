@@ -43,7 +43,7 @@ from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.cuda_graph import CudaGraphMixin
-from gllm.runtime.dp_step import DpStepMixin
+from gllm.runtime.dp_step import DpPlan, DpStepMixin
 from gllm.runtime.graph_capture import GraphBuckets
 from gllm.runtime.input_data import InputData
 from gllm.runtime.flashinfer_autotune import flashinfer_autotune
@@ -229,14 +229,10 @@ class ModelRunner(
         # Several pipeline stages speculate too: see ``gllm.speculative.pipeline``.
         # The process groups do not exist yet: only the config knows the stages.
         self.mtp_ahead = bool(resolved_mtp_enabled and config.pp_size > 1)
-        unsupported = (
-            "across pipeline stages with DP attention"
-            if self.mtp_ahead and config.dp_size > 1 else
-            "across pipeline stages or DP replicas without CUDA graphs"
-            if config.disable_cuda_graph and (config.pp_size > 1 or config.dp_size > 1) else None
-        )
-        if resolved_mtp_enabled and unsupported:
-            logger.info("MTP does not run %s: decoding without it.", unsupported)
+        if (resolved_mtp_enabled and config.disable_cuda_graph
+                and (config.pp_size > 1 or config.dp_size > 1)):
+            logger.info("MTP across pipeline stages or DP replicas needs CUDA graphs: "
+                        "decoding without it.")
             self.mtp_ahead = False
             resolved_mtp_enabled, self.speculative_num_draft_tokens = False, 0
         self._mtp_max_batch_cfg = config.mtp_max_batch
@@ -1465,29 +1461,19 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         self.decode_graphs[bucket].replay()
         return num_cal_tokens
 
-    def _run_dp_forward(self, num_cal_tokens: int, rows) -> int:
-        plan = self.plan_dp_step(rows)
-        self._join_dp_draft(plan)
-        self._enter_dp_target(plan)
-        target = plan.target
-        if target is None:
-            self._dp_forward_eager()
-        elif target.kind == "decode":
-            return self._replay_decode(target.bucket)
-        elif not self._run_piecewise_forward(num_cal_tokens, target.bucket):
-            # Running eagerly here would leave the other replicas waiting in
-            # their graph's collectives.
-            raise RuntimeError(f"DP step {plan} did not run on its graph")
-        return num_cal_tokens
+    def _run_dp_forward(self, num_cal_tokens: int, plan: DpPlan) -> int:
+        if not self.mtp_ahead:
+            self._join_dp_drafts(plan)
+        return self._run_dp_target(num_cal_tokens, plan)
 
     @torch.inference_mode()
     def run_batch_async(
-        self, dp: Optional[list] = None
+        self, dp: Optional[DpPlan] = None
     ) -> Tuple[Optional[torch.cuda.Event], int, List[int], int, Optional[int]]:
         """Launch one pipeline stage on ``forward_stream`` without host waits.
 
-        ``dp`` (DP attention only) is what every replica runs this step, as
-        the replicas' barrier gathered it; see :meth:`plan_dp_step`.
+        ``dp`` (DP attention only) is what the replicas run together this
+        step; see :meth:`plan_dp_step`.
         """
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         batch_size = len(self.input_data.seqs)

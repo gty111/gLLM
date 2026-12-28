@@ -171,6 +171,10 @@ pub struct Core {
 }
 
 impl Core {
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
     pub fn new(cfg: Config) -> Result<Self> {
         let kv = KvCache::new(&cfg)?;
         let table_rows = cfg.table_rows;
