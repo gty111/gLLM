@@ -35,7 +35,7 @@ def sample_flags(sampling: np.ndarray, lo: int, hi: int) -> SampleFlags:
     greedy = sampling[2 * rows + lo:2 * rows + hi] == 1
     temperature = sampling[lo:hi].view(np.float32)
     return SampleFlags(bool(greedy.all()), bool(greedy.any()),
-                       bool((np.abs(temperature - 1.0) > 1e-5).any()))
+                       bool((temperature != 1.0).any()))
 
 
 class RowLayout(NamedTuple):

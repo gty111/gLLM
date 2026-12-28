@@ -32,6 +32,30 @@ def test_zero_temperature_uses_argmax_without_sampling(monkeypatch, device):
     torch.testing.assert_close(logprobs[0], logits.float().log_softmax(-1)[:, 1])
 
 
+@pytest.mark.parametrize("temperature,top_k", [(0.5, 1), (1.0 + 5e-6, 2)])
+@pytest.mark.parametrize("sampled_peer", [False, True])
+def test_logprobs_use_the_same_temperature_alone_and_in_a_batch(temperature, top_k, sampled_peer):
+    seqs = [Request(1, [1], [], output_len=4, temperature=temperature, top_k=top_k, top_p=0.8)]
+    if sampled_peer:
+        seqs.append(Request(2, [1], [], output_len=4, temperature=0.75, top_k=2, top_p=1.0))
+    data = SimpleNamespace(
+        seqs=seqs, **sample_rows(seqs),
+        temperature=torch.tensor([seq.temperature for seq in seqs]),
+        top_k=torch.tensor([seq.top_k for seq in seqs]),
+        top_p=torch.tensor([seq.top_p for seq in seqs]),
+    )
+    # Top-p leaves only token 1 even for the near-unit temperature.
+    logits = torch.tensor([[0., 2.], [1., 0.]], dtype=torch.bfloat16)[:len(seqs)]
+    expected = (logits[0].float() / temperature).log_softmax(-1)
+    tokens, (sampled, top_vals, top_ids) = sampler_module.Sampler().forward_gpu(
+        logits, data, return_logprobs=True, num_logprobs=2
+    )
+    assert tokens[0].item() == 1
+    assert top_ids[0].tolist() == [1, 0]
+    torch.testing.assert_close(sampled[0], expected[1], rtol=0, atol=0)
+    torch.testing.assert_close(top_vals[0], expected.flip(0), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", ["cpu"])
 def test_mixed_batch_keeps_zero_temperature_rows_greedy(monkeypatch, device):
     seqs = [
