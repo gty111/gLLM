@@ -129,17 +129,19 @@ single unconditional all-gather every iteration (`Worker.dp_join`):
 
 ```python
 # python/workers/worker.py
-rows, all_idle = dp_all_gather_rows(tokens, decodes, prefills, idle)  # over _DP_GROUP
-if not any(row[0] for row in rows):
+rows, all_idle = dp_all_gather_rows(step, idle)  # over _DP_GROUP
+busy = [ReplicaStep(*row) for row in rows if row[0]]
+if not busy:
     return None, all_idle       # every replica idle → all skip in unison
-# An idle replica rides along with a one-token decode filler.
-return [row if row[0] else (1, 1, 0) for row in rows], all_idle
+# An idle replica rides along with a one-row filler.
+filler = filler_step(busy, self.model_runner.verify_width)
+return [row if row[0] else filler for row in rows], all_idle
 ```
 
 `dp_all_gather_rows` (in `parallel_state.py`) all-gathers each replica's
-`(tokens, decode rows, prefill rows)`, a fixed-size collective that doubles as the
-barrier. It tells everyone whether anyone has work and which graph all of them can
-replay (§6).
+`ReplicaStep` (its tokens; its decode, verify and prefill rows; the rows it drafts
+for and how), a fixed-size collective that doubles as the barrier. It tells everyone
+whether anyone has work and which graphs all of them can replay (§6).
 
 **Correctness invariant.** The barrier is per-DP-group (`{0,2}` and `{1,3}` in the
 example). Because the two TP peers of a replica (`rank0`/`rank1`) run an *identical*
@@ -186,9 +188,11 @@ to check rank ownership and empty shards. Add `--pp 2` to check stage isolation.
 
 - **CUDA graph.** The MoE collectives are captured inside the graphs, so either
   every replica replays the same graph or all run eagerly. Each rank decides from
-  the rows the barrier gathered and nothing else (`plan_dp_step`):
+  the rows the barrier gathered and nothing else (`plan_dp_step` in
+  `python/runtime/dp_step.py`):
   - every replica decodes (or is idle): the decode graph of the smallest captured
     bucket that holds the largest replica;
+  - every replica verifies drafts (or is idle): the verify graph, likewise;
   - otherwise, with `--piecewise-cuda-graph on`, the smallest piecewise bucket that
     holds the largest replica, if its fixed-shape layout takes each replica's decode
     and prefill rows;
@@ -197,9 +201,22 @@ to check rank ownership and empty shards. Add `--pp 2` to check stage isolation.
   The global MoE batch of a graph is a static `dp_size · bucket`. When one replica
   prefills while another decodes, most rows of the latter are padding. A captured MoE
   layer lowers their router logits for the rank's own experts (`DpPadding`), on every
-  rank, so no expert computes them. The graphs with linear-attention state keep those
-  layers as eager breaks under DP, since a step's checkpoint offsets may not fit the
-  captured layout.
+  rank, so no expert computes them.
+- **Speculative decoding.** Each replica decides on its own whether its decode rows
+  speculate, so in one step some may verify while others prefill or decode. A step has
+  up to two phases with collectives, and the replicas agree on each:
+  - *Drafting*, if the drafter runs routed experts (an MTP head of a MoE model). If any
+    replica drafts, all of them replay the same draft graph before the target forward: the
+    bucket of the largest, sampled or penalized if any replica's rows are. A replica
+    without rows to draft for replays it on padding rows. A dense drafter (DSpark) runs
+    on its own.
+  - *The target forward*, chosen as above. With speculation the mixed graphs take verify
+    rows and prompts, so a step in which one replica verifies and another runs plain
+    decode rows is eager.
+
+  An idle replica's filler is then one dummy verify row. The refresh of the draft head's
+  KV stops after its attention and needs no agreement. Speculation with DP needs CUDA
+  graphs, and it does not run with DP and pipeline stages together.
 - **Overlap (async) scheduling.** The DP path is compatible; the per-iter barrier and
   the gathered rows flow through the same stage message (`DpStep` in
   `rust/protocol/src/stage.rs`). For `pp > 1` they ride the message to the later stages,

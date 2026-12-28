@@ -21,6 +21,7 @@ from typing import Any, Callable, List, Optional
 import torch
 
 from gllm.layers.sampling_kernels import ProposalDist
+from gllm.runtime.dp_step import DraftGraph
 from gllm.runtime.graph_capture import GraphBuckets
 
 
@@ -48,6 +49,9 @@ class DraftRequest:
     prepare: Optional[Callable] = None
     # ``(temps, top_ks, top_ps)`` of the rows; ``None`` as for ``prepare``.
     sampling: Optional[tuple] = None
+    # The graph all DP replicas replay for this step; ``None``: the drafter
+    # chooses by its own rows.
+    graph: Optional[DraftGraph] = None
 
 
 @dataclass
@@ -82,7 +86,16 @@ class Drafter:
         """Whether ``n`` rows draft through a captured graph."""
         return self.graphs(sampled=sampled).bucket_for(n) is not None
 
+    # Whether drafting runs routed experts. With DP attention their
+    # collectives take every replica, whether it has rows to draft for or not.
+    runs_experts = False
+
     def draft_step(self, request: DraftRequest) -> DraftResult:
+        raise NotImplementedError
+
+    def join_chain(self, graph: DraftGraph) -> None:
+        """Replay ``graph`` without rows, next to replicas that draft
+        (:attr:`runs_experts` only)."""
         raise NotImplementedError
 
     def kv_sync_active(self, input_data) -> bool:

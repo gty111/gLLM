@@ -22,7 +22,6 @@ from gllm.distributed.parallel_state import (
     is_first_pp_rank,
     is_last_pp_rank,
     is_output_rank,
-    set_dp_forward_counts,
     recv_pp_data_async,
     recv_pp_tokens_from_last_stage,
     send_pp_data_async,
@@ -44,6 +43,7 @@ from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.cuda_graph import CudaGraphMixin
+from gllm.runtime.dp_step import DpStepMixin
 from gllm.runtime.graph_capture import GraphBuckets
 from gllm.runtime.input_data import InputData
 from gllm.runtime.flashinfer_autotune import flashinfer_autotune
@@ -71,7 +71,7 @@ _PROMPT_LOGPROBS_STEP_BYTES = 256 << 20
 
 
 class ModelRunner(
-    MtpMixin, MmMixin, CudaGraphMixin,
+    MtpMixin, MmMixin, DpStepMixin, CudaGraphMixin,
 ):
     def __init__(self, config: EngineConfig):
         self.config = config
@@ -229,9 +229,14 @@ class ModelRunner(
         # Several pipeline stages speculate too: see ``gllm.speculative.pipeline``.
         # The process groups do not exist yet: only the config knows the stages.
         self.mtp_ahead = bool(resolved_mtp_enabled and config.pp_size > 1)
-        if self.mtp_ahead and (config.disable_cuda_graph or config.dp_size > 1):
-            logger.info("MTP across pipeline stages needs CUDA graphs and no DP "
-                        "attention: decoding without it.")
+        unsupported = (
+            "across pipeline stages with DP attention"
+            if self.mtp_ahead and config.dp_size > 1 else
+            "across pipeline stages or DP replicas without CUDA graphs"
+            if config.disable_cuda_graph and (config.pp_size > 1 or config.dp_size > 1) else None
+        )
+        if resolved_mtp_enabled and unsupported:
+            logger.info("MTP does not run %s: decoding without it.", unsupported)
             self.mtp_ahead = False
             resolved_mtp_enabled, self.speculative_num_draft_tokens = False, 0
         self._mtp_max_batch_cfg = config.mtp_max_batch
@@ -740,14 +745,12 @@ class ModelRunner(
             (self.max_num_batched_tokens, self.hidden_size), device=device
         )
         # MTP-head draft CUDA graphs (``MtpHeadDrafter.capture_graphs``). Gated
-        # on MTP active + graphs enabled; DP-attention is excluded until its
-        # phase counts are coordinated. Works for both MLA (DeepSeek) and
+        # on MTP active + graphs enabled. Works for both MLA (DeepSeek) and
         # non-MLA (Qwen3.5 GDN): the draft step captures ``mtp.forward`` (a
         # single decoder layer, no dynamic ops / host sync).
         self._mtp_draft_graph = (
             self.speculative_backend.capabilities.cuda_graph
             and isinstance(self._drafter, MtpHeadDrafter)
-            and not is_dp_attn()
             and not self.disable_cuda_graph
         )
         self._mtp_penalties = None
@@ -759,7 +762,6 @@ class ModelRunner(
         self._mtp_verify_graph = (
             self.speculative_backend.capabilities.cuda_graph
             and self.mtp_enabled
-            and not is_dp_attn()
             and not self.disable_cuda_graph
             and getattr(self.model, "supports_mtp_verify_cuda_graph", True)
             # Works for MLA (DeepSeek fp8 decode-sparse kernel) and non-MLA
@@ -800,9 +802,6 @@ class ModelRunner(
         self._piecewise_generic_on = (
             self._piecewise_cuda_graph_on and self._piecewise_cuda_graph_cfg is True
         )
-        if is_dp_attn():
-            # Speculation is off, so only ordinary steps could use them.
-            self._piecewise_cuda_graph_on = self._piecewise_generic_on
         self._dp_padding = None
         if (
             piecewise_requested
@@ -865,12 +864,6 @@ class ModelRunner(
         # execution mode permit it).
         self._mtp_max_batch = int(getattr(self, "_mtp_max_batch_cfg", 0) or 0)
         self._mtp_spec_decision = None
-        if self.mtp_enabled and is_dp_attn() and get_local_rank() == 0:
-            logger.warning(
-                "MTP speculative decoding is disabled under DP-attention: "
-                "draft/verify collective shapes are not yet "
-                "coordinated across DP replicas; using plain decode."
-            )
         if self.mtp_enabled and self._mtp_max_batch > 0:
             logger.info(
                 f"MTP batch gate: speculating only while the decode batch is "
@@ -1472,42 +1465,19 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         self.decode_graphs[bucket].replay()
         return num_cal_tokens
 
-    def plan_dp_step(self, rows):
-        """Which graph the DP replicas replay for a step: ``("decode",
-        bucket)``, ``("piecewise", bucket)``, or ``None`` to run eagerly.
-
-        ``rows`` is each replica's ``(tokens, decode rows, prefill rows)``.
-        The captured MoE collectives have a bucket's fixed shape and may use
-        buffers NCCL registered for that very graph, so every replica has to
-        replay the same one: the decision depends on nothing but ``rows``.
-        """
-        widest = max(tokens for tokens, _, _ in rows)
-        if not any(prefills for _, _, prefills in rows):
-            bucket = self.decode_graphs.bucket_for(widest)
-            if bucket is not None:
-                return "decode", bucket
-        if self._piecewise_generic_on and self._piecewise_runner.fits(rows):
-            return "piecewise", self._piecewise_runner.bucket_for(widest)
-        return None
-
     def _run_dp_forward(self, num_cal_tokens: int, rows) -> int:
-        counts = [tokens for tokens, _, _ in rows]
-        graph = self.plan_dp_step(rows)
-        if graph is None:
-            # Each replica's exact rows, gathered at their real lengths.
-            set_dp_forward_counts(counts)
-            self.forward()
-            set_dp_forward_counts(None)
-            return num_cal_tokens
-        kind, bucket = graph
-        if self._dp_padding is not None:
-            self._dp_padding.set(counts, bucket)
-        if kind == "decode":
-            return self._replay_decode(bucket)
-        if not self._run_piecewise_forward(num_cal_tokens, bucket):
+        plan = self.plan_dp_step(rows)
+        self._join_dp_draft(plan)
+        self._enter_dp_target(plan)
+        target = plan.target
+        if target is None:
+            self._dp_forward_eager()
+        elif target.kind == "decode":
+            return self._replay_decode(target.bucket)
+        elif not self._run_piecewise_forward(num_cal_tokens, target.bucket):
             # Running eagerly here would leave the other replicas waiting in
             # their graph's collectives.
-            raise RuntimeError(f"DP step {rows} did not run on piecewise bucket {bucket}")
+            raise RuntimeError(f"DP step {plan} did not run on its graph")
         return num_cal_tokens
 
     @torch.inference_mode()

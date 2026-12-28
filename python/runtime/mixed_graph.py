@@ -243,6 +243,16 @@ class MixedGraphLayout:
         R_bound, P_bound = self.bounds(bucket)
         return tokens <= bucket and prefixes <= R_bound and prefills <= P_bound
 
+    def takes(self, bucket: int, step) -> bool:
+        """Whether :meth:`prepare` will accept a step known by its row counts
+        (a :class:`~gllm.runtime.dp_step.ReplicaStep`)."""
+        prefixes, others = step.decodes, step.verifies
+        if self.width > 1:
+            prefixes, others = others, prefixes
+        # It leaves a batch of one-token prompts to the eager path.
+        return not others and bool(prefixes or step.tokens > step.prefills) and (
+            self.fits(bucket, step.tokens, prefixes, step.prefills))
+
     def positions(self, input_data, rows: int) -> torch.Tensor:
         """The RoPE positions a captured layer reads (both buffers are filled
         before every step; multimodal models fill the 3-D one)."""

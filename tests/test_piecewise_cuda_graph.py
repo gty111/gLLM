@@ -1,5 +1,6 @@
 import argparse
 import gc
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -8,9 +9,12 @@ import torch
 import gllm.runtime.model_runner as model_runner_module
 from gllm.entrypoints.cli_args import engine_argv
 from gllm.entrypoints.cli_args import add_runtime_args
-from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
+from gllm.runtime.dp_step import DraftGraph, ReplicaStep, filler_step
 from gllm.runtime.graph_capture import GraphBuckets, GraphRecording, PausedGC
+from gllm.runtime.mixed_graph import MixedGraphLayout
+from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner, piecewise_dynamic_tensor
+from gllm.speculative.drafter import Drafter
 
 
 def test_capture_sizes_preserve_dense_padding_policy():
@@ -238,13 +242,20 @@ def test_dp_replicas_choose_one_graph_from_the_same_rows():
     replica's rows."""
     runner = PiecewiseGraphRunner(None, [8, 16, 32])
     runner.size_to_graph = {8: object(), 16: object(), 32: object()}
-    layout = SimpleNamespace(fits=lambda bucket, tokens, decodes, prefills: prefills <= 2)
+    layout = object.__new__(MixedGraphLayout)
+    layout.width, layout.bounds = 1, lambda bucket: (bucket, 2)
     runner.mixed_graph = layout
-    mr = SimpleNamespace(
-        decode_graphs=GraphBuckets({4: object()}),
-        _piecewise_generic_on=True, _piecewise_runner=runner,
+    mr = object.__new__(OverlapModelRunner)
+    vars(mr).update(
+        decode_graphs=GraphBuckets({4: object()}), verify_graphs=GraphBuckets(),
+        _piecewise_generic_on=True, _piecewise_runner=runner, mtp_enabled=False,
     )
-    plan = lambda *rows: OverlapModelRunner.plan_dp_step(mr, rows)
+
+    def plan(*rows):
+        planned = mr.plan_dp_step([(tokens, decodes, 0, prefills) for tokens, decodes, prefills in rows])
+        assert planned.draft is None
+        return planned.target and planned.target[:2]
+
     idle = (1, 1, 0)
     assert plan((3, 3, 0), idle) == ("decode", 4)
     assert plan((6, 6, 0), idle) == ("piecewise", 8)
@@ -254,6 +265,54 @@ def test_dp_replicas_choose_one_graph_from_the_same_rows():
     assert plan((33, 0, 1), idle) is None
     mr._piecewise_generic_on = False
     assert plan((20, 0, 1), idle) is None
+
+
+def test_dp_replicas_speculate_on_graphs_they_all_hold():
+    k, sampled, penalized = 3, 1, 2
+    runner = PiecewiseGraphRunner(None, [32, 64])
+    runner.size_to_graph = {32: object(), 64: object()}
+    layout = object.__new__(MixedGraphLayout)
+    layout.width, layout.bounds = 1 + k, lambda bucket: (bucket // (1 + k), 8)
+    runner.mixed_graph = layout
+    drafter = Drafter()
+    drafter.runs_experts = True
+    for mode in product((False, True), repeat=2):
+        drafter.graphs(sampled=mode[0], penalized=mode[1]).update({4: object(), 8: object()})
+    mr = object.__new__(OverlapModelRunner)
+    vars(mr).update(
+        decode_graphs=GraphBuckets({4: object(), 8: object()}),
+        verify_graphs=GraphBuckets({4: object()}), _drafter=drafter,
+        _piecewise_generic_on=False, _piecewise_runner=runner, mtp_enabled=True,
+        speculative_num_draft_tokens=k,
+    )
+    verify = lambda n, mode=0: ReplicaStep(n * (1 + k), verifies=n, drafts=n, mode=mode)
+    decode = lambda n: ReplicaStep(n, decodes=n)
+    prompt = ReplicaStep(20, prefills=1)
+
+    def plan(*steps):
+        # An idle replica runs what fits next to the others.
+        steps = [step or filler_step([s for s in steps if s], mr.verify_width) for step in steps]
+        planned = mr.plan_dp_step(steps)
+        assert planned == mr.plan_dp_step(steps[::-1])._replace(steps=planned.steps)
+        return planned.draft, planned.target
+
+    greedy = DraftGraph(4, False, False)
+    assert plan(verify(3), verify(1)) == (greedy, ("verify", 4, 16))
+    assert plan(verify(3), None) == (greedy, ("verify", 4, 16))
+    # One mode for all of them, the union of what their rows need.
+    assert plan(verify(1, sampled), verify(5, penalized)) == (
+        DraftGraph(8, True, True), ("piecewise", 32, 32))
+    assert plan(verify(2), prompt) == (greedy, ("piecewise", 32, 32))
+    # The mixed graphs take no plain decode rows next to verify rows.
+    assert plan(verify(2), decode(3)) == (greedy, None)
+    assert plan(decode(3), None) == (None, ("decode", 4, 4))
+    # Only steps that verify use the piecewise graphs unless asked to.
+    assert plan(prompt, None) == (None, None)
+    mr._piecewise_generic_on = True
+    assert plan(prompt, None) == (None, ("piecewise", 32, 32))
+    # A drafter without experts needs no replica but its own.
+    drafter.runs_experts = False
+    assert plan(verify(3), verify(1)) == (None, ("verify", 4, 16))
 
 
 def _backend_validation_runner(requested):

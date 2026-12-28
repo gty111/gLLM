@@ -33,7 +33,8 @@ from frontend_wire import decode_output, encode_input  # noqa: E402
 from gllm._worker import ArenaGrid, Pull, Push, Request  # noqa: E402
 from gllm.distributed.comm import Links  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
-from gllm.workers import core_worker  # noqa: E402
+from gllm.runtime.dp_step import ReplicaStep  # noqa: E402
+from gllm.workers import core_worker, worker as worker_module  # noqa: E402
 from gllm.workers.core_worker import CoreWorker  # noqa: E402
 from gllm.speculative.relay import DraftSeeds  # noqa: E402
 from gllm.layers.sampler import Sampler  # noqa: E402
@@ -226,6 +227,7 @@ class _Runner:
         self.input_data = _InputData(self.memory_manager)
         self.mtp_enabled = spec_k > 0
         self.mtp_ahead = False
+        self._mtp_dp = None
         self.speculative_num_draft_tokens = spec_k
         self._mtp_max_batch = 0
         # Device state per request slot: tokens in the KV cache, and the
@@ -304,7 +306,17 @@ class _Runner:
     def step_once_mtp_mixed(self, decode, prefill):
         return self._verify(list(decode), list(prefill))
 
+    def plan_dp_step(self, dp):
+        return dp
+
+    def run_verify_filler(self, dp):
+        self.forwards.append(dp)
+        self.dummies += 1
+        return _Event()
+
     def _verify(self, decode, prefill):
+        if self._mtp_dp is not None:
+            self.forwards.append(self._mtp_dp)
         k = self.speculative_num_draft_tokens
         self.memory_manager._device_page_tables.bind(decode + prefill, self._mtp_staged_step[0])
         rows = []
@@ -872,31 +884,43 @@ def test_tp_peer_runs_the_drivers_steps(monkeypatch, tmp_path):
     assert path.startswith("/traces/trace_session_") and again == [path]
 
 
-def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path):
+@pytest.mark.parametrize("spec_k", [0, 2])
+def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path, spec_k):
     """While another replica has work, each iteration joins the barrier once
-    and runs a step: a filler one without requests of its own."""
+    and runs a step: a filler one without requests of its own. All of them
+    know what the others draft and verify."""
     monkeypatch.setattr(core_worker, "is_dp_attn", lambda: True)
-    w = _worker(tmp_path, 40)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    w = _worker(tmp_path, 60, spec_k=spec_k)
     mr = w.model_runner
+    mr.forward_stream.wait_stream = lambda stream: None
+    mr.verify_width = 1 + spec_k
     joined, others = [], [True]
+    # The other replica decodes, or verifies.
+    busy = (4 + 4 * spec_k, 0, 4, 0, 4, 1) if spec_k else (4, 4, 0, 0, 0, 0)
 
-    def dp_join(tokens, decodes, prefills, idle):
-        joined.append((tokens, idle))
-        if not (tokens or others[0]):
-            return None, idle
-        return [(tokens, decodes, prefills) if tokens else (1, 1, 0), (4, 4, 0)], False
+    def gather(step, idle):
+        joined.append((step[0], idle))
+        return [tuple(step), busy if others[0] else (0,) * 6], idle and not others[0]
 
-    w.dp_join = dp_join
+    monkeypatch.setattr(worker_module, "dp_all_gather_rows", gather)
     for _ in range(5):
         w.loop.step(w)
-    assert mr.dummies == 5 and joined == [(0, True)] * 5 and mr.forwards == [[(1, 1, 0), (4, 4, 0)]] * 5
+    filler = (1 + spec_k, 0, 1, 0, 0, 0) if spec_k else (1, 1, 0, 0, 0, 0)
+    steps = [[tuple(row) for row in step] for step in mr.forwards]
+    assert mr.dummies == 5 and joined == [(0, True)] * 5 and steps == [[filler, busy]] * 5
     specs = workload(4, num_requests=8)
     aborts = _run(w, specs)
     # One forward per barrier, told what every replica runs.
     assert len(joined) == len(mr.forwards)
-    own = [step[0] for step in mr.forwards]
-    assert any(prefills for _, _, prefills in own)
-    assert all(tokens >= decodes + prefills > 0 for tokens, decodes, prefills in own)
+    own = [ReplicaStep(*step[0]) for step in mr.forwards]
+    assert any(step.prefills for step in own)
+    for step in own:
+        assert step.tokens >= step.decodes + step.verifies * (1 + spec_k) + step.prefills > 0
+        # A verify step drafts for its rows first, and holds no plain ones.
+        assert step.drafts in (0, step.verifies) and not (step.decodes and step.verifies)
+        assert step.mode == 0
+    assert any(step.drafts and step.prefills for step in own) == bool(spec_k)
     fillers = mr.dummies
     others[0] = False
     for _ in range(3):

@@ -156,8 +156,7 @@ constrained, but these additional strict-shape requirements are not imposed.
   `tool_choice="none"` to disable offered tools for a structured text response.
 - The existing custom-tool grammar validation is separate and remains post-hoc.
 - DP carries the constraint with each request and uses replica-local grammar
-  state, but structured output has not yet been GPU-validated with DP. MTP is
-  currently disabled under DP-attention independently of structured output.
+  state, but structured output has not yet been GPU-validated with DP.
   Combined PP + DP disables overlap in the existing engine.
 
 ### Overlap ordering

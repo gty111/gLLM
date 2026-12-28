@@ -302,9 +302,10 @@ core keeps that contract:
 With DP attention every replica runs its own core on its own requests. The
 barrier the MoE collectives need stays in the worker: each tick joins it once,
 from `launch` when the core launches a step, else after the tick, when a
-replica without a step runs a one-token filler on the dummy page if any other
+replica without a step runs a one-row filler on the dummy page if any other
 replica has work. From the rows it gathers, every rank picks the same CUDA
-graph. DP attention never speculates.
+graphs (`python/runtime/dp_step.py`). Each replica's core decides on its own
+whether to speculate.
 
 ## Pipeline parallelism
 

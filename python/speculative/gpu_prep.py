@@ -198,6 +198,18 @@ class MtpGpuPrep:
                 rows[:, RowField.TABLE], rows[:, RowField.PAGES], self._d_pt[:bucket]
             )
 
+    def push_padding(self, bucket: int, dummy_page: int) -> None:
+        """Lay out ``bucket`` padding rows and no request's."""
+        self._staged = (-1, -1)
+        self.nd, self.bucket, self.pt_cols = 0, bucket, 1
+        self.page_tables.set_dummy_page(dummy_page)
+        rows = self._d_rows[:bucket]
+        rows.copy_(self._d_pad[:bucket])
+        self._d_bt[:bucket].zero_()
+        if self._d_pt is not None:
+            self.page_tables.gather_block_table(
+                rows[:, RowField.TABLE], rows[:, RowField.PAGES], self._d_pt[:bucket])
+
     def pad_row(self) -> np.ndarray:
         """A full padding row (:data:`PAD_ROW`, dummy page-table row)."""
         row = np.zeros(ROW_W, dtype=np.int64)

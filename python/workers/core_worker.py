@@ -47,6 +47,7 @@ from logger import logger
 from gllm._worker import EngineCore, FirstStage, LaterStage, init_logging
 from gllm.distributed import wire
 from gllm.distributed.parallel_state import (
+    get_dp_rank,
     get_pp_size,
     get_world_size,
     is_dp_attn,
@@ -56,6 +57,7 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
+from gllm.runtime.dp_step import ReplicaStep
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.workers.worker import Worker
 
@@ -143,7 +145,7 @@ class CoreWorker(Worker):
         )
         # A PP/TP plan is shared by all shards. All must be able to export
         # at the same boundary before the scheduler can merge prefill rows.
-        if (mr.enable_prefix_caching and not self._dp and get_world_size() > 1
+        if (mr.enable_prefix_caching and get_world_size() > 1
                 and torch.distributed.is_initialized()):
             alignments = [None] * torch.distributed.get_world_size()
             torch.distributed.all_gather_object(alignments, alignment)
@@ -175,8 +177,7 @@ class CoreWorker(Worker):
         pp = get_pp_size()
         # The core names each running request's device page-table row.
         tables = mr.input_data.page_tables
-        # DP attention never speculates.
-        spec_k = mr.speculative_num_draft_tokens if mr.mtp_enabled and not self._dp else 0
+        spec_k = mr.speculative_num_draft_tokens if mr.mtp_enabled else 0
         self.core = EngineCore(
             vocab_size=mm.vocab_size,
             page_size=mm.page_size,
@@ -268,9 +269,9 @@ class CoreWorker(Worker):
     # layers run collectives over every replica. Every tick therefore joins
     # one barrier that gathers each replica's rows: the replica that
     # launches a step joins it from ``launch``; one that does not joins after
-    # the tick and, if any other replica has work, runs a one-token filler
-    # step whose sample is discarded. From the same rows every rank decides
-    # which CUDA graph, if any, all of them replay.
+    # the tick and, if any other replica has work, runs a filler step whose
+    # output is discarded. From the same rows every rank decides which CUDA
+    # graphs, if any, all of them replay (``gllm.runtime.dp_step``).
 
     def _retire_dummies(self, keep: int) -> None:
         """Filler steps share the runner's output buffers with real steps:
@@ -284,11 +285,15 @@ class CoreWorker(Worker):
         return len(self._launched) if is_first_pp_rank() else len(self._in_flight)
 
     def filler(self, dp) -> None:
-        """Launch a one-token step whose sample nobody reads."""
+        """Launch a step on the dummy page whose output nobody reads: one
+        verify row or one decode row, as ``dp`` counts this replica."""
         mr = self.model_runner
         first = is_first_pp_rank()
         if first:
             self._retire_dummies(mr.overlap_depth)
+        if ReplicaStep(*dp[get_dp_rank()]).verifies:
+            self._dummies.append(mr.run_verify_filler(dp))
+            return
         self._stage_filler()
         # Slot 0 of ``last_token`` is never read: the filler samples into it.
         mr.future_map.set_rows([-1], mr.forward_stream)
@@ -399,7 +404,7 @@ class CoreWorker(Worker):
         if self.model_runner.mtp_ahead:
             entry = self._launch_ahead(plan, seqs)
         elif plan.decode_width > 1:
-            entry = self._launch_speculative(plan, seqs, num_decode)
+            entry = self._launch_speculative(plan, seqs, num_decode, dp)
         else:
             entry = self._launch_plain(plan, seqs, num_decode, dp)
         self._launched.append(entry)
@@ -446,9 +451,12 @@ class CoreWorker(Worker):
             plan.view("samples").tolist(), *self._row_logprobs(plan),
         )
 
-    def _launch_speculative(self, plan, seqs, num_decode) -> _Launched:
+    def _launch_speculative(self, plan, seqs, num_decode, dp) -> _Launched:
         """A verify step for the decode prefix, with any prefill rows fused."""
         mr = self.model_runner
+        if dp is not None:
+            self._retire_dummies(mr.overlap_depth)
+            mr._mtp_dp = mr.plan_dp_step(dp)
         decode, prefill = seqs[:num_decode], seqs[num_decode:]
         default_stream = torch.cuda.current_stream()
         forward_stream = mr.forward_stream
@@ -464,7 +472,7 @@ class CoreWorker(Worker):
                 completion = mr.step_once_mtp_async()
             # A plain step that follows reads each row's last committed token.
             mr.mtp_publish_last_tokens()
-            mr._mtp_staged_step = None
+            mr._mtp_staged_step = mr._mtp_dp = None
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
             *self._row_logprobs(plan), completion=completion, decode=decode,

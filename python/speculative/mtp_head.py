@@ -8,10 +8,14 @@ refreshes after every target forward from the token stream shifted left by
 one.
 """
 
+from functools import cached_property
+
 import torch
 from logger import logger
 
-from gllm.distributed.parallel_state import is_first_pp_rank
+from gllm.distributed.parallel_state import is_dp_attn, is_first_pp_rank
+from gllm.layers.moe import FusedMoE
+from gllm.runtime.dp_step import DraftGraph
 from gllm.runtime.graph_capture import capture_sizes_progress
 from gllm.runtime.input_data import InputData, RowLayout
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
@@ -43,16 +47,23 @@ class MtpHeadDrafter(Drafter):
         captured graphs read. Every use fills them first."""
         return self._d_penalty_history, self._d_penalty_values
 
+    @cached_property
+    def runs_experts(self) -> bool:
+        return any(isinstance(m, FusedMoE) for m in self.runner.model.mtp.modules())
+
     def draft_step(self, request: DraftRequest) -> DraftResult:
         r, req = self.runner, request
         # Prefer the captured graph (all k draft forwards, sampling and TP
         # token broadcasts in-graph); fall back to eager when graphs are off
         # or the batch exceeds the largest bucket.
-        graphs = self.graphs(sampled=req.sampled,
-                             penalized=getattr(r, "_mtp_penalties", None) is not None)
-        bucket = graphs.bucket_for(req.nd)
-        if bucket is not None:
-            return self._chain_graph(req, bucket, graphs[bucket])
+        graph = req.graph
+        if graph is None:
+            mode = dict(sampled=req.sampled,
+                        penalized=getattr(r, "_mtp_penalties", None) is not None)
+            bucket = self.graphs(**mode).bucket_for(req.nd)
+            graph = None if bucket is None else DraftGraph(bucket, **mode)
+        if graph is not None:
+            return self._chain_graph(req, graph)
         return self._chain_eager(
             req.seqs, req.ctx_lens, req.x1, req.hidden, req.k, req.nd,
             gen=req.gen if req.sampled else None,
@@ -317,8 +328,28 @@ class MtpHeadDrafter(Drafter):
         return DraftResult(drafts=drafts_cols, q=q)
 
     @torch.inference_mode()
-    def _chain_graph(self, req: DraftRequest, bucket: int, graph) -> DraftResult:
+    def join_chain(self, graph: DraftGraph) -> None:
+        r = self.runner
+        gp = r._mtp_gpu_prep
+
+        def prepare(bucket):
+            gp.push_padding(bucket, r.memory_manager.dummy_page)
+            return gp
+
+        r._mtp_penalties = None
+        self._chain_graph(DraftRequest(
+            seqs=[], ctx_lens=[], x1=[], x1_tokens=None, x1_gpu=self._d_tok[:0],
+            x1_is_gpu=True, hidden=self._d_hidden[:0], k=r.speculative_num_draft_tokens,
+            nd=0, prepare=prepare,
+            sampling=(self._d_temp[:0], self._d_topk[:0], self._d_topp[:0]),
+        ), graph)
+
+    @torch.inference_mode()
+    def _chain_graph(self, req: DraftRequest, graph: DraftGraph) -> DraftResult:
         """CUDA-graph k-step MTP draft chain.
+
+        ``graph`` may be of a richer mode than the rows need: on a sampled one
+        greedy rows have top-k 1, on a penalized one a penalty of 1.
 
         The captured graphs (:meth:`capture_graphs`) read static buffers:
         ``mtp.forward`` takes the head's ``prev_hidden``/``input_ids`` from
@@ -342,10 +373,10 @@ class MtpHeadDrafter(Drafter):
         """
         r = self.runner
         decode_seqs, x1, hidden = req.seqs, req.x1_tokens, req.hidden
-        k, nd, sampled = req.k, req.nd, req.sampled
-        penalties = getattr(r, "_mtp_penalties", None)
-        if penalties is not None:
-            self._stage_penalties(penalties, nd, bucket)
+        k, nd = req.k, req.nd
+        bucket, sampled, penalized = graph
+        if penalized:
+            self._stage_penalties(getattr(r, "_mtp_penalties", None), nd, bucket)
 
         # Fill the static draft-input buffers IN PLACE for this step (the captured
         # graph reads these exact buffers). Padded rows [nd:bucket] are written
@@ -378,11 +409,11 @@ class MtpHeadDrafter(Drafter):
         # replay drafts every position. Drafts stay on the device; reading
         # them here would wait for the chain and break launch-current /
         # collect-previous overlap before target verification.
-        graph.replay()
+        self.graphs(sampled=sampled, penalized=penalized)[bucket].replay()
         drafts_gpu = self._d_drafts[:nd, :k]
         # The accept reads q's views later on the same stream, before the next
         # chain overwrites them.
-        return DraftResult(drafts_gpu=drafts_gpu, q=self._d_q.rows(0, nd, k) if sampled else None)
+        return DraftResult(drafts_gpu=drafts_gpu, q=self._d_q.rows(0, nd, k) if req.sampled else None)
 
     def _chain_steps(self, bucket, k, step):
         """Run ``step(j)`` for the k draft positions, advancing the static
@@ -493,6 +524,8 @@ class MtpHeadDrafter(Drafter):
         for bucket in capture_sizes_progress("MTP draft", r.capture_sizes):
             seqs, rows = r.create_dummy_seqs(bucket)
             self._d_nd = bucket
+            if is_dp_attn():
+                r._set_dp_capture(bucket)
             # Separate graphs leave neutral requests on the original fast path.
             # The penalized variants read fixed-address scratch masks, updated
             # entirely on-device between draft steps and reset per chain.
@@ -517,8 +550,11 @@ class MtpHeadDrafter(Drafter):
         self._capture_penalty = False
 
     def _stage_penalties(self, penalties, nd, bucket):
-        self._d_penalty_history[:nd].copy_(penalties.history)
-        self._d_penalty_values[:nd].copy_(penalties.values)
+        if penalties is None:
+            nd = 0
+        else:
+            self._d_penalty_history[:nd].copy_(penalties.history)
+            self._d_penalty_values[:nd].copy_(penalties.values)
         if bucket > nd:
             self._d_penalty_history[nd:bucket].fill_(1.0)
             self._d_penalty_values[nd:bucket].fill_(1.0)

@@ -62,6 +62,8 @@ class MtpMixin:
     # ``(plan, DeviceStep)`` of a speculative step the engine core staged,
     # set by the worker for the duration of its launch.
     _mtp_staged_step = None
+    # What the DP replicas run together during that launch (a ``DpPlan``).
+    _mtp_dp = None
     # The last of several pipeline stages drafts right after it samples
     # (``gllm.speculative.pipeline``) instead of when the next step starts.
     mtp_ahead = False
@@ -91,11 +93,9 @@ class MtpMixin:
             qlen > 1 and num_decodes * qlen <= self.max_num_batched_tokens
         )
         fits_perf_gate = self._mtp_max_batch <= 0 or num_decodes <= self._mtp_max_batch
-        # DP-attention replicas must agree on the whole multi-forward MTP
-        # cadence and publish different row counts for each draft step and
-        # verify. That protocol is not wired yet; entering MTP with
-        # the ordinary decode counts can mismatch MoE collectives and deadlock.
-        dec = not is_dp_attn() and fits_token_budget and fits_perf_gate
+        # DP replicas draft on one graph: each of them has to fit the largest.
+        drafts_together = not is_dp_attn() or self._drafter.has_graph(num_decodes, sampled=False)
+        dec = fits_token_budget and fits_perf_gate and drafts_together
         self._mtp_spec_decision = (num_decodes, dec)
         return dec
 
@@ -528,6 +528,8 @@ class MtpMixin:
 
             self.input_data.stage_and_set_input(
                 *self._create_dummy_verify_seqs(bucket, qlen), num_mtp_verify_rows=bucket)
+            if is_dp_attn():
+                self._set_dp_capture(bucket * qlen)
             for graphs, direct_prefix in graph_sets:
                 self.input_data.qsa_verify_direct_prefix = direct_prefix
                 # Warm up the target and the drafter's KV write outside capture.
@@ -543,10 +545,11 @@ class MtpMixin:
             self.input_data, self.output_hidden_states, bucket, qlen
         )
 
-    def _select_verify_graph(self, nd, qlen, ctx_lens):
+    def _select_verify_graph(self, nd, qlen, ctx_lens, bucket=None):
         if qlen != 1 + self.speculative_num_draft_tokens:
             return None
-        bucket = self.verify_graphs.bucket_for(nd)
+        if bucket is None:
+            bucket = self.verify_graphs.bucket_for(nd)
         if bucket is None:
             return None
         graph = self.verify_graphs[bucket]
@@ -557,17 +560,17 @@ class MtpMixin:
         return bucket, graph
 
     @torch.inference_mode()
-    def _verify_forward_graph(self, decode_seqs, ctx_lens, x1, drafts, nd, kk):
+    def _verify_forward_graph(self, decode_seqs, ctx_lens, x1, drafts, nd, kk, bucket=None):
         """Run the verify forward via a captured graph if the batch fits a bucket.
 
         Sets up ``decode_seqs`` as the uniform ``1+kk`` verify batch, selects the
-        smallest captured bucket >= nd, fills the static ``input_data`` buffers,
+        smallest captured bucket >= nd (or takes ``bucket``), fills the static ``input_data`` buffers,
         replays, and returns ``(v_logits, query_start_loc, v_hidden)`` for the
         REAL rows -- matching the eager path's contract. Returns ``None`` when no
         bucket fits (caller falls back to eager).
         """
         qlen = 1 + kk
-        selected = self._select_verify_graph(nd, qlen, ctx_lens)
+        selected = self._select_verify_graph(nd, qlen, ctx_lens, bucket)
         if selected is None:
             return None
         bucket, graph = selected
@@ -642,11 +645,6 @@ class MtpMixin:
     def _mtp_kv_sync_active(self, input_data) -> bool:
         """Whether the drafter's KV write may run over ``input_data``."""
         if not self.mtp_enabled or not is_last_pp_rank():
-            return False
-        if is_dp_attn():
-            # DP-attention never enters the speculative path, so nothing ever
-            # reads the draft KV -- and the idle-group dummy rows here are not
-            # real requests.
             return False
         drafter = getattr(self, "_drafter", None)
         return drafter is not None and drafter.kv_sync_active(input_data)
@@ -739,30 +737,37 @@ class MtpMixin:
         extra_prefill_seqs,
     ) -> MtpVerifyResult:
         """Verify a draft batch, optionally fused with a ragged prefill suffix."""
-        if (
-            not extra_prefill_seqs
-            and self._mtp_verify_graph
-            and self.verify_graphs.bucket_for(nd) is not None
-        ):
+        dp = self._mtp_dp
+        target = None
+        if dp is None:
+            on_verify_graph = (
+                not extra_prefill_seqs
+                and self._mtp_verify_graph
+                and self.verify_graphs.bucket_for(nd) is not None
+            )
+        else:
+            self._enter_dp_target(dp)
+            target = dp.target
+            on_verify_graph = target is not None and target.kind == "verify"
+        if on_verify_graph:
             with torch.profiler.record_function("gllm::mtp_target_verify_graph"):
                 graph_result = self._verify_forward_graph(
-                    decode_seqs, ctx_lens, x1_tokens, drafts, nd, kk
+                    decode_seqs, ctx_lens, x1_tokens, drafts, nd, kk,
+                    bucket=None if target is None else target.bucket,
                 )
             if graph_result is not None:
                 logits, _, hidden = graph_result
                 # Verify capture includes ``_capture_verify_head_kv``.
                 return MtpVerifyResult(logits, hidden, drafts)
 
-        # A chained mixed batch keeps graph-produced drafts on the GPU: it
-        # runs from the core's staged rows, whose verify rows the GPU prep
-        # patches from device state. Otherwise the verify rows
-        # are staged on the host from the host drafts. The sequences describe
-        # neither and are left alone.
+        # Graph-produced drafts stay on the GPU: the batch runs from the
+        # core's staged rows, whose verify rows the GPU prep patches from
+        # device state. Otherwise the verify rows are staged on the host from
+        # the host drafts. The sequences describe neither and are left alone.
         mixed_gpu_prep = None
         drafts_gpu_for_mixed = getattr(self, "_drafts_gpu", None)
         if (
-            extra_prefill_seqs
-            and drafts is None
+            drafts is None
             and drafts_gpu_for_mixed is not None
             and self._mtp_gpu_prep is not None
             and self._mtp_gpu_prep._staged[0] == self._mtp_prep_epoch
@@ -773,14 +778,14 @@ class MtpMixin:
             drafts = self._drafts_host(drafts, nd, kk)
 
         verify_and_prefill = list(decode_seqs) + extra_prefill_seqs
-        if extra_prefill_seqs:
+        if extra_prefill_seqs or mixed_gpu_prep is not None:
             # The engine core packed this step's rows. The graph path patches
             # the verify rows on the device below; the eager path writes
             # them into a host copy of the plan.
             plan, device_step = self._mtp_staged(nd)
             if plan.num_rows != len(verify_and_prefill):
                 raise RuntimeError(
-                    f"staged step of {plan.num_rows} rows, mixed batch of "
+                    f"staged step of {plan.num_rows} rows, verify batch of "
                     f"{len(verify_and_prefill)}"
                 )
             if mixed_gpu_prep is None:
@@ -800,23 +805,7 @@ class MtpMixin:
             mixed_gpu_prep.patch_verify_rows(self.input_data, 1 + kk, drafts_gpu_for_mixed)
 
         total_tokens = int(self.input_data.tokens_cpu.shape[0])
-        all_hidden = None
-        if (
-            self._piecewise_runner is not None
-            and self.input_data.embedding_size == total_tokens
-            and self._piecewise_runner.can_run(total_tokens)
-        ):
-            self._prepare_attention_metadata(self.input_data)
-            self._fixup_vl_decode_embeddings()
-            mixed_embeddings = self.input_hidden_states[:total_tokens]
-            with torch.profiler.record_function("gllm::mtp_target_mixed_piecewise"):
-                all_hidden = self._piecewise_runner.run(
-                    self.input_data, mixed_embeddings
-                )
-        if all_hidden is None:
-            with torch.profiler.record_function("gllm::mtp_target_mixed_eager"):
-                self.forward()
-            all_hidden = self.output_hidden_states[:total_tokens]
+        all_hidden = self._verify_forward_mixed(total_tokens, dp)
 
         num_verify_tokens = nd * (1 + kk)
         verify_hidden = all_hidden[:num_verify_tokens]
@@ -889,6 +878,50 @@ class MtpMixin:
             new_state_tokens=new_state_tokens,
             new_state_hidden=new_state_hidden,
         )
+
+    def _verify_forward_mixed(self, num_tokens: int, dp=None) -> torch.Tensor:
+        """The target's hidden states of the staged verify rows and any other
+        rows after them, on a piecewise graph if one takes the batch (under
+        DP attention if ``dp`` says so)."""
+        if dp is None or dp.target is not None:
+            hidden = self._piecewise_forward(num_tokens, None if dp is None else dp.target.bucket)
+            if hidden is not None:
+                return hidden
+            if dp is not None:
+                # The other replicas wait in this graph's collectives.
+                raise RuntimeError(f"DP step {dp} did not run on its graph")
+        with torch.profiler.record_function("gllm::mtp_target_mixed_eager"):
+            if dp is None:
+                self.forward()
+            else:
+                self._dp_forward_eager()
+        return self.output_hidden_states[:num_tokens]
+
+    @torch.inference_mode()
+    def run_verify_filler(self, rows) -> torch.cuda.Event:
+        """Join a step the other DP replicas speculate in, or compute prompts
+        in, without a request of this one: one dummy verify row, whose output
+        nobody reads. Returns the event after it."""
+        dp = self.plan_dp_step(rows)
+        width, data = self.verify_width, self.input_data
+        default_stream = torch.cuda.current_stream()
+        done = torch.cuda.Event()
+        with torch.cuda.stream(self.forward_stream):
+            self.forward_stream.wait_stream(default_stream)
+            self._join_dp_draft(dp)
+            self._enter_dp_target(dp)
+            if dp.target is not None and dp.target.kind == "verify":
+                bucket, gp = dp.target.bucket, self._mtp_gpu_prep
+                gp.push_padding(bucket, self.memory_manager.dummy_page)
+                gp.prepare_verify(data, [], width, data.tokens.new_zeros((0, width - 1)))
+                self.verify_graphs[bucket].replay()
+            else:
+                data.stage_sequences(*self._create_dummy_verify_seqs(1, width),
+                                     num_mtp_verify_rows=1)
+                self.prepare_input()
+                self._verify_forward_mixed(width, dp)
+            done.record()
+        return done
 
     @torch.inference_mode()
     def _mtp_decode(
@@ -974,11 +1007,15 @@ class MtpMixin:
         # (Graph drafts use the default CUDA generator internally and
         # broadcast their tokens, so they don't consume ``gen``.)
         gen = self._mtp_rng_step(dev) if _use_rej else None
+        dp = self._mtp_dp
+        draft_graph = None if dp is None else dp.draft
+        if draft_graph is not None:
+            self._enter_dp_draft(dp)
         with torch.profiler.record_function("gllm::mtp_draft_chain"):
             proposal = self._drafter.draft_step(DraftRequest(
                 seqs=decode_seqs, ctx_lens=ctx_lens, x1=x1, x1_tokens=x1_tokens,
                 x1_gpu=x1_gpu, x1_is_gpu=x1_is_gpu, hidden=hidden, k=k, nd=nd,
-                sampled=_use_rej, gen=gen,
+                sampled=_use_rej, gen=gen, graph=draft_graph,
             ))
         self._drafts_gpu = proposal.drafts_gpu
         drafts = proposal.drafts
@@ -1201,7 +1238,6 @@ class MtpMixin:
         nd = self.input_data.num_decodes
         if not (
             self.mtp_enabled
-            and not is_dp_attn()
             and is_last_pp_rank()
             and self.input_data.num_prefills == 0
             and nd > 0

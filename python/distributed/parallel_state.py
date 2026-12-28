@@ -194,6 +194,10 @@ def get_ep_rank():
     return _EP_RANK
 
 
+def get_dp_rank():
+    return _DP_RANK
+
+
 def get_dp_size():
     return _DP_SIZE
 
@@ -401,20 +405,20 @@ class DpPadding:
         return router_logits.masked_fill(self._mask[: router_logits.shape[0]], self.LOGIT)
 
 
-def dp_all_gather_rows(tokens: int, decodes: int, prefills: int, idle: bool = False):
+def dp_all_gather_rows(row, idle: bool = False):
     """All-gather what each DP replica runs this iteration.
 
     A single fixed-size collective (one row per replica) that doubles as the
     per-iteration lockstep barrier. ``idle`` says the replica has nothing left
     to run, so every replica may block for input once all of them are. Returns
-    each replica's ``(tokens, decode rows, prefill rows)`` and whether every
+    each replica's ``row`` (integers, equally many everywhere) and whether every
     replica is idle.
     """
-    t = torch.tensor([tokens, decodes, prefills, int(idle)], dtype=torch.long, device="cuda")
-    out = torch.empty(_DP_SIZE, 4, dtype=torch.long, device="cuda")
+    t = torch.tensor([*row, int(idle)], dtype=torch.long, device="cuda")
+    out = torch.empty(_DP_SIZE, t.shape[0], dtype=torch.long, device="cuda")
     dist.all_gather_single(out, t, group=_DP_GROUP)
     out = out.tolist()
-    return [tuple(row[:3]) for row in out], all(row[3] for row in out)
+    return [tuple(row[:-1]) for row in out], all(row[-1] for row in out)
 
 
 def _dp_counts_uniform(counts) -> bool:

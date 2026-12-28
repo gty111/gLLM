@@ -8,9 +8,19 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{LogprobRow, PromptLogprob, Register};
 
-/// What every replica of a DP group runs in one step: its tokens, decode rows
-/// and prefill rows. Each rank decides from it which graph they all replay.
-pub type DpStep = Vec<(i64, i64, i64)>;
+/// What one replica of a DP group runs in a step: its tokens; its plain
+/// decode, verify and prefill rows; the rows it drafts for; and how it drafts
+/// ([`DRAFT_SAMPLED`], [`DRAFT_PENALIZED`]).
+pub type ReplicaStep = [i64; 6];
+
+/// Every replica's step. Each rank decides from it which graphs they all
+/// replay.
+pub type DpStep = Vec<ReplicaStep>;
+
+/// A drafting row samples.
+pub const DRAFT_SAMPLED: i64 = 1;
+/// A drafting row has a repetition penalty.
+pub const DRAFT_PENALIZED: i64 = 2;
 
 /// A command every rank of a replica runs.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -85,7 +95,7 @@ mod tests {
             repetition_penalty: 1.1,
             structured: None,
         };
-        let dp: DpStep = vec![(40, 2, 1), (1, 1, 0)];
+        let dp: DpStep = vec![[48, 0, 2, 1, 2, DRAFT_SAMPLED], [4, 0, 1, 0, 0, 0]];
         for msg in [
             StageMessage::Step(Step {
                 plan: vec![1, 0, 255],

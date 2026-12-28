@@ -374,18 +374,14 @@ class PiecewiseGraphRunner:
         return self.bucket_for(num_tokens) is not None
 
     def fits(self, steps) -> bool:
-        """Whether one captured bucket holds each of ``steps``, given as
-        ``(tokens, decode rows, prefill rows)``, so that :meth:`run` takes it
-        with that bucket."""
-        bucket = self.bucket_for(max(tokens for tokens, _, _ in steps))
+        """Whether one captured bucket holds each of ``steps`` (the DP
+        replicas' :class:`~gllm.runtime.dp_step.ReplicaStep`), so that
+        :meth:`run` takes it with that bucket."""
+        bucket = self.bucket_for(max(step.tokens for step in steps))
         if bucket not in self.size_to_graph:
             return False
         layout = self.mixed_graph
-        # ``prepare`` leaves a batch of one-token prompts to the eager path.
-        return layout is None or all(
-            (decodes or tokens > prefills) and layout.fits(bucket, tokens, decodes, prefills)
-            for tokens, decodes, prefills in steps
-        )
+        return layout is None or all(layout.takes(bucket, step) for step in steps)
 
     def _static_like(self, value: torch.Tensor) -> torch.Tensor:
         return torch.zeros(

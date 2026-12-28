@@ -118,6 +118,8 @@ class CudaGraphMixin:
             (m.expert_map for m in self.model.modules() if isinstance(m, FusedMoE)), None
         )
         sizes = list(self.capture_sizes) if self._full_cuda_graph_on else []
+        if self._mtp_verify_graph:
+            sizes += [size * self.verify_width for size in self._verify_capture_sizes()]
         if self._piecewise_runner is not None:
             sizes += self._piecewise_runner.capture_sizes
         if expert_map is None or not sizes:
@@ -173,7 +175,7 @@ class CudaGraphMixin:
             for value in inputs:
                 value.zero_()
             runner.capture_bucket(self.input_data, *inputs)
-            if follower is None and self._drafter is not None and not is_dp_attn():
+            if follower is None and self._drafter is not None:
                 follower = self._drafter.follow_piecewise(runner) or False
             if follower:
                 # The draft head's KV refresh, replayed right after.
@@ -198,9 +200,6 @@ class CudaGraphMixin:
         gdn_layers = [m for m in self.model.modules() if hasattr(m, "_forward_core_graph")]
         gdn = (
             bool(gdn_layers)
-            # Its checkpoint offsets can refuse a step the other DP replicas
-            # have already agreed to replay.
-            and not is_dp_attn()
             and all(m.supports_gdn_graph for m in gdn_layers)
             and getattr(data, "recurrent_state_slot_per_seq", None) is not None
             and (not self.mtp_enabled or getattr(data, "ssm_block_table_2d", None) is not None)
@@ -225,7 +224,7 @@ class CudaGraphMixin:
                 logger.info("Mixed steps: eager %s", ", ".join(eager))
             return None
         width = 1
-        if self.mtp_enabled and not is_dp_attn():
+        if self.mtp_enabled:
             width += int(getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
         layout = MixedGraphLayout(
             max_tokens=max_tokens,
@@ -304,9 +303,18 @@ class CudaGraphMixin:
     def _run_piecewise_forward(self, num_tokens: int, bucket: Optional[int] = None) -> bool:
         """:meth:`_run_generic_piecewise_forward`, whatever batches the
         configuration sends there, on ``bucket`` if one is given."""
+        output = self._piecewise_forward(num_tokens, bucket)
+        if output is None:
+            return False
+        self._store_output(output, num_tokens)
+        return True
+
+    def _piecewise_forward(self, num_tokens: int, bucket: Optional[int] = None):
+        """The output of the staged batch's rows, in the graphs' own buffer;
+        ``None`` if no piecewise graph takes the batch."""
         runner = self._piecewise_runner
         if runner is None or num_tokens <= 0 or not runner.can_run(num_tokens):
-            return False
+            return None
         # Media runs on the graphs too: visual embeddings are merged into the
         # input before them, and deepstack residuals sit in a fixed buffer
         # the forward reads in place (zero on rows without media).
@@ -314,12 +322,8 @@ class CudaGraphMixin:
         if is_first_pp_rank():
             inputs = (self._piecewise_input_embeddings(num_tokens),)
             if inputs[0] is None:
-                return False
+                return None
         else:
             inputs = self._stage_inputs(num_tokens)
         with torch.profiler.record_function("gllm::generic_piecewise_forward"):
-            output = runner.run(self.input_data, *inputs, bucket=bucket)
-        if output is None:
-            return False
-        self._store_output(output, num_tokens)
-        return True
+            return runner.run(self.input_data, *inputs, bucket=bucket)

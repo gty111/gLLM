@@ -17,7 +17,9 @@ use gllm_disagg::coordinator::{Budget, Events};
 use gllm_disagg::lm::Claim;
 use gllm_engine_core::plan::{BatchPlan, Collected};
 use gllm_engine_core::sched::Runner;
-use gllm_protocol::stage::{self, Command, DpStep, StageLogprobs, StageMessage, Step};
+use gllm_protocol::stage::{
+    self, Command, DRAFT_PENALIZED, DRAFT_SAMPLED, DpStep, ReplicaStep, StageLogprobs, StageMessage, Step,
+};
 use gllm_protocol::{Control, Output};
 
 use crate::disagg::DisaggControl;
@@ -106,9 +108,7 @@ impl StageRunner<'_, '_> {
         self.released.extend(released.iter().map(|&(seq_id, _)| seq_id));
         self.launched = true;
         let dp = if self.dp {
-            let tokens = plan.qlen.iter().map(|&q| i64::from(q)).sum();
-            let prefills = plan.num_rows() - plan.num_decode;
-            join(obj, (tokens, plan.num_decode as i64, prefills as i64), false)?.0
+            join(obj, replica_step(plan), false)?.0
         } else {
             None
         };
@@ -158,12 +158,26 @@ impl Runner for StageRunner<'_, '_> {
     }
 }
 
+/// What the other DP replicas have to know of a plan. A verify step drafts for
+/// its verify rows first.
+fn replica_step(plan: &BatchPlan) -> ReplicaStep {
+    let tokens = plan.qlen.iter().map(|&q| i64::from(q)).sum();
+    let prefills = (plan.num_rows() - plan.num_decode) as i64;
+    let decodes = plan.num_decode as i64;
+    if plan.decode_width == 1 {
+        return [tokens, decodes, 0, prefills, 0, 0];
+    }
+    let sampled = plan.sampling[..plan.num_decode].iter().any(|&(_, _, top_k)| top_k != 1);
+    let penalized = plan.penalty[..plan.num_decode].iter().any(|&p| f32::from_bits(p) != 1.0);
+    let mode = if sampled { DRAFT_SAMPLED } else { 0 } | if penalized { DRAFT_PENALIZED } else { 0 };
+    [tokens, 0, decodes, prefills, decodes, mode]
+}
+
 /// Join the DP replicas' barrier, which every one of them does once per
-/// iteration, with this one's `(tokens, decode rows, prefill rows)`: what
-/// each replica runs (`None`: no replica has work), and whether all of them
-/// are idle.
-fn join(runner: &Bound<'_, PyAny>, own: (i64, i64, i64), idle: bool) -> PyResult<(Option<DpStep>, bool)> {
-    runner.call_method1("dp_join", (own.0, own.1, own.2, idle))?.extract()
+/// iteration, with what this one runs: what each replica runs (`None`: no
+/// replica has work), and whether all of them are idle.
+fn join(runner: &Bound<'_, PyAny>, own: ReplicaStep, idle: bool) -> PyResult<(Option<DpStep>, bool)> {
+    runner.call_method1("dp_join", (own, idle))?.extract()
 }
 
 /// How far a request's grammar is; `None` without a constraint.
@@ -248,7 +262,7 @@ fn command(runner: &Bound<'_, PyAny>, control: Control) -> PyResult<Option<Comma
 ///   run before its forward;
 /// * `profile(directory or None)`, `memory(name, tags)`: run a command;
 ///   `settle()` waits for every launched step first;
-/// * `dp_join(tokens, decodes, prefills, idle)`, `filler(dp)`: a DP
+/// * `dp_join(step, idle)`, `filler(dp)`: a DP
 ///   replica's barrier, and its step when only others have work;
 /// * `media_bytes(records)`: media-arena bytes for peers on other nodes;
 /// * `log_stats()`.
@@ -673,7 +687,7 @@ impl FirstStage {
             // The replicas' MoE layers run collectives together: join the
             // barrier, and a filler step if any other replica has work.
             let idle = self.waiting.is_empty() && self.no_steps(py);
-            let (step, all_idle) = join(runner, (0, 0, 0), idle)?;
+            let (step, all_idle) = join(runner, ReplicaStep::default(), idle)?;
             self.dp_idle = all_idle;
             if let Some(step) = step {
                 self.pipeline.send(&StageMessage::Filler(step.clone()))?;
