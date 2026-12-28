@@ -66,6 +66,26 @@ def test_verify_matches_ordinary_sampling_for_each_causal_prefix(dtype, width):
     torch.testing.assert_close(logits.float().softmax(-1), expected.float().softmax(-1))
 
 
+@cuda
+@pytest.mark.parametrize("vocab", [1301, 2048])
+def test_a_grammar_mask_joins_the_penalty_pass(vocab):
+    batch, width = 3, 4
+    generator = torch.Generator("cuda").manual_seed(5)
+    logits = torch.randn(batch * width, vocab, device="cuda", generator=generator).bfloat16()
+    history = torch.where(torch.rand(batch, vocab, device="cuda", generator=generator) < .1, 1.3, 1.
+                          ).bfloat16()
+    values = torch.full((batch,), 1.3, device="cuda", dtype=torch.bfloat16)
+    candidates = torch.randint(0, vocab, (batch, width), device="cuda", generator=generator)
+    keep = torch.rand(batch * width, vocab, device="cuda", generator=generator) < .5
+    bits = torch.nn.functional.pad(keep, (0, -vocab % 32)).view(batch * width, -1, 32).long()
+    words = (bits << torch.arange(32, device="cuda")).sum(-1)
+    allowed = torch.where(words >= 2 ** 31, words - 2 ** 32, words).to(torch.int32)
+    expected = logits.clone()
+    apply_speculative_penalties(expected, history, values, candidates)
+    apply_speculative_penalties(logits, history, values, candidates, allowed=allowed)
+    assert torch.equal(logits, expected.masked_fill(~keep, float("-inf")))
+
+
 def _pool(vocab=64, capacity=2):
     return RepetitionPenaltyPool(vocab, torch.bfloat16, capacity)
 

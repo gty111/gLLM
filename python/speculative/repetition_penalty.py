@@ -13,7 +13,7 @@ from gllm.utils import async_tensor_h2d
 
 @triton.jit
 def _apply_kernel(
-    logits, history, penalties, candidates,
+    logits, history, penalties, candidates, allowed,
     VOCAB: tl.constexpr, WIDTH: tl.constexpr,
     LOGIT_STRIDE: tl.constexpr, HISTORY_STRIDE: tl.constexpr,
     CANDIDATE_STRIDE: tl.constexpr, UPDATE_HISTORY: tl.constexpr,
@@ -33,24 +33,33 @@ def _apply_kernel(
     scale = tl.where(seen, penalty, scale)
     value = tl.load(logits + row * LOGIT_STRIDE + token, valid, other=0)
     result = tl.where(value < 0, value * scale, value / scale)
+    if allowed is not None:
+        at = tl.program_id(1) * (BLOCK // 32) + tl.arange(0, BLOCK // 32)
+        words = (VOCAB + 31) // 32
+        word = tl.load(allowed + row * words + at, at < words, other=0)
+        bits = (word[:, None] >> tl.arange(0, 32)[None, :]) & 1
+        result = tl.where(bits.reshape(BLOCK) == 0, float("-inf"), result)
     tl.store(logits + row * LOGIT_STRIDE + token, result, valid)
     if UPDATE_HISTORY:
         tl.store(history + seq * HISTORY_STRIDE + token, scale, valid)
 
 
-def apply_speculative_penalties(logits, history, penalties, candidates, *, update_history=False):
+def apply_speculative_penalties(logits, history, penalties, candidates, *, allowed=None,
+                                update_history=False):
     """Row j sees history plus candidates[:j+1], never the speculative tail.
 
     A one-position draft call may update its private scratch history. Target
     verification never mutates committed history. Repeated tokens are penalized
-    once, just like the ordinary sampler's set-membership mask.
+    once, just like the ordinary sampler's set-membership mask. ``allowed``
+    (or None) packs a grammar's allowed tokens of each row into int32 words;
+    the others drop to -inf.
     """
     batch, width = candidates.shape
     assert logits.shape == (batch * width, history.shape[1])
     assert not update_history or width == 1
     assert logits.stride(1) == history.stride(1) == candidates.stride(1) == 1
     _apply_kernel[(batch * width, triton.cdiv(logits.shape[1], 1024))](
-        logits, history, penalties, candidates,
+        logits, history, penalties, candidates, allowed,
         VOCAB=logits.shape[1], WIDTH=width,
         LOGIT_STRIDE=logits.stride(0), HISTORY_STRIDE=history.stride(0),
         CANDIDATE_STRIDE=candidates.stride(0), UPDATE_HISTORY=update_history,

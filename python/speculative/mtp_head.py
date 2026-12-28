@@ -50,6 +50,12 @@ class MtpHeadDrafter(Drafter):
             return self.penalty_sampled_graphs if sampled else self.penalty_greedy_graphs
         return self.sampled_graphs if sampled else self.greedy_graphs
 
+    @property
+    def penalty_buffers(self):
+        """The ``[rows, vocab]`` history masks and ``[rows]`` penalties that
+        captured graphs read. Every use fills them first."""
+        return self._d_penalty_history, self._d_penalty_values
+
     def has_graph(self, n, *, sampled):
         graphs = self._graphs(sampled=sampled, penalized=False)
         return self.runner._mtp_draft_graph and smallest_bucket(graphs, n) is not None

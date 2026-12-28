@@ -38,7 +38,10 @@ from gllm.distributed.parallel_state import (
 from gllm.layers.sampling_kernels import ProposalDist
 from gllm.runtime.input_kernels import RowField
 from gllm.speculative.drafter import DraftRequest
-from gllm.speculative.repetition_penalty import SpeculativeRepetitionPenalty
+from gllm.speculative.repetition_penalty import (
+    SpeculativeRepetitionPenalty,
+    apply_speculative_penalties,
+)
 from gllm.utils import async_tensor_h2d
 
 
@@ -101,11 +104,6 @@ class DraftStore:
         """q of the requests whose rows (or -1) ``index`` holds."""
         return ProposalDist(self.dist.probs, self.dist.cutoff, self.dist.mass, index)
 
-    def select(self, rows) -> ProposalDist:
-        """q of the requests that :meth:`take` gave ``rows``."""
-        return self.dist_at(async_tensor_h2d(
-            rows, torch.int64, self.dist.probs.device, self.dist.probs.is_cuda))
-
 
 class MtpPipelineMixin:
     """Drafting ahead, mixed into ``OverlapModelRunner``."""
@@ -125,16 +123,20 @@ class MtpPipelineMixin:
             for _ in range(self._num_output_bufs)
         ]
 
-    # Beyond this many requests a step's own work outlasts the launches a
-    # graph saves, and the logits it would pin are large.
-    _ACCEPT_GRAPH_MAX = 128
+    # Requests an accept graph holds. Its cost is in the vocabulary rows, padding
+    # included, so the sizes lie closer than those of the forward's graphs. The
+    # logits a graph pins bound the largest; a step with more replays again.
+    _ACCEPT_BUCKETS = (8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256)
 
     @torch.inference_mode()
     def _capture_accept_graphs(self, memory_pool, stream) -> None:
         """Set up what the last stage accepts with: the draft store, and a
         graph per bucket from a verify forward's hidden states to its records
         and draft seeds. Eagerly that is some fifty launches, more than a
-        small model's stage takes on the device."""
+        small model's stage takes on the device.
+
+        Greedy batches have their own graph, and so do those with a penalty or
+        a grammar, which change the logits first."""
         self._draft_store = None
         self._accept_graphs = {}
         if not is_last_pp_rank():
@@ -143,36 +145,42 @@ class MtpPipelineMixin:
         width, hidden, dev = 1 + k, self.output_hidden_states, self.output_hidden_states.device
         self._draft_store = DraftStore(
             self.max_running_seqs, k, self.memory_manager.vocab_size, hidden.dtype, dev)
-        buckets = [b for b in self._verify_capture_sizes() if b <= self._ACCEPT_GRAPH_MAX]
-        if not buckets:
-            return
-        rows = max(buckets)
+        rows = min(self._ACCEPT_BUCKETS[-1], self.max_running_seqs, hidden.shape[0] // width)
+        buckets = [rows, *(b for b in reversed(self._ACCEPT_BUCKETS) if b < rows)]
+        vocab = self.memory_manager.vocab_size
         # What a step does not fill stays valid: padding rows accept something
         # nobody reads.
         self._accept_ids = torch.zeros((rows, width), dtype=torch.int64, device=dev)
         self._accept_params = torch.ones((3, rows), dtype=torch.int32, device=dev)
         self._accept_params[:2].view(torch.float32).fill_(1.0)
         self._accept_index = torch.full((rows,), -1, dtype=torch.int64, device=dev)
+        self._accept_allowed = torch.full(
+            (rows * width, (vocab + 31) // 32), -1, dtype=torch.int32, device=dev)
         self._accept_record = torch.zeros((rows, 2 + width), dtype=torch.int64, device=dev)
         self._accept_seeds = torch.zeros((rows, hidden.shape[-1]), dtype=hidden.dtype, device=dev)
 
-        def accept(b, sampled):
+        def accept(b, kind):
             verified = hidden[: b * width]
+            logits = self.model.logits_from_hidden(verified)
+            if kind == "edited":
+                history, values = self._drafter.penalty_buffers
+                apply_speculative_penalties(
+                    logits, history[:b], values[:b], self._accept_ids[:b],
+                    allowed=self._accept_allowed)
             record, seeds = self._accept_rows(
-                self.model.logits_from_hidden(verified), verified, self._accept_ids[:b],
-                self._accept_params[:, :b],
-                self._draft_store.dist_at(self._accept_index[:b]) if sampled else None)
+                logits, verified, self._accept_ids[:b], self._accept_params[:, :b],
+                None if kind == "greedy" else self._draft_store.dist_at(self._accept_index[:b]))
             self._accept_record[:b].copy_(record)
             self._accept_seeds[:b].copy_(seeds)
 
         for b in buckets:
-            for sampled in (True, False):
-                accept(b, sampled)  # compiles kernels outside the capture
+            for kind in ("greedy", "sampled", "edited"):
+                accept(b, kind)  # compiles kernels outside the capture
                 torch.cuda.synchronize()
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(cuda_graph=graph, pool=memory_pool, stream=stream):
-                    accept(b, sampled)
-                self._accept_graphs[b, sampled] = graph
+                    accept(b, kind)
+                self._accept_graphs[b, kind] = graph
 
     def release_ahead(self, req: int) -> None:
         """A request ended: its drafts are never verified."""
@@ -261,57 +269,30 @@ class MtpPipelineMixin:
             self.memory_manager.penalty_pool, seqs[:nd], plan.view("seq")[:nd],
             plan.penalty_row[:nd], plan.penalty[:nd])
 
-        structured = self.sampler.any_structured(plan.view("req")[:nd])
-        sampled = self._mtp_any_sampled(nd)
-        params = step.sampling[:3 * n].view(3, n)[:, :nd]
-        bucket = None
-        if penalties is None and not structured:
-            # Nothing changes the logits before the accept.
-            bucket = min((b for b, _ in self._accept_graphs if b >= nd), default=None)
-
-        tail_tokens = tail_hidden = logits = None
+        tail_tokens = tail_hidden = None
         if n > nd:
             tail_hidden = self._last_token_hidden(hidden, nd, n)
-        if bucket is None:
-            # Project only the verify rows and each prompt's last token.
-            logits = self.model.logits_from_hidden(
-                verify_hidden if n == nd else torch.cat((verify_hidden, tail_hidden)))
-            tail_logits, logits = logits[num_verify:], logits[:num_verify]
-        elif n > nd:
-            tail_logits = self.model.logits_from_hidden(tail_hidden)
-        if n > nd:
-            tail_tokens = self._mtp_sample_tail(tail_logits, seqs[nd:], nd)
+            tail_tokens = self._mtp_sample_tail(
+                self.model.logits_from_hidden(tail_hidden), seqs[nd:], nd)
         if not graphed:
             # A verify graph refreshes the head's KV itself.
             self.input_data.seqs = seqs
             self._mtp_sync_kv(self.input_data, hidden, tail_seqs=seqs[nd:],
                               tail_next_tokens=tail_tokens, num_verify_rows=nd)
 
-        grammars = []
+        grammars, allowed = [], None
+        if self.sampler.any_structured(plan.view("req")[:nd]):
+            grammars, allowed = self.sampler._structured.speculative_mask(
+                seqs[:nd], plan.meta[:nd, RowField.CTX].tolist(),
+                plan.ids[:num_verify].reshape(nd, width).tolist(),
+                num_verify, self.memory_manager.vocab_size, True)
+        record = torch.full((n, self._ahead_width), -1, dtype=torch.int64, device=hidden.device)
         with torch.profiler.record_function("gllm::mtp_accept"):
-            if bucket is not None:
-                self._accept_ids[:nd].copy_(candidates)
-                if sampled:
-                    self._accept_params[:, :nd].copy_(params)
-                    index = torch.tensor(self._draft_rows[:nd], pin_memory=True)
-                    self._accept_index[:nd].copy_(index, non_blocking=True)
-                self._accept_graphs[bucket, sampled].replay()
-                accepts, seeds = self._accept_record[:nd], self._accept_seeds[:nd]
-            else:
-                if penalties is not None:
-                    penalties.verify(logits, candidates)
-                if structured:
-                    grammars = self.sampler._structured.mask_speculative(
-                        logits, seqs[:nd], plan.meta[:nd, RowField.CTX].tolist(),
-                        plan.ids[:num_verify].reshape(nd, width).tolist())
-                accepts, seeds = self._accept_rows(
-                    logits, verify_hidden, candidates, params,
-                    self._draft_store.select(self._draft_rows[:nd]) if sampled else None)
-            record = torch.full((n, self._ahead_width), -1, dtype=torch.int64,
-                                device=hidden.device)
-            record[:nd, :2 + width] = accepts
-            if penalties is not None:
-                penalties.commit(candidates, record[:nd, 0] - 1)
+            seeds = self._replay_accept(
+                verify_hidden, candidates, step.sampling[:3 * n].view(3, n)[:, :nd],
+                penalties, allowed, record[:nd, :2 + width])
+        if penalties is not None:
+            penalties.commit(candidates, record[:nd, 0] - 1)
 
         ctx = step.meta[:, RowField.CTX] + step.meta[:, RowField.QLEN]
         ctx[:nd] = step.meta[:nd, RowField.CTX] + record[:nd, 0]
@@ -326,6 +307,45 @@ class MtpPipelineMixin:
             self.sampler._structured.record_speculative(grammars, self._copy_ahead(record[:nd]))
         self._draft_ahead(seqs, newest, seeds, ctx, record[:, 2 + width:])
         self._send_ahead(record)
+
+    def _replay_accept(self, hidden, candidates, params, penalties, allowed, record):
+        """Accept a step's verify rows on the captured graphs, writing the
+        leading columns of their records into ``record``; returns their draft
+        seeds. Overwrites ``hidden`` when the rows take several replays."""
+        nd, width = candidates.shape
+        edited = penalties is not None or allowed is not None
+        kind = "edited" if edited else "sampled" if self._mtp_any_sampled(nd) else "greedy"
+        most = self._accept_ids.shape[0]
+        seeds = []
+        for at in range(0, nd, most):
+            m = min(nd - at, most)
+            rows, tokens = slice(at, at + m), slice(at * width, (at + m) * width)
+            if at:
+                # The graphs read the front of the forward's output, whose
+                # requests are done.
+                hidden[: m * width].copy_(hidden[tokens])
+            self._accept_ids[:m].copy_(candidates[rows])
+            if kind != "greedy":
+                self._accept_params[:, :m].copy_(params[:, rows])
+                index = torch.tensor(self._draft_rows[rows], pin_memory=True)
+                self._accept_index[:m].copy_(index, non_blocking=True)
+            if edited:
+                history, values = self._drafter.penalty_buffers
+                if penalties is None:
+                    history[:m].fill_(1.0)
+                    values[:m].fill_(1.0)
+                else:
+                    history[:m].copy_(penalties.history[rows])
+                    values[:m].copy_(penalties.values[rows])
+                if allowed is None:
+                    self._accept_allowed[: m * width].fill_(-1)
+                else:
+                    self._accept_allowed[: m * width].copy_(allowed[tokens], non_blocking=True)
+            bucket = min(b for b, _ in self._accept_graphs if b >= m)
+            self._accept_graphs[bucket, kind].replay()
+            record[rows] = self._accept_record[:m]
+            seeds.append(self._accept_seeds[:m] if nd <= most else self._accept_seeds[:m].clone())
+        return seeds[0] if nd <= most else torch.cat(seeds)
 
     def _accept_rows(self, logits, hidden, candidates, params, q):
         """Accept each request's drafts against the ``width`` rows of

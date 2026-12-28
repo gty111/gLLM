@@ -337,7 +337,7 @@ def test_draft_store_hands_rows_from_draft_to_verify():
     store.put([7, 9], q(1., 2.))
     rows = store.take([9, 4, 7])
     assert rows[1] == -1 and store.room() == 3
-    picked = store.select(rows)
+    picked = store.dist_at(torch.tensor(rows))
     assert picked.probs[:, picked.index[0]].eq(2).all() and picked.cutoff[picked.index[2]].eq(1).all()
     # Taken once: a later step of the same request finds none.
     assert store.take([7, 9]) == [-1, -1]

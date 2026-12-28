@@ -491,12 +491,20 @@ class StructuredSampler:
         illegal drafts reject with probability one, using the original q in
         the usual acceptance/residual calculation.
         """
-        import copy
         import xgrammar as xgr
 
-        width = (logits.shape[-1] + 31) // 32
-        mask = torch.full((len(logits), width), -1, dtype=torch.int32,
-                          pin_memory=logits.is_cuda)
+        active, mask = self.speculative_mask(
+            seqs, positions, candidates, len(logits), logits.shape[-1], logits.is_cuda)
+        xgr.apply_token_bitmask_inplace(logits, mask.to(logits.device, non_blocking=logits.is_cuda))
+        return active
+
+    def speculative_mask(self, seqs, positions, candidates, rows, vocab_size, pin_memory):
+        """The host half of :meth:`mask_speculative`: the constrained rows, and
+        each logits row's allowed tokens."""
+        import copy
+
+        width = (vocab_size + 31) // 32
+        mask = torch.full((rows, width), -1, dtype=torch.int32, pin_memory=pin_memory)
         active = []
         self.finish_speculative(seqs)
         for i, (seq, tokens) in enumerate(zip(seqs, candidates)):
@@ -529,8 +537,7 @@ class StructuredSampler:
                 trial.accept(token)
                 trial.fill_mask(mask, row)
             active.append((i, state))
-        xgr.apply_token_bitmask_inplace(logits, mask.to(logits.device, non_blocking=logits.is_cuda))
-        return active
+        return active, mask
 
     def mask(self, logits, seqs, ends, samples):
         prepared = self.prepare(seqs, ends, samples, logits.shape[-1], logits.device)
