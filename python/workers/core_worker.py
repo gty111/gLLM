@@ -615,9 +615,6 @@ class CoreWorker(Worker):
         step = self._upload(plan)
         mr.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
         mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
-        # A step with media rows carries its rotary positions; a later
-        # stage does not run the multimodal prep.
-        mr.input_data.mrope_positions_cpu = step.mrope
 
     def _retire(self, keep: int) -> None:
         """The last stage reuses an output buffer only after its copy."""

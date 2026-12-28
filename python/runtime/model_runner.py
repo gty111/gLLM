@@ -1005,6 +1005,10 @@ class ModelRunner(
             if self.uses_mrope:
                 self.input_data.set_mrope_position(mrope_positions)
             self.prepare_input_embeddings(input_embeddings)
+        elif self.uses_mrope:
+            # A later pipeline stage embeds nothing, but its layers rotate by
+            # the same positions, and its graphs read them from the buffer.
+            self.input_data.set_mrope_position(self.input_data.staged_rows().positions)
 
     def create_dummy_seqs(self, size):
         """``(seqs, rows)`` of ``size`` dummy 1-token decode rows (graph

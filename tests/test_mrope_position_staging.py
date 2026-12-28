@@ -143,3 +143,24 @@ def test_text_tokens_embed_prompt_placeholders_as_zero():
     with torch.no_grad():
         want = table(torch.tensor([9, 3, 4, 0, 5, 0]))
     assert torch.equal(hidden[:6], want) and torch.equal(hidden[6:], torch.zeros(2, 4))
+
+
+def test_later_pipeline_stage_installs_the_same_positions(monkeypatch):
+    """A later stage embeds nothing, but every step installs its rotary
+    positions there too: the plan's for a step with media rows, else ``None``,
+    which derives them on the device (its graphs read that buffer)."""
+    from types import SimpleNamespace
+
+    import gllm.runtime.model_runner as model_runner
+
+    monkeypatch.setattr(model_runner, "is_first_pp_rank", lambda: False)
+    calls = []
+    for positions in (None, "plan"):
+        data = SimpleNamespace(
+            copy_to_input_buffer=lambda: calls.append("copy"),
+            staged_rows=lambda positions=positions: SimpleNamespace(positions=positions),
+            set_mrope_position=calls.append,
+        )
+        model_runner.ModelRunner.prepare_input(
+            SimpleNamespace(input_data=data, use_mm=True, uses_mrope=True))
+    assert calls == ["copy", None, "copy", "plan"]
