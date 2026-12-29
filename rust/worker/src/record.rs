@@ -114,7 +114,8 @@ fn tensor<'py>(py: Python<'py>, t: &Tensor) -> PyResult<Bound<'py, PyTuple>> {
         .into_pyobject(py)
 }
 
-fn tensors<'py>(py: Python<'py>, ts: &[Tensor]) -> PyResult<Bound<'py, PyList>> {
+/// Tensors as the workers' Python decodes them (`gllm.distributed.wire`).
+pub(crate) fn tensors<'py>(py: Python<'py>, ts: &[Tensor]) -> PyResult<Bound<'py, PyList>> {
     PyList::new(py, ts.iter().map(|t| tensor(py, t)).collect::<PyResult<Vec<_>>>()?)
 }
 

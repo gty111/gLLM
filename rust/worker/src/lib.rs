@@ -8,6 +8,7 @@
 mod arena;
 mod checkpoint;
 mod disagg;
+mod encoder;
 mod engine;
 mod first_stage;
 mod intake;
@@ -63,7 +64,7 @@ fn _worker(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ports::PyPull>()?;
     m.add_class::<ports::PyPush>()?;
     m.add_class::<arena::ArenaGrid>()?;
-    m.add_class::<arena::MediaStaging>()?;
+    m.add_class::<encoder::EncoderCore>()?;
     m.add_class::<record::Request>()?;
     m.add_function(wrap_pyfunction!(record::mrope_segments, m)?)?;
     m.add_function(wrap_pyfunction!(staging::encode_host_rows, m)?)?;
@@ -73,7 +74,6 @@ fn _worker(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<checkpoint::Checkpoint>()?;
     m.add_class::<reasoning_guard::ReasoningGuard>()?;
     m.add_class::<disagg::DisaggControl>()?;
-    m.add_function(wrap_pyfunction!(disagg::nixl_write_pieces, m)?)?;
     m.add_function(wrap_pyfunction!(disagg::resolve_advertise_host, m)?)?;
     Ok(())
 }

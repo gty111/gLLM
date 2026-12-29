@@ -15,7 +15,7 @@ row ``j`` lives at row ``j % rows_per_page`` of page ``pages[j // rows_per_page]
 
 from __future__ import annotations
 
-from typing import List, Sequence, Tuple
+from typing import Tuple
 
 import torch
 
@@ -33,17 +33,6 @@ def embed_layout(name: str, feat_dim: int, dtype: torch.dtype, rows: int) -> Cac
     return CacheLayout(
         name, (CacheTensorLayout("rows", dtype, (rows, feat_dim)),)
     )
-
-
-def num_pages(rows: int, per_page: int) -> int:
-    return -(-rows // per_page)
-
-
-def row_index(pages: Sequence[int], rows: int, per_page: int) -> Tuple[List[int], List[int]]:
-    """(page, row-in-page) of rows ``[0, rows)`` of an item."""
-    page = [pages[j // per_page] for j in range(rows)]
-    off = [j % per_page for j in range(rows)]
-    return page, off
 
 
 class PagedRows:

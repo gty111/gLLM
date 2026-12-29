@@ -102,8 +102,6 @@ async fn main() -> Result<()> {
     let prefix = uuid::Uuid::new_v4().simple().to_string();
     let arena = Arc::new(MediaArena::create(&format!("gllm_{prefix}_encoder"), (args.media_arena_gb * (1u64 << 30) as f64) as usize)?);
     let (cmd_addr, evt_addr) = (format!("ipc:///tmp/{prefix}_enc_cmd"), format!("ipc:///tmp/{prefix}_enc_evt"));
-    let mut commands = zeromq::PushSocket::new();
-    commands.bind(&cmd_addr).await?;
     let mut events = zeromq::PullSocket::new();
     events.bind(&evt_addr).await?;
 
@@ -146,7 +144,7 @@ async fn main() -> Result<()> {
         fail_first_n: std::env::var("GLLM_ENC_FAIL_FIRST_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
     };
     let result = tokio::select! {
-        r = service::serve(cfg, Worker { commands, events, exited }, arena) => r,
+        r = service::serve(cfg, Worker { commands: zeromq::PushSocket::new(), command_addr: cmd_addr.clone(), events, exited }, arena) => r,
         _ = shutdown_signal() => Ok(()),
     };
     if let Err(e) = &result {
@@ -154,6 +152,8 @@ async fn main() -> Result<()> {
     }
     // SAFETY: plain kill(2) on the worker's process group.
     unsafe { libc::kill(-group, libc::SIGTERM) };
+    // The worker's end of the command link, which a killed process leaves.
+    let _ = std::fs::remove_file(cmd_addr.trim_start_matches("ipc://"));
     result
 }
 

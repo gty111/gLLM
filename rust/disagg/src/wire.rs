@@ -1,6 +1,5 @@
-//! Encoder control-plane messages; mirrors `python/disagg/protocol.py` (LM
-//! <-> encoder) and `python/engine/encoder_worker.py` (encoder <-> its GPU
-//! worker).
+//! Encoder control-plane messages: LM <-> encoder, and encoder <-> its GPU
+//! worker.
 //!
 //! Every message is a msgpack array in field order; a channel that carries
 //! several kinds leads with a tag string.
@@ -14,19 +13,60 @@ use serde_bytes::ByteBuf;
 /// `(seq_id, item_idx)`: one media item of one LM request.
 pub type Key = (u64, u32);
 
-/// The fields of an `EncoderJob` the control plane reads; the worker gets
-/// the job's raw bytes and reads the rest (destination regions, layout).
+/// One LM rank's registered arena: `(agent name, base address, bytes, device)`.
+pub type RegionFields = (String, u64, u64, i64);
+
+/// "Encode this one media item": what the item is, as the request referred to
+/// it, and how the LM's arenas take its rows. Which pages they go to follows
+/// in a `target` message, once the LM knows the item's size.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Job {
     pub seq_id: u64,
+    /// The item's place among its prompt's media.
     pub item_idx: u32,
     pub modality: String,
     pub content: String,
+    /// Every LM rank's arena, in rank order: each gets the same rows in the
+    /// same pages. Row `r` of page `p` is at `p * page_stride + r * row_bytes`.
+    pub regions: Vec<RegionFields>,
+    pub page_stride: u64,
+    pub rows_per_page: u64,
+    /// Every LM rank's NIXL agent, rank order. The first is told of progress.
+    pub agents: Vec<String>,
 }
 
 impl Job {
     pub fn key(&self) -> Key {
         (self.seq_id, self.item_idx)
+    }
+
+    /// Read a job from its message's bytes.
+    pub fn decode(raw: &[u8]) -> Result<Self, String> {
+        match rmp_serde::from_slice(raw) {
+            Ok(JobMessage::Job(job)) => Ok(job),
+            Ok(other) => Err(format!("expected a job, got {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// What an encoder tells the LM's first rank over NIXL.
+pub mod notif {
+    use super::Key;
+
+    /// Every row of the item landed.
+    pub fn done((seq, item): Key) -> Vec<u8> {
+        format!("emb:{seq}:{item}").into_bytes()
+    }
+
+    /// The item's first `rows` rows landed in every rank's pages.
+    pub fn partial((seq, item): Key, rows: u64) -> Vec<u8> {
+        format!("embp:{seq}:{item}:{rows}").into_bytes()
+    }
+
+    /// The encoder gave the item up; the LM sends it out again.
+    pub fn failed((seq, item): Key) -> Vec<u8> {
+        format!("embf:{seq}:{item}").into_bytes()
     }
 }
 
@@ -77,6 +117,13 @@ impl<'de> Deserialize<'de> for JobMessage {
                         item_idx: t.next()?,
                         modality: t.next()?,
                         content: t.next()?,
+                        regions: t.next()?,
+                        page_stride: t.next()?,
+                        rows_per_page: t.next()?,
+                        agents: {
+                            t.next::<IgnoredAny>()?; // where metas go, which the LM's lease names too
+                            t.next()?
+                        },
                     }),
                     "target" => JobMessage::Target { key: (t.next()?, t.next()?), pages: t.next()? },
                     "cancel" => JobMessage::Cancel((t.next()?, t.next()?)),
@@ -157,6 +204,46 @@ impl Command {
     }
 }
 
+impl<'de> Deserialize<'de> for Command {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Command;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a tagged worker command array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Command, A::Error> {
+                let mut t = Tagged { seq, read: 0, what: "a worker command" };
+                let tag: String = t.next()?;
+                let command = match tag.as_str() {
+                    "connect" => Command::Connect { identity: t.next()?, metas: t.next()? },
+                    "disconnect" => Command::Disconnect { identity: t.next()? },
+                    "encode" => Command::Encode {
+                        job: t.next()?,
+                        num_tokens: t.next()?,
+                        grid: t.next()?,
+                        key: t.next()?,
+                        tensors: t.next()?,
+                        token: t.next()?,
+                    },
+                    "fail" => Command::Fail { job: t.next()? },
+                    "target" => Command::Target { key: (t.next()?, t.next()?), pages: t.next()? },
+                    "cancel" => Command::Cancel((t.next()?, t.next()?)),
+                    other => {
+                        return Err(de::Error::unknown_variant(
+                            other,
+                            &["connect", "disconnect", "encode", "fail", "target", "cancel"],
+                        ));
+                    }
+                };
+                t.finish()?;
+                Ok(command)
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
 /// Worker -> encoder.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -173,6 +260,20 @@ pub enum Event {
     Consumed(u64),
     Done(Key),
     Failed(Key),
+}
+
+impl Event {
+    pub fn encode(&self) -> Vec<u8> {
+        let out = match self {
+            Self::Ready { agent_name, nixl_meta, feat_dim, processor_config_hash, staging_rows, dtype } => {
+                rmp_serde::to_vec(&("ready", agent_name, nixl_meta, feat_dim, processor_config_hash, staging_rows, dtype))
+            }
+            Self::Consumed(token) => rmp_serde::to_vec(&("consumed", token)),
+            Self::Done(key) => rmp_serde::to_vec(&("done", key.0, key.1)),
+            Self::Failed(key) => rmp_serde::to_vec(&("failed", key.0, key.1)),
+        };
+        out.expect("msgpack encoding of plain data")
+    }
 }
 
 impl<'de> Deserialize<'de> for Event {
@@ -218,23 +319,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn job_channel_reads_the_python_layout() {
-        // `protocol.encode(EncoderJob(...))` from tests/test_disagg_protocol.py.
-        let job = rmp_serde::to_vec(&(
+    fn job_channel_messages_are_tagged_arrays() {
+        // The LM's side of the layout: `job_carries_the_layout` in the coordinator's tests.
+        let fields = (
             "job", 3, 1, "image", "data:image/png;base64,AA==",
             vec![("lm-0", 1u64 << 40, 4096, 0)], 1024, 8, "tcp://127.0.0.1:5000", vec!["lm-0"],
-        ))
-        .unwrap();
-        let msg: JobMessage = rmp_serde::from_slice(&job).unwrap();
-        assert_eq!(
-            msg,
-            JobMessage::Job(Job { seq_id: 3, item_idx: 1, modality: "image".into(), content: "data:image/png;base64,AA==".into() })
         );
+        let job = Job {
+            seq_id: 3, item_idx: 1, modality: "image".into(), content: "data:image/png;base64,AA==".into(),
+            regions: vec![("lm-0".into(), 1 << 40, 4096, 0)], page_stride: 1024, rows_per_page: 8, agents: vec!["lm-0".into()],
+        };
+        assert_eq!(Job::decode(&rmp_serde::to_vec(&fields).unwrap()).unwrap(), job);
         let target: JobMessage = rmp_serde::from_slice(&rmp_serde::to_vec(&("target", 3, 1, vec![4, 9])).unwrap()).unwrap();
         assert_eq!(target, JobMessage::Target { key: (3, 1), pages: vec![4, 9] });
         let cancel: JobMessage = rmp_serde::from_slice(&rmp_serde::to_vec(&("cancel", 3, 1)).unwrap()).unwrap();
         assert_eq!(cancel, JobMessage::Cancel((3, 1)));
         assert!(rmp_serde::from_slice::<JobMessage>(&rmp_serde::to_vec(&("nope", 1)).unwrap()).is_err());
+        assert!(Job::decode(&rmp_serde::to_vec(&("cancel", 3, 1)).unwrap()).is_err());
     }
 
     #[test]
@@ -261,16 +362,31 @@ mod tests {
     }
 
     #[test]
-    fn events_decode() {
-        let ready = rmp_serde::to_vec(&("ready", "enc", ByteBuf::from(vec![7u8]), 2560, "h", 16384, "bfloat16")).unwrap();
-        assert_eq!(
-            rmp_serde::from_slice::<Event>(&ready).unwrap(),
+    fn worker_commands_and_events_round_trip() {
+        let bytes = |b: &[u8]| ByteBuf::from(b.to_vec());
+        let tensor = gllm_protocol::Tensor {
+            name: "pixel_values".into(), dtype: "float32".into(), shape: vec![4, 6], data: Vec::new(), offset: Some(256),
+        };
+        for command in [
+            Command::Connect { identity: "lm".into(), metas: vec![bytes(b"a"), bytes(b"b")] },
+            Command::Disconnect { identity: "lm".into() },
+            Command::Encode { job: bytes(b"j"), num_tokens: 1, grid: vec![1, 2, 2], key: 9, tensors: vec![tensor], token: 4 },
+            Command::Fail { job: bytes(b"j") },
+            Command::Target { key: (3, 1), pages: vec![4, 9] },
+            Command::Cancel((3, 1)),
+        ] {
+            assert_eq!(rmp_serde::from_slice::<Command>(&command.encode()).unwrap(), command);
+        }
+        for event in [
             Event::Ready {
-                agent_name: "enc".into(), nixl_meta: ByteBuf::from(vec![7]), feat_dim: 2560,
+                agent_name: "enc".into(), nixl_meta: bytes(&[7]), feat_dim: 2560,
                 processor_config_hash: "h".into(), staging_rows: 16384, dtype: "bfloat16".into(),
-            }
-        );
-        let done = rmp_serde::to_vec(&("done", 5, 0)).unwrap();
-        assert_eq!(rmp_serde::from_slice::<Event>(&done).unwrap(), Event::Done((5, 0)));
+            },
+            Event::Consumed(4),
+            Event::Done((5, 0)),
+            Event::Failed((5, 1)),
+        ] {
+            assert_eq!(rmp_serde::from_slice::<Event>(&event.encode()).unwrap(), event);
+        }
     }
 }

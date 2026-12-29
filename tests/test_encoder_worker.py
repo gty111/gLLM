@@ -11,9 +11,6 @@ import pytest
 import torch
 import zmq
 
-from gllm.disagg import protocol
-from gllm.disagg.protocol import EncoderJob, Region, emb_fail_notif, emb_notif
-from gllm.engine.encoder_pipeline import PagedStaging
 from gllm.engine.encoder_worker import EncoderWorker
 
 pytestmark = pytest.mark.core
@@ -35,6 +32,8 @@ class _Runner:
     def encode_segment(self, mm):
         self.encoded += 1
         px = mm.get("pixel_values", mm.get("pixel_values_videos"))
+        if px[0, 0] < 0:
+            raise RuntimeError("corrupt segment")
         return px[:, :1].expand(-1, FEAT).clone()
 
 
@@ -46,6 +45,13 @@ class _Nixl:
         self.src = None
         self.notifs = []
         self.connected = []
+
+    def register(self, tensor):
+        self.src = tensor.numpy().data.cast("B")
+        return SimpleNamespace(base_addr=0, dev_id=0)
+
+    def local_meta(self):
+        return b"meta"
 
     def connect(self, meta):
         self.connected.append(meta)
@@ -71,30 +77,17 @@ class _Nixl:
 
 
 @pytest.fixture
-def worker():
+def worker(tmp_path):
     ctx = zmq.Context.instance()
-    cmd_addr, evt_addr = f"inproc://cmd{id(ctx)}{time.time()}", f"inproc://evt{time.time()}"
-    cmd = ctx.socket(zmq.PUSH)
-    cmd.bind(cmd_addr)
+    cmd_addr, evt_addr = f"ipc://{tmp_path}/cmd", f"ipc://{tmp_path}/evt"
     evt = ctx.socket(zmq.PULL)
     evt.bind(evt_addr)
     arena = mmap.mmap(-1, 1 << 16)
     lm_pool = bytearray(1 << 12)
-    w = EncoderWorker(_Runner(), "t", command_addr=cmd_addr, event_addr=evt_addr, media_arena=arena,
-                      video_segments=2)
-    w.cmd_sock = ctx.socket(zmq.PULL)
-    w.cmd_sock.connect(cmd_addr)
-    w.evt_sock = ctx.socket(zmq.PUSH)
-    w.evt_sock.connect(evt_addr)
-    backing = torch.zeros(16 * FEAT * 4, dtype=torch.uint8)
-    w.staging = PagedStaging(backing, torch.float32, FEAT, 2)
-    w.nixl = _Nixl(lm_pool)
-    w.nixl.src = backing.numpy().data.cast("B")
-    w.send_reg = SimpleNamespace(base_addr=0, dev_id=0)
-    threading.Thread(target=w.serve_forever, daemon=True).start()
-
-    def send(*fields):
-        cmd.send(msgspec.msgpack.encode(list(fields)))
+    nixl = _Nixl(lm_pool)
+    w = EncoderWorker(_Runner(), nixl, arena, max_vis_tokens=1 << 16, cache_mb=1, video_segments=2,
+                      device="cpu")
+    threading.Thread(target=w.serve_forever, args=("t", cmd_addr, evt_addr, "hash"), daemon=True).start()
 
     def events(n, timeout=5.0):
         out, deadline = [], time.monotonic() + timeout
@@ -103,16 +96,23 @@ def worker():
                 out.append(msgspec.msgpack.decode(evt.recv()))
         return out
 
-    return SimpleNamespace(w=w, send=send, events=events, arena=arena, lm=lm_pool)
+    # One page of 65536 16-byte rows for the largest item, one for the cache.
+    assert events(1) == [["ready", "encoder-test", b"meta", FEAT, "hash", 2 << 16, "float32"]]
+    cmd = ctx.socket(zmq.PUSH)
+    cmd.connect(cmd_addr)
+
+    def send(*fields):
+        cmd.send(msgspec.msgpack.encode(list(fields)))
+
+    yield SimpleNamespace(w=w, nixl=nixl, send=send, events=events, arena=arena, lm=lm_pool)
+    cmd.close(0)
+    evt.close(0)
 
 
 def _job(seq, item, modality, content="x"):
     # LM pages hold 2 rows of FEAT float32 (32 bytes); its arena starts at 0.
-    return protocol.encode(EncoderJob(
-        seq_id=seq, item_idx=item, modality=modality, content=content,
-        dst_regions=[Region("lm-0", 0, 1 << 12, 0)], dst_page_stride=32,
-        dst_rows_per_page=2, lm_agent_names=["lm-0"],
-    ))
+    return msgspec.msgpack.encode(["job", seq, item, modality, content, [["lm-0", 0, 1 << 12, 0]], 32, 2,
+                                   "tcp://lm:1", ["lm-0"]])
 
 
 def _lm_rows(lm, page, rows):
@@ -136,7 +136,7 @@ def test_image_from_the_arena_lands_in_the_target_pages(worker):
     assert worker.events(1) == [["consumed", 41]]
     worker.send("target", 7, 0, [5, 2])
     assert worker.events(1) == [["done", 7, 0]]
-    assert worker.w.nixl.notifs == [("lm-0", emb_notif(7, 0))]
+    assert worker.nixl.notifs == [("lm-0", b"emb:7:0")]
     assert torch.equal(_lm_rows(worker.lm, 5, 2)[:, 0], torch.tensor([1.0, 2.0]))
     assert torch.equal(_lm_rows(worker.lm, 2, 1)[:, 0], torch.tensor([3.0]))
     # The same content again is sent from the staging pages that kept it.
@@ -162,8 +162,8 @@ def test_video_streams_in_segments_of_whole_groups(worker):
     assert _lm_rows(worker.lm, 3, 2)[:, 0].tolist() == [10.0, 10.0]
     assert _lm_rows(worker.lm, 4, 2)[:, 0].tolist() == [11.0, 11.0]
     assert _lm_rows(worker.lm, 6, 2)[:, 0].tolist() == [12.0, 12.0]
-    notifs = [m for _, m in worker.w.nixl.notifs]
-    assert notifs[-1] == emb_notif(8, 1) and len(notifs) >= 2
+    notifs = [m for _, m in worker.nixl.notifs]
+    assert notifs[-1] == b"emb:8:1" and len(notifs) >= 2
     # Cached in its segments' pages: sent again segment by segment.
     worker.send("encode", _job(9, 0, "video"), 6, [3, 1, 2], 118, tensors, 6)
     assert worker.events(1) == [["consumed", 6]]
@@ -179,7 +179,7 @@ def test_bad_inputs_fail_the_item_and_free_the_tensors(worker):
                _tensor("image_grid_thw", torch.tensor([[1, 2, 2]]))]
     worker.send("encode", _job(9, 0, "image"), 3, [1, 2, 2], 120, tensors, 7)
     assert sorted(worker.events(2)) == [["consumed", 7], ["failed", 9, 0]]
-    assert worker.w.nixl.notifs == [("lm-0", emb_fail_notif(9, 0))]
+    assert worker.nixl.notifs == [("lm-0", b"embf:9:0")]
 
 
 def test_cancel_drops_the_item_and_fail_only_tells_the_lm(worker):
@@ -192,28 +192,29 @@ def test_cancel_drops_the_item_and_fail_only_tells_the_lm(worker):
     worker.send("target", 9, 0, [1, 2])
     worker.send("fail", _job(10, 0, "image"))
     assert worker.events(1, timeout=0.5) == []
-    assert worker.w.nixl.notifs == [("lm-0", emb_fail_notif(10, 0))]
+    assert worker.nixl.notifs == [("lm-0", b"embf:10:0")]
+
+
+def test_a_segment_the_tower_fails_on_fails_only_its_item(worker):
+    worker.send("connect", "lm", [b"lm-0"])
+    grid = _tensor("image_grid_thw", torch.tensor([[1, 1, 2]]))
+    worker.send("encode", _job(9, 0, "image"), 2, [1, 1, 2], 1,
+                [_tensor("pixel_values", -torch.ones(2, 4)), grid], 7)
+    assert sorted(worker.events(2)) == [["consumed", 7], ["failed", 9, 0]]
+    worker.send("target", 10, 0, [3])
+    worker.send("encode", _job(10, 0, "image"), 2, [1, 1, 2], 2,
+                [_tensor("pixel_values", torch.ones(2, 4)), grid], 8)
+    assert sorted(worker.events(2)) == [["consumed", 8], ["done", 10, 0]]
+    assert _lm_rows(worker.lm, 3, 2)[:, 0].tolist() == [1.0, 1.0]
+    assert worker.nixl.notifs == [("lm-0", b"embf:9:0"), ("lm-0", b"emb:10:0")]
 
 
 def test_disconnect_drops_the_lm_agents(worker):
     worker.send("connect", "lm", [b"lm-0"])
     worker.send("disconnect", "lm")
+    # Commands are applied in order: once this one is, so are those.
+    worker.send("fail", _job(1, 0, "image"))
     deadline = time.monotonic() + 5
-    while worker.w.lm_identity is not None and time.monotonic() < deadline:
+    while not worker.nixl.notifs and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert worker.w.lm_identity is None and worker.w.nixl.connected == []
-
-
-def test_a_slow_write_post_warns_once_about_the_transport(monkeypatch):
-    import gllm.engine.encoder_worker as ew
-
-    warnings = []
-    monkeypatch.setattr(ew.logger, "warning", warnings.append)
-    monkeypatch.setenv("UCX_TLS", "cuda_ipc,cuda_copy,tcp,sm")
-    w = SimpleNamespace(encoder_id="t", slow_post_s=0.05, warned_slow_post=False)
-    EncoderWorker._check_post_time(w, 0.001, 1 << 20)
-    assert warnings == []
-    EncoderWorker._check_post_time(w, 0.5, 150 << 20)
-    EncoderWorker._check_post_time(w, 0.5, 150 << 20)
-    assert len(warnings) == 1
-    assert "150 MiB" in warnings[0] and "500 ms" in warnings[0] and "tcp" in warnings[0]
+    assert worker.nixl.notifs and worker.nixl.connected == []

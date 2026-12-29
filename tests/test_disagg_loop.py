@@ -17,7 +17,6 @@ import pytest
 import zmq
 
 import frontend_wire
-from gllm.disagg import protocol
 from gllm._worker import EngineCore, FirstStage, Pull, Push
 from gllm.disagg.lm_manager import start_control_plane
 from gllm.runtime.core_plan import Plan
@@ -201,12 +200,12 @@ def _finished(lm):
 
 def test_an_image_request_runs_on_every_tp_rank(lm):
     lm.front.send(_message(5, [1, IMAGE, 2], [("image", "data:image/png;base64,AA==")]))
-    job = protocol.decode_job(lm.job())
-    assert (job.seq_id, job.item_idx, job.content) == (5, 0, "data:image/png;base64,AA==")
-    # Written into every rank's arena.
-    assert job.dst_regions == [protocol.Region(f"lm-tp{i}", 1 << 40, 1 << 20, i) for i in (0, 1)]
-    assert (job.dst_page_stride, job.dst_rows_per_page) == (4096, 4)
-    assert job.lm_meta_addr == lm.ctl.meta_addr and job.lm_agent_names == ["lm-tp0", "lm-tp1"]
+    # Its rows are written into every rank's arena.
+    assert msgspec.msgpack.decode(lm.job()) == [
+        "job", 5, 0, "image", "data:image/png;base64,AA==",
+        [[f"lm-tp{i}", 1 << 40, 1 << 20, i] for i in (0, 1)], 4096, 4,
+        lm.ctl.meta_addr, ["lm-tp0", "lm-tp1"],
+    ]
     assert lm.agent.connected == [b"enc-meta"]
 
     # A text request runs meanwhile.
