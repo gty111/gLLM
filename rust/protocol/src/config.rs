@@ -299,7 +299,7 @@ impl EngineConfig {
         let ensure = |ok: bool, message: &str| if ok { Ok(()) } else { Err(message.to_owned()) };
         ensure(self.node_rank < self.nnodes, "--node-rank must be below --nnodes")?;
         let world = self.tp_size * self.pp_size * self.dp_size;
-        if world % self.nnodes != 0 {
+        if !world.is_multiple_of(self.nnodes) {
             return Err(format!("{world} ranks (pp x dp x tp) do not split evenly over {} nodes", self.nnodes));
         }
         ensure(
@@ -323,9 +323,13 @@ impl EngineConfig {
             self.speculative_num_draft_tokens.is_none() || !off,
             "--speculative-num-draft-tokens requires an enabled speculative backend",
         )?;
+        let conflict = match backend {
+            Some("none" | "dspark") => self.mtp_enabled == Switch::On,
+            Some("mtp") => self.mtp_enabled == Switch::Off,
+            _ => false,
+        };
         ensure(
-            !(matches!(backend, Some("none" | "dspark")) && self.mtp_enabled == Switch::On)
-                && !(backend == Some("mtp") && self.mtp_enabled == Switch::Off),
+            !conflict,
             "--speculative-backend conflicts with --mtp-enabled",
         )?;
         if backend != Some("dspark") {
