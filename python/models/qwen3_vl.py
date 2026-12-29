@@ -60,7 +60,7 @@ class Qwen3_VisionTransformer(VisionTransformerBase):
     """Every block attends within a frame. The output of ``deepstack_visual_indexes``
     blocks is merged too, and follows the last block's in each row."""
 
-    ACTIVATIONS = {"silu": F.silu, "gelu_pytorch_tanh": F.gelu}
+    ACTIVATIONS = {"silu": F.silu, "gelu_pytorch_tanh": partial(F.gelu, approximate="tanh")}
 
     def __init__(self, vision_config, norm_eps: float, quant_config, attention_backend: str):
         super().__init__(vision_config, attention_backend, patch_bias=True)
