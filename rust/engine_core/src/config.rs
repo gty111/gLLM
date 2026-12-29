@@ -98,6 +98,11 @@ impl Config {
         self.spec_k > 0 && self.pp_size > 1
     }
 
+    /// Query tokens of a verify row, 1 without speculation.
+    pub fn verify_width(&self) -> usize {
+        1 + self.spec_k
+    }
+
     /// Groups the running requests are split into, each launched as a step
     /// of its own.
     pub fn cohorts(&self) -> usize {
@@ -109,7 +114,7 @@ impl Config {
     /// Query tokens reserved per decode row for `num_decode` rows: the
     /// verify window when such a batch may speculate, else one.
     pub fn reservation_width(&self, num_decode: usize) -> usize {
-        let width = 1 + self.spec_k;
+        let width = self.verify_width();
         if self.spec_k == 0
             || num_decode == 0
             || (self.spec_max_batch > 0 && num_decode > self.spec_max_batch)

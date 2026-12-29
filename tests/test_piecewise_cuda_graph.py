@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import gllm.runtime.model_runner as model_runner_module
-from gllm.runtime.dp_step import DraftGraph, ReplicaStep, filler_step
+from gllm.runtime.dp_step import DraftGraph, ReplicaStep
 from gllm.runtime.graph_capture import GraphBuckets, GraphRecording, PausedGC
 from gllm.runtime.mixed_graph import MixedGraphLayout
 from gllm.runtime.model_runner import ModelRunner
@@ -279,8 +279,10 @@ def test_dp_replicas_speculate_on_graphs_they_all_hold():
     prompt = ReplicaStep(20, prefills=1)
 
     def plan(*steps):
-        # An idle replica runs what fits next to the others.
-        steps = [step or filler_step([s for s in steps if s], mr.verify_width) for step in steps]
+        # An idle replica runs what fits next to the others (``fill`` in
+        # rust/worker/src/first_stage.rs).
+        verifies = any(s.verifies or s.prefills for s in steps if s)
+        steps = [step or (ReplicaStep(1 + k, verifies=1) if verifies else decode(1)) for step in steps]
         planned = mr.plan_dp_step(steps)
         assert planned == mr.plan_dp_step(steps[::-1])._replace(steps=planned.steps)
         return planned.drafts, planned.target

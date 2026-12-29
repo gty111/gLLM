@@ -365,8 +365,8 @@ class PlanStaging:
 
 
 def shared_host_plan_staging(memory_manager, device) -> PlanStaging:
-    """One :class:`PlanStaging` per memory manager for steps built on the
-    host (the engine core's ``encode_host_rows``), apart from the engine core's ring."""
+    """One :class:`PlanStaging` per memory manager for the steps
+    the engine core does not plan, apart from the ring of those it does."""
     staging = getattr(memory_manager, "_host_plan_staging", None)
     if staging is None:
         staging = PlanStaging(device)

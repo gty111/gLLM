@@ -63,87 +63,58 @@ def test_plan_rejects_nonuniform_attention_fast_prefix():
         raise AssertionError("nonuniform attention prefix was accepted")
 
 
-def test_host_rows_encode_as_a_staged_plan():
-    from types import SimpleNamespace
-
-    import numpy as np
-    import torch
-
-    from gllm._worker import encode_host_rows
-    from gllm.runtime.core_plan import DeviceStep, Plan
-
-    ctx, table, pages = [4, 0, 9], [7, 2, 5], [1, 1, 2]
-    ids = [[11], [21, 22, 23], [31, 32]]
-    seqs = [SimpleNamespace(temperature=0.0, top_p=1.0, top_k=-1),
-            SimpleNamespace(temperature=0.7, top_p=0.9, top_k=20, repetition_penalty=1.2),
-            SimpleNamespace(temperature=1.3, top_p=0.5, top_k=-1)]
-    words = lambda xs: np.asarray(xs, dtype=np.int64).tobytes()
-    plan = Plan(encode_host_rows(seqs, ctx, ids, vocab_size=1000,
-                                 layout=(words(table), words(pages), b"")))
-    assert plan.staged and plan.num_rows == 3 and plan.num_decode == 0
-    assert plan.meta[:, 2].tolist() == [0, 1, 4]
-    assert plan.meta[:, [0, 1, 3, 4]].tolist() == [list(r) for r in zip(ctx, [1, 3, 2], table, pages)]
-    assert plan.ids.tolist() == [t for row in ids for t in row]
-    sampling = plan.sampling
-    # Temperature 0 is greedy at temperature 1; top-k -1 is the vocabulary.
-    assert sampling[0:3].view(np.float32).tolist() == np.float32([1.0, 0.7, 1.3]).tolist()
-    assert sampling[3:6].view(np.float32).tolist() == np.float32([1.0, 0.9, 0.5]).tolist()
-    assert sampling[6:9].tolist() == [1, 20, 1000]
-    assert plan.penalty.tolist() == np.float32([1.0, 1.2, 1.0]).tolist()
-    assert plan.penalty_row.tolist() == [0, 0, 0]
-    assert plan.view("next").tolist() == [-1] * 3
-    step = DeviceStep(plan, torch.from_numpy(plan.words.copy()))
-    assert step.writes is None
-    assert step.query_start.tolist() == [0, 1, 4, 6]
-    assert step.sampling[6:9].tolist() == [1, 20, 1000]
-    # The runner's host lengths: ctx, qlen, pages, seq lens, query starts,
-    # then the longest sequence and query and the page-table width.
-    assert plan.lens.dtype == np.int32
-    assert plan.lens.tolist() == [4, 0, 9, 1, 3, 2, 1, 1, 2, 5, 3, 11, 0, 1, 4, 6, 11, 3, 2]
-
-
-def test_host_rows_default_to_the_dummy_row():
-    from types import SimpleNamespace
-
-    from gllm._worker import encode_host_rows
-    from gllm.runtime.core_plan import Plan
-
-    seqs = [SimpleNamespace(temperature=0.0, top_p=1.0, top_k=-1)] * 3
-    plan = Plan(encode_host_rows(seqs, [0, 15, 40], [[1] * 5, [1], [1] * 3], vocab_size=8,
-                                 dummy_row=9, page_size=16, max_pages=2, state_width=2))
-    assert plan.meta[:, 3].tolist() == [9, 9, 9]
-    # Pages the context and query span, at least 1 and at most the table's.
-    assert plan.meta[:, 4].tolist() == [1, 1, 2]
-    assert plan.state.tolist() == [[0, 0]] * 3
-
-
-def test_host_rows_carry_their_snapshot_work():
+def test_the_tests_encode_steps_as_rust_does():
+    """``encode_rows``, which stages the made-up requests of other tests, and
+    Rust agree word for word on the steps Rust encodes without a core."""
     from types import SimpleNamespace
 
     import numpy as np
 
-    from gllm._worker import encode_host_rows
-    from gllm.runtime.core_plan import Plan
+    from gllm._worker import draft_step, padding_step
+    from staged_steps import RowLayout, encode_rows, pack_sampling
 
-    seqs = [SimpleNamespace(temperature=0.0, top_p=1.0, top_k=-1)] * 3
-    state = np.asarray([[7, 70], [8, 80], [9, 90]], dtype=np.int64)
-    words = lambda xs: np.asarray(xs, dtype=np.int64).tobytes()
+    greedy = SimpleNamespace(temperature=0.0, top_p=1.0, top_k=-1)
+
+    def check(encoded, ctx, ids, layout, **kwargs):
+        words = encode_rows(ctx, ids, layout, pack_sampling([greedy] * len(ctx), 8), **kwargs)
+        assert np.frombuffer(encoded, dtype=np.int64).tolist() == words.tolist()
+
+    # Every row reads row 9, as many pages as it spans and at most 2.
+    for state in (0, 1, 3):
+        layout = RowLayout([9] * 4, [1, 1, 2, 2], np.zeros((4, state)))
+        for width in (1, 4):
+            encoded = padding_step(2, width, [20, 40], row=9, page_size=16, max_pages=2, state_width=state)
+            check(encoded, [1, 1, 0, 0], [[1] * width] * 2 + [[1] * 20, [1] * 40], layout,
+                  num_decode=2, decode_width=width)
+    blocks = np.asarray([[5, 50], [6, 60]])
+    check(draft_step([4, 20], [7, 2], [1, 2], blocks.reshape(-1).tolist()), [4, 20], [[1], [1]],
+          RowLayout([7, 2], [1, 2], blocks), num_decode=2)
+    for bad in ((1, 0, []), (1, 1, [0])):
+        with pytest.raises(ValueError, match="empty"):
+            padding_step(*bad, row=9, page_size=16, max_pages=2, state_width=0)
+
+
+def test_a_step_carries_its_snapshot_work():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from gllm.runtime.core_plan import Plan
+    from staged_steps import RowLayout, encode_rows, pack_sampling
+
+    sampling = pack_sampling([SimpleNamespace(temperature=0.0, top_p=1.0, top_k=-1)] * 3, 8)
+    rows = [0, 16, 4], [[1] * 32, [1] * 40, [1]]
+    layout = RowLayout([0, 1, 2], [2, 4, 1], np.asarray([[7, 70], [8, 80], [9, 90]]))
     # Row 0 snapshots at its end, row 1 inside the row, row 2 not at all.
-    plan = Plan(encode_host_rows(
-        seqs, [0, 16, 4], [[1] * 32, [1] * 40, [1]], vocab_size=8,
-        layout=(words([0, 1, 2]), words([2, 4, 1]), state.tobytes()), state_width=2,
-        snapshots=([3, 5, -1], [32, 48, 0])))
+    plan = Plan(None, encode_rows(*rows, layout, sampling, snapshots=([3, 5, -1], [32, 48, 0])))
     assert plan.ssm.tolist() == [[0, 1, 1], [3, -1, -1]]
-    checkpoints, rows, src, dst = plan.ssm_rows()
+    checkpoints, at, src, dst = plan.ssm_rows()
     assert checkpoints.dtype == np.int32
     assert checkpoints.tolist() == [[-1, -1], [32, 5], [-1, -1]]
-    assert (rows.tolist(), src.tolist(), dst.tolist()) == ([0], [7], [3])
+    assert (at.tolist(), src.tolist(), dst.tolist()) == ([0], [7], [3])
     # Without snapshots: no checkpoints and no copies.
-    plan = Plan(encode_host_rows(
-        seqs, [0, 16, 4], [[1] * 32, [1] * 40, [1]], vocab_size=8,
-        layout=(words([0, 1, 2]), words([2, 4, 1]), state.tobytes()), state_width=2))
-    checkpoints, rows, src, dst = plan.ssm_rows()
-    assert checkpoints is None and rows.size == src.size == dst.size == 0
+    checkpoints, at, src, dst = Plan(None, encode_rows(*rows, layout, sampling)).ssm_rows()
+    assert checkpoints is None and at.size == src.size == dst.size == 0
 
 
 def test_mla_context_chunks_match_the_torch_reference():

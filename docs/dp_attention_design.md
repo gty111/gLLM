@@ -125,18 +125,11 @@ Engine flag: `--dp N` (see `rust/protocol/src/config.rs`). World size is
 Because each replica schedules *independently*, at any step some replicas may have
 work and others may be idle. But the MoE runs collectives over the DP/EP group, so
 **all replicas must enter — and skip — the forward together**. This is enforced by a
-single unconditional all-gather every iteration (`Worker.dp_join`):
-
-```python
-# python/workers/worker.py
-rows, all_idle = dp_all_gather_rows(step, idle)  # over _DP_GROUP
-busy = [ReplicaStep(*row) for row in rows if row[0]]
-if not busy:
-    return None, all_idle       # every replica idle → all skip in unison
-# An idle replica rides along with a one-row filler.
-filler = filler_step(busy, self.model_runner.verify_width)
-return [row if row[0] else filler for row in rows], all_idle
-```
+single unconditional all-gather every iteration (`Worker.dp_join`),
+joined by the worker loop (`join` in `rust/worker/src/first_stage.rs`). If every replica is
+idle, all of them skip the forward in unison. Otherwise an idle replica rides along
+with a filler of one row that the others' graphs take (`fill`), staged by
+`InputData.stage_padding`.
 
 `dp_all_gather_rows` (in `parallel_state.py`) all-gathers each replica's
 `ReplicaStep` (its tokens; its decode, verify and prefill rows; the rows it drafts

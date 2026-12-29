@@ -39,7 +39,6 @@ from gllm.distributed.parallel_state import (
     warmup_pp_communicators,
 )
 from gllm.runtime.config import EngineConfig
-from gllm.runtime.dp_step import ReplicaStep, filler_step
 from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
 
@@ -411,22 +410,16 @@ class Worker(TorchProfilerMixin):
         EP MoE layers gather inputs and reduce outputs across replicas,
         so all replicas must enter -- and stay in -- the forward
         together. We enforce that with a single unconditional all-gather of
-        what each replica runs (a :class:`ReplicaStep`), once per iteration.
+        what each replica runs (a :class:`~gllm.runtime.dp_step.ReplicaStep`), once per iteration.
 
         ``idle`` marks a replica with nothing left to run (see
-        ``dp_all_gather_rows``). Returns ``(steps, all_idle)``: ``steps`` is
-        every replica's step, or ``None`` when no replica has tokens -- the
-        caller then skips the forward in unison (a lone MoE collective would
-        hang). A replica without work runs a filler step and counts as such.
-        Every rank decides from these same steps how they run
-        (``ModelRunner.plan_dp_step``).
+        ``dp_all_gather_rows``). Returns every replica's step and whether all
+        of them are idle. From these the loop (``rust/worker``) picks what a
+        replica without work runs next to the others, or that all skip the
+        forward in unison (a lone MoE collective would hang), and every rank
+        how they run (``ModelRunner.plan_dp_step``).
         """
-        rows, all_idle = dp_all_gather_rows(step, idle)
-        busy = [ReplicaStep(*row) for row in rows if row[0]]
-        if not busy:
-            return None, all_idle
-        filler = filler_step(busy, self.model_runner.verify_width)
-        return [row if row[0] else filler for row in rows], all_idle
+        return dp_all_gather_rows(step, idle)
 
     def handle_keyboardInterrupt(self):
         # Same rationale as ``handle_exception``: on shutdown do not call the

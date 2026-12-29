@@ -65,15 +65,6 @@ class DpPlan(NamedTuple):
     target: Optional[TargetGraph]
 
 
-def filler_step(steps, width: int) -> ReplicaStep:
-    """What an idle replica runs next to ``steps``: a verify row of ``width``
-    tokens (1 without speculation), the only fixed-width row the graphs of
-    verify and mixed steps take, or a decode row if the others only decode."""
-    if width > 1 and any(step.verifies or step.prefills for step in steps):
-        return ReplicaStep(width, verifies=1)
-    return ReplicaStep(1, decodes=1)
-
-
 class DpStepMixin:
     """Choosing and entering the graphs all replicas replay."""
 
@@ -163,7 +154,6 @@ class DpStepMixin:
         """Join a step of the other replicas without a request of this one:
         ``own``, one row on the dummy page, whose output nobody samples.
         Returns the event after it."""
-        verify, data = own.verifies > 0, self.input_data
         default_stream, done = torch.cuda.current_stream(), torch.cuda.Event()
         with torch.cuda.stream(self.forward_stream):
             self.forward_stream.wait_stream(default_stream)
@@ -172,10 +162,7 @@ class DpStepMixin:
             if plan.target is not None and plan.target.kind == "verify":
                 self._stage_padding_verify(plan.target.bucket)
             else:
-                rows = self._create_dummy_verify_seqs(1, own.tokens) if verify else (
-                    self.create_dummy_seqs(1))
-                data.stage_sequences(*rows, num_decodes=int(not verify),
-                                     num_mtp_verify_rows=int(verify))
+                self.input_data.stage_padding(decodes=1, width=own.tokens)
                 self.prepare_input()
             if not is_first_pp_rank():
                 recv_pp_data_async(get_last_pp_rank(), own.tokens, self.input_hidden_states,

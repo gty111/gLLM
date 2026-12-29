@@ -25,7 +25,6 @@ from gllm.distributed.parallel_state import (
 )
 from gllm.runtime.graph_capture import capture_sizes_progress
 from gllm.runtime.input_kernels import RowField
-from gllm._worker import Request
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
 from gllm.layers.sampling_kernels import (
     ProposalDist,
@@ -557,21 +556,6 @@ class MtpMixin:
             del probs, cutoff, mass, greedy_ids
         return accepted, tokens
 
-    def _create_dummy_verify_seqs(self, nd: int, qlen: int, ctx: int = 1):
-        """``(seqs, rows)`` of ``nd`` dummy MTP-verify rows (each: ``ctx``
-        cached + ``qlen`` new).
-
-        Host staging puts every dummy row on the page table's dummy row and
-        its state on the padding block 0, so all KV reads and writes land
-        there harmlessly; staged as verify rows they build the uniform 1+k
-        shape the captured graph expects.
-        """
-        seqs = [
-            Request(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
-            for i in range(nd)
-        ]
-        return seqs, ([ctx] * nd, [[1] * qlen] * nd)
-
     def _verify_capture_sizes(self) -> List[int]:
         """Decode buckets that get a verify graph.
 
@@ -616,8 +600,8 @@ class MtpMixin:
                 self.forward()
                 self._capture_verify_head_kv(bucket, qlen)
 
-            self.input_data.stage_and_set_input(
-                *self._create_dummy_verify_seqs(bucket, qlen), num_mtp_verify_rows=bucket)
+            self.input_data.stage_padding(decodes=bucket, width=qlen)
+            self.input_data.copy_to_input_buffer()
             if is_dp_attn():
                 self._set_dp_capture(bucket * qlen)
             for graphs, direct_prefix in graph_sets:

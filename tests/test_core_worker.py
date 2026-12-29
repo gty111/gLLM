@@ -95,12 +95,6 @@ class _InputData:
                 assert i >= num_decodes, "a decode row takes a snapshot"
                 self.ssm_snapshot_write_slot_per_seq_cpu[i] = block
 
-    def stage_sequences(self, seqs, rows, *, num_decodes, stream):
-        """A DP filler, on the dummy page."""
-        self.seqs, self.staged = list(seqs), True
-        for seq in seqs:
-            self.page_tables.pages[seq.seq_id] = [self.memory_manager.dummy_page]
-
 
 class _Tables:
     """The device page table on the host, written only by the plans'
