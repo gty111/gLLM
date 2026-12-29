@@ -680,6 +680,11 @@ class ModelLoader:
             backend = getattr(quant_method, "backend", None)
             if backend is not None:
                 moe_backends[backend] = moe_backends.get(backend, 0) + 1
+        # Tensors derived from a layer's final weights.
+        for module in model.modules():
+            derive = getattr(module, "derive_weights", None)
+            if derive is not None:
+                derive()
         if moe_backends:
             summary = ", ".join(
                 f"{backend}={count}" for backend, count in sorted(moe_backends.items())

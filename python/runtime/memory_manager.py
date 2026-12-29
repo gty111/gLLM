@@ -1,3 +1,4 @@
+from math import lcm
 from typing import Dict, Optional
 
 import torch
@@ -515,11 +516,19 @@ class MemoryManager:
                         (self.num_layers, self.page_size * index_fp8_bytes),
                     )
                 )
+        row = None
         if self.kv_layer_rows_aligned and self.dsv4_kv_cache_config is None:
             # K and V banks start at multiples of one layer's page (row); a
             # trailing pad makes the entry a multiple too, so row r of layer l
             # in entry p is row ``p * rows_per_entry + l`` of a row view.
             row = self.page_size * self.kv_head_num * self.kv_head_dim * get_dtype_bytes(self.kv_dtype)
+        elif self.use_mla and self.index_head_dim > 0 and self.dsv4_kv_cache_config is None:
+            # The sparse MLA kernels index a layer's latents as rows of one
+            # array, so its pages must lie a whole number of latents apart
+            # (see ``MLAAttention._latent_rows``).
+            latent = tensors[0]
+            row = lcm(16, latent.shape[-1] * get_dtype_bytes(latent.dtype))
+        if row is not None:
             used = CacheLayout("kv_cache", tuple(tensors)).entry_bytes
             pad = -used % row
             if pad:
@@ -585,14 +594,13 @@ class MemoryManager:
         head). The paged cache is ``[num_pages, page_size, index_head_dim]``;
         ``slot_mapping_tensor`` gives the flattened ``page*page_size + offset``
         slot for each token, identical to the MLA latent's slot mapping. A plain
-        indexed scatter into the flattened (num_slots, dim) view is enough here
-        -- the indexer is not the throughput bottleneck and this keeps the write
-        dtype-agnostic and kernel-free.
+        indexed scatter is enough here -- the indexer is not the throughput
+        bottleneck and this keeps the write dtype-agnostic and kernel-free.
         """
         cache = self.segment.index_k_cache[layer_idx]
-        num_pages, page_size, dim = cache.shape
-        flat = cache.view(num_pages * page_size, dim)
-        flat[slot_mapping_tensor] = index_k.to(flat.dtype)
+        page_size = cache.shape[1]
+        cache[slot_mapping_tensor // page_size, slot_mapping_tensor % page_size] = (
+            index_k.to(cache.dtype))
 
     def store_index_k_fp8(
         self,

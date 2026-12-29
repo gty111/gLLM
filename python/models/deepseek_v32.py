@@ -291,8 +291,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         prefill = meta.prefill
         seg = input_data.memory_manager.segment
         index_cache = seg.index_k_cache[self.layer_id]  # [pages, page_sz, D]
-        pages, page_sz, dim = index_cache.shape
-        flat = index_cache.view(pages * page_sz, dim)  # [num_slots, D]
+        page_sz = index_cache.shape[1]
 
         block_table = prefill.block_table  # [num_prefills, max_blocks]
         # [num_prefills + 1], [num_prefills], [num_prefills]; synced once per forward.
@@ -302,7 +301,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         num_prefill_tokens = q_idx.shape[0]
         topk = self.indexer.index_topk
         scale = self.indexer.softmax_scale
-        device = flat.device
+        device = index_cache.device
         hdim = q_idx.shape[-1]
 
         out = q_idx.new_full((num_prefill_tokens, topk), -1, dtype=torch.int32)
@@ -329,7 +328,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
             posk = torch.arange(seq_len, device=device)
             blk = block_table[i, posk // page_sz]
             seq_slots = (blk * page_sz + (posk % page_sz)).to(torch.int64)  # [seq_len]
-            k_bf16 = flat[seq_slots]  # [seq_len, D]
+            k_bf16 = index_cache[blk, posk % page_sz]  # [seq_len, D]
 
             q_seq = q_idx[q0:q1]  # [qlen, n_heads, D]
             w_seq = weights[q0:q1]  # [qlen, n_heads]
@@ -350,6 +349,9 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
                 w_folded.contiguous(),
                 ks, ke, clean_logits=False,
             )  # [qlen, seq_len]
+            # The kernel leaves the scores past a query's bound unwritten; they
+            # must not take places of the top-k.
+            logits = logits.masked_fill(posk >= ke.unsqueeze(1), float("-inf"))
 
             k_sel = min(topk, seq_len)
             sel = logits.topk(k_sel, dim=-1).indices  # [qlen, k_sel] positions

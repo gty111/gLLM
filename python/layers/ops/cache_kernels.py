@@ -350,7 +350,7 @@ def concat_and_cache_mla_fp8(
         f"fp8 MLA cache last dim {dim_q} != expected "
         f"{kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2}"
     )
-    cache_stride_block = block_size * dim_q  # bytes per block (fp8 = 1 byte)
+    cache_stride_block = fp8_cache.stride(0)  # bytes per block (fp8 = 1 byte)
 
     _concat_and_cache_mla_fp8_kernel[(num_tokens,)](
         kv_c,
@@ -411,7 +411,7 @@ def _gather_and_dequant_mla_fp8_kernel(
     block_offset = actual_pos % block_size
     physical_block = tl.load(
         block_table_ptr + batch_idx * block_table_stride + block_idx_in_table
-    )
+    ).to(tl.int64)  # page * page stride overflows int32 in large caches
 
     dim_q = kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2
     row = physical_block * cache_stride_block + block_offset * dim_q
@@ -466,8 +466,7 @@ def gather_and_dequant_mla_fp8(
         f"{kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2}"
     )
     assert dst.shape[-1] == kv_lora_rank + qk_rope_head_dim
-    # Bytes per block: fp8 element == 1 byte, and the cache is
-    # [num_blocks, block_size, 1, dim_q] so stride(0) == block_size * dim_q.
+    # Bytes from one block of the layer to the next (fp8 = 1 byte).
     cache_stride_block = src_cache.stride(0)
 
     max_seq_len = int((cu_seq_lens[1:] - cu_seq_lens[:-1]).max().item())
@@ -491,22 +490,19 @@ def gather_and_dequant_mla_fp8(
     )
 
 
-# Dequantizes ONLY the physical
-# slots listed in ``slot_ids`` (the unique slots the DSA prefill top-k actually
-# references) into a full-width ``[num_slots, dim]`` bf16 buffer. Unreferenced
-# rows are left uninitialized -- the sparse kernel never reads them -- so absolute
-# physical slots still index the output directly (NO index remapping needed),
-# while the dequant compute scales with the referenced-slot count, not the whole
-# cache. One program per referenced slot.
+# Dequantizes only the physical slots listed in ``slot_ids`` (the ones a DSA
+# prefill's top-k names), one row each, so that the cost follows their count and
+# not the size of the cache. One program per slot.
 
 
 @triton.jit
 def _dequant_mla_fp8_slots_kernel(
-    src_ptr,           # [num_slots, dim_q] float8_e4m3fn
-    dst_ptr,           # [num_slots, kv_lora_rank + qk_rope_head_dim] bf16
-    slot_ids_ptr,      # [num_ref] int32 physical slots to dequant
-    src_stride,
+    src_ptr,           # [num_blocks, block_size, 1, dim_q] float8_e4m3fn
+    dst_ptr,           # [num_ref, kv_lora_rank + qk_rope_head_dim] bf16
+    slot_ids_ptr,      # [num_ref] int64 physical slots to dequant
+    cache_stride_block,
     dst_stride,
+    block_size: tl.constexpr,
     kv_lora_rank: tl.constexpr,
     qk_rope_head_dim: tl.constexpr,
     tile_size: tl.constexpr,
@@ -514,10 +510,9 @@ def _dequant_mla_fp8_slots_kernel(
 ):
     i = tl.program_id(0)
     slot = tl.load(slot_ids_ptr + i)
-    if slot < 0:
-        return
-    row = slot * src_stride
-    dst_row = slot * dst_stride
+    dim_q = kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2
+    row = slot // block_size * cache_stride_block + slot % block_size * dim_q
+    dst_row = i * dst_stride
 
     for t in tl.static_range(num_tiles):
         offs = t * tile_size + tl.arange(0, tile_size)
@@ -541,38 +536,31 @@ def _dequant_mla_fp8_slots_kernel(
 
 def dequant_mla_fp8_slots(
     src_cache: torch.Tensor,   # [num_blocks, block_size, 1, dim_q] float8_e4m3fn
-    slot_ids: torch.Tensor,    # [num_ref] int32/int64 physical slots (>=0)
+    slot_ids: torch.Tensor,    # [num_ref] physical slots (>=0)
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     tile_size: int = 128,
 ) -> torch.Tensor:
-    """Dequant only ``slot_ids`` of the FP8-packed MLA cache -> flat bf16 buffer.
-
-    Unlike :func:`gather_and_dequant_mla_fp8`, which packs a batch's sequences
-    contiguously, this keeps the physical slot order and fills only the rows (the
-    DSA prefill top-k's unique slots), so dequant cost scales with usage not
-    cache size. Returns ``[num_slots, kv_lora_rank + qk_rope_head_dim]`` bf16;
-    absolute physical slots index it directly (unreferenced rows are never read).
-    """
+    """Dequantize the tokens in ``slot_ids`` of the FP8-packed MLA cache:
+    ``[num_ref, kv_lora_rank + qk_rope_head_dim]`` bf16, in their order."""
     assert kv_lora_rank % tile_size == 0
     num_tiles = kv_lora_rank // tile_size
     dim_q = src_cache.shape[-1]
     assert dim_q == kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2
-    src = src_cache.reshape(-1, dim_q)  # [num_slots, dim_q]
-    num_slots = src.shape[0]
-    slot_ids = slot_ids.to(torch.int32).contiguous()
+    slot_ids = slot_ids.to(torch.int64).contiguous()
     dst = torch.empty(
-        (num_slots, kv_lora_rank + qk_rope_head_dim),
+        (slot_ids.numel(), kv_lora_rank + qk_rope_head_dim),
         dtype=torch.bfloat16,
         device=src_cache.device,
     )
     if slot_ids.numel() > 0:
         _dequant_mla_fp8_slots_kernel[(slot_ids.numel(),)](
-            src,
+            src_cache,
             dst,
             slot_ids,
-            src.stride(0),
+            src_cache.stride(0),
             dst.stride(0),
+            block_size=src_cache.shape[1],
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
             tile_size=tile_size,
@@ -711,7 +699,7 @@ def _gather_and_maybe_dequant_cache_kernel(
 
     physical_block = tl.load(
         block_table_ptr + batch_idx * block_table_stride + block_idx_in_table
-    )
+    ).to(tl.int64)  # page * page stride overflows int32 in large caches
 
     dim_offs = tl.arange(0, BLOCK_D)
     dim_mask = dim_offs < total_dim
