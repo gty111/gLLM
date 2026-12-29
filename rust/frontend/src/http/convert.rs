@@ -6,7 +6,7 @@ use vllm_engine_core_client::protocol::structured_outputs::{
     StructuredOutputConstraint, StructuredOutputsParams,
 };
 
-use super::ApiError;
+use super::{ApiError, constraint};
 use super::types::Sampling;
 
 /// Accepted for compatibility and ignored.
@@ -65,14 +65,17 @@ pub fn response_format(value: Option<&Value>) -> Result<Option<StructuredOutputs
         Some("json_object") => StructuredOutputConstraint::JsonObject,
         Some("json_schema") => {
             let spec = &fmt["json_schema"];
-            let schema = spec.get("schema").or_else(|| spec.get("json_schema")).cloned();
-            StructuredOutputConstraint::Json(schema.unwrap_or_else(|| serde_json::json!({})))
+            let schema = spec.get("schema").or_else(|| spec.get("json_schema")).unwrap_or(&Value::Null);
+            let strict = match &spec["strict"] {
+                Value::Null => false,
+                Value::Bool(strict) => *strict,
+                _ => return Err(invalid("strict must be a boolean.", param)),
+            };
+            constraint::check_schema(schema, strict).map_err(|e| invalid(e, param))?;
+            StructuredOutputConstraint::Json(schema.clone())
         }
         Some("structural_tag") => {
-            let mut tag = fmt.clone();
-            if let Some(obj) = tag.as_object_mut() {
-                obj.insert("type".into(), Value::String("structural_tag".into()));
-            }
+            let tag = constraint::structural_tag(fmt).map_err(|e| invalid(e, param))?;
             StructuredOutputConstraint::StructuralTag(tag.to_string())
         }
         Some(other) => return Err(invalid(format!("Unsupported response_format type `{other}`."), param)),
