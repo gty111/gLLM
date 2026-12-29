@@ -150,7 +150,7 @@ class MmMixin:
         count: their embedding rows are re-written in one fused call by
         :meth:`OverlapModelRunner._fixup_vl_decode_embeddings`.
         """
-        if num_decodes is not None and not 0 <= num_decodes <= len(seqs):
+        if num_decodes is not None and not 0 <= num_decodes < len(rows.qsl):
             raise ValueError("decode partition is outside the current batch")
         # Encoded once, by the step whose plan named them.
         encodes, self._mm_encodes = self._mm_encodes, []
@@ -252,7 +252,7 @@ class MmMixin:
         mm = ctx["mm"]
         visual = None
         if mm is None:
-            # A step built on the host: text rows only.
+            # A step without media: text rows only.
             mask = torch.isin(ids, self._mm_placeholder_ids())
             ids = ids.masked_fill(mask, 0)
             mask = torch.zeros_like(mask)

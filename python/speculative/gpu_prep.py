@@ -51,8 +51,8 @@ from gllm._worker import Request
 # ``model_runner``'s CPU builders must agree with this exactly.
 MTP_DRAFT_POS_OFFSET = -1
 
-# A CUDA-graph padding row holds what ``ModelRunner.create_dummy_seqs``'s
-# 1-token dummy row holds -- one cached token, token id 1, SSM resume
+# A CUDA-graph padding row holds what ``InputData.stage_padding``'s
+# decode row holds -- one cached token, token id 1, SSM resume
 # column 1 -- and reads one page from the page table's dummy-page row, so its
 # writes land in the reserved dummy page.
 PAD_ROW = {

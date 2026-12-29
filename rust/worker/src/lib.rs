@@ -73,10 +73,9 @@ fn _worker(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<encoder::EncoderCore>()?;
     m.add_class::<record::Request>()?;
     m.add_function(wrap_pyfunction!(record::mrope_segments, m)?)?;
-    m.add_function(wrap_pyfunction!(staging::encode_host_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(staging::padding_step, m)?)?;
     m.add_function(wrap_pyfunction!(staging::mla_context_chunks, m)?)?;
-    m.add_function(wrap_pyfunction!(staging::pack_sampling, m)?)?;
-    m.add_function(wrap_pyfunction!(staging::sampling_params, m)?)?;
+    m.add_function(wrap_pyfunction!(staging::draft_step, m)?)?;
     m.add_class::<checkpoint::Checkpoint>()?;
     m.add_class::<reasoning_guard::ReasoningGuard>()?;
     m.add_class::<disagg::DisaggControl>()?;

@@ -15,7 +15,7 @@ from uuid import uuid4
 import torch
 
 from gllm._worker import Handoff, KvTransfer, Links
-from gllm.distributed.parallel_state import get_world_size
+from gllm.distributed.parallel_state import get_world_size, is_dp_attn
 from gllm.transfer.nixl_transfer import NixlEndpoint
 from gllm.workers.core_worker import CoreWorker
 from gllm.workers.worker import Launch
@@ -76,7 +76,7 @@ class PDWorker(CoreWorker):
         off fails here and the first request does not wait for it."""
         mr = self.model_runner
         mm = mr.memory_manager
-        if (self._dp or self._pipelined or get_world_size() != 1 or mr.mtp_enabled
+        if (is_dp_attn() or self._pipelined or get_world_size() != 1 or mr.mtp_enabled
                 or mr.enable_prefix_caching or mr.use_mm or self._state_segment is not None
                 or mm.use_mla or mm.segment.index_head_dim or getattr(mr, "dspark_enabled", False)):
             raise ValueError("PD handoff requires a dedicated plain GQA worker")

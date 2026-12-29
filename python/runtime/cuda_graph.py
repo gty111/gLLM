@@ -13,12 +13,11 @@ from typing import Optional
 import torch
 from logger import logger
 
-from gllm._worker import Request
 from gllm.distributed import get_custom_allreduce
 from gllm.distributed.parallel_state import (
     DpPadding,
     get_dp_size,
-    is_dp_attn,
+    is_dp_lockstep,
     is_first_pp_rank,
     set_dp_forward_counts,
 )
@@ -167,7 +166,7 @@ class CudaGraphMixin:
         capture_ctx = car.capture() if car is not None else _nullcontext()
         pool = torch.cuda.graph_pool_handle()
         release_capture_scratch()
-        if is_dp_attn():
+        if is_dp_lockstep():
             self._dp_padding = self._make_dp_padding()
         try:
             with PausedGC(), capture_ctx, torch.cuda.stream(stream):
@@ -184,7 +183,7 @@ class CudaGraphMixin:
                 if self._piecewise_runner is not None:
                     self._capture_piecewise_graphs(pool)
         finally:
-            if is_dp_attn():
+            if is_dp_lockstep():
                 set_dp_forward_counts(None)
         stream.synchronize()
         # The graphs keep their blocks in the pool; the cached rest is one-time
@@ -217,11 +216,11 @@ class CudaGraphMixin:
         # illegal mid-capture. Run those buckets eagerly once before capture.
         warmup = fp8_backend_requires_bucket_warmup(self.model_loader.quantization_config)
         for size in capture_sizes_progress("decode", self.capture_sizes):
-            self.input_data.stage_and_set_input(
-                *self.create_dummy_seqs(size), num_decodes=size)
+            self.input_data.stage_padding(decodes=size)
+            self.input_data.copy_to_input_buffer()
             if self.uses_mrope:
                 self.input_data.set_mrope_position(torch.zeros((3, size), device="cpu"))
-            if is_dp_attn():
+            if is_dp_lockstep():
                 self._set_dp_capture(size)
             if warmup:
                 self.forward()
@@ -231,7 +230,7 @@ class CudaGraphMixin:
         """Capture every configured mixed-forward bucket during startup.
 
         Unlike decode, a piecewise graph's eager Attention/GDN breaks need real
-        metadata, so each capture uses one temporary prefill request of exactly
+        metadata, so each capture uses one padding prompt of exactly
         the bucket size. The graph-resident regions are independent of that
         request type; replay calls the eager breaks against the current mixed
         batch and its freshly prepared metadata.
@@ -243,13 +242,13 @@ class CudaGraphMixin:
         runner.mixed_graph = self._mixed_graph_layout(runner.capture_sizes[-1])
         follower = None
         for bucket in capture_sizes_progress("piecewise", runner.capture_sizes[::-1]):
-            seq = Request(1_000_000 + bucket, [1] * bucket, [], output_len=1)
             # Dynamic Attention/SSM boundaries are not executed while
             # capturing, so graph-resident regions only need a correctly
             # shaped activation. Skip token embedding, multimodal prep,
             # and backend metadata construction for the synthetic row.
-            self.input_data.stage_and_set_input([seq], ([0], [[1] * bucket]))
-            if is_dp_attn():
+            self.input_data.stage_padding(prefills=[bucket])
+            self.input_data.copy_to_input_buffer()
+            if is_dp_lockstep():
                 self._set_dp_capture(bucket)
             inputs = self._stage_inputs(bucket)
             for value in inputs:

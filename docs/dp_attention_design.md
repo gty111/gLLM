@@ -122,21 +122,21 @@ Engine flag: `--dp N` (see `rust/protocol/src/config.rs`). World size is
 
 ## 4. The per-iteration lockstep barrier
 
+Replicas depend on each other only through experts sharded across them, i.e. in a MoE
+model with `--enable-ep`. After loading, `init_dp_lockstep` checks the model for such a
+layer. Without one (a dense model, or a MoE model whose replicas each hold all experts)
+every replica serves on its own: no barrier, no filler steps, graphs chosen per replica,
+and an idle one sleeps while the others work. The rest of this section, and what §6
+says about agreeing on graphs, is about replicas in lockstep.
+
 Because each replica schedules *independently*, at any step some replicas may have
 work and others may be idle. But the MoE runs collectives over the DP/EP group, so
 **all replicas must enter — and skip — the forward together**. This is enforced by a
-single unconditional all-gather every iteration (`Worker.dp_join`):
-
-```python
-# python/workers/worker.py
-rows, all_idle = dp_all_gather_rows(step, idle)  # over _DP_GROUP
-busy = [ReplicaStep(*row) for row in rows if row[0]]
-if not busy:
-    return None, all_idle       # every replica idle → all skip in unison
-# An idle replica rides along with a one-row filler.
-filler = filler_step(busy, self.model_runner.verify_width)
-return [row if row[0] else filler for row in rows], all_idle
-```
+single unconditional all-gather every iteration (`Worker.dp_join`),
+joined by the worker loop (`join` in `rust/worker/src/first_stage.rs`). If every replica is
+idle, all of them skip the forward in unison. Otherwise an idle replica rides along
+with a filler of one row that the others' graphs take (`fill`), staged by
+`InputData.stage_padding`.
 
 `dp_all_gather_rows` (in `parallel_state.py`) all-gathers each replica's
 `ReplicaStep` (its tokens; its decode, verify and prefill rows; the rows it drafts
@@ -217,7 +217,7 @@ to check rank ownership and empty shards. Add `--pp 2` to check stage isolation.
   An idle replica's filler is then one dummy verify row. The refresh of the draft head's
   KV stops after its attention and needs no agreement. With pipeline stages the last one
   drafts after it samples, in as many chains as the replica with the most rows needs.
-  Speculation with DP needs CUDA graphs.
+  Speculation with DP and EP needs CUDA graphs.
 - **Overlap (async) scheduling.** The DP path is compatible; the per-iter barrier and
   the gathered rows flow through the same stage message (`DpStep` in
   `rust/protocol/src/stage.rs`). For `pp > 1` they ride the message to the later stages,
@@ -297,16 +297,12 @@ Scheduler stats were gated on `get_rank() == 0`, so only DP0 logged. Changed to
 
 ---
 
-## 8. Known behavior: idle busy-spin
+## 8. Idle replicas
 
-When there are no requests the workers still show ~15–30% GPU utilization. This is
-expected, not a leak: the DP path runs the unconditional `dp_all_gather_rows` barrier
-every loop iteration (a small NCCL all-gather that also spin-waits on the SM), and the
-main loop has no idle sleep (frontend poll is non-blocking). It is a coordination cost,
-not real model compute, and does not affect correctness. A future *idle-backoff*
-(sleep after N consecutive idle steps, or a lighter CPU-side idle signal) could drive
-this toward 0 at the cost of a small first-request latency bump — must preserve the DP
-lockstep invariant of §4.
+A replica that serves on its own blocks on its input when it has no work. Replicas
+in lockstep keep joining the barrier while any of them has work, and block only once a
+barrier found all of them idle; the front end then wakes every replica when a request
+arrives.
 
 ---
 

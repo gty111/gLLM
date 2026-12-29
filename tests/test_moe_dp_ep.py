@@ -149,6 +149,30 @@ def test_moe_dispatch_and_reduce_owner(monkeypatch, module, block, dp, tp, ep):
     torch.testing.assert_close(moe(x), x * (3 if stage_reduce else 1))
 
 
+@pytest.mark.parametrize("dp,ep,moe,elsewhere,lockstep", [
+    (2, True, True, False, True),
+    (2, True, False, True, True),  # experts on another pipeline stage
+    (2, True, False, False, False),  # a dense model
+    (2, False, False, False, False),  # every replica holds all experts
+    (1, True, False, False, False),
+])
+def test_only_shared_experts_need_lockstep(monkeypatch, dp, ep, moe, elsewhere, lockstep):
+    for name, value in dict(_DP_SIZE=dp, _USE_EP=ep, _PP_SIZE=2, _PP_GROUP="pp",
+                            _DP_LOCKSTEP=False).items():
+        monkeypatch.setattr(ps, name, value)
+    monkeypatch.setattr(ps.torch, "tensor", lambda data, device: torch.as_tensor(data))
+
+    def all_reduce(flag, op, group):
+        assert dp > 1 and ep and group == "pp"  # the others need no collective
+        flag.clamp_(min=int(elsewhere))
+
+    monkeypatch.setattr(ps.dist, "all_reduce", all_reduce)
+    model = nn.Sequential(nn.Identity(), nn.Identity())
+    model[1].use_dp_ep = moe
+    ps.init_dp_lockstep(model)
+    assert ps.is_dp_lockstep() == lockstep
+
+
 @pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("tp_rank", [0, 1])
 def test_dp_ep_topology_and_tp_expert_loading(monkeypatch, ep, tp_rank):

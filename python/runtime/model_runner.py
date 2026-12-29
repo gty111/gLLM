@@ -9,6 +9,7 @@ from logger import logger
 from gllm.distributed.parallel_state import (
     get_tp_rank,
     get_tp_size,
+    init_dp_lockstep,
     is_first_pp_rank,
     is_last_pp_rank,
 )
@@ -36,7 +37,6 @@ from gllm.runtime.model_loader import (
     ModelLoader, check_vision_attention_backend, load_dspark_draft,
     propagate_serving_config, resolve_vision_attention_backend,
 )
-from gllm._worker import Request
 from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp import MtpMixin
 from gllm.structured_output import Grammars
@@ -197,9 +197,9 @@ class ModelRunner(
         # The process groups do not exist yet: only the config knows the stages.
         self.mtp_ahead = bool(resolved_mtp_enabled and config.pp_size > 1)
         if (resolved_mtp_enabled and config.disable_cuda_graph
-                and (config.pp_size > 1 or config.dp_size > 1)):
-            logger.info("MTP across pipeline stages or DP replicas needs CUDA graphs: "
-                        "decoding without it.")
+                and (config.pp_size > 1 or (config.dp_size > 1 and config.use_ep))):
+            logger.info("MTP across pipeline stages or DP replicas that share experts needs "
+                        "CUDA graphs: decoding without it.")
             self.mtp_ahead = False
             resolved_mtp_enabled, self.speculative_num_draft_tokens = False, 0
         self.model_loader.config.mtp_enabled = resolved_mtp_enabled
@@ -368,7 +368,7 @@ class ModelRunner(
                     candidate_backend.smoke_test(self.page_size)
             except Exception as exc:  # noqa: BLE001 - backend probe boundary
                 backend_errors[candidate] = str(exc)
-                del candidate_backend
+                candidate_backend = None
                 gc.collect()
                 torch.cuda.empty_cache()
                 continue
@@ -505,6 +505,7 @@ class ModelRunner(
         # ``gpu_memory_util`` is a share of the memory free before the weights.
         free_before_load = torch.cuda.mem_get_info()[0]
         self._load_model()
+        init_dp_lockstep(self.model)
         self._init_drafter()
         self._init_caches(free_before_load)
         self._bind_attention()
@@ -645,8 +646,7 @@ class ModelRunner(
 
     def _warm_up(self) -> None:
         """Warm up on the final cache addresses before measuring runtime headroom."""
-        _, (_, prefill_ids) = self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
-        warmup_pages = 1 + sum(-(-len(ids) // self.page_size) for ids in prefill_ids)
+        warmup_pages = 1 + sum(-(-n // self.page_size) for n in self._peak_prefills())
         if self._full_cuda_graph_on:
             warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
         self.memory_manager.init(
@@ -753,56 +753,22 @@ class ModelRunner(
             # the same positions, and its graphs read them from the buffer.
             self.input_data.set_mrope_position(self.input_data.staged_rows().positions)
 
-    def create_dummy_seqs(self, size):
-        """``(seqs, rows)`` of ``size`` dummy 1-token decode rows (graph
-        capture / bucket padding): one cached token, token id 2.
+    def _peak_prefills(self) -> list:
+        """Prompt lengths of the largest single forward the engine can issue,
+        ``max_num_batched_tokens`` tokens of prefill (the input buffers are
+        sized to exactly this).
 
-        Host staging puts every row on the page table's dummy row, so its
-        dummy KV goes to the reserved ``dummy_page``, as ``pad_for_cuda_graph``
-        does for the decode-graph padding. Any other page is unsafe: at
-        runtime it belongs to a live sequence, and at init it is an
-        unallocated page of the shared cache arena, whose frames other caches
-        (such as SSM state) may own.
+        This is the batch shape that drives peak activation memory, most of
+        all under DP attention, where the MoE runs the experts over every
+        replica's tokens: rows of one token would under-measure it, and the
+        first real prefill would run out of memory. Each prompt stays within
+        the context window, so rotary positions are valid; the peak depends on
+        the total token count, not on its split.
         """
-        seqs = [
-            Request(idx, [1, 2], [], output_len=1) for idx in range(size)
-        ]
-        return seqs, ([1] * size, [[2]] * size)
-
-    def create_dummy_prefill_seqs(self, total_tokens):
-        """``(seqs, rows)`` of a dummy *prefill* batch totalling
-        ``total_tokens`` tokens.
-
-        The largest single forward the engine can issue is a full prefill of
-        ``max_num_batched_tokens`` tokens (the input buffers are sized to
-        exactly this), so this is the batch shape that drives peak activation
-        memory. Profiling with it lets :meth:`profile_run` size the KV cache
-        from what is *actually* left after the worst-case forward.
-
-        This matters most under DP-attention + EP: the MoE ``dp_gather`` runs
-        the experts over ``dp_size x local_tokens``, so a decode-shaped dummy
-        (1 token/seq, ``max_running_seqs`` seqs) under-measures the MoE
-        activation by roughly ``max_num_batched_tokens / max_running_seqs``.
-        The profiler then over-reserves KV and the first real prefill OOMs.
-
-        Attention is skipped during profiling (the KV segment is only built in
-        ``MemoryManager.init`` afterwards -- see ``QKVAttention.forward`` /
-        ``MLAAttention.forward``), so the rows' page-table and slot indices
-        never dereference a real cache.
-        """
-        total_tokens = max(1, int(total_tokens))
-        # Cap each dummy sequence at the context window so RoPE positions stay
-        # valid; tile as many as needed (peak activation depends on the *total*
-        # token count, not how it is split across sequences).
-        per_seq = max(1, min(total_tokens, self.model_max_length))
-        seqs, ids = [], []
-        remaining = total_tokens
-        while remaining > 0:
-            length = min(per_seq, remaining)
-            seqs.append(Request(len(seqs), [1] * length, [], output_len=1))
-            ids.append([1] * length)
-            remaining -= length
-        return seqs, ([0] * len(seqs), ids)
+        total = max(1, int(self.max_num_batched_tokens))
+        longest = max(1, min(total, self.model_max_length))
+        whole, rest = divmod(total, longest)
+        return [longest] * whole + ([rest] if rest else [])
 
     def flashinfer_autotune(self):
         """Context that tunes FlashInfer kernels on the forwards run inside.
@@ -825,7 +791,7 @@ class ModelRunner(
         """Run one dummy forward at the peak batch shape.
 
         The dummy is a full prefill of ``max_num_batched_tokens`` tokens (see
-        :meth:`create_dummy_prefill_seqs`) -- the largest single forward the
+        :meth:`_peak_prefills`) -- the largest single forward the
         engine can issue -- so the memory profile captures true peak activation
         (including the DP+EP ``dp_gather`` amplification) before the KV cache is
         sized from the remainder.
@@ -836,8 +802,8 @@ class ModelRunner(
         workspace there *before* graph capture begins; the run is synchronized
         on return so all that lazy init has completed).
         """
-        self.input_data.stage_and_set_input(
-            *self.create_dummy_prefill_seqs(self.max_num_batched_tokens))
+        self.input_data.stage_padding(prefills=self._peak_prefills())
+        self.input_data.copy_to_input_buffer()
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         if self.uses_mrope:
             self.input_data.set_mrope_position(

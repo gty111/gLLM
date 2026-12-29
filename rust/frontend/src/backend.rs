@@ -642,9 +642,9 @@ impl Actor {
                     if self.pushes.is_empty() {
                         self.refuse(inputs);
                     } else {
-                        // DP replicas run every forward together, and an idle
-                        // one may be blocked waiting for input: a request
-                        // wakes them all.
+                        // DP replicas that share experts run every forward
+                        // together, and an idle one may be blocked waiting
+                        // for input: a request wakes them all.
                         let wake = self.dp_size > 1 && inputs.iter().any(|input| !input.requests.is_empty());
                         for (rank, input) in inputs.into_iter().enumerate() {
                             if wake || !input.is_empty() {
