@@ -115,7 +115,7 @@ Key accessors in `parallel_state.py`: `is_dp_attn()` (`_DP_SIZE > 1`), `get_dp_s
   `next_tokens`/`free_ids`) and keyed by `seq_id`, so ordering across replicas is
   irrelevant; the engine drains *all* queued packages each tick.
 
-Engine flag: `--dp N` (see `python/entrypoints/cli_args.py`). World size is
+Engine flag: `--dp N` (see `rust/protocol/src/config.rs`). World size is
 `pp·dp·tp`; with `--enable-ep` the experts shard across `EP = dp·tp` per stage.
 
 ---

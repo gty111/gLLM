@@ -8,13 +8,15 @@ use gllm_frontend::server::{self, EngineOptions};
 use gllm_frontend::{http, render};
 use anyhow::{Context as _, Result};
 use clap::Parser;
+use gllm_protocol::EngineConfig;
 use tracing::{error, info};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "gllm-frontend",
     about = "OpenAI-compatible server for gLLM",
-    after_help = "Engine arguments go after `--`, e.g. `gllm-frontend --model-path M -- --tp 2`."
+    after_help = "Engine arguments go after `--`, e.g. `gllm-frontend --model-path M -- --tp 2`; \
+                  `gllm-frontend --model-path M -- --help` lists them."
 )]
 struct Args {
     /// Model directory (or Hub id) served by the engine.
@@ -54,19 +56,18 @@ struct Args {
     /// chat-completions request (a JSON file) and exit; no engine is started.
     #[arg(long, hide = true)]
     render_request: Option<std::path::PathBuf>,
-    /// Engine arguments forwarded to every worker (`gllm.entrypoints.worker`).
+    /// Engine arguments (`gllm_protocol::EngineConfig`).
     #[arg(last = true)]
     engine_args: Vec<String>,
 }
 
 /// A node other than node 0: start this node's workers and supervise them
 /// until a signal or a worker exit; requests reach them from node 0.
-async fn run_headless(args: &Args) -> Result<()> {
+async fn run_headless(args: &Args, config: EngineConfig) -> Result<()> {
     let ipc_prefix = uuid::Uuid::new_v4().simple().to_string();
     let (launcher, mut engine_exit) = gllm_frontend::launcher::Launcher::new(
         args.python.clone().unwrap_or_else(server::default_python),
-        args.model_path.clone(),
-        args.engine_args.clone(),
+        config,
         ipc_prefix,
         None,
         std::time::Duration::from_secs(args.wake_timeout_s),
@@ -102,20 +103,20 @@ async fn main() -> Result<()> {
         return render::run(&args.model_path, path, server::chat_parsers(&args.model_path, args.tool_call_parser.clone(), args.reasoning_parser.clone())).await;
     }
 
-    if gllm_frontend::launcher::is_headless(&args.engine_args) {
-        return run_headless(&args).await;
+    let config = EngineConfig::from_args(&args.model_path, &args.engine_args).unwrap_or_else(|e| e.exit());
+    if config.node_rank > 0 {
+        return run_headless(&args, config).await;
     }
     // A taken port must fail now, not after the model has loaded.
     let reserved = http::reserve::Reserved::bind(&args.host, args.port).await?;
     let server::Engine { state, launcher, exited: mut engine_exit } = server::start(EngineOptions {
-        model_path: args.model_path.clone(),
+        config,
         served_model_names: args.served_model_name.clone(),
         tool_call_parser: args.tool_call_parser.clone(),
         reasoning_parser: args.reasoning_parser.clone(),
         media_arena_gb: args.media_arena_gb,
         python: args.python.clone(),
         wake_timeout: std::time::Duration::from_secs(args.wake_timeout_s),
-        engine_args: args.engine_args.clone(),
     })
     .await?;
     let app = http::router(state, args.max_request_mb << 20);

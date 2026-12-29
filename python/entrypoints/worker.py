@@ -1,12 +1,11 @@
 """One engine worker, started by the Rust front end (``gllm-frontend``, or the
 offline ``gllm.LLM`` in-process).
 
-The front end starts one process per local rank with the same engine
-arguments plus ``--worker-index`` and ``--num-workers``; on a multi-node slave
+The front end parses and checks the engine arguments and starts one process
+per local rank with the resulting configuration; on a multi-node slave
 (``--node-rank`` above 0) it starts only the workers.
-Every process builds the engine config and model runner itself, so nothing is
-pickled across a supervisor and no Python process sits between the front end
-and the workers. Each worker prints one ``GLLM_READY <json>`` line once it is
+Nothing is pickled across a supervisor and no Python process sits between the
+front end and the workers. Each worker prints one ``GLLM_READY <json>`` line once it is
 serving; the front end starts serving after it has read one from every worker.
 
 A worker exits when its front end goes away.
@@ -19,13 +18,11 @@ import signal
 
 from logger import logger
 
-from gllm.entrypoints import cli_args
 
-
-def node_addr(config, override=None) -> str:
+def node_addr(config) -> str:
     """The address other nodes reach this node's sockets at."""
-    if override or config.nnodes == 1:
-        return override
+    if config.node_addr or config.nnodes == 1:
+        return config.node_addr
     from gllm._worker import resolve_advertise_host
 
     return resolve_advertise_host(None, f"{config.master_addr}:{config.master_port}")
@@ -65,85 +62,29 @@ def build_worker(config, model_runner, local_rank: int, rank: int, host,
     worker.media_arena = media_arena
     return worker
 
-def add_disagg_lm_args(p: argparse.ArgumentParser) -> None:
-    """Flags of an LM node that receives visual embeddings from encoders."""
-    # NIXL transport backend (PP0 receive side). The data-plane endpoint is
-    # auto-negotiated via the metadata exchanged over the ZMQ control plane, so
-    # there is no fixed listen port to configure here.
-    p.add_argument("--nixl-backend", choices=["UCX"], default="UCX")
-    p.add_argument(
-        "--meta-port",
-        type=int,
-        default=0,
-        help="Fixed TCP port for the PP0 per-item meta intake socket (encoders "
-        "PUSH MmItemMeta here). 0 (default) = ephemeral; pin it for a firewalled "
-        "cross-machine deploy so a static ingress rule can target it.",
-    )
-    p.add_argument(
-        "--nixl-advertise-host",
-        type=str,
-        default="auto",
-        help="Host the encoder connects back to for ZMQ meta. 'auto' (default) "
-        "detects the routable egress IP toward the discovery server; pass an "
-        "explicit IP to override, or '127.0.0.1' for single-node loopback.",
-    )
-    p.add_argument(
-        "--encoder-dp",
-        type=int,
-        default=1,
-        help="Number of encoder replicas expected in discovery before LM starts dispatching.",
-    )
-    # --- Discovery (Phase 4) ---
-    p.add_argument("--service-name", type=str, default="gllm-lm-prod")
-    p.add_argument(
-        "--discovery-endpoint",
-        type=str,
-        default=None,
-        help="discovery registry HOST:PORT (run gllm-discovery there)",
-    )
-
-
-def disagg_config_from_args(args):
-    """The engine's encoder-disaggregation config for these flags.
-
-    The LM-side manager (slot pool + per-item aggregator) and the skeleton
-    front-end path are enabled when a discovery endpoint is wired and the
-    vision tower is skipped; without one this is a plain text-only LM.
-    """
+def disagg_config_from(config):
+    """The LM side of encoder disaggregation: the slot pool, the per-item
+    aggregator and the skeleton front-end path need a discovery endpoint;
+    without one this is a plain text-only LM. ``None`` with a vision tower."""
+    if not config.skip_visual:
+        return None
     from gllm.disagg.config import DisaggConfig
 
-    config = DisaggConfig(skip_visual=bool(args.skip_visual))
-    if args.skip_visual and args.discovery_endpoint:
+    disagg = DisaggConfig(skip_visual=True)
+    if config.discovery_endpoint:
         from gllm._worker import resolve_advertise_host
         from gllm.multimodal.common import processor_config_hash
 
-        config.is_lm = True
-        config.discovery_endpoint = args.discovery_endpoint
-        config.processor_config_hash = processor_config_hash(args.model_path)
-        config.advertise_host = resolve_advertise_host(
-            args.nixl_advertise_host, args.discovery_endpoint
+        disagg.is_lm = True
+        disagg.discovery_endpoint = config.discovery_endpoint
+        disagg.processor_config_hash = processor_config_hash(config.model_path)
+        disagg.advertise_host = resolve_advertise_host(
+            config.nixl_advertise_host, config.discovery_endpoint
         )
-        config.meta_bind = f"tcp://0.0.0.0:{int(args.meta_port)}"
-        config.nixl_backend = args.nixl_backend
-        config.encoder_dp = max(1, args.encoder_dp)
-    return config
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="One gLLM engine worker.")
-    p.add_argument("--ipc-prefix", default=None,
-                   help="IPC socket prefix chosen by the front end.")
-    p.add_argument("--media-arena", default=None,
-                   help="Shared-memory media arena of the front end (a path the "
-                   "workers open and map).")
-    cli_args.add_engine_args(p)
-    cli_args.add_topology_args(p)
-    # Encoder disaggregation: run as the LM node (no vision tower; visual
-    # embeddings arrive from encoder servers found through discovery).
-    p.add_argument("--skip-visual", action="store_true", default=False,
-                   help="Do not load the vision tower (LM node of encoder disaggregation).")
-    add_disagg_lm_args(p)
-    return p
+        disagg.meta_bind = f"tcp://0.0.0.0:{config.meta_port}"
+        disagg.nixl_backend = config.nixl_backend
+        disagg.encoder_dp = max(1, config.encoder_dp)
+    return disagg
 
 
 def _mrope_spec(model_runner):
@@ -262,47 +203,40 @@ def main():
     from gllm.utils import init_logger
     from gllm.workers.worker import run_worker
 
-    parser = build_arg_parser()
-    parser.add_argument("--worker-index", type=int, required=True,
-                        help="Local rank of this worker on its node.")
-    parser.add_argument("--num-workers", type=int, required=True,
-                        help="Workers the front end started on this node.")
+    parser = argparse.ArgumentParser(description="One gLLM engine worker, started by the front end.")
+    parser.add_argument("--engine-config", type=EngineConfig.from_json, required=True,
+                        help="The engine configuration, as JSON.")
+    parser.add_argument("--rank", type=int, required=True, help="Global rank.")
+    parser.add_argument("--local-rank", type=int, required=True, help="Rank on this node: the GPU.")
+    parser.add_argument("--ipc-prefix", required=True, help="IPC socket prefix.")
+    parser.add_argument("--media-arena", default=None,
+                        help="Shared-memory media arena (a path the workers open and map).")
     parser.add_argument("--master-fd", type=int, default=None,
-                        help="Inherited listening socket on --master-port (rank 0 only).")
+                        help="Inherited listening socket on the rendezvous port (rank 0 only).")
     args = parser.parse_args()
     _exit_with_parent()
     quiet_hub_logging()
     init_logger()
 
-    if args.ipc_prefix is None:
-        raise SystemExit("--ipc-prefix is required")
-    disagg_config = disagg_config_from_args(args) if args.skip_visual else None
-    config = EngineConfig(disagg_config=disagg_config, **cli_args.engine_kwargs(args))
-    if config.master_port is None:
-        raise SystemExit("--master-port is required: every worker must use the same one")
-    ranks = config.node_ranks()
-    if len(ranks) != args.num_workers:
-        raise SystemExit(
-            f"the front end started {args.num_workers} workers but this layout has {len(ranks)}"
-        )
-    index = args.worker_index
+    config = args.engine_config
+    config.disagg_config = disagg_config_from(config)
     model_runner = OverlapModelRunner(config)
     worker = build_worker(
         config,
         model_runner,
-        index,
-        ranks[index],
-        node_addr(config, args.node_addr),
+        args.local_rank,
+        args.rank,
+        node_addr(config),
         ipc_paths(args.ipc_prefix),
         _Ready(lambda: ready_info(config, model_runner, args.ipc_prefix)),
-        _LoadProgress(show=index == 0),
+        _LoadProgress(show=args.local_rank == 0),
         args.media_arena,
     )
     if args.master_fd is not None:
         # Processes this worker starts must not keep the port open.
         os.set_inheritable(args.master_fd, False)
         worker.master_fd = args.master_fd
-    logger.info(f"Starting worker {index} (rank {ranks[index]}) of {len(ranks)}")
+    logger.info(f"Starting rank {args.rank}")
     run_worker(worker)
 
 

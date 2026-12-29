@@ -20,6 +20,7 @@ use futures::stream::FuturesUnordered;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use gllm_protocol::EngineConfig;
 use tracing::{info, warn};
 
 use crate::backend::EngineReady;
@@ -59,8 +60,7 @@ impl Checkpoint {
 
 pub struct Launcher {
     pub python: String,
-    pub model_path: String,
-    pub engine_args: Vec<String>,
+    pub config: EngineConfig,
     pub ipc_prefix: String,
     pub arena_path: Option<PathBuf>,
     /// Longest wait for a restarted engine's ready line (wake from sleep level 2).
@@ -85,15 +85,14 @@ fn signal_group(pid: i32, signal: libc::c_int) -> bool {
 impl Launcher {
     pub fn new(
         python: String,
-        model_path: String,
-        engine_args: Vec<String>,
+        config: EngineConfig,
         ipc_prefix: String,
         arena_path: Option<PathBuf>,
         wake_timeout: Duration,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
         let (fatal, fatal_rx) = mpsc::unbounded_channel();
         let launcher =
-            Self { python, model_path, engine_args, ipc_prefix, arena_path, wake_timeout, fatal, running: Mutex::new(None) };
+            Self { python, config, ipc_prefix, arena_path, wake_timeout, fatal, running: Mutex::new(None) };
         (Arc::new(launcher), fatal_rx)
     }
 
@@ -105,39 +104,41 @@ impl Launcher {
         if let Some(old) = running.take() {
             stop(old).await;
         }
-        let topology = Topology::parse(&self.engine_args)?;
-        let mut checkpoint = (cfg!(target_os = "linux") && topology.nnodes == 1 && topology.num_workers == 1)
+        let mut config = self.config.clone();
+        let num_workers = config.num_workers();
+        let mut checkpoint = (cfg!(target_os = "linux") && config.nnodes == 1 && num_workers == 1)
             .then(Checkpoint::discover)
             .flatten();
         // Every worker must agree on the rendezvous port, so pick it here. The
         // socket stays open and goes to worker 0, so nobody can take the port.
-        let rendezvous = match topology.master_port {
-            Some(_) => None,
-            None => Some(Rendezvous::bind(&topology.master_addr)?),
+        let rendezvous = match config.master_port {
+            None if num_workers > 1 => Some(Rendezvous::bind(&config.master_addr)?),
+            _ => None,
         };
+        if let Some(rendezvous) = &rendezvous {
+            config.master_port = Some(rendezvous.port);
+        }
+        let engine_config = config.to_json();
         // Dropped, and so stopped, once the workers are ready or failed.
-        let _prefetch = crate::prefetch::start(&self.model_path, &self.engine_args);
-        let cpus = Cpus::for_workers(topology.num_workers);
+        let _prefetch = crate::prefetch::start(&config);
+        let cpus = Cpus::for_workers(num_workers as usize);
         if let Some(cpus) = &cpus {
             info!("workers run on one CPU socket: {} CPUs from CPU {}", cpus.len(), cpus.first());
         }
-        let mut children: Vec<Child> = Vec::with_capacity(topology.num_workers);
+        let mut children: Vec<Child> = Vec::with_capacity(num_workers as usize);
         let mut group = 0;
-        for index in 0..topology.num_workers {
+        for index in 0..num_workers {
             let mut command = Command::new(&self.python);
             command.args(["-m", "gllm.entrypoints.worker", "--ipc-prefix", &self.ipc_prefix]);
             if let Some(path) = &self.arena_path {
                 command.arg("--media-arena").arg(path);
             }
             command
-                .args(["--model-path", &self.model_path])
-                .args(&self.engine_args)
-                .args(["--worker-index", &index.to_string(), "--num-workers", &topology.num_workers.to_string()]);
-            if let Some(rendezvous) = &rendezvous {
-                command.args(["--master-port", &rendezvous.port.to_string()]);
-                if index == 0 && topology.num_workers > 1 {
-                    rendezvous.hand_to(&mut command);
-                }
+                .args(["--engine-config", &engine_config])
+                .args(["--local-rank", &index.to_string()])
+                .args(["--rank", &(config.node_rank * num_workers + index).to_string()]);
+            if let (0, Some(rendezvous)) = (index, &rendezvous) {
+                rendezvous.hand_to(&mut command);
             }
             if let Some(checkpoint) = &checkpoint {
                 checkpoint.set_library_path(&mut command);
@@ -345,71 +346,6 @@ impl Rendezvous {
     }
 }
 
-/// Whether these engine arguments run a node other than node 0: workers
-/// only, which node 0's front end reaches over the network.
-pub fn is_headless(engine_args: &[String]) -> bool {
-    Topology::parse(engine_args).is_ok_and(|t| t.node_rank > 0)
-}
-
-/// The part of the engine arguments that decides which workers this node runs.
-#[derive(Debug, PartialEq)]
-struct Topology {
-    num_workers: usize,
-    nnodes: usize,
-    node_rank: usize,
-    master_addr: String,
-    master_port: Option<String>,
-}
-
-impl Topology {
-    /// Reads `--tp/--pp/--dp`, `--nnodes`, `--node-rank` and the rendezvous
-    /// address the way the engine's argument parser does (`--flag value` or
-    /// `--flag=value`). The workers check the count against their own layout.
-    fn parse(args: &[String]) -> Result<Self> {
-        let value = |name: &str| -> Option<String> {
-            let mut found = None;
-            let mut iter = args.iter();
-            while let Some(arg) = iter.next() {
-                if arg == name {
-                    found = iter.next().cloned();
-                } else if let Some(v) = arg.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')) {
-                    found = Some(v.to_owned());
-                }
-            }
-            found
-        };
-        let size = |v: Option<String>, name: &str| -> Result<usize> {
-            match v {
-                None => Ok(1),
-                Some(v) => v.parse::<usize>().ok().filter(|n| *n > 0).with_context(|| format!("invalid {name} {v:?}")),
-            }
-        };
-        let tp = size(value("--tp"), "--tp")?;
-        let pp = size(value("--pp"), "--pp")?;
-        let dp = size(value("--dp"), "--dp")?;
-        let nnodes = size(value("--nnodes"), "--nnodes")?;
-        let node_rank = value("--node-rank").map_or(Ok(0), |v| v.parse::<usize>().with_context(|| format!("invalid --node-rank {v:?}")))?;
-        if node_rank >= nnodes {
-            bail!("--node-rank {node_rank} is not below --nnodes {nnodes}");
-        }
-        let world = tp * pp * dp;
-        if world % nnodes != 0 {
-            bail!("{world} ranks (pp x dp x tp) do not split evenly over {nnodes} nodes");
-        }
-        if nnodes > 1 && value("--master-port").is_none() {
-            bail!("--master-port is required with --nnodes > 1: every node must use the same one");
-        }
-        let num_workers = world / nnodes;
-        Ok(Self {
-            num_workers,
-            nnodes,
-            node_rank,
-            master_addr: value("--master-addr").unwrap_or_else(|| "0.0.0.0".into()),
-            master_port: value("--master-port"),
-        })
-    }
-}
-
 /// Wait until no worker of the group is left, killing stragglers
 /// after the grace period.
 async fn wait_group_gone(pid: i32) {
@@ -437,32 +373,6 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn topology_counts_local_workers() {
-        let t = Topology::parse(&args(&["--tp", "2", "--pp=2", "--max-model-len", "8192"])).unwrap();
-        assert_eq!(t, Topology { num_workers: 4, nnodes: 1, node_rank: 0, master_addr: "0.0.0.0".into(), master_port: None });
-        let t = Topology::parse(&args(&["--dp", "2", "--tp", "4", "--master-port", "29600"])).unwrap();
-        assert_eq!((t.num_workers, t.master_port.as_deref()), (8, Some("29600")));
-        assert_eq!(Topology::parse(&args(&[])).unwrap().num_workers, 1);
-        assert!(Topology::parse(&args(&["--tp", "0"])).is_err());
-    }
-
-    #[test]
-    fn nodes_split_the_world_evenly() {
-        let t = Topology::parse(&args(&["--tp", "8", "--pp", "2", "--nnodes", "2", "--node-rank", "1", "--master-port", "1"])).unwrap();
-        assert_eq!((t.num_workers, t.node_rank), (8, 1));
-        // Every node must use the same rendezvous port.
-        assert!(Topology::parse(&args(&["--tp", "8", "--nnodes", "2"])).is_err());
-        assert!(Topology::parse(&args(&["--tp", "3", "--nnodes", "2", "--master-port", "1"])).is_err());
-        assert!(Topology::parse(&args(&["--tp", "2", "--nnodes", "2", "--node-rank", "2", "--master-port", "1"])).is_err());
-        assert!(is_headless(&args(&["--tp", "2", "--nnodes", "2", "--node-rank", "1", "--master-port", "1"])));
-        assert!(!is_headless(&args(&["--tp", "2", "--nnodes", "2", "--master-port", "1"])));
-    }
-
     #[tokio::test]
     async fn only_the_process_given_the_port_inherits_it() {
         let rendezvous = Rendezvous::bind("127.0.0.1").unwrap();
@@ -486,7 +396,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gllm_launcher_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (launcher, _fatal) =
-            Launcher::new(hanging_engine(&dir), "m".into(), vec![], "t".into(), None, Duration::from_millis(500));
+            Launcher::new(hanging_engine(&dir), EngineConfig::from_args("m", &[]).unwrap(), "t".into(), None, Duration::from_millis(500));
         let err = launcher.start(Some(launcher.wake_timeout)).await.unwrap_err();
         assert!(err.to_string().contains("not ready"), "{err}");
         let worker: i32 = std::fs::read_to_string(dir.join("worker.pid")).unwrap().trim().parse().unwrap();

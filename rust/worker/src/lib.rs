@@ -22,6 +22,9 @@ mod record;
 mod staging;
 mod weights;
 
+use gllm_protocol::EngineConfig;
+use gllm_protocol::config::OptionError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 /// Log at `level` like the worker's own log: to stderr, without colors.
@@ -36,9 +39,22 @@ fn init_logging(level: &str) {
     }
 }
 
+/// The engine configuration (JSON) of options given by name, a JSON object:
+/// the front end's defaults and checks for an engine built without one.
+#[pyfunction]
+fn engine_config(model_path: &str, options: &str) -> PyResult<String> {
+    let options = serde_json::from_str(options).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    match EngineConfig::from_options(model_path, &options) {
+        Ok(config) => Ok(config.to_json()),
+        Err(OptionError::Unknown(message)) => Err(PyTypeError::new_err(message)),
+        Err(OptionError::Invalid(message)) => Err(PyValueError::new_err(message)),
+    }
+}
+
 #[pymodule]
 fn _worker(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(init_logging, m)?)?;
+    m.add_function(wrap_pyfunction!(engine_config, m)?)?;
     m.add_class::<engine::EngineCore>()?;
     m.add("HandoffRejected", m.py().get_type::<engine::HandoffRejected>())?;
     m.add("HandoffUnknown", m.py().get_type::<engine::HandoffUnknown>())?;

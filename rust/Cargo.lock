@@ -1395,6 +1395,7 @@ dependencies = [
 name = "gllm-protocol"
 version = "0.0.7"
 dependencies = [
+ "clap",
  "rmp-serde",
  "serde",
  "serde_bytes",

@@ -5,6 +5,7 @@
 //! Append new fields at the end with a default, so that older senders stay
 //! decodable.
 
+pub mod config;
 pub mod input;
 pub mod media;
 pub mod mrope;
@@ -12,6 +13,7 @@ pub mod output;
 pub mod register;
 pub mod stage;
 
+pub use config::EngineConfig;
 pub use input::{Control, Input, MediaItem, Request, Structured, Tensor};
 pub use mrope::{Mrope, MropeSpec};
 pub use output::{LogprobRow, Output, PromptLogprob};
