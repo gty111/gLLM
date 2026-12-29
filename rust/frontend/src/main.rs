@@ -105,6 +105,8 @@ async fn main() -> Result<()> {
     if gllm_frontend::launcher::is_headless(&args.engine_args) {
         return run_headless(&args).await;
     }
+    // A taken port must fail now, not after the model has loaded.
+    let reserved = http::reserve::Reserved::bind(&args.host, args.port).await?;
     let server::Engine { state, launcher, exited: mut engine_exit } = server::start(EngineOptions {
         model_path: args.model_path.clone(),
         served_model_names: args.served_model_name.clone(),
@@ -117,9 +119,7 @@ async fn main() -> Result<()> {
     })
     .await?;
     let app = http::router(state, args.max_request_mb << 20);
-    let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port))
-        .await
-        .with_context(|| format!("binding {}:{}", args.host, args.port))?;
+    let listener = reserved.listen().with_context(|| format!("listening on {}:{}", args.host, args.port))?;
     info!("serving on http://{}:{}", args.host, args.port);
 
     let result = tokio::select! {
