@@ -135,27 +135,36 @@ class MemoryManager:
             or self.dsv4_state_cache_config is not None
         )
 
-    def init(self, *, warmup_kv_pages: int = 1):
-        """Reserve one arena and register every persistent model cache.
-
-        The arena's address range covers the memory budget, but only the
-        pages warmup touches are mapped; :meth:`finalize_auto_capacity` maps
-        the rest once the runtime headroom is measured.
-        """
+    def init(self, *, warmup_kv_pages: int = 1, fixed_context: Optional[int] = None):
+        """Bind cache views before warmup. Only offline decode fixes the capacity up front."""
         layouts = self._cache_layouts()
         grid = self._page_grid(layouts)
         kv_slot_bytes = grid.slot_bytes("kv_cache")
-        allocator = SleepAllocator.get()
-        budget = self.usable_free() // allocator.granularity * allocator.granularity
-        num_kv_slots = self._common_slots(budget // kv_slot_bytes)
-        # Piecewise capture borrows one request's states and releases them.
-        warmup_slots = self._common_slots(
-            grid.warmup_slots(warmup_kv_pages, self.states_per_request), reduce=max
-        )
-        if warmup_slots > num_kv_slots:
-            raise RuntimeError("Not enough GPU memory to warm up the cache arena")
-        committed_bytes = warmup_slots * kv_slot_bytes
-        backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
+        warmup_slots = grid.warmup_slots(warmup_kv_pages, self.states_per_request)
+        self.fixed_cache = fixed_context is not None
+        if fixed_context is not None:
+            if (fixed_context <= 0 or self.use_recurrent_state or self.use_mla or self.index_head_dim
+                    or self.dsv4_kv_cache_config is not None):
+                raise ValueError("A fixed KV cache requires a positive context and plain GQA")
+            # One request plus the dummy page. Warmup already counts the dummy.
+            slots = max(warmup_slots, 1 + (fixed_context + self.page_size - 1) // self.page_size)
+            committed_bytes = slots * kv_slot_bytes
+            # Even a zero-growth profile needs at least 1 GiB of runtime headroom.
+            if committed_bytes + (1 << 30) > self.usable_free():
+                raise RuntimeError(
+                    f"Not enough GPU memory for {slots} fixed KV pages ({committed_bytes} bytes) "
+                    "and runtime headroom. Reduce --model-max-length or raise --gpu-memory-util."
+                )
+            backing = torch.empty(committed_bytes, dtype=torch.uint8, device="cuda")
+        else:
+            allocator = SleepAllocator.get()
+            budget = self.usable_free() // allocator.granularity * allocator.granularity
+            num_kv_slots = self._common_slots(budget // kv_slot_bytes)
+            warmup_slots = self._common_slots(warmup_slots, reduce=max)
+            if warmup_slots > num_kv_slots:
+                raise RuntimeError("Not enough GPU memory to warm up the cache arena")
+            committed_bytes = warmup_slots * kv_slot_bytes
+            backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
         arena = CacheArena(backing, grid)
         arena.commit(committed_bytes)
         # The same immutable layouts drive grain selection and registration.
@@ -299,9 +308,8 @@ class MemoryManager:
         return reduce(gathered)
 
     def finalize_auto_capacity(self, transient_peak: int, reserve_growth: int) -> None:
-        """Commit remaining cache pages once graphs and warmup are resident."""
+        """Check runtime headroom and grow only the automatically sized arena."""
         arena = self.cache_arena
-        allocator = SleepAllocator.get()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         free_mem = self.usable_free()
@@ -314,6 +322,13 @@ class MemoryManager:
             reserve_growth + (1 << 30),
             transient_peak + max(1 << 30, 3 * transient_peak // 4),
         )
+        if self.fixed_cache:
+            # The entire fixed allocation is already excluded from free_mem.
+            if free_mem < headroom:
+                raise RuntimeError("Not enough GPU memory to retain the measured runtime headroom")
+            return
+
+        allocator = SleepAllocator.get()
         # Allow for driver allocation granularity at the end of the mapping.
         candidate_slots = 0
         if free_mem >= headroom:

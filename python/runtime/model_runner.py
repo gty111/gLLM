@@ -49,7 +49,8 @@ _PROMPT_LOGPROBS_STEP_BYTES = 256 << 20
 class ModelRunner(
     MtpMixin, MmMixin, DpStepMixin, CudaGraphMixin,
 ):
-    def __init__(self, config: EngineConfig):
+    def __init__(self, config: EngineConfig, *, fixed_decode_cache: bool = False):
+        self.fixed_decode_cache = fixed_decode_cache
         self.config = config
         self.dspark_enabled = config.speculative_backend == "dspark"
         self.dspark = None
@@ -643,15 +644,15 @@ class ModelRunner(
         )
 
     def _warm_up(self) -> None:
-        """Run and capture every kind of forward on a small part of the arena."""
-        # The arena reserves its whole address range but maps only the pages
-        # the warmup forwards touch; the rest is mapped once their peak is
-        # known (``finalize_auto_capacity``).
+        """Warm up on the final cache addresses before measuring runtime headroom."""
         _, (_, prefill_ids) = self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
         warmup_pages = 1 + sum(-(-len(ids) // self.page_size) for ids in prefill_ids)
         if self._full_cuda_graph_on:
             warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
-        self.memory_manager.init(warmup_kv_pages=warmup_pages)
+        self.memory_manager.init(
+            warmup_kv_pages=warmup_pages,
+            fixed_context=self.model_max_length if self.fixed_decode_cache else None,
+        )
         if isinstance(self._drafter, DSparkDrafter):
             self._drafter.bind_kv(self.memory_manager.segment)
 

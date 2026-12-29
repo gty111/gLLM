@@ -66,6 +66,7 @@ def _segment(pages, page_size=PAGE_SIZE):
 
 def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_len=None):
     runner = sim._Runner(pages)
+    runner.fixed_decode_cache = False
     if max_len is not None:
         runner.model_max_length = max_len
     runner.enable_prefix_caching = False
@@ -373,3 +374,24 @@ def test_offline_config_guard(invalid):
     options.update(invalid)
     with pytest.raises(ValueError, match="offline PD"):
         build_pd_worker(EngineConfig("checkpoint", **options), lambda data: None)
+
+
+@pytest.mark.parametrize("sleep,graphs", [(True, False), (False, True)])
+def test_fixed_decode_requires_eager_awake_worker(sleep, graphs):
+    config = EngineConfig("checkpoint", enable_prefix_caching=False, speculative_backend="none",
+                          sleep_mode=sleep, disable_cuda_graph=not graphs)
+    with pytest.raises(ValueError, match="fixed decode cache"):
+        build_pd_worker(config, lambda data: None, fixed_decode_cache=True)
+
+
+def test_fixed_decode_rejects_prefill_before_using_socket():
+    worker = _worker(4)
+    worker.model_runner.fixed_decode_cache = True
+    source, target = socket.socketpair()
+    with source, target:
+        handoff = Handoff(source)
+        for req in (_greedy([1], 2), None):
+            with pytest.raises(RuntimeError, match="cannot run prefill"):
+                worker.prefill(handoff, req)
+            assert not handoff.used
+    _drained(worker)

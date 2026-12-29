@@ -52,6 +52,25 @@ result = worker.decode(Handoff(target, timeout=30))
 `tests/test_pd_handoff_cuda.py` is a complete example, including process
 supervision.
 
+## Fixed decode cache
+
+To receive KV directly into a regular CUDA allocation on D, replace the
+worker construction in the decode process with:
+
+```python
+config = EngineConfig(model_path=path, enable_prefix_caching=False,
+                      speculative_backend="none", model_max_length=8192,
+                      sleep_mode=False, disable_cuda_graph=True)
+worker = build_pd_worker(config, emit, fixed_decode_cache=True)
+```
+
+This can help when UCX cannot map the default VMM allocation over CUDA IPC.
+The worker reserves space for one full context plus the dummy page, or more
+if warmup needs it. The allocation stays fixed and must leave enough memory
+for the measured forward peak. KV pages are still allocated and released per
+request. This mode requires eager execution and cannot run prefill or sleep.
+Leave P unchanged. Both workers use automatic sizing by default.
+
 ## Outcomes
 
 | `prefill` / `decode` | Meaning | What to do |

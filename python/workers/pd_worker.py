@@ -105,6 +105,8 @@ class PDWorker(CoreWorker):
         refused (see ``handoff.reason``) and ``True`` when D took over. An
         unknown outcome raises and leaves the core pinned.
         """
+        if self.model_runner.fixed_decode_cache:
+            raise RuntimeError("A fixed decode worker cannot run prefill")
         if req is not None:
             # The budget is already resolved.
             if req.output_len <= 0 or len(req) + req.output_len > self.model_runner.model_max_length:
@@ -136,8 +138,13 @@ class PDWorker(CoreWorker):
         return committed
 
 
-def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
+def build_pd_worker(
+    config, emit: Callable[[bytes], None], *, fixed_decode_cache: bool = False,
+) -> PDWorker:
     """Initialize one offline worker in a process with one visible GPU.
+
+    Set fixed_decode_cache only on D to allocate ordinary CUDA memory for
+    one full context instead of growing a VMM arena after warmup.
 
     Call on each side before starting the handoff timeout. The caller owns
     process lifetime and collects the encoded output messages via ``emit``.
@@ -150,11 +157,16 @@ def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
     ):
         raise ValueError("offline PD requires single rank, no prefix cache or speculation")
 
+    if fixed_decode_cache and (config.sleep_mode or not config.disable_cuda_graph):
+        raise ValueError("A fixed decode cache requires sleep_mode=False and disable_cuda_graph=True")
     if torch.cuda.device_count() != 1:
         raise ValueError("expose exactly one CUDA device per offline PD worker")
 
     from gllm.runtime.overlap_runner import OverlapModelRunner
 
-    worker = PDWorker(config, OverlapModelRunner(config), emit)
+    runner = OverlapModelRunner(config, fixed_decode_cache=fixed_decode_cache)
+    if fixed_decode_cache and runner.use_mm:
+        raise ValueError("A fixed decode cache requires a text-only model")
+    worker = PDWorker(config, runner, emit)
     worker.init()
     return worker
