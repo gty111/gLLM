@@ -24,19 +24,18 @@ def test_gdn_prefill_conv_grid_ignores_cached_context_length():
     weight = torch.randn(256, 4, device=device, dtype=dtype)
     state = torch.randn(2, 256, 3, device=device, dtype=dtype)
     args = {
-        "bias": None,
         "query_start_loc": torch.tensor([0, 13, 21], device=device, dtype=torch.int32),
-        "cache_indices": torch.arange(2, device=device, dtype=torch.int32),
+        "state_indices": torch.arange(2, device=device, dtype=torch.int32),
         "has_initial_state": torch.ones(2, device=device, dtype=torch.bool),
     }
     expected_state = state.clone()
     expected = causal_conv1d_fn(
-        tokens, weight, conv_states=expected_state, seq_lens_cpu=[13, 8], **args
+        tokens, weight, conv_state=expected_state, seq_lens_cpu=[13, 8], **args
     )
     actual = causal_conv1d_fn(
         tokens,
         weight,
-        conv_states=state,
+        conv_state=state,
         seq_lens_cpu=torch.tensor([1_039_793, 600_008], dtype=torch.int32),
         **args,
     )

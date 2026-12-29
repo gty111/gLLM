@@ -34,208 +34,6 @@ import triton.language as tl
 
 
 @triton.jit
-def tanh(x):
-    # Tanh is just a scaled sigmoid
-    return 2 * tl.sigmoid(2 * x) - 1
-
-
-@triton.jit
-def _fwd_kernel_stage1(
-    Q,
-    K_Buffer,
-    V_Buffer,
-    sm_scale,
-    Req_to_tokens,
-    B_Seqlen,
-    Att_Out,
-    stride_req_to_tokens_b,
-    stride_qbs,
-    stride_qh,
-    stride_buf_kblock,
-    stride_buf_kbs,
-    stride_buf_kh,
-    stride_buf_vblock,
-    stride_buf_vbs,
-    stride_buf_vh,
-    stride_mid_ob,
-    stride_mid_oh,
-    stride_mid_os,
-    kv_group_num: tl.constexpr,
-    BLOCK_DMODEL: tl.constexpr,
-    BLOCK_DV: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    NUM_KV_SPLITS: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    logit_cap: tl.constexpr,
-    Lk: tl.constexpr,
-    Lv: tl.constexpr,
-):
-    cur_batch = tl.program_id(0)
-    cur_head = tl.program_id(1)
-    split_kv_id = tl.program_id(2)
-
-    cur_kv_head = cur_head // kv_group_num
-
-    offs_d = tl.arange(0, BLOCK_DMODEL)
-    offs_dv = tl.arange(0, BLOCK_DV)
-    mask_d = offs_d < Lk
-    mask_dv = offs_dv < Lv
-    cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
-    cur_batch_req_idx = cur_batch
-
-    off_q = cur_batch * stride_qbs + cur_head * stride_qh + offs_d
-    q = tl.load(Q + off_q, mask=mask_d, other=0.0)
-
-    kv_len_per_split = tl.cdiv(cur_batch_seq_len, NUM_KV_SPLITS)
-    split_kv_start = kv_len_per_split * split_kv_id
-    split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
-
-    e_max = -float("inf")
-    e_sum = 0.0
-    acc = tl.zeros([BLOCK_DV], dtype=tl.float32)
-
-    if split_kv_end > split_kv_start:
-        for start_n in range(split_kv_start, split_kv_end, BLOCK_N):
-            offs_n = start_n + tl.arange(0, BLOCK_N)
-            kv_page_number = tl.load(
-                Req_to_tokens
-                + stride_req_to_tokens_b * cur_batch_req_idx
-                + offs_n // PAGE_SIZE,
-                mask=offs_n < split_kv_end,
-                other=0,
-            ).to(tl.int64)  # page * page stride overflows int32 in large caches
-            kv_token = offs_n % PAGE_SIZE
-            offs_buf_k = (
-                kv_page_number[:, None] * stride_buf_kblock
-                + kv_token[:, None] * stride_buf_kbs
-                + cur_kv_head * stride_buf_kh
-                + offs_d[None, :]
-            )
-            k = tl.load(
-                K_Buffer + offs_buf_k,
-                mask=(offs_n[:, None] < split_kv_end) & (mask_d[None, :]),
-                other=0.0,
-            )
-            qk = tl.sum(q[None, :] * k, 1)
-            qk *= sm_scale
-
-            if logit_cap > 0:
-                qk = logit_cap * tanh(qk / logit_cap)
-
-            qk = tl.where(offs_n < split_kv_end, qk, float("-inf"))
-
-            offs_buf_v = (
-                kv_page_number[:, None] * stride_buf_vblock
-                + kv_token[:, None] * stride_buf_vbs
-                + cur_kv_head * stride_buf_vh
-                + offs_dv[None, :]
-            )
-            v = tl.load(
-                V_Buffer + offs_buf_v,
-                mask=(offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
-                other=0.0,
-            )
-
-            n_e_max = tl.maximum(tl.max(qk, 0), e_max)
-            re_scale = tl.exp(e_max - n_e_max)
-            p = tl.exp(qk - n_e_max)
-            acc *= re_scale
-            acc += tl.sum(p[:, None] * v, 0)
-
-            e_sum = e_sum * re_scale + tl.sum(p, 0)
-            e_max = n_e_max
-
-        offs_mid_o = (
-            cur_batch * stride_mid_ob
-            + cur_head * stride_mid_oh
-            + split_kv_id * stride_mid_os
-            + offs_dv
-        )
-
-        tl.store(
-            Att_Out + offs_mid_o,
-            acc / e_sum,
-            mask=(mask_dv),
-        )
-
-        offs_mid_o_1 = (
-            cur_batch * stride_mid_ob
-            + cur_head * stride_mid_oh
-            + split_kv_id * stride_mid_os
-            + Lv
-        )
-
-        tl.store(
-            Att_Out + offs_mid_o_1,
-            e_max + tl.log(e_sum),
-        )
-
-
-def _decode_att_m_fwd(
-    q,
-    k_buffer,
-    v_buffer,
-    att_out,
-    Req_to_tokens,
-    B_Seqlen,
-    num_kv_splits,
-    sm_scale,
-    page_size,
-    logit_cap,
-):
-    BLOCK = 64
-
-    NUM_KV_SPLITS = num_kv_splits
-    Lk = k_buffer.shape[-1]
-    Lv = v_buffer.shape[-1]
-
-    batch, head_num = q.shape[0], q.shape[1]
-
-    grid = (batch, head_num, NUM_KV_SPLITS)
-    kv_group_num = q.shape[1] // k_buffer.shape[-2]
-
-    num_warps = 4
-    if kv_group_num != 1:
-        num_warps = 2
-
-    BLOCK_DMODEL = triton.next_power_of_2(Lk)
-    BLOCK_DV = triton.next_power_of_2(Lv)
-
-    _fwd_kernel_stage1[grid](
-        q,
-        k_buffer,
-        v_buffer,
-        sm_scale,
-        Req_to_tokens,
-        B_Seqlen,
-        att_out,
-        Req_to_tokens.stride(0),
-        q.stride(0),
-        q.stride(1),
-        k_buffer.stride(0),
-        k_buffer.stride(-3),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        k_buffer.stride(-2),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        v_buffer.stride(0),
-        v_buffer.stride(-3),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        v_buffer.stride(-2),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        att_out.stride(0),
-        att_out.stride(1),
-        att_out.stride(2),
-        kv_group_num=kv_group_num,
-        BLOCK_DMODEL=BLOCK_DMODEL,
-        BLOCK_DV=BLOCK_DV,
-        BLOCK_N=BLOCK,
-        NUM_KV_SPLITS=NUM_KV_SPLITS,
-        PAGE_SIZE=page_size,
-        logit_cap=logit_cap,
-        num_warps=num_warps,
-        num_stages=2,
-        Lk=Lk,
-        Lv=Lv,
-    )
-
-
-@triton.jit
 def _fwd_grouped_kernel_stage1(
     Q,
     K_Buffer,
@@ -265,7 +63,6 @@ def _fwd_grouped_kernel_stage1(
     BLOCK_H: tl.constexpr,
     NUM_KV_SPLITS: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
-    logit_cap: tl.constexpr,
     Lk: tl.constexpr,
     Lv: tl.constexpr,
 ):
@@ -287,7 +84,6 @@ def _fwd_grouped_kernel_stage1(
     mask_d = offs_d < Lk
     mask_dv = offs_dv < Lv
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
-    cur_batch_req_idx = cur_batch
 
     offs_q = cur_batch * stride_qbs + cur_head[:, None] * stride_qh + offs_d[None, :]
     q = tl.load(Q + offs_q, mask=(mask_h[:, None]) & (mask_d[None, :]), other=0.0)
@@ -315,7 +111,7 @@ def _fwd_grouped_kernel_stage1(
             offs_n = start_n + tl.arange(0, BLOCK_N)
             kv_page_number = tl.load(
                 Req_to_tokens
-                + stride_req_to_tokens_b * cur_batch_req_idx
+                + stride_req_to_tokens_b * cur_batch
                 + offs_n // PAGE_SIZE,
                 mask=offs_n < split_kv_end,
                 other=0,
@@ -347,9 +143,6 @@ def _fwd_grouped_kernel_stage1(
                 )
                 qk += tl.dot(qpe, kpe.to(qpe.dtype))
             qk *= sm_scale
-
-            if logit_cap > 0:
-                qk = logit_cap * tanh(qk / logit_cap)
 
             qk = tl.where(
                 mask_h[:, None] & (offs_n[None, :] < split_kv_end), qk, float("-inf")
@@ -401,85 +194,6 @@ def _fwd_grouped_kernel_stage1(
             e_max + tl.log(e_sum),
             mask=mask_h,
         )
-
-
-def _decode_grouped_att_m_fwd(
-    q,
-    k_buffer,
-    v_buffer,
-    att_out,
-    Req_to_tokens,
-    B_Seqlen,
-    num_kv_splits,
-    sm_scale,
-    page_size,
-    logit_cap,
-):
-    BLOCK = 32
-    Lk = k_buffer.shape[-1]
-    Lv = v_buffer.shape[-1]
-
-    if Lk == 576:
-        BLOCK_DMODEL = 512
-        BLOCK_DPE = 64
-    elif Lk == 288:
-        BLOCK_DMODEL = 256
-        BLOCK_DPE = 32
-    else:
-        BLOCK_DMODEL = triton.next_power_of_2(Lk)
-        BLOCK_DPE = 0
-    BLOCK_DV = triton.next_power_of_2(Lv)
-
-    batch, head_num = q.shape[0], q.shape[1]
-    kv_group_num = q.shape[1] // k_buffer.shape[-2]
-
-    BLOCK_H = 16
-    NUM_KV_SPLITS = num_kv_splits
-    grid = (
-        batch,
-        triton.cdiv(head_num, min(BLOCK_H, kv_group_num)),
-        NUM_KV_SPLITS,
-    )
-
-    extra_kargs = {}
-    num_stages = 2
-
-    _fwd_grouped_kernel_stage1[grid](
-        q,
-        k_buffer,
-        v_buffer,
-        sm_scale,
-        Req_to_tokens,
-        B_Seqlen,
-        att_out,
-        Req_to_tokens.stride(0),
-        q.stride(0),
-        q.stride(1),
-        k_buffer.stride(0),
-        k_buffer.stride(-3),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        k_buffer.stride(-2),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        v_buffer.stride(0),
-        v_buffer.stride(-3),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        v_buffer.stride(-2),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        att_out.stride(0),
-        att_out.stride(1),
-        att_out.stride(2),
-        kv_group_num=kv_group_num,
-        q_head_num=head_num,
-        BLOCK_DMODEL=BLOCK_DMODEL,
-        BLOCK_DPE=BLOCK_DPE,
-        BLOCK_DV=BLOCK_DV,
-        BLOCK_N=BLOCK,
-        BLOCK_H=BLOCK_H,
-        NUM_KV_SPLITS=NUM_KV_SPLITS,
-        PAGE_SIZE=page_size,
-        logit_cap=logit_cap,
-        num_warps=4,
-        num_stages=num_stages,
-        Lk=Lk,
-        Lv=Lv,
-        **extra_kargs,
-    )
 
 
 @triton.jit
@@ -545,106 +259,6 @@ def _fwd_kernel_stage2(
     )
 
 
-def _decode_softmax_reducev_fwd(
-    logits,
-    q,
-    o,
-    lse,
-    v_buffer,
-    b_seq_len,
-    num_kv_splits,
-):
-    batch, head_num = q.shape[0], q.shape[1]
-    Lv = v_buffer.shape[-1]
-    BLOCK_DV = triton.next_power_of_2(Lv)
-
-    NUM_KV_SPLITS = num_kv_splits
-
-    extra_kargs = {}
-
-    grid = (batch, head_num)
-    _fwd_kernel_stage2[grid](
-        logits,
-        o,
-        lse,
-        b_seq_len,
-        logits.stride(0),
-        logits.stride(1),
-        logits.stride(2),
-        o.stride(0),
-        o.stride(1),
-        lse.stride(0),
-        NUM_KV_SPLITS=NUM_KV_SPLITS,
-        BLOCK_DV=BLOCK_DV,
-        Lv=Lv,
-        num_warps=4,
-        num_stages=2,
-        **extra_kargs,
-    )
-
-
-def decode_attention_fwd_normal(
-    q,
-    k_buffer,
-    v_buffer,
-    o,
-    lse,
-    req_to_token,
-    b_seq_len,
-    attn_logits,
-    num_kv_splits,
-    sm_scale,
-    page_size,
-    logit_cap=0.0,
-):
-    _decode_att_m_fwd(
-        q,
-        k_buffer,
-        v_buffer,
-        attn_logits,
-        req_to_token,
-        b_seq_len,
-        num_kv_splits,
-        sm_scale,
-        page_size,
-        logit_cap,
-    )
-    _decode_softmax_reducev_fwd(
-        attn_logits, q, o, lse, v_buffer, b_seq_len, num_kv_splits
-    )
-
-
-def decode_attention_fwd_grouped(
-    q,
-    k_buffer,
-    v_buffer,
-    o,
-    lse,
-    req_to_token,
-    b_seq_len,
-    attn_logits,
-    num_kv_splits,
-    sm_scale,
-    page_size,
-    logit_cap=0.0,
-):
-    _decode_grouped_att_m_fwd(
-        q,
-        k_buffer,
-        v_buffer,
-        attn_logits,
-        req_to_token,
-        b_seq_len,
-        num_kv_splits,
-        sm_scale,
-        page_size,
-        logit_cap,
-    )
-    _decode_softmax_reducev_fwd(
-        attn_logits, q, o, lse, v_buffer, b_seq_len, num_kv_splits
-    )
-
-
 def decode_attention_fwd(
     q,
     k_buffer,
@@ -657,40 +271,71 @@ def decode_attention_fwd(
     num_kv_splits,
     sm_scale,
     page_size=1,
-    logit_cap=0.0,
 ):
+    """Attention of ``q`` [batch, heads, dim] over caches laid out as
+    (..., page, kv heads, dim). ``attn_logits`` [batch, heads, splits, dim + 1]
+    holds each split's partial output and log-sum-exp between the two stages."""
     assert num_kv_splits == attn_logits.shape[2]
-    kv_group_num = q.shape[1] // v_buffer.shape[-2]
+    batch, head_num = q.shape[:2]
+    Lk, Lv = k_buffer.shape[-1], v_buffer.shape[-1]
+    kv_group_num = head_num // k_buffer.shape[-2]
+    # A latent key is its compressed part followed by the rotary part, which
+    # together are no power of two: the kernel takes them as two products.
+    BLOCK_DMODEL, BLOCK_DPE = {576: (512, 64), 288: (256, 32)}.get(
+        Lk, (triton.next_power_of_2(Lk), 0)
+    )
+    BLOCK_DV = triton.next_power_of_2(Lv)
+    BLOCK_H = 16
 
-    if kv_group_num == 1:
-        # MHA
-        decode_attention_fwd_normal(
-            q,
-            k_buffer,
-            v_buffer,
-            o,
-            lse,
-            req_to_token,
-            b_seq_len,
-            attn_logits,
-            num_kv_splits,
-            sm_scale,
-            page_size,
-            logit_cap,
-        )
-    else:
-        # GQA/MQA/MLA
-        decode_attention_fwd_grouped(
-            q,
-            k_buffer,
-            v_buffer,
-            o,
-            lse,
-            req_to_token,
-            b_seq_len,
-            attn_logits,
-            num_kv_splits,
-            sm_scale,
-            page_size,
-            logit_cap,
-        )
+    grid = (batch, triton.cdiv(head_num, min(BLOCK_H, kv_group_num)), num_kv_splits)
+    _fwd_grouped_kernel_stage1[grid](
+        q,
+        k_buffer,
+        v_buffer,
+        sm_scale,
+        req_to_token,
+        b_seq_len,
+        attn_logits,
+        req_to_token.stride(0),
+        q.stride(0),
+        q.stride(1),
+        k_buffer.stride(0),
+        k_buffer.stride(-3),
+        k_buffer.stride(-2),
+        v_buffer.stride(0),
+        v_buffer.stride(-3),
+        v_buffer.stride(-2),
+        attn_logits.stride(0),
+        attn_logits.stride(1),
+        attn_logits.stride(2),
+        kv_group_num=kv_group_num,
+        q_head_num=head_num,
+        BLOCK_DMODEL=BLOCK_DMODEL,
+        BLOCK_DPE=BLOCK_DPE,
+        BLOCK_DV=BLOCK_DV,
+        BLOCK_N=32,
+        BLOCK_H=BLOCK_H,
+        NUM_KV_SPLITS=num_kv_splits,
+        PAGE_SIZE=page_size,
+        num_warps=4,
+        num_stages=2,
+        Lk=Lk,
+        Lv=Lv,
+    )
+    _fwd_kernel_stage2[(batch, head_num)](
+        attn_logits,
+        o,
+        lse,
+        b_seq_len,
+        attn_logits.stride(0),
+        attn_logits.stride(1),
+        attn_logits.stride(2),
+        o.stride(0),
+        o.stride(1),
+        lse.stride(0),
+        NUM_KV_SPLITS=num_kv_splits,
+        BLOCK_DV=BLOCK_DV,
+        Lv=Lv,
+        num_warps=4,
+        num_stages=2,
+    )

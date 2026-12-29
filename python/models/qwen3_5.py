@@ -256,7 +256,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.value_dim = self.head_v_dim * self.num_v_heads
 
         self.conv_kernel_size = config.linear_conv_kernel_dim
-        self.activation = config.hidden_act
+        if config.hidden_act != "silu":
+            raise ValueError(f"the GDN conv kernels apply SiLU, not {config.hidden_act!r}")
         self.layer_norm_epsilon = config.rms_norm_eps
         self.conv_dim = self.key_dim * 2 + self.value_dim
 
@@ -439,7 +440,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         mixed_qkv: torch.Tensor,
         conv_state: torch.Tensor,
         conv_weights: torch.Tensor,
-        conv_bias,
         block_table_2d: torch.Tensor,
         num_accepted: torch.Tensor,
         nseq: int,
@@ -461,8 +461,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             conv_weights,
             block_table_2d[:, :qlen],
             num_accepted,
-            bias=conv_bias,
-            activation=self.activation,
         )                                                       # [nseq, dim, T]
         return out.transpose(1, 2)                              # [nseq, T, dim]
 
@@ -475,7 +473,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         conv_state: torch.Tensor,
         ssm_state: torch.Tensor,
         conv_weights: torch.Tensor,
-        conv_bias,
         cache_indices: torch.Tensor,
     ) -> torch.Tensor:
         """MTP verify GDN forward with 2D block-table checkpointing.
@@ -514,7 +511,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         qlen = total // nseq  # == 1 + k
         c_in = mixed_qkv.shape[1]
         conv_out = self._verify_conv(
-            input_data, mixed_qkv, conv_state, conv_weights, conv_bias,
+            input_data, mixed_qkv, conv_state, conv_weights,
             block_table_2d, num_accepted, nseq, qlen,
         ).reshape(total, c_in)
         kd = self.key_dim // get_tp_size()
@@ -558,7 +555,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         conv_state: torch.Tensor,
         ssm_state: torch.Tensor,
         conv_weights: torch.Tensor,
-        conv_bias,
         cache_indices: torch.Tensor,
         has_initial_state: torch.Tensor,
         query_start_loc: torch.Tensor,
@@ -578,13 +574,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         mixed_qkv = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             conv_weights,
-            conv_bias,
-            activation=self.activation,
-            conv_states=conv_state,
-            has_initial_state=has_initial_state,
-            cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
-            seq_lens_cpu=seq_lens_cpu,
+            conv_state,
+            query_start_loc,
+            seq_lens_cpu,
+            cache_indices,
+            has_initial_state,
         ).transpose(0, 1)[:seq_len]
 
         qd, kd, vd = torch.split(
@@ -648,7 +642,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         conv_state: torch.Tensor,
         ssm_state: torch.Tensor,
         conv_weights: torch.Tensor,
-        conv_bias,
         cache_indices: torch.Tensor,
         *,
         out: Optional[torch.Tensor] = None,
@@ -665,9 +658,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             mixed_qkv,
             conv_state,
             conv_weights,
-            conv_bias,
-            self.activation,
-            conv_state_indices=cache_indices,
+            cache_indices,
         )
         batch_size = mixed_qkv.shape[0]
         out = (
@@ -781,7 +772,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         view = metadata.view(bucket)
         conv_state, ssm_state = self._ssm_state_tensors(input_data)
         conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), -1)
-        conv_bias = self.conv1d.bias
         kd = self.key_dim // get_tp_size()
         vd = self.value_dim // get_tp_size()
         out = mixed_qkv.new_empty((bucket, self.tp_num_v_heads, self.head_v_dim))
@@ -793,13 +783,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         conv_out = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             conv_weights,
-            conv_bias,
-            activation=self.activation,
-            conv_states=conv_state,
-            has_initial_state=view.has_init,
-            cache_indices=view.slots,
-            query_start_loc=view.cu,
-            seq_lens_cpu=None,
+            conv_state,
+            view.cu,
+            None,
+            view.slots,
+            view.has_init,
             program_table=view.conv_table,
         ).transpose(0, 1)
         q, k, v = torch.split(conv_out, [kd, kd, vd], dim=-1)
@@ -829,9 +817,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 mixed_qkv[:rows],
                 conv_state,
                 conv_weights,
-                conv_bias,
-                self.activation,
-                conv_state_indices=slots,
+                slots,
                 row_count=metadata.verify_count,
             )
             fused_recurrent_gated_delta_rule_packed_decode(
@@ -858,8 +844,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 conv_weights,
                 block_table,
                 num_accepted,
-                bias=conv_bias,
-                activation=self.activation,
                 row_count=metadata.verify_count,
             ).transpose(1, 2).reshape(tokens, c_in)
             q, k, v = torch.split(verify_out, [kd, kd, vd], dim=-1)
@@ -901,7 +885,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # ``conv1d.weight`` is stored as ``(C_in, 1, kernel)`` so the kernel
         # consumes it as a 2-D ``(C_in, kernel)`` view (no copy).
         conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), -1)
-        conv_bias = self.conv1d.bias  # None for Qwen3.5
 
         num_mtp_rows = int(getattr(input_data, "num_mtp_verify_rows", 0))
         if num_mtp_rows:
@@ -930,7 +913,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 conv_state,
                 ssm_state,
                 conv_weights,
-                conv_bias,
                 cache_indices[:num_mtp_rows],
             )
             if out is not None:
@@ -951,7 +933,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     conv_state,
                     ssm_state,
                     conv_weights,
-                    conv_bias,
                     cache_indices[num_mtp_rows:],
                     has_initial_state[num_mtp_rows:],
                     prefill_qsl,
@@ -990,7 +971,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 conv_state,
                 ssm_state,
                 conv_weights,
-                conv_bias,
                 cache_indices[:num_decode_rows],
                 out=out[:num_decode_tokens] if out is not None else None,
             )
@@ -1009,7 +989,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 conv_state,
                 ssm_state,
                 conv_weights,
-                conv_bias,
                 cache_indices[num_decode_rows:],
                 has_initial_state[num_decode_rows:],
                 prefill_qsl,
@@ -1040,7 +1019,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 conv_state,
                 ssm_state,
                 conv_weights,
-                conv_bias,
                 cache_indices,
                 out=out,
             )
@@ -1055,7 +1033,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 conv_state,
                 ssm_state,
                 conv_weights,
-                conv_bias,
                 cache_indices,
                 has_initial_state,
                 query_start_loc,
