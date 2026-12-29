@@ -16,10 +16,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use bytes::Bytes;
+use gllm_protocol::Tensor;
 use memmap2::MmapMut;
 use tokio::sync::Notify;
 
 const ALIGN: usize = 256;
+/// Tensors this large go to a worker through the arena; smaller ones
+/// (grids) ride in the message.
+pub const INLINE_MAX: usize = 64 << 10;
 
 /// First-fit allocator over free `[offset, offset + len)` ranges.
 #[derive(Debug)]
@@ -121,6 +126,28 @@ impl MediaArena {
         }
     }
 
+    /// Give an item's tensors their bytes: large ones in the arena, waiting
+    /// up to `wait` for space, small ones inline. Returns them with the
+    /// ranges taken, or `None`, holding nothing, without space.
+    pub async fn stage(&self, tensors: &[(Tensor, Bytes)], wait: Duration) -> Option<(Vec<Tensor>, Vec<Range>)> {
+        let mut out = Vec::with_capacity(tensors.len());
+        let mut ranges = Vec::new();
+        for (tensor, bytes) in tensors {
+            let mut tensor = tensor.clone();
+            if bytes.len() < INLINE_MAX {
+                tensor.data = bytes.to_vec();
+            } else if let Some(range) = self.write(bytes, wait).await {
+                tensor.offset = Some(range.offset);
+                ranges.push(range);
+            } else {
+                ranges.into_iter().for_each(|range| self.release(range));
+                return None;
+            }
+            out.push(tensor);
+        }
+        Some((out, ranges))
+    }
+
     pub fn size(&self) -> usize {
         self.size
     }
@@ -143,6 +170,22 @@ mod tests {
         let range = arena.write(b"hello", Duration::from_secs(1)).await.unwrap();
         let reopened = std::fs::read(&arena.path).unwrap();
         assert_eq!(&reopened[range.offset..range.offset + 5], b"hello");
+    }
+
+    #[tokio::test]
+    async fn staging_an_item_is_all_or_nothing() {
+        let name = format!("gllm_test_{}_stage", std::process::id());
+        let arena = MediaArena::create(&name, 3 * INLINE_MAX).unwrap();
+        let tensor = |n: usize| {
+            let t = Tensor { name: "t".into(), dtype: "uint8".into(), shape: vec![n], data: Vec::new(), offset: None };
+            (t, Bytes::from(vec![7u8; n]))
+        };
+        let (out, ranges) = arena.stage(&[tensor(24), tensor(INLINE_MAX)], Duration::ZERO).await.unwrap();
+        assert_eq!((out[0].data.len(), out[0].offset), (24, None));
+        assert_eq!((out[1].data.len(), out[1].offset), (0, Some(ranges[0].offset)));
+        // Room for the first tensor only: it is given back.
+        assert!(arena.stage(&[tensor(INLINE_MAX), tensor(2 * INLINE_MAX)], Duration::ZERO).await.is_none());
+        assert!(arena.stage(&[tensor(2 * INLINE_MAX)], Duration::ZERO).await.is_some());
     }
 
     #[test]

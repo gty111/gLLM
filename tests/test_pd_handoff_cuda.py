@@ -3,6 +3,7 @@
 import json
 import multiprocessing as mp
 import os
+import socket
 from itertools import chain
 from pathlib import Path
 from time import monotonic
@@ -12,12 +13,12 @@ import pytest
 from pd_process import wait_workers, workers
 
 
-# Prompt length and output budget. The last case stops on the first greedy token.
-CASES = [(32, 8), (33, 8), (32, 1), (32, 8)]
+# Prompt length and output budget. The fourth case stops on the first greedy token.
+CASES = [(32, 8), (33, 8), (32, 1), (32, 8), (240, 16)]
 TIMEOUT = 900
 
 
-def _build():
+def _build(fixed_decode_cache):
     import torch
 
     from frontend_wire import decode_output
@@ -31,7 +32,10 @@ def _build():
         disable_cuda_graph=True, piecewise_cuda_graph=False, sleep_mode=False,
     )
     events = []
-    worker = build_pd_worker(config, lambda data: events.append(decode_output(data)))
+    worker = build_pd_worker(config, lambda data: events.append(decode_output(data)),
+                             fixed_decode_cache=fixed_decode_cache)
+    if fixed_decode_cache:
+        assert worker.core.num_free_pages() == 16
     mm = worker.model_runner.memory_manager
     assert mm.dtype == mm.kv_dtype == torch.bfloat16 and mm.page_size == 16
     return worker, events
@@ -66,22 +70,22 @@ def _collect(worker, events, free, sid, *, owner):
     return tokens
 
 
-def _run_worker(role, gpu, pipes, output, build):
+def _run_worker(role, gpu, ends, output, fixed):
     # Spawn a fresh interpreter and select the device before importing the engine.
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     os.environ["HF_HUB_OFFLINE"] = "1"
-    from gllm.disagg.pd_manager import PDManager
+    from gllm._worker import Handoff
 
-    worker, events = build()
+    worker, events = _build(fixed and role == "D")
     free = worker.core.num_free_pages()
     baseline, actual = [], []
     if role == "P":
-        text = "Explain why the sky looks blue on a clear day. " * 10
+        text = "Explain why the sky looks blue on a clear day. " * 30
         prompt = worker.model_runner.tokenizer.encode(text, add_special_tokens=False)
-        assert len(prompt) >= 33
-    for sid, ((n, limit), pipe) in enumerate(zip(CASES, pipes, strict=True), 1):
-        endpoint = PDManager(pipe, timeout=TIMEOUT)
-        split = sid <= 2  # Both one-token cases must finish entirely on P.
+        assert len(prompt) >= max(n for n, _ in CASES)
+    for sid, ((n, limit), end) in enumerate(zip(CASES, ends, strict=True), 1):
+        handoff = Handoff(end, timeout=TIMEOUT)
+        split = sid not in (3, 4)  # Both one-token cases must finish entirely on P.
         if role == "P":
             stops = baseline[0][:1] if sid == 4 else []
             worker.core.add_request(_request(sid, prompt[:n], limit, stops))
@@ -93,22 +97,22 @@ def _run_worker(role, gpu, pipes, output, build):
             else:
                 assert len(ids) == limit
             baseline.append(ids)
-            status = worker.prefill(endpoint, _request(sid, prompt[:n], limit, stops))
+            status = worker.prefill(handoff, _request(sid, prompt[:n], limit, stops))
             owner = not split
         else:
-            status = worker.decode(endpoint)
+            status = worker.decode(handoff)
             owner = split
-        assert status is (True if split else None), (role, sid, endpoint.rejection_reason, endpoint.copy_error)
+        assert status is (True if split else None), (role, sid, handoff.reason)
         actual.append(_collect(worker, events, free, sid, owner=owner))
     output.write_text(json.dumps((baseline, actual)))
 
 
-def _run_pair(tmp_path, devices, build):
+def _run_pair(tmp_path, devices, fixed):
     ctx = mp.get_context("spawn")
-    pairs = [ctx.Pipe() for _ in CASES]
+    pairs = [socket.socketpair() for _ in CASES]
     children = []
-    for role, gpu, pipes in zip(("P", "D"), devices, zip(*pairs), strict=True):
-        children.append(ctx.Process(name=role, target=_run_worker, args=(role, gpu, pipes, tmp_path / role, build)))
+    for role, gpu, ends in zip(("P", "D"), devices, zip(*pairs), strict=True):
+        children.append(ctx.Process(name=role, target=_run_worker, args=(role, gpu, ends, tmp_path / role, fixed)))
     deadline = monotonic() + TIMEOUT
     with workers(*children, close=chain.from_iterable(pairs)):
         wait_workers(children, deadline)
@@ -132,10 +136,11 @@ def _dual_available():
 
 
 @pytest.mark.skipif("not _dual_available()", reason="requires NIXL, PD_MODEL and two explicitly visible GPUs")
-def test_pd_handoff_dual_cuda(tmp_path):
+@pytest.mark.parametrize("fixed", [False, True])
+def test_pd_handoff_dual_cuda(tmp_path, fixed):
     model = Path(os.environ["PD_MODEL"])
     config = json.loads((model / "config.json").read_text())
     assert config["architectures"] == ["Qwen3ForCausalLM"]
     assert config["num_attention_heads"] > config["num_key_value_heads"] > 0
     assert not config.get("quantization_config") and not config.get("auto_map")
-    _run_pair(tmp_path, os.environ["CUDA_VISIBLE_DEVICES"].split(","), _build)
+    _run_pair(tmp_path, os.environ["CUDA_VISIBLE_DEVICES"].split(","), fixed)

@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{error, warn};
 use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
-use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, MmField, MmKwargValue, MmKwargsItem, MmModality};
+use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmField, MmKwargValue, MmKwargsItem, MmModality};
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 use vllm_llm::{
     AuxOutputRows, BoxGenerateOutputStream, FinishReason, GenerateOutput, GeneratePromptInfo,
@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use gllm_protocol::media::media_id;
 use gllm_protocol::mrope::{self, MropeSpec};
+use gllm_protocol::launch::Sockets;
 use gllm_protocol::{Control, Input, MediaItem, Output, PromptLogprob, Request, Structured, Tensor};
 
 use crate::arena::{MediaArena, Range};
@@ -65,9 +66,8 @@ struct Handle {
 async fn connect_replicas(ipc_prefix: &str, dp_size: usize) -> Result<Vec<zeromq::PushSocket>> {
     let mut pushes = Vec::with_capacity(dp_size);
     for rank in 0..dp_size {
-        let suffix = if dp_size > 1 { format!("_dp{rank}") } else { String::new() };
         let mut push = zeromq::PushSocket::new();
-        push.connect(&format!("ipc:///tmp/{ipc_prefix}_gllm_schedule{suffix}"))
+        push.connect(&Sockets(ipc_prefix).requests(rank as u32, dp_size as u32))
             .await
             .with_context(|| format!("connecting to DP replica {rank}"))?;
         pushes.push(push);
@@ -218,7 +218,7 @@ impl GllmLlm {
     /// Bind the output socket. Call before starting the Python engine.
     pub async fn bind_output(ipc_prefix: &str) -> Result<zeromq::PullSocket> {
         let mut pull = zeromq::PullSocket::new();
-        pull.bind(&format!("ipc:///tmp/{ipc_prefix}_gllm_output"))
+        pull.bind(&Sockets(ipc_prefix).output())
             .await
             .context("binding the worker output socket")?;
         Ok(pull)
@@ -378,7 +378,6 @@ impl GllmLlm {
                 structured,
                 media: None,
                 disagg_items: disagg_items(sp.extra_args.as_ref())?,
-                media_tensors: None,
                 hash_token_ids: None,
                 mrope: None,
             },
@@ -386,41 +385,38 @@ impl GllmLlm {
         ))
     }
 
-    /// Put the request's media tensors into the arena (or inline without one).
+    /// Describe the request's media to the worker, their tensors in the arena
+    /// (or inline without one).
     async fn stage_media(&self, request: &GenerateRequest, out: &mut Request) -> vllm_llm::Result<Vec<Range>> {
         let Some(features) = &request.mm_features else { return Ok(Vec::new()) };
-        let (items, merged) = merge_media(features)?;
+        let media = features.iter().map(media_item).collect::<vllm_llm::Result<Vec<_>>>()?;
         if let Some(spec) = &self.mrope {
-            let grids = |name| grid_rows(&merged, name);
+            let grids = |name| grid_rows(media.iter().flat_map(|(_, tensors)| tensors), name);
             out.mrope = Some(
                 mrope::segments(&out.token_ids, &grids("image_grid_thw")?, &grids("video_grid_thw")?, spec)
                     .map_err(|message| vllm_llm::Error::InvalidMultimodalInput { message })?,
             );
         }
+        out.hash_token_ids = Some(hash_token_ids(&out.token_ids, media.iter().map(|(item, _)| item))?);
         let mut ranges = Vec::new();
-        let mut tensors = Vec::with_capacity(merged.len());
-        for (mut tensor, chunks) in merged {
-            let bytes: Vec<u8> = if chunks.len() == 1 { chunks[0].to_vec() } else { chunks.concat() };
-            match &self.arena {
-                Some(arena) => match arena.write(&bytes, MEDIA_WAIT).await {
-                    Some(range) => {
-                        tensor.offset = Some(range.offset);
-                        ranges.push(range);
+        let mut items = Vec::with_capacity(media.len());
+        for (mut item, tensors) in media {
+            item.tensors = Some(match &self.arena {
+                None => tensors.into_iter().map(|(t, bytes)| Tensor { data: bytes.to_vec(), ..t }).collect(),
+                Some(arena) => match arena.stage(&tensors, MEDIA_WAIT).await {
+                    Some((tensors, taken)) => {
+                        ranges.extend(taken);
+                        tensors
                     }
                     None => {
-                        for r in ranges {
-                            arena.release(r);
-                        }
+                        ranges.into_iter().for_each(|range| arena.release(range));
                         return Err(vllm_llm::Error::Unavailable { message: "media arena is full; retry later".into() });
                     }
                 },
-                None => tensor.data = bytes,
-            }
-            tensors.push(tensor);
+            });
+            items.push(item);
         }
-        out.hash_token_ids = Some(hash_token_ids(&out.token_ids, features, &items));
         out.media = Some(items);
-        out.media_tensors = Some(tensors);
         Ok(ranges)
     }
 
@@ -899,26 +895,23 @@ fn disagg_items(extra: Option<&HashMap<String, serde_json::Value>>) -> vllm_llm:
         .ok_or_else(invalid)?
         .iter()
         .map(|pair| match (pair[0].as_str(), pair[1].as_str()) {
-            (Some(m @ ("image" | "video")), Some(r)) => Ok(MediaItem { modality: m.into(), reference: Some(r.into()), tensors: None, hash: None }),
+            (Some(m @ ("image" | "video")), Some(r)) => Ok(MediaItem {
+                modality: m.into(), reference: Some(r.into()), tensors: None, hash: None, embeds: Vec::new(),
+            }),
             _ => Err(invalid()),
         })
         .collect::<vllm_llm::Result<Vec<_>>>()?;
     Ok((!items.is_empty()).then_some(items))
 }
 
-/// Media items in prompt order, and their tensors merged per name: batched
-/// fields stack one row per item, flat fields concatenate along dim 0.
-/// A merged tensor (without data yet) and its per-item byte chunks.
-pub(crate) type MergedTensor = (Tensor, Vec<bytes::Bytes>);
+/// A tensor, without its data yet, and its bytes.
+pub(crate) type RawTensor = (Tensor, bytes::Bytes);
 
-/// Digest of one media item's processor outputs: every tensor's name, dtype,
-/// shape and bytes, in name order. Two prompts share prefix-cache pages and
-/// encoder outputs over an item only when these agree.
 /// The item's digest: the chat layer's hash of the encoded media (with the
 /// decode parameters folded in) when it keyed the item by content, else a
 /// hash of the processor outputs (a client `uuid` is not trusted to tell
 /// items apart).
-fn media_key(feature: &MmFeatureSpec, data: &MmKwargsItem) -> Vec<u8> {
+fn media_digest(feature: &MmFeatureSpec, data: &MmKwargsItem) -> Vec<u8> {
     let content = feature.mm_hash.as_deref().unwrap_or(&feature.identifier).strip_prefix("content:");
     match content.and_then(|hex| blake3::Hash::from_hex(hex).ok()) {
         Some(hash) => hash.as_bytes().to_vec(),
@@ -926,6 +919,9 @@ fn media_key(feature: &MmFeatureSpec, data: &MmKwargsItem) -> Vec<u8> {
     }
 }
 
+/// Digest of one media item's processor outputs: every tensor's name, dtype,
+/// shape and bytes, in name order. Two prompts share prefix-cache pages and
+/// encoder outputs over an item only when these agree.
 fn media_hash(data: &MmKwargsItem) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     for (name, elem) in data {
@@ -946,96 +942,86 @@ fn media_hash(data: &MmKwargsItem) -> [u8; 32] {
 }
 
 /// The prompt as the prefix cache keys it: each item's embedded positions
-/// (its placeholder range, narrowed by `is_embed`) carry an id derived from
-/// the item's digest, so prompts that differ only in their media diverge.
-fn hash_token_ids(prompt: &[u32], features: &MmFeatures, items: &[MediaItem]) -> Vec<u32> {
+/// carry an id derived from the item's digest, so prompts that differ only
+/// in their media diverge.
+fn hash_token_ids<'a>(prompt: &[u32], items: impl IntoIterator<Item = &'a MediaItem>) -> vllm_llm::Result<Vec<u32>> {
     let mut out = prompt.to_vec();
-    for (feature, item) in features.iter().zip(items) {
-        let Some(hash) = &item.hash else { continue };
-        let range = &feature.mm_position;
-        let mask = range.is_embed.as_ref().and_then(|m| m.data.as_raw_view());
-        splice_media_id(&mut out, range.offset, range.length, mask.map(|m| &m[..]), hash);
-    }
-    out
-}
-
-fn splice_media_id(out: &mut [u32], offset: usize, length: usize, mask: Option<&[u8]>, hash: &[u8]) {
-    let id = media_id(hash);
-    for j in 0..length {
-        if mask.is_none_or(|m| m.get(j).is_some_and(|&b| b != 0))
-            && let Some(slot) = out.get_mut(offset + j)
-        {
-            *slot = id;
+    for item in items {
+        let id = media_id(item.hash.as_ref().expect("media_item sets it"));
+        for &(first, n) in &item.embeds {
+            out.get_mut(first..first + n)
+                .ok_or_else(|| vllm_llm::Error::InvalidMultimodalInput { message: "media beyond the prompt".into() })?
+                .fill(id);
         }
     }
+    Ok(out)
 }
 
-/// The `[t, h, w]` rows of a merged grid tensor (none when absent).
-pub(crate) fn grid_rows(merged: &[MergedTensor], name: &str) -> vllm_llm::Result<Vec<[i64; 3]>> {
-    let Some((tensor, chunks)) = merged.iter().find(|(t, _)| t.name == name) else { return Ok(Vec::new()) };
-    let invalid = || vllm_llm::Error::InvalidMultimodalInput { message: format!("media field `{name}` is not an int64 [n, 3] tensor") };
-    if tensor.dtype != "int64" || tensor.shape.len() != 2 || tensor.shape[1] != 3 {
-        return Err(invalid());
-    }
-    let values: Vec<i64> = chunks
-        .iter()
-        .flat_map(|c| c.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b)))
-        .collect();
-    if values.len() != tensor.shape[0] * 3 {
-        return Err(invalid());
-    }
-    Ok(values.as_chunks::<3>().0.to_vec())
+/// The set positions of `mask`, which starts at `offset`, as `(first,
+/// count)` runs.
+fn runs(mask: &[u8], offset: usize) -> Vec<(usize, usize)> {
+    let mut at = offset;
+    mask.chunk_by(|a, b| (*a != 0) == (*b != 0))
+        .filter_map(|run| {
+            let first = at;
+            at += run.len();
+            (run[0] != 0).then_some((first, run.len()))
+        })
+        .collect()
 }
 
-pub(crate) fn merge_media(features: &MmFeatures) -> vllm_llm::Result<(Vec<MediaItem>, Vec<MergedTensor>)> {
+/// The `[t, h, w]` rows of the items' grid tensors named `name`, in order.
+pub(crate) fn grid_rows<'a>(
+    tensors: impl IntoIterator<Item = &'a RawTensor>,
+    name: &str,
+) -> vllm_llm::Result<Vec<[i64; 3]>> {
+    let mut rows = Vec::new();
+    for (tensor, bytes) in tensors.into_iter().filter(|(t, _)| t.name == name) {
+        if tensor.dtype != "int64" || tensor.shape.len() != 2 || tensor.shape[1] != 3 || bytes.len() != tensor.shape[0] * 24 {
+            let message = format!("media field `{name}` is not an int64 [n, 3] tensor");
+            return Err(vllm_llm::Error::InvalidMultimodalInput { message });
+        }
+        let values = bytes.as_chunks::<8>().0;
+        rows.extend(values.as_chunks::<3>().0.iter().map(|row| row.map(i64::from_le_bytes)));
+    }
+    Ok(rows)
+}
+
+/// What the worker learns of a processed item, and the item's tensors: a
+/// per-item value gets a leading 1, so that items concatenate on dim 0.
+pub(crate) fn media_item(feature: &MmFeatureSpec) -> vllm_llm::Result<(MediaItem, Vec<RawTensor>)> {
     let invalid = |message: String| vllm_llm::Error::InvalidMultimodalInput { message };
-    let mut items = Vec::with_capacity(features.len());
-    let mut merged: Vec<MergedTensor> = Vec::new();
-    for feature in features {
-        let modality = match feature.modality {
-            MmModality::Image => "image",
-            MmModality::Video => "video",
-            MmModality::Audio => return Err(vllm_llm::Error::Unsupported { field: "audio inputs" }),
-        };
-        let data = feature.data.as_ref().ok_or_else(|| invalid("media item without data".into()))?;
-        items.push(MediaItem {
-            modality: modality.into(),
-            reference: None,
-            tensors: None,
-            hash: Some(media_key(feature, data)),
-        });
-        for (name, elem) in data {
-            let Some(MmKwargValue::Tensor(t)) = &elem.data else {
-                return Err(invalid(format!("media field `{name}` is not a tensor")));
-            };
-            t.validate_inline().map_err(invalid)?;
-            let bytes = t.data.as_raw_view().expect("validated inline").clone();
-            let batched = match &elem.field {
-                MmField::Batched(_) => true,
-                MmField::Flat(f) if f.dim == 0 => false,
-                _ => return Err(invalid(format!("media field `{name}` has an unsupported layout"))),
-            };
-            let shape = t.shape.to_vec();
-            match merged.iter_mut().find(|(m, _)| &m.name == name) {
-                Some((m, chunks)) => {
-                    if m.dtype != t.dtype.as_str() || m.batched != batched || m.shape[1..] != shape[(!batched) as usize..] {
-                        return Err(invalid(format!("media field `{name}` differs across items")));
-                    }
-                    m.shape[0] += if batched { 1 } else { shape.first().copied().unwrap_or(0) };
-                    chunks.push(bytes);
-                }
-                None => {
-                    let merged_shape = if batched { std::iter::once(1).chain(shape).collect() } else { shape };
-                    merged.push((
-                        Tensor { name: name.clone(), dtype: t.dtype.as_str().to_owned(), shape: merged_shape,
-                                       batched, data: Vec::new(), offset: None },
-                        vec![bytes],
-                    ));
-                }
-            }
+    let modality = match feature.modality {
+        MmModality::Image => "image",
+        MmModality::Video => "video",
+        MmModality::Audio => return Err(vllm_llm::Error::Unsupported { field: "audio inputs" }),
+    };
+    let data = feature.data.as_ref().ok_or_else(|| invalid("media item without data".into()))?;
+    let range = &feature.mm_position;
+    let embeds = match &range.is_embed {
+        None => vec![(range.offset, range.length)],
+        Some(mask) => {
+            runs(mask.data.as_raw_view().ok_or_else(|| invalid("media mask is not inline".into()))?, range.offset)
         }
+    };
+    let mut tensors = Vec::with_capacity(data.len());
+    for (name, elem) in data {
+        let Some(MmKwargValue::Tensor(t)) = &elem.data else {
+            return Err(invalid(format!("media field `{name}` is not a tensor")));
+        };
+        t.validate_inline().map_err(invalid)?;
+        let mut shape = t.shape.to_vec();
+        match &elem.field {
+            MmField::Batched(_) => shape.insert(0, 1),
+            MmField::Flat(f) if f.dim == 0 && !shape.is_empty() => {}
+            _ => return Err(invalid(format!("media field `{name}` has an unsupported layout"))),
+        }
+        let tensor =
+            Tensor { name: name.clone(), dtype: t.dtype.as_str().to_owned(), shape, data: Vec::new(), offset: None };
+        tensors.push((tensor, t.data.as_raw_view().expect("validated inline").clone()));
     }
-    Ok((items, merged))
+    let hash = Some(media_digest(feature, data));
+    Ok((MediaItem { modality: modality.into(), reference: None, tensors: None, hash, embeds }, tensors))
 }
 
 fn new_output(request_id: &str, token_ids: Vec<u32>) -> GenerateOutput {
@@ -1089,20 +1075,37 @@ mod media_key_tests {
 
     use super::*;
 
-    #[test]
-    fn splice_marks_only_embedded_positions() {
-        let mut ids = vec![7u32; 8];
-        let hash = [0xffu8, 0, 0, 1, 9];
-        splice_media_id(&mut ids, 2, 4, Some(&[1, 0, 1, 1]), &hash);
-        let id = MEDIA_ID_BASE | 0x3f00_0001;
-        assert_eq!(ids, vec![7, 7, id, 7, id, id, 7, 7]);
+    fn item(embeds: Vec<(usize, usize)>, hash: [u8; 5]) -> MediaItem {
+        MediaItem { modality: "image".into(), reference: None, tensors: None, hash: Some(hash.to_vec()), embeds }
     }
 
     #[test]
-    fn splice_without_mask_covers_the_range_and_stays_in_bounds() {
-        let mut ids = vec![1u32; 4];
-        splice_media_id(&mut ids, 2, 5, None, &[0, 0, 0, 2]);
-        assert_eq!(ids, vec![1, 1, MEDIA_ID_BASE | 2, MEDIA_ID_BASE | 2]);
+    fn the_cache_key_marks_only_embedded_positions() {
+        let embeds = runs(&[1, 0, 1, 1], 2);
+        assert_eq!(embeds, vec![(2, 1), (4, 2)]);
+        let id = MEDIA_ID_BASE | 0x3f00_0001;
+        let ids = hash_token_ids(&[7; 8], [&item(embeds, [0xff, 0, 0, 1, 9])]).unwrap();
+        assert_eq!(ids, vec![7, 7, id, 7, id, id, 7, 7]);
+        assert_eq!(runs(&[0, 0], 3), vec![]);
+    }
+
+    #[test]
+    fn media_beyond_the_prompt_are_refused() {
+        assert!(hash_token_ids(&[1; 4], [&item(vec![(2, 3)], [0, 0, 0, 2, 0])]).is_err());
+    }
+
+    #[test]
+    fn grids_come_in_prompt_order() {
+        let grid = |v: [i64; 3]| {
+            let shape = vec![1, 3];
+            let t = Tensor { name: "g".into(), dtype: "int64".into(), shape, data: Vec::new(), offset: None };
+            (t, bytes::Bytes::from(v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()))
+        };
+        let mut tensors = vec![grid([1, 2, 3]), grid([4, 5, 6])];
+        assert_eq!(grid_rows(&tensors, "g").unwrap(), vec![[1, 2, 3], [4, 5, 6]]);
+        assert!(grid_rows(&tensors, "other").unwrap().is_empty());
+        tensors[1].0.dtype = "int32".into();
+        assert!(grid_rows(&tensors, "g").is_err());
     }
 
     #[test]

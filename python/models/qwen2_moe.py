@@ -1,5 +1,3 @@
-from typing import Optional
-
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -13,16 +11,15 @@ from gllm.distributed.parallel_state import (
     tensor_model_parallel_all_reduce,
 )
 
-from gllm.runtime.input_data import InputData
-from gllm.layers.fused_allreduce_norm import defer_reduce, maybe_fused_norm
-from gllm.layers.layernorm import RMSNorm
 from gllm.layers.moe import FusedMoE, SharedExpertRunner, determine_expert_map
 
-from .qwen2 import Qwen2Attention as Qwen2MoeAttention
-from .qwen2 import run_attention
-from .qwen2 import Qwen2ForCausalLM
-from .qwen2 import Qwen2MLP as Qwen2MoeMLP
-from .qwen2 import Qwen2Model
+from .qwen2 import (
+    Qwen2Attention,
+    Qwen2DecoderLayer,
+    Qwen2ForCausalLM,
+    Qwen2MLP,
+    Qwen2Model,
+)
 from .utils import dp_ep_moe_routed
 from .weight_loader import (
     WeightRule,
@@ -60,13 +57,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         )
 
         if getattr(config, "shared_expert_intermediate_size", 0) > 0:
-            self.shared_expert = Qwen2MoeMLP(config, shared_expert=True)
+            self.shared_expert = Qwen2MLP(config, shared_expert=True)
             self.shared_expert_runner = SharedExpertRunner()
             # The shared branch consumes the same input, potentially on an
             # auxiliary stream. Keep the routed result out-of-place so it
             # cannot overwrite that input before the shared GEMMs finish.
             self.experts.inplace = False
-            # ``Qwen2MoeMLP.down_proj`` is a ``RowParallelLinear`` that
+            # ``Qwen2MLP.down_proj`` is a ``RowParallelLinear`` that
             # all-reduces by default. We defer the all-reduce to this
             # block's tail (after summing the FusedMoE and shared-expert
             # contributions) so the shared output is not reduced twice
@@ -164,10 +161,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         Attention already ran data-parallel (this replica holds only its own
         tokens). The routed experts are EP-sharded across the whole DP/TP group,
         so the routed core all-gathers the global batch, runs the local shard,
-        EP-all-reduces, and slices this replica's rows back out (see
+        and reduces the contributions for this replica's rows (see
         :func:`dp_ep_moe_routed`). The dense shared expert runs on local tokens;
         under TP its ``down_proj`` was built with ``reduce_results=False`` so we
-        sum its partials over the TP subgroup here (the routed leg's EP all-reduce
+        sum its partials over the TP subgroup here (the routed leg's EP reduction
         replaces the block's usual trailing TP all-reduce).
         """
         num_tokens = hidden_states.shape[0]
@@ -184,71 +181,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         return final_hidden_states.view(orig_shape)
 
 
-class Qwen2MoeDecoderLayer(nn.Module):
-    supports_piecewise_cuda_graph = True
+class Qwen2MoeDecoderLayer(Qwen2DecoderLayer):
+    """A decoder layer with a sparse MoE block, except where the config asks
+    for a dense MLP."""
 
-
-    def __init__(
-        self,
-        layer_id,
-        config,
-        moe_block_type=Qwen2MoeSparseMoeBlock,
-        mlp_type=Qwen2MoeMLP,
-        attn_type=Qwen2MoeAttention,
-    ) -> None:
-        super().__init__()
-        self.hidden_size = config.hidden_size
-        self.self_attn = attn_type(layer_id, config)
-
+    def __init__(self, layer_id, config, attention_type=Qwen2Attention):
         # Note: Qwen/Qwen2-57B-A14B-Instruct does not have
         # `mlp_only_layers` in the config.
-        mlp_only_layers = (
-            [] if not hasattr(config, "mlp_only_layers") else config.mlp_only_layers
+        sparse = (
+            layer_id not in getattr(config, "mlp_only_layers", ())
+            and config.num_experts > 0
+            and (layer_id + 1) % config.decoder_sparse_step == 0
         )
-        if (layer_id not in mlp_only_layers) and (
-            config.num_experts > 0 and (layer_id + 1) % config.decoder_sparse_step == 0
-        ):
-            self.mlp = moe_block_type(config=config)
-        else:
-            self.mlp = mlp_type(config)
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        # Hand each output projection's all-reduce to the norm that consumes it
-        # so one flashinfer kernel does all-reduce + residual add + norm.
-        self._fuse_attn = defer_reduce(self.self_attn)
-        self._fuse_mlp = defer_reduce(self.mlp)
-        # ``_fuse_input`` is whether the tensor arriving at ``input_layernorm``
-        # is still a per-rank partial. That depends on the *predecessor*, not on
-        # this layer, so the model sets it after building the stack (see
-        # ``_link_fused_reduces``): layer 0 of any stage always receives a
-        # reduced tensor -- an embedding, or a value the previous PP stage
-        # reduced before sending -- and the default here keeps a standalone
-        # layer (the MTP block) safe.
-        self._fuse_input = False
-
-    def forward(
-        self,
-        input_data: InputData,
-        hidden_states: torch.Tensor,
-        residual: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = maybe_fused_norm(
-                hidden_states, residual, self.input_layernorm, self._fuse_input
-            )
-        hidden_states, residual = run_attention(
-            self.self_attn, input_data, hidden_states, residual
-        )
-        hidden_states, residual = maybe_fused_norm(
-            hidden_states, residual, self.post_attention_layernorm, self._fuse_attn
-        )
-        hidden_states = self.mlp(hidden_states)
-        return hidden_states, residual
+        super().__init__(
+            layer_id, config, attention_type, Qwen2MoeSparseMoeBlock if sparse else Qwen2MLP)
 
 
 class Qwen2MoeModel(Qwen2Model):

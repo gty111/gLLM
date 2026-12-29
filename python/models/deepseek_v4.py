@@ -503,7 +503,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             extra={"vocab_shards": vocab_shards, "experts": experts},
         )
 
-    def load_weights(self, weights, mp_load_progress=None) -> None:
+    def load_weights(self, weights) -> None:
         # DSpark's parameters live under ``mtp.*`` in the checkpoint, a
         # namespace the rule table above knows nothing about. Detach the head
         # for the base pass and load it separately, as DeepSeek-V3.2 does.
@@ -512,7 +512,6 @@ class DeepseekV4ForCausalLM(nn.Module):
                 self,
                 weights,
                 self.weight_rules(),
-                mp_load_progress,
                 pp_idx_offset=2,
                 start_layer=self.start_layer,
                 ctx=self._make_load_context(weights),
@@ -522,7 +521,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         for layer in self.model.layers:
             layer.ffn.experts.process_weights_after_loading()
         if dspark is not None:
-            dspark.load_weights(weights, self, mp_load_progress)
+            dspark.load_weights(weights, self)
             dspark.process_weights_after_loading()
 
 

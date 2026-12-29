@@ -21,8 +21,6 @@ class MtpStagingBuffers:
         self,
         capacity: int,
         max_tokens: int,
-        hidden_size: int,
-        hidden_dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         self.capacity = capacity
@@ -42,13 +40,7 @@ class MtpStagingBuffers:
         self.mixed_new_idx = torch.empty(capacity, dtype=torch.int64, device=device)
         self.mixed_new_ctx = torch.empty_like(self.mixed_new_idx)
 
-        self.seed_hidden = torch.empty(
-            (capacity, hidden_size), dtype=hidden_dtype, device=device
-        )
         self.row_idx = torch.arange(capacity, dtype=torch.int64, device=device)
-        self.x1_host = _pinned_i64(capacity)
-        self.x1_host_np = self.x1_host.numpy()
-        self.x1_gpu = torch.empty(capacity, dtype=torch.int64, device=device)
 
         self.refresh_tokens = torch.empty(max_tokens, dtype=torch.int64, device=device)
         self.kv_idx_host = _pinned_i64(capacity)
@@ -70,9 +62,6 @@ class MtpStagingBuffers:
         self.kv_val_gpu = torch.empty_like(self.kv_idx_gpu)
         self.kv_gidx_gpu = torch.empty_like(self.kv_idx_gpu)
         self.kv_gsrc_gpu = torch.empty_like(self.kv_idx_gpu)
-
-        self.install_ctx_host = _pinned_i64(capacity)
-        self.install_ctx_host_np = self.install_ctx_host.numpy()
 
     def stage_completed_prefills(self, indices, context_lens):
         """Publish new relay rows without overwriting an in-flight H2D source."""

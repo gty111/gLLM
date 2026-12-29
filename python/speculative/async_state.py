@@ -1,7 +1,7 @@
 """GPU-resident state for overlapped MTP speculative decoding.
 
 The ordinary overlap pipeline can represent one future token with
-``FutureMap``.  MTP produces a variable-width committed prefix, so keeping the
+``LastTokens``.  MTP produces a variable-width committed prefix, so keeping the
 same pipeline depth requires two additional pieces of state:
 
 * the real context length and next relay seed stay in persistent GPU buffers;

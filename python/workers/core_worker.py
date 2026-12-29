@@ -47,17 +47,16 @@ from logger import logger
 from gllm._worker import EngineCore, FirstStage, LaterStage, init_logging
 from gllm.distributed import wire
 from gllm.distributed.parallel_state import (
+    get_dp_rank,
     get_pp_size,
     get_world_size,
     is_dp_attn,
     is_first_pp_rank,
     is_last_pp_rank,
     is_output_rank,
-    set_dp_forward_counts,
 )
-from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
-from gllm.runtime.input_data import InputData
+from gllm.runtime.dp_step import ReplicaStep
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.workers.worker import Worker
 
@@ -78,8 +77,6 @@ class _Launched:
     reqs: list
     logprobs: list
     prompt_logprobs: list
-    # Keeps the staged CPU input alive until the forward stream consumed it.
-    input_data: object = None
     # A speculative step: its device completion and decode rows.
     completion: object = None
     decode: list = field(default_factory=list)
@@ -147,7 +144,7 @@ class CoreWorker(Worker):
         )
         # A PP/TP plan is shared by all shards. All must be able to export
         # at the same boundary before the scheduler can merge prefill rows.
-        if (mr.enable_prefix_caching and not self._dp and get_world_size() > 1
+        if (mr.enable_prefix_caching and get_world_size() > 1
                 and torch.distributed.is_initialized()):
             alignments = [None] * torch.distributed.get_world_size()
             torch.distributed.all_gather_object(alignments, alignment)
@@ -179,9 +176,7 @@ class CoreWorker(Worker):
         pp = get_pp_size()
         # The core names each running request's device page-table row.
         tables = mr.input_data.page_tables
-        # Pipelines and DP attention never speculate.
-        spec_k = (mr.speculative_num_draft_tokens
-                  if mr.mtp_enabled and pp == 1 and not self._dp else 0)
+        spec_k = mr.speculative_num_draft_tokens if mr.mtp_enabled else 0
         self.core = EngineCore(
             vocab_size=mm.vocab_size,
             page_size=mm.page_size,
@@ -203,15 +198,13 @@ class CoreWorker(Worker):
             spec_k=spec_k,
             spec_max_batch=max(int(getattr(mr, "_mtp_max_batch", 0)), 0),
             table_rows=tables.capacity,
+            # Bounds the pages reserved for a pipeline's drafts.
+            max_len=mr.model_max_length if mr.mtp_ahead else 0,
             **hybrid,
         )
         self._page_tables = tables
         # Later stages follow the plans.
         self._pipelined = pp > 1
-        # Sampled tokens by request slot; replaces the runner's future map.
-        mr.future_map = LastTokens(
-            mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
-        )
         self._launched: deque = deque()
         # Pinned and device copies of the plans in flight.
         self._staging = PlanStaging(mr.forward_stream.device)
@@ -225,17 +218,6 @@ class CoreWorker(Worker):
     def media_bytes(self, reqs) -> list:
         """The media-arena bytes ``reqs`` view, for peers on other nodes."""
         return wire.arena_bytes(reqs)
-
-    def media_layout(self, req):
-        """Run the processors' outputs of a prompt with media through the
-        layout: ``(items, placeholders)`` for the engine core, which caches
-        the items by content, or ``None``."""
-        mr = self.model_runner
-        # Content-derived ids for the prefix cache, so prompts that differ
-        # only in their images never share pages.
-        mr._mm_precompute_hash(req)
-        media = getattr(req, "_media", None)
-        return None if media is None else (media.core_items(), media.core_placeholders())
 
     def grammar(self, req) -> tuple:
         """Compile a request's grammar; ``(done, error)`` so far."""
@@ -280,51 +262,36 @@ class CoreWorker(Worker):
     #
     # Each DP replica runs its own core on its own requests, but the MoE
     # layers run collectives over every replica. Every tick therefore joins
-    # one barrier that gathers each replica's token count: the replica that
+    # one barrier that gathers each replica's rows: the replica that
     # launches a step joins it from ``launch``; one that does not joins after
-    # the tick and, if any other replica has work, runs a one-token filler
-    # step whose sample is discarded. The barrier also decides whether the
-    # whole world replays a CUDA graph and at which bucket.
+    # the tick and, if any other replica has work, runs a filler step whose
+    # output is discarded. From the same rows every rank decides which CUDA
+    # graphs, if any, all of them replay (``gllm.runtime.dp_step``).
 
     def _retire_dummies(self, keep: int) -> None:
         """Filler steps share the runner's output buffers with real steps:
         settle the oldest so a launch never reuses a buffer in flight."""
         while self._dummies and len(self._dummies) + self._num_in_flight() > keep:
-            copy_done, _ = self._dummies.popleft()
+            copy_done = self._dummies.popleft()
             if copy_done is not None:
                 copy_done.synchronize()
 
     def _num_in_flight(self) -> int:
         return len(self._launched) if is_first_pp_rank() else len(self._in_flight)
 
-    def filler(self, counts, padded) -> None:
-        """Launch a one-token step whose sample nobody reads."""
+    def filler(self, dp) -> None:
+        """Launch a one-row step on the dummy page, as ``dp`` counts this
+        replica, whose output nobody reads."""
         mr = self.model_runner
         first = is_first_pp_rank()
         if first:
             self._retire_dummies(mr.overlap_depth)
-        input_data = self._build_dummy_input(1)
-        # Slot 0 of ``last_token`` is never read: the filler samples into it.
-        mr.future_map.set_rows([-1], mr.forward_stream)
-        mr.prepare_input_cpu(input_data)
-        mr.prepare_input_gpu()
-        copy_done = self._run_dp(mr, (counts, padded))[0]
+        done = mr.run_filler(mr.plan_dp_step(dp), ReplicaStep(*dp[get_dp_rank()]))
         if first:
-            self._dummies.append((copy_done, input_data))
+            self._dummies.append(done)
         else:
-            self._in_flight.append((copy_done, input_data))
+            self._in_flight.append(done)
             self._retire(self._lag)
-
-    @staticmethod
-    def _run_dp(mr, dp):
-        if dp is None:
-            return mr.run_batch_async()
-        counts, padded = dp
-        set_dp_forward_counts(counts)
-        try:
-            return mr.run_batch_async(dp_padded_size=padded)
-        finally:
-            set_dp_forward_counts(None)
 
     def log_stats(self) -> None:
         core = self.core
@@ -372,7 +339,7 @@ class CoreWorker(Worker):
         mr = self.model_runner
         for slot, seq in admitted:
             mr.sampler.bind(slot, seq)
-            if mr.mtp_enabled:
+            if mr.mtp_enabled and not mr.mtp_ahead:
                 mr._mtp_seeds.admit(slot)
         # In order before the forward: zero released media slots, apply the
         # state ops, then (in the multimodal prep) encode the named items
@@ -415,8 +382,13 @@ class CoreWorker(Worker):
         if not seqs:
             raise RuntimeError(f"engine core launched empty step {plan.step}")
         num_decode = plan.num_decode
-        if plan.decode_width > 1:
-            entry = self._launch_speculative(plan, seqs, num_decode)
+        if dp is not None:
+            self._retire_dummies(self.model_runner.overlap_depth)
+            dp = self.model_runner.plan_dp_step(dp)
+        if self.model_runner.mtp_ahead:
+            entry = self._launch_ahead(plan, seqs, dp)
+        elif plan.decode_width > 1:
+            entry = self._launch_speculative(plan, seqs, num_decode, dp)
         else:
             entry = self._launch_plain(plan, seqs, num_decode, dp)
         self._launched.append(entry)
@@ -433,33 +405,39 @@ class CoreWorker(Worker):
                 self._page_tables.apply_device_writes(step.writes)
         return step
 
+    def _prepare_input(self) -> None:
+        """Fill the runner's device input from the staged step."""
+        with torch.cuda.stream(self.model_runner.forward_stream):
+            self.model_runner.prepare_input()
+
     def _launch_plain(self, plan, seqs, num_decode, dp) -> _Launched:
         mr = self.model_runner
         if mr.mtp_enabled:
             # Clears the speculation decision the core may have asked for.
             mr.mtp_begin_iter(None)
-        input_data = InputData(
-            use_buffer=False,
-            memory_manager=mr.memory_manager,
-            max_seq_length=mr.model_max_length,
-        )
-        if dp is not None:
-            self._retire_dummies(mr.overlap_depth)
         step = self._upload(plan)
-        input_data.cal_input_staged(seqs, plan, step, num_decodes=num_decode)
-        mr.future_map.set_rows_device(plan.view("req").tolist(), step.slots, mr.forward_stream)
-        mr.prepare_input_cpu(input_data)
-        mr.prepare_input_gpu()
-        copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, dp)
+        mr.input_data.stage_plan(seqs, plan, step, num_decodes=num_decode)
+        mr.last_tokens.set_rows(plan.view("req").tolist(), step.slots, mr.forward_stream)
+        self._prepare_input()
+        copy_done, buf_idx, lp_k = mr.run_batch_async(dp)
         return _Launched(
-            plan.step, copy_done, batch_size, buf_idx, lp_k, seqs,
-            plan.view("samples").tolist(), *self._row_logprobs(plan), input_data,
+            plan.step, copy_done, len(seqs), buf_idx, lp_k, seqs,
+            plan.view("samples").tolist(), *self._row_logprobs(plan),
         )
 
-    def _launch_speculative(self, plan, seqs, num_decode) -> _Launched:
+    def _launch_ahead(self, plan, seqs, dp) -> _Launched:
+        """A step of a pipeline whose last stage drafts ahead."""
+        copy_done, buf_idx, lp_k = self.model_runner.run_ahead(
+            seqs, plan, self._upload(plan), dp)
+        return _Launched(
+            plan.step, copy_done, len(seqs), buf_idx, lp_k, seqs,
+            plan.view("samples").tolist(), *self._row_logprobs(plan),
+        )
+
+    def _launch_speculative(self, plan, seqs, num_decode, dp) -> _Launched:
         """A verify step for the decode prefix, with any prefill rows fused."""
         mr = self.model_runner
-        decode, prefill = seqs[:num_decode], seqs[num_decode:]
+        mr._mtp_dp = dp
         default_stream = torch.cuda.current_stream()
         forward_stream = mr.forward_stream
         with torch.cuda.stream(forward_stream):
@@ -467,17 +445,13 @@ class CoreWorker(Worker):
             mr._mtp_staged_step = (plan, self._upload(plan))
             if plan["chain"]:
                 mr.mtp_async_remap(num_decode)
-            if prefill:
-                completion = mr.step_once_mtp_mixed(decode, prefill)
-            else:
-                mr.prepare_input_mtp(decode)
-                completion = mr.step_once_mtp_async()
+            completion = mr.step_once_mtp(seqs, num_decode)
             # A plain step that follows reads each row's last committed token.
             mr.mtp_publish_last_tokens()
-            mr._mtp_staged_step = None
+            mr._mtp_staged_step = mr._mtp_dp = None
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
-            *self._row_logprobs(plan), completion=completion, decode=decode,
+            *self._row_logprobs(plan), completion=completion, decode=seqs[:num_decode],
             seq_ids=tuple(plan.view("seq").tolist()),
         )
 
@@ -495,6 +469,9 @@ class CoreWorker(Worker):
     def _collect_plain(self, entry: _Launched):
         entry.copy_done.synchronize()
         mr = self.model_runner
+        if mr.mtp_ahead:
+            # Logprobs come from the last stage, as below.
+            return mr.ahead_records(entry.buf_idx, entry.batch_size)
         # The core reads the host buffer's int64 bytes itself.
         tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].numpy().tobytes()
         # A pipelined step's logprobs come from the last stage.
@@ -564,9 +541,6 @@ class CoreWorker(Worker):
     def _init_follower(self) -> None:
         mr = self.model_runner
         self._init_state(mr.memory_manager)
-        mr.future_map = LastTokens(
-            mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
-        )
         # Rows of the device page table are the first stage's core's.
         self._page_tables = mr.input_data.page_tables
         self._staging = PlanStaging(mr.forward_stream.device)
@@ -583,16 +557,25 @@ class CoreWorker(Worker):
         self.release(released)
         for slot, seq in admitted:
             mr.sampler.bind(slot, seq)
-        input_data = self._stage_follower(seqs, plan)
-        mr.prepare_input_cpu(input_data)
-        mr.prepare_input_gpu()
-        copy_done, batch_size, _, buf_idx, lp_k = self._run_dp(mr, dp)
-        self._in_flight.append((copy_done, input_data))
+        if plan.view("state_ops").shape[0]:
+            self.run_state_ops(plan["state_ops"])
+        step = self._upload(plan)
+        if dp is not None:
+            dp = mr.plan_dp_step(dp)
+        if mr.mtp_ahead:
+            copy_done, buf_idx, lp_k = mr.run_ahead(seqs, plan, step, dp)
+        else:
+            mr.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
+            mr.last_tokens.set_rows(
+                plan.view("req").tolist(), step.slots, mr.forward_stream)
+            self._prepare_input()
+            copy_done, buf_idx, lp_k = mr.run_batch_async(dp)
+        self._in_flight.append(copy_done)
         report = None
         tops, prompt_tops = plan.view("logprobs"), plan.view("prompt_logprobs")
         if is_output_rank() and ((tops >= 0).any() or (prompt_tops >= 0).any()):
             copy_done.synchronize()
-            report = self._step_logprobs(plan, batch_size, buf_idx, lp_k)
+            report = self._step_logprobs(plan, len(seqs), buf_idx, lp_k)
         self._retire(self._lag)
         return report
 
@@ -617,28 +600,9 @@ class CoreWorker(Worker):
                 prompts[req] = data
         return rows, prompts
 
-    def _stage_follower(self, seqs, plan) -> InputData:
-        mr = self.model_runner
-        if plan.view("state_ops").shape[0]:
-            self.run_state_ops(plan["state_ops"])
-        input_data = InputData(
-            use_buffer=False,
-            memory_manager=mr.memory_manager,
-            max_seq_length=mr.model_max_length,
-        )
-        reqs = plan.view("req").tolist()
-        step = self._upload(plan)
-        input_data.cal_input_staged(seqs, plan, step, num_decodes=plan.num_decode)
-        mr.future_map.set_rows_device(reqs, step.slots, mr.forward_stream)
-        # A step with media rows carries its rotary positions; a later
-        # stage does not run the multimodal prep.
-        if step.mrope is not None:
-            input_data.set_mrope_position(step.mrope)
-        return input_data
-
     def _retire(self, keep: int) -> None:
         """The last stage reuses an output buffer only after its copy."""
         while len(self._in_flight) > keep:
-            copy_done, _ = self._in_flight.popleft()
+            copy_done = self._in_flight.popleft()
             if is_last_pp_rank():
                 copy_done.synchronize()

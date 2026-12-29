@@ -1,4 +1,3 @@
-import os
 from typing import Union
 
 import torch
@@ -6,34 +5,12 @@ from typing_extensions import TypeAlias
 
 from gllm.distributed.parallel_state import (
     dp_gather_hidden,
-    dp_local_slice,
-    ep_all_reduce,
+    dp_reduce_routed,
     get_dp_forward_counts,
+    get_dp_padding,
     get_dp_size,
 )
-
-
-def get_moe_chunk_size() -> int:
-    """Max #tokens fed to the routed experts per call on the DP+EP path.
-
-    Under DP attention the experts run over the *gathered* global batch
-    (``dp_size x local_tokens``), so the ``FusedMoE`` intermediate activation
-    scales with ``dp_size`` and can dominate memory -- squeezing the KV cache
-    (and, before profiling was fixed to a real prefill, OOMing outright).
-
-    Splitting the global batch into row-chunks bounds that peak to ``chunk``
-    rows regardless of ``dp_size``. Routing is per-token, so processing the rows
-    in chunks is bit-identical to one big call. ``<= 0`` disables chunking.
-
-    Configured via ``GLLM_FUSED_MOE_CHUNK_SIZE`` and defaults to 32768. Lower it
-    (e.g. 8192 ~ one replica's prefill budget) to bound the peak harder and free
-    more KV, raise it (or set 0 to disable) to favor larger, more efficient
-    expert GEMMs.
-    """
-    try:
-        return int(os.environ.get("GLLM_FUSED_MOE_CHUNK_SIZE", "32768"))
-    except ValueError:
-        return 32768
+from gllm.layers.moe.batch_rows import get_moe_chunk_size
 
 
 def dp_ep_moe_routed(experts, gate, hidden_states, num_tokens):
@@ -48,9 +25,8 @@ def dp_ep_moe_routed(experts, gate, hidden_states, num_tokens):
        top experts live elsewhere are zero), chunking the rows so the peak
        expert activation stays bounded by :func:`get_moe_chunk_size` regardless
        of ``dp_size``;
-    3. all-reduce over the EP group so every token accumulates all its top-k
-       experts wherever they live;
-    4. slice this replica's own rows back out.
+    3. sum over the EP group and return this replica's rows, using
+       reduce-scatter where the layout permits it.
 
     ``gate`` maps the (global) hidden states to router logits; ``experts`` is the
     block's :class:`FusedMoE`. Returns this replica's local routed output. Shared
@@ -66,12 +42,13 @@ def dp_ep_moe_routed(experts, gate, hidden_states, num_tokens):
         counts = [num_tokens] * get_dp_size()
     global_hidden = dp_gather_hidden(hidden_states, counts)
     router_logits = gate(global_hidden)
+    padding = get_dp_padding()
+    if padding is not None:
+        router_logits = padding.apply(router_logits)
 
     # Chunk the routed-expert forward over the gathered rows. Routing is
     # per-token, so this is exact; it just caps the intermediate activation at
     # ``chunk`` rows instead of the full ``dp_size x local_tokens`` batch.
-    # Decode / CUDA-graph batches are small (``dp_size x bucket``) and stay
-    # below ``chunk``, so they take the single-call fast path unchanged.
     chunk = get_moe_chunk_size()
     m = global_hidden.shape[0]
     if chunk <= 0 or m <= chunk:
@@ -89,9 +66,7 @@ def dp_ep_moe_routed(experts, gate, hidden_states, num_tokens):
                 routed = out.new_empty((m, out.shape[1]))
             routed[start:end] = out
 
-    routed = ep_all_reduce(routed)
-    routed = dp_local_slice(routed, counts)
-    return routed
+    return dp_reduce_routed(routed, counts)
 
 
 def extract_rope_config(config, default_theta: float = 10000.0):

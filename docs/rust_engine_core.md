@@ -302,9 +302,10 @@ core keeps that contract:
 With DP attention every replica runs its own core on its own requests. The
 barrier the MoE collectives need stays in the worker: each tick joins it once,
 from `launch` when the core launches a step, else after the tick, when a
-replica without a step runs a one-token filler on the dummy page if any other
-replica has work. The barrier also picks the CUDA-graph bucket for the whole
-world. DP attention never speculates.
+replica without a step runs a one-row filler on the dummy page if any other
+replica has work. From the rows it gathers, every rank picks the same CUDA
+graphs (`python/runtime/dp_step.py`). Each replica's core decides on its own
+whether to speculate.
 
 ## Pipeline parallelism
 
@@ -385,8 +386,9 @@ Each iteration of `FirstStage`:
 3. The driver answers the front end.
 
 An idle driver blocks on its socket, and its peers on the driver. Sleep and
-wake wait until nothing is in flight. Python sets up the sockets
-(`python/distributed/comm.py`) and hands them to the loop.
+wake wait until nothing is in flight. The front end hands
+each worker its place in the grid (`rust/protocol/src/launch.rs`), from which
+it opens its sockets (`rust/worker/src/links.rs`).
 
 - `launch(plan, released, admitted, rows, encodes, dp)` launches the step
   through the input builder and `run_batch_async`. The core keeps each
@@ -419,12 +421,11 @@ wake wait until nothing is in flight. Python sets up the sockets
 - Pipeline parallelism: the loop sends each plan before stage 0 launches it
   (see "Pipeline parallelism"), and takes the logprobs of a step that asked
   for any from the last stage. A later stage's runner launches the plan in
-  `follow` and keeps `overlap_depth` steps in flight. The pipeline never
-  speculates.
+  `follow` and keeps `overlap_depth` steps in flight.
 
 - DP attention: see "Multi-rank consistency". With pipeline stages, a
-  filler step travels to the later stages like a plan, carrying the agreed
-  counts and graph bucket, so DP and PP combine with overlap scheduling.
+  filler step travels to the later stages like a plan, carrying the
+  replicas' rows, so DP and PP combine with overlap scheduling.
 - Media items: a request passes its prompt's media items at admission
   (`media`: content key, rows and token span per image or video, in prompt
   order). Their encoded rows live in arena slots of one group

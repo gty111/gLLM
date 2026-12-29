@@ -1,6 +1,7 @@
 use serde_bytes::ByteBuf;
 use serde_json::json;
 
+use gllm_protocol::media::media_key;
 use gllm_protocol::mrope;
 
 use super::*;

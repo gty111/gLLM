@@ -5,11 +5,9 @@ import torch.nn as nn
 from logger import logger
 
 from gllm.distributed.parallel_state import (
-    get_pp_layers,
+    get_cache_id,
     get_tp_size,
     is_dp_attn,
-    is_first_pp_rank,
-    is_last_pp_rank,
     is_use_ep,
     tensor_model_parallel_all_reduce,
 )
@@ -19,7 +17,6 @@ from gllm.layers.activation import SiluAndMul
 from gllm.layers.attention.base import AttentionLayerBase
 from gllm.layers.fused_allreduce_norm import (
     defer_reduce,
-    link_fused_reduces,
     maybe_fused_norm,
 )
 from gllm.layers.attention.mla import MLAAttention
@@ -32,10 +29,9 @@ from gllm.layers.linear import (
 )
 from gllm.layers.moe import FusedMoE, SharedExpertRunner
 from gllm.layers.rotary_embedding import YaRNScalingRotaryEmbedding
-from gllm.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from gllm.utils import yarn_get_mscale
 
-from .qwen2 import Qwen2ForCausalLM
+from .qwen2 import Qwen2ForCausalLM, Qwen2Model
 from .qwen2_moe import Qwen2MoeForCausalLM
 from .utils import dp_ep_moe_routed, extract_rope_config
 from .weight_loader import (
@@ -177,9 +173,8 @@ class DeepseekV2MOE(nn.Module):
         2. all-gather every replica's tokens into the global batch;
         3. run this replica's local expert shard over the global batch
            (``reduce_results=False`` -> partial, non-local rows are zero);
-        4. all-reduce over the DP/EP group so every token accumulates the
-           contribution of *all* its top-k experts wherever they live;
-        5. slice this replica's own rows back out and fold in the shared output.
+        4. reduce the routed contributions across the EP group and fold
+           the shared output into this replica's rows.
 
         ``get_dp_forward_counts`` gives the per-replica row counts (published by
         the worker each iteration). It is ``None`` only during the profile /
@@ -192,7 +187,7 @@ class DeepseekV2MOE(nn.Module):
             # The shared experts are dense and TP-sharded with
             # ``reduce_results=False`` (the non-DP path relies on the single
             # trailing TP all-reduce to sum them). Here the trailing reduce is
-            # replaced by the EP all-reduce on the *routed* output only, so the
+            # replaced by the EP reduction on the *routed* output only, so the
             # shared partials must be summed across the TP subgroup explicitly.
             if get_tp_size() > 1:
                 shared_output = tensor_model_parallel_all_reduce(shared_output)
@@ -239,7 +234,7 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
             self.rope_scaling.setdefault(
                 "original_max_position_embeddings", self.max_poistion_embeddings
             )
-        self.layer_id = layer_id
+        self.cache_id = get_cache_id(layer_id, config.num_hidden_layers)
 
         if self.q_lora_rank is not None:
             self.fused_qkv_a_proj = MergedColumnParallelLinear(
@@ -333,7 +328,7 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
             mla_decode_backend = "fa4"
 
         self.mla_attn = MLAAttention(
-            layer_id=layer_id,
+            cache_id=self.cache_id,
             scale=self.scaling,
             num_heads=self.num_heads,
             head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
@@ -349,6 +344,9 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
             decode_backend=mla_decode_backend,
             page_size=getattr(config, "page_size", None),
         )
+
+    def derive_weights(self):
+        self.mla_attn.process_weights()
 
     def forward(
         self,
@@ -396,15 +394,15 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
 class DeepseekV2DecoderLayer(nn.Module):
     supports_piecewise_cuda_graph = True
 
-    def __init__(self, glb_layer_id: int, layer_id: int, config):
+    def __init__(self, layer_id: int, config):
         super().__init__()
         quant_config = getattr(config, "quantization_config", None)
         self.self_attn = DeepseekV2MLAAttention(layer_id, config)
 
         if (
             config.n_routed_experts is not None
-            and glb_layer_id >= config.first_k_dense_replace
-            and glb_layer_id % config.moe_layer_freq == 0
+            and layer_id >= config.first_k_dense_replace
+            and layer_id % config.moe_layer_freq == 0
         ):
             self.mlp = DeepseekV2MOE(config)
         else:
@@ -428,14 +426,16 @@ class DeepseekV2DecoderLayer(nn.Module):
         # layer (the MTP block) safe.
         self._fuse_input = False
 
-        self.layer_id = layer_id
-
     def forward(
         self,
         input_data: InputData,
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
+        *,
+        cache_only: bool = False,
     ) -> torch.Tensor:
+        """``cache_only`` stops after the attention, which writes the layer's
+        only state, for a caller that does not read the output."""
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -446,6 +446,8 @@ class DeepseekV2DecoderLayer(nn.Module):
         hidden_states, residual = piecewise_dynamic_tensor(
             lambda x: self.self_attn(input_data, x), hidden_states, residual
         )
+        if cache_only:
+            return None
 
         hidden_states, residual = maybe_fused_norm(
             hidden_states, residual, self.post_attention_layernorm, self._fuse_attn
@@ -455,41 +457,9 @@ class DeepseekV2DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-class DeepseekV2Model(nn.Module):
+class DeepseekV2Model(Qwen2Model):
     def __init__(self, config, decoder_layer_type=DeepseekV2DecoderLayer):
-        super().__init__()
-
-        if is_first_pp_rank():
-            self.embed_tokens = VocabParallelEmbedding(
-                config.vocab_size, config.hidden_size
-            )
-        self.start_layer, self.end_layer = get_pp_layers(config.num_hidden_layers)
-        self.layers = nn.ModuleList(
-            [
-                decoder_layer_type(i, i - self.start_layer, config)
-                for i in range(self.start_layer, self.end_layer)
-            ]
-        )
-        self._fuse_tail = link_fused_reduces(self.layers)
-
-        if is_last_pp_rank():
-            self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-    def forward(self, input_data: InputData, hidden_states=None, residual=None):
-        if is_first_pp_rank() and hidden_states is None:
-            hidden_states = self.embed_tokens(input_data.get_tokens())
-        for layer in self.layers:
-            hidden_states, residual = layer(input_data, hidden_states, residual)
-        if is_last_pp_rank():
-            hidden_states, _ = maybe_fused_norm(
-                hidden_states, residual, self.norm, self._fuse_tail
-            )
-            return hidden_states
-        # A deferred mlp reduce leaves a per-rank partial about to cross the
-        # stage boundary; the next stage's first layer would never reduce it.
-        if self._fuse_tail:
-            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
-        return hidden_states, residual
+        super().__init__(config, decoder_layer_type)
 
 
 class DeepseekV2ForCausalLM(Qwen2MoeForCausalLM):

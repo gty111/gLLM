@@ -50,7 +50,7 @@ _mla_decode_backend_startup_logged = False
 class MLAAttention:
     def __init__(
         self,
-        layer_id: int,
+        cache_id: int,
         scale: float,
         num_heads: int,
         num_key_value_heads: int,
@@ -70,7 +70,7 @@ class MLAAttention:
         page_size: Optional[int] = None,
     ):
         self.scale = scale
-        self.layer_id = layer_id
+        self.cache_id = cache_id
         self.num_heads = num_heads
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
@@ -83,14 +83,8 @@ class MLAAttention:
         self.v_head_dim = v_head_dim
         self.kv_b_proj = kv_b_proj
 
-        self._pad_v = True
-
-        self._k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
-
         self.W_UV = None
         self.W_UK_T = None
-
-        self.kv_cache_dtype = "auto"
 
         self.attention_backend = (attention_backend or "").lower()
         if self.attention_backend not in QKV_ATTENTION_BACKENDS:
@@ -122,7 +116,13 @@ class MLAAttention:
             ps,
         )
 
+    @torch.no_grad()
     def process_weights(self):
+        """Split ``kv_b_proj`` into the up projections of keys and values.
+
+        Runs once the weights are loaded and never in a forward: the first use
+        could fall into a graph capture, which records the split without
+        running it and leaves graphs of other sizes reading unset memory."""
         def get_and_maybe_dequant_weights(layer: LinearBase):
             eye = torch.eye(layer.input_size_per_partition, device=layer.weight.device)
             dequant_weights = layer.quant_method(eye, layer.weight, bias=None)
@@ -197,8 +197,6 @@ class MLAAttention:
         out = out.view(-1, self.num_heads, self.v_head_dim).transpose(0, 1)
 
         # Multiply (N, B, L) x (N, L, V) -> (N, B, V)
-        if self.W_UV is None:
-            self.process_weights()
         torch.bmm(x, self.W_UV, out=out)  # Reuse "out" to make it "hot"
 
         # Convert from (N, B, V) to (B, N * V)
@@ -214,7 +212,6 @@ class MLAAttention:
         q: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
     ):
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
@@ -231,7 +228,6 @@ class MLAAttention:
                 # DeepSeek Sparse Attention: the paged latent cache is stored in
                 # FlashMLA's 656-byte FP8-packed layout, so read it back through
                 # the dequantizing gather (per-tile fp8 -> bf16 + rope verbatim).
-                # The scales are embedded in the cache, so no external k_scale.
                 ops.gather_and_dequant_mla_fp8(
                     src_cache=kv_c_and_k_pe_cache,
                     dst=workspace,
@@ -243,14 +239,12 @@ class MLAAttention:
                     seq_starts=prefill_metadata.chunked_context.starts[i],
                 )
             else:
-                ops.gather_and_maybe_dequant_cache(
+                ops.gather_mla_cache(
                     src_cache=kv_c_and_k_pe_cache,
                     dst=workspace,
                     block_table=prefill_metadata.block_table,
                     cu_seq_lens=prefill_metadata.chunked_context.cu_seq_lens[i],
                     batch_size=attn_metadata.num_prefills,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    scale=k_scale,
                     seq_starts=prefill_metadata.chunked_context.starts[i],
                 )
 
@@ -322,13 +316,29 @@ class MLAAttention:
         ql_nope = ql_nope.transpose(0, 1)  # (B, N, L)
         return torch.cat([ql_nope, q_pe], dim=-1).contiguous()
 
+    @staticmethod
+    def _latent_rows(cache: torch.Tensor, slots: torch.Tensor):
+        """``(rows, indices)``: a flat ``[N, dim]`` view that reaches every
+        latent of one layer's ``[pages, page_size, dim]`` bf16 cache, and the
+        rows in it of the token ``slots`` (negative ones become -1).
+
+        The pages of a layer lie one arena page apart, with the other layers'
+        in between, which the view runs over; nothing is copied."""
+        pages, page_size, dim = cache.shape
+        rows_per_page, rest = divmod(cache.stride(0), dim)
+        if rest:
+            raise ValueError(f"cache pages lie {cache.stride(0)} elements apart, not a multiple of {dim}")
+        rows = cache.as_strided(((pages - 1) * rows_per_page + page_size, dim), (dim, 1))
+        slots = slots.to(torch.int64)
+        indices = slots // page_size * rows_per_page + slots % page_size
+        return rows, indices.masked_fill(slots < 0, -1).to(torch.int32)
+
     def _forward_prefill_sparse(
         self,
         q: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
         topk_indices: torch.Tensor,
-        k_scale: torch.Tensor,
     ) -> torch.Tensor:
         """Sparse MLA prefill via ``flash_mla_sparse_fwd`` (DeepSeek-V3.2 DSA).
 
@@ -340,18 +350,16 @@ class MLAAttention:
         result back to the value space.
 
         ``flash_mla_sparse_fwd(q, kv, indices, sm_scale, d_v)`` expects a
-        contiguous ``kv`` of shape ``[num_slots, 1, kv_lora + qk_rope]`` and
+        contiguous ``kv`` of shape ``[num_rows, 1, kv_lora + qk_rope]`` and
         ``indices`` of shape ``[num_q, 1, topk]`` indexing ``kv``'s first dim; -1
-        entries are skipped. Physical slots index the flat cache directly, so the
-        flat latent cache IS that ``kv`` (bf16); the FP8-packed cache is
-        dequantized to the same layout first.
+        entries are skipped. A bf16 cache is read in place
+        (:meth:`_latent_rows`); of an FP8-packed one, the rows the top-k names
+        are dequantized first.
         """
         if flash_mla_sparse_fwd is None:
             raise RuntimeError(
                 "flash_mla_sparse_fwd unavailable; cannot run DSA sparse prefill."
             )
-        if self.W_UK_T is None or self.W_UV is None:
-            self.process_weights()
 
         num_q = q.shape[0]
         # Sparse-kernel query: latent nope ++ rope -> (num_q, num_heads, L + R).
@@ -360,21 +368,17 @@ class MLAAttention:
         # Build the contiguous latent KV the kernel indexes into.
         dim = self.kv_lora_rank + self.qk_rope_head_dim
         if kv_c_and_k_pe_cache.dtype == torch.float8_e4m3fn:
-            # FP8-packed (656B) cache: dequantize to a flat, physical-slot-indexed
-            # bf16 latent buffer so the top-k physical slots index it exactly like
-            # the bf16 cache. Gather-only: dequant just the slots the top-k
-            # actually references (unique, >=0), so dequant cost scales with usage
-            # not cache size; unreferenced rows are never read by the kernel.
-            ref_slots = torch.unique(topk_indices)
-            ref_slots = ref_slots[ref_slots >= 0]
+            slots, indices = torch.unique(topk_indices, return_inverse=True)
+            padded = int(slots[0] < 0)  # -1 sorts first
             kv = ops.dequant_mla_fp8_slots(
-                kv_c_and_k_pe_cache, ref_slots, self.kv_lora_rank,
+                kv_c_and_k_pe_cache, slots[padded:], self.kv_lora_rank,
                 self.qk_rope_head_dim,
-            ).view(-1, 1, dim)
+            )
+            indices = (indices - padded).to(torch.int32)
         else:
-            kv = kv_c_and_k_pe_cache.reshape(-1, 1, dim)
+            kv, indices = self._latent_rows(kv_c_and_k_pe_cache, topk_indices)
+        kv = kv.view(-1, 1, dim)
 
-        indices = topk_indices.to(torch.int32)
         if indices.dim() == 2:
             indices = indices.unsqueeze(1)  # (num_q, 1, topk)
 
@@ -459,8 +463,6 @@ class MLAAttention:
         """
         if flash_mla_with_kvcache is None:
             raise RuntimeError("flash_mla_with_kvcache unavailable for verify sparse.")
-        if self.W_UK_T is None or self.W_UV is None:
-            self.process_weights()
         assert kv_c_and_k_pe_cache.dtype == torch.float8_e4m3fn, (
             "verify sparse requires the fp8-packed MLA cache (mla_cache_dtype=fp8)."
         )
@@ -515,7 +517,6 @@ class MLAAttention:
         k_pe: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
         topk_indices: Optional[torch.Tensor] = None,
         input_data: Optional[InputData] = None,
     ) -> torch.Tensor:
@@ -536,7 +537,7 @@ class MLAAttention:
                     q, kv_c_and_k_pe_cache, attn_metadata, topk_indices, input_data
                 )
             return self._forward_prefill_sparse(
-                q, kv_c_and_k_pe_cache, attn_metadata, topk_indices, k_scale
+                q, kv_c_and_k_pe_cache, attn_metadata, topk_indices
             )
 
         has_context = attn_metadata.prefill.chunked_context is not None
@@ -558,7 +559,7 @@ class MLAAttention:
         if has_context:
             suffix_output, suffix_lse = output
             context_output, context_lse = self._compute_prefill_context(
-                q, kv_c_and_k_pe_cache, attn_metadata, k_scale
+                q, kv_c_and_k_pe_cache, attn_metadata
             )
 
             output = torch.empty_like(suffix_output)
@@ -570,8 +571,7 @@ class MLAAttention:
                 suffix_lse=suffix_lse,
             )
 
-        if self._pad_v:
-            output = output[..., : v.shape[-1]]
+        output = output[..., : v.shape[-1]]
 
         return output.flatten(start_dim=-2)
 
@@ -616,10 +616,6 @@ class MLAAttention:
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
 
-        if self.kv_cache_dtype.startswith("fp8"):
-            raise NotImplementedError(
-                "FP8 KV cache is not supported by the FA4 MLA decode backend."
-            )
         if type(q) is not tuple:
             raise ValueError("FA4 MLA decode expects absorbed (q_nope, q_pe) tuple.")
         if _fa4_varlen_func is None:
@@ -630,7 +626,7 @@ class MLAAttention:
 
         sparse = topk_indices is not None
         if sparse:
-            flat = kv_c_and_k_pe_cache.reshape(-1, kv_c_and_k_pe_cache.shape[-1])
+            flat, topk_indices = self._latent_rows(kv_c_and_k_pe_cache, topk_indices)
             c_kv_cache = flat[..., : self.kv_lora_rank].view(
                 1, -1, 1, self.kv_lora_rank
             )
@@ -653,7 +649,7 @@ class MLAAttention:
                 q_nope_in[:, :num_heads] = q_nope
             else:
                 q_rope_in, q_nope_in = q_rope, q_nope
-            gather_indices = topk_indices.to(torch.int32).reshape(num_q, -1)
+            gather_indices = topk_indices.reshape(num_q, -1)
             result = _fa4_varlen_func(
                 q_rope_in.unsqueeze(0),
                 k_rope_cache,
@@ -726,12 +722,6 @@ class MLAAttention:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
-
-        if self.kv_cache_dtype.startswith("fp8"):
-            raise NotImplementedError(
-                "FP8 KV cache is not yet supported by the gLLM FlashMLA "
-                "decode backend."
-            )
 
         if type(q) is tuple:
             q = torch.cat(q, dim=-1)
@@ -833,9 +823,6 @@ class MLAAttention:
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
 
-        if self.kv_cache_dtype.startswith("fp8"):
-            raise NotImplementedError("FP8 Triton MLA not yet supported")
-
         if type(q) is tuple:
             q = torch.cat(q, dim=-1)
 
@@ -906,10 +893,9 @@ class MLAAttention:
         # profile run (see QKVAttention.forward): guard on ``is None`` so the
         # check survives ``segment`` being a declared ``None`` attribute.
         if getattr(input_data.memory_manager, "segment", None) is None:
-            self.process_weights()
             return output
 
-        kv_cache = input_data.memory_manager.segment.kv_cache[self.layer_id]
+        kv_cache = input_data.memory_manager.segment.kv_cache[self.cache_id]
 
         attn_metadata = input_data.metadata
         if attn_metadata is None:
@@ -961,8 +947,6 @@ class MLAAttention:
                     k_pe.squeeze(1),
                     kv_cache,
                     attn_metadata.slot_mapping.flatten(),
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    scale=self._k_scale,
                 )
 
         if has_prefill:
@@ -972,7 +956,6 @@ class MLAAttention:
                 prefill_k_pe,
                 kv_cache,
                 attn_metadata,
-                self._k_scale,
                 topk_indices=prefill_topk_indices,
                 input_data=input_data,
             )
@@ -986,8 +969,6 @@ class MLAAttention:
             decode_q_nope = decode_q_nope.transpose(0, 1)
 
             N, B, P = decode_q_nope.shape
-            if self.W_UK_T is None:
-                self.process_weights()
             _, _, L = self.W_UK_T.shape
 
             decode_ql_nope = decode_q_nope.new_empty((N, B, L))

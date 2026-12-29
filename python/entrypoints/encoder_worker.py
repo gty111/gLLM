@@ -4,9 +4,7 @@ serves the commands of its encoder; see :mod:`gllm.engine.encoder_worker`.
 """
 
 import argparse
-import os
 import signal
-import sys
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -45,10 +43,13 @@ def main():
 
     import mmap
 
+    from gllm._worker import init_logging
     from gllm.engine.encoder_worker import EncoderWorker
     from gllm.multimodal.common import processor_config_hash
     from gllm.runtime.vision_encoder_runner import VisionEncoderRunner
+    from gllm.transfer.nixl_transfer import NixlEndpoint
 
+    init_logging("info")
     logger.info(f"Starting encoder worker {args.encoder_id} gpu={args.encoder_gpu}")
     runner = VisionEncoderRunner(
         model_path=args.model_path,
@@ -64,27 +65,17 @@ def main():
 
     worker = EncoderWorker(
         runner,
-        args.encoder_id,
-        command_addr=args.command_addr,
-        event_addr=args.event_addr,
-        media_arena=arena,
-        processor_config_hash=processor_config_hash(args.model_path),
+        NixlEndpoint(name=f"encoder-{args.encoder_id}", backends=(args.nixl_backend,)),
+        arena,
         max_vis_tokens=args.max_vis_tokens,
         cache_mb=args.mm_embed_cache_size,
         video_segments=args.video_segments,
-        nixl_backend=args.nixl_backend,
     )
-    worker.setup()
     logger.info(f"Encoder worker {args.encoder_id} READY")
-
-    def _sig(_signum, _frame):
-        sys.stdout.flush()
-        os._exit(0)
-
-    signal.signal(signal.SIGINT, _sig)
-    signal.signal(signal.SIGTERM, _sig)
-
-    worker.serve_forever()
+    # Serving stays in Rust, where Python would not get to handle a signal.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    worker.serve_forever(args.encoder_id, args.command_addr, args.event_addr,
+                         processor_config_hash(args.model_path))
 
 
 if __name__ == "__main__":

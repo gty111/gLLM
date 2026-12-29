@@ -32,7 +32,7 @@ class MmRows(NamedTuple):
 
     ``mask`` holds a byte per prefill token: ``MASK_MEDIA`` for a
     placeholder that takes a media row, ``MASK_STRAY`` for a placeholder id
-    in a prompt without media (embedded as id 0). Per placeholder, in batch
+    no media item covers (embedded as id 0). Per placeholder, in batch
     order, ``slot`` (-1 when its item holds no slots) and ``off`` locate
     its encoded row; per MTP placeholder, ``mtp_idx`` is its batch position
     in the MTP input (each row's tokens one on). These are host arrays or,
@@ -199,17 +199,6 @@ class Plan:
         at = 2 + n
         return (checkpoints, w[at:at + copies], w[at + n:at + n + copies],
                 w[at + 2 * n:at + 2 * n + copies])
-
-    def set_row_ctx(self, ctx) -> None:
-        """Give the leading rows the context ``ctx``, in the row meta and
-        the lengths."""
-        k, n = len(ctx), self.num_rows
-        self.meta[:k, 0] = ctx  # the row meta's ctx column
-        lens = self.lens
-        lens[:k] = ctx
-        seq = lens[3 * n:4 * n]
-        seq[:k] = lens[:k] + lens[n:n + k]
-        lens[5 * n + 1] = seq.max()
 
     @property
     def sampling(self) -> np.ndarray:

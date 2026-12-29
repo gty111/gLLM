@@ -1,31 +1,16 @@
 import gc
-import time
 from contextlib import nullcontext as _nullcontext
 from functools import cached_property
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
-import torch.distributed as dist
 from logger import logger
 
 from gllm.distributed.parallel_state import (
-    get_last_pp_rank,
-    get_local_rank,
-    get_next_pp_rank,
-    get_output_rank,
-    get_pp_size,
-    get_rank,
-    get_tp_group,
     get_tp_rank,
     get_tp_size,
-    is_dp_attn,
     is_first_pp_rank,
     is_last_pp_rank,
-    is_output_rank,
-    recv_pp_data_async,
-    recv_pp_tokens_from_last_stage,
-    send_pp_data_async,
-    send_pp_tokens_to_previous_stages,
 )
 from gllm.layers.attention.qkv_backends import (
     MLA_DECODE_BACKENDS,
@@ -38,29 +23,22 @@ from gllm.layers.fused_allreduce_norm import prepare_fused_allreduce_norm
 from gllm.layers.sampler import Sampler
 from gllm.multimodal.common import image_pixel_limit
 from gllm.multimodal.mixin import MmMixin
-from gllm.runtime.async_runtime import FutureMap, OverlapRuntime
 from gllm.runtime.sleep_mode import WEIGHTS_TAG, SleepAllocator
 from gllm.runtime.sleep_mode import memory_pool as sleep_memory_pool
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.cuda_graph import CudaGraphMixin
+from gllm.runtime.dp_step import DpStepMixin
+from gllm.runtime.graph_capture import GraphBuckets
 from gllm.runtime.input_data import InputData
 from gllm.runtime.flashinfer_autotune import flashinfer_autotune
-from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.runtime.model_loader import (
     ModelLoader, check_vision_attention_backend, load_dspark_draft,
     propagate_serving_config, resolve_vision_attention_backend,
 )
-from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm._worker import Request
-from gllm.speculative.async_state import MtpAsyncBatchState
 from gllm.speculative.dspark_drafter import DSparkDrafter
-from gllm.speculative.mtp_head import MtpHeadDrafter
-from gllm.speculative.gpu_prep import MtpGpuPrep
-from gllm.speculative.backend import select_speculative_backend
-from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
-from gllm.speculative.staging import MtpStagingBuffers
-from gllm.speculative.relay import DraftSeeds
+from gllm.speculative.mtp import MtpMixin
 from gllm.structured_output import Grammars
 
 # Upper bound on the float32 logprob matrix materialized per LM-head call when
@@ -69,9 +47,10 @@ _PROMPT_LOGPROBS_STEP_BYTES = 256 << 20
 
 
 class ModelRunner(
-    MtpMixin, MmMixin, CudaGraphMixin,
+    MtpMixin, MmMixin, DpStepMixin, CudaGraphMixin,
 ):
-    def __init__(self, config: EngineConfig):
+    def __init__(self, config: EngineConfig, *, fixed_decode_cache: bool = False):
+        self.fixed_decode_cache = fixed_decode_cache
         self.config = config
         self.dspark_enabled = config.speculative_backend == "dspark"
         self.dspark = None
@@ -87,25 +66,15 @@ class ModelRunner(
         self.max_running_seqs = config.maxd
 
         self.model_path = config.model_path
-        # Encoder-disaggregation role flags ride in on the config's
-        # ``DisaggConfig`` (None for the monolith).
-        disagg_config = config.disagg_config
-        skip_visual = disagg_config.skip_visual if disagg_config is not None else False
-        skip_language = (
-            disagg_config.skip_language if disagg_config is not None else False
-        )
         self.model_loader = ModelLoader(
             config.load_format,
             config.model_path,
             self.max_num_batched_tokens,
-            skip_visual=skip_visual,
-            skip_language=skip_language,
+            skip_visual=config.skip_visual,
         )
         self.enable_prefix_caching = config.enable_prefix_caching
         self.gpu_memory_util = config.gpu_memory_util
         self.page_size = config.page_size
-        self._piecewise_cuda_graph_cfg = config.piecewise_cuda_graph
-        self._max_piecewise_cuda_graph_tokens_cfg = config.max_piecewise_cuda_graph_tokens
         # Recurrent-state (GDN/Mamba) prefix-cache granularity, in tokens.
         # Only meaningful for hybrid models with prefix caching on.
         self.ssm_snapshot_stride_tokens = config.ssm_snapshot_stride_tokens
@@ -224,7 +193,15 @@ class ModelRunner(
         self.speculative_num_draft_tokens = config.resolve_num_draft_tokens(
             "dspark" if self.dspark_enabled else "mtp" if resolved_mtp_enabled else "none"
         )
-        self._mtp_max_batch_cfg = config.mtp_max_batch
+        # Several pipeline stages speculate too: see ``gllm.speculative.pipeline``.
+        # The process groups do not exist yet: only the config knows the stages.
+        self.mtp_ahead = bool(resolved_mtp_enabled and config.pp_size > 1)
+        if (resolved_mtp_enabled and config.disable_cuda_graph
+                and (config.pp_size > 1 or config.dp_size > 1)):
+            logger.info("MTP across pipeline stages or DP replicas needs CUDA graphs: "
+                        "decoding without it.")
+            self.mtp_ahead = False
+            resolved_mtp_enabled, self.speculative_num_draft_tokens = False, 0
         self.model_loader.config.mtp_enabled = resolved_mtp_enabled
         # Nested text config (Qwen3.5-VL wrapper) reads ``mtp_enabled`` off its
         # own config object, so mirror the flag there too.
@@ -247,11 +224,6 @@ class ModelRunner(
         self.input_residual: torch.Tensor = None
         self.output_hidden_states: torch.Tensor = None
         self.output_residual: torch.Tensor = None
-
-        # ``(seq_id, mrope delta)`` learned since the worker last handed them
-        # to the engine core, which stages each request's delta in its rows.
-
-
 
         # cuda graph
         self.disable_cuda_graph = config.disable_cuda_graph
@@ -284,7 +256,7 @@ class ModelRunner(
             )
             max_cuda_graph_bs = cuda_graph_cap
         self.max_cuda_graph_bs = max_cuda_graph_bs
-        self.size_to_graph: Dict[int, torch.cuda.CUDAGraph] = dict()
+        self.decode_graphs = GraphBuckets()
         # Use power-of-two bucket sizes to reduce the number of captured graphs.
         # At runtime the actual batch is padded up to the nearest bucket.
         self.capture_sizes = self._build_capture_sizes(self.max_cuda_graph_bs)
@@ -327,8 +299,8 @@ class ModelRunner(
                 )
 
         self.config.validate_speculative_token_budget(
-            self.max_num_batched_tokens, self.max_running_seqs,
-            backend="dspark" if self.dspark_enabled else "mtp" if resolved_mtp_enabled else "none",
+            self.max_num_batched_tokens,
+            "dspark" if self.dspark_enabled else "mtp" if resolved_mtp_enabled else "none",
         )
 
     @cached_property
@@ -517,9 +489,9 @@ class ModelRunner(
         """Batch-size performance gate for MTP; 0 disables the gate."""
         return self._mtp_max_batch
 
-    def init(self, mp_load_progress=None):
+    def init(self):
         # verify_config rewrites attention_backend when it falls back.
-        requested_backend = getattr(self, "attention_backend", None)
+        requested_backend = self.attention_backend
         self.verify_config()
         if self.dspark_enabled and (
             self._validated_qkv_attention_backend.name != requested_backend
@@ -530,16 +502,27 @@ class ModelRunner(
                 f"DSpark requested the {requested_backend} attention backend "
                 f"but {self._validated_qkv_attention_backend.name} was bound"
             )
-        sleep_mode = getattr(self.config, "sleep_mode", False)
-        if sleep_mode:
-            SleepAllocator.get()  # turns the releasable pools on
         # ``gpu_memory_util`` is a share of the memory free before the weights.
         free_before_load = torch.cuda.mem_get_info()[0]
+        self._load_model()
+        self._init_drafter()
+        self._init_caches(free_before_load)
+        self._bind_attention()
+        self._init_activations()
+        self._init_graphs()
+        self._init_speculation()
+        self._warm_up()
+        self._size_arena()
+
+    def _load_model(self) -> None:
+        sleep_mode = self.config.sleep_mode
+        if sleep_mode:
+            SleepAllocator.get()  # turns the releasable pools on
         # Everything allocated while loading (parameters, buffers, derived
         # weight layouts) lands in the releasable ``weights`` pool when sleep
         # mode is on; a no-op context otherwise.
         with sleep_memory_pool(WEIGHTS_TAG):
-            self.model = self.model_loader.load_model(mp_load_progress)
+            self.model = self.model_loader.load_model()
             check_vision_attention_backend(self.model, self.vision_attention_backend)
             if self.dspark_enabled:
                 self.dspark = load_dspark_draft(
@@ -557,72 +540,9 @@ class ModelRunner(
                 allocator.tag_bytes(WEIGHTS_TAG) / (1 << 30),
                 trimmed / (1 << 30),
             )
-        # MTP speculative decoding: number of draft tokens per step (k). Active
-        # only when the model built an MTP head (mtp_enabled + nextn layers).
-        if not self.dspark_enabled and getattr(self.model, "mtp", None) is None:
-            self.speculative_num_draft_tokens = 0
-        # The one authoritative runtime capability flag. The earlier resolved
-        # preference only controls whether the loader constructs the MTP head;
-        # after loading, availability additionally requires a positive k.
-        self.mtp_enabled = bool(
-            self.speculative_num_draft_tokens > 0 and getattr(self.model, "mtp", None) is not None
-        )
-        # The drafter behind the shared speculative pipeline: DSpark, or the
-        # target's own MTP head.
-        self._drafter = None
-        if self.dspark_enabled:
-            # DSpark drives the shared MTP pipeline through a drafter: its K/V
-            # are extra layers of the target segment, fed from hidden taps that
-            # every target forward writes to a persistent sink.
-            self.mtp_enabled = True
-            text = getattr(self.model, "language_model", self.model)
-            layer_ids = tuple(self.dspark.config.target_layer_ids)
-            taps = torch.empty(
-                (self.max_num_batched_tokens, len(layer_ids) * text.config.hidden_size),
-                dtype=self.model_loader.dtype, device="cuda",
-            )
-            text.model.set_hidden_tap_sink(layer_ids, taps)
-            self._drafter = DSparkDrafter(
-                self.dspark,
-                kv_base_layer=getattr(self.model, "num_kv_layers", self.model.num_layers),
-                taps=taps,
-            )
-            self._drafter.attach(self)
-        elif self.mtp_enabled:
-            self._drafter = MtpHeadDrafter(self)
-        if self.config.speculative_backend == "mtp" and not self.mtp_enabled:
-            raise ValueError("mtp requires a loaded compatible MTP head")
-        if (
-            getattr(self.config, "speculative_num_draft_tokens", None) is not None
-            and not self.dspark_enabled and not self.mtp_enabled and is_last_pp_rank()
-        ):
-            raise ValueError("speculative_num_draft_tokens requires a loaded compatible MTP head")
-        self.speculative_backend = select_speculative_backend(
-            dspark_enabled=self.dspark_enabled, mtp_enabled=self.mtp_enabled,
-        )
-        count = self.speculative_num_draft_tokens
-        logger.info(
-            "Speculative backend=%s, requested_proposals=%s, proposals=%d, verify_width=%d",
-            self.speculative_backend.name,
-            getattr(self.config, "speculative_num_draft_tokens", None), count, count + 1,
-        )
-        # Models may opt out of monolithic decode graphs while individual
-        # components are still being made graph-safe.  Keep this capability on
-        # the model rather than architecture-switching in the runner: new model
-        # adapters get the common graph path by default, and an adapter can
-        # remove the opt-out once capture *and real-data replay* are verified.
-        # ``--disable-cuda-graph`` remains the user-facing global override.
-        self._full_cuda_graph_on = bool(
-            self.speculative_backend.capabilities.cuda_graph
-            and not self.disable_cuda_graph
-            and getattr(self.model, "supports_full_cuda_graph", True)
-        )
-        if not self.disable_cuda_graph and not self._full_cuda_graph_on:
-            logger.warning(
-                "%s does not yet support decode FULL CUDA graph replay; "
-                "FULL graphs are disabled (piecewise graphs remain available).",
-                type(self.model).__name__,
-            )
+
+    def _init_caches(self, free_before_load: int) -> None:
+        """The caches the model needs, sized later, and the step's input."""
         # Hybrid models (Qwen3.5 GDN) advertise a ready-to-use SSM cache
         # config via ``model.ssm_cache_config``. ``num_layers`` for the KV
         # path must then be the count of *full-attention* layers only.
@@ -687,8 +607,9 @@ class ModelRunner(
             max_running_seqs=self.max_running_seqs,
             max_seq_length=self.model_max_length,
             memory_manager=self.memory_manager,
-            use_buffer=True,
         )
+
+    def _bind_attention(self) -> None:
         # Detect actual QKV MHA/GQA layers instead of treating MLA and QKV
         # attention as model-wide mutually-exclusive modes. The runner owns the
         # shared backend; each QKV attention layer gets an
@@ -696,15 +617,7 @@ class ModelRunner(
         self.qkv_attention_backend = None
         qkv_attention_layers = find_qkv_attention_layers(self.model)
         if qkv_attention_layers:
-            self.qkv_attention_backend = getattr(
-                self, "_validated_qkv_attention_backend", None
-            )
-            if self.qkv_attention_backend is None:
-                self.qkv_attention_backend = create_qkv_attention_backend(
-                    self.attention_backend,
-                    self.model_max_length,
-                    self.max_running_seqs,
-                )
+            self.qkv_attention_backend = self._validated_qkv_attention_backend
             num_bound_attention_layers = bind_qkv_attention_backend(
                 qkv_attention_layers, self.qkv_attention_backend
             )
@@ -713,6 +626,9 @@ class ModelRunner(
                 self.qkv_attention_backend.name,
                 num_bound_attention_layers,
             )
+
+    def _init_activations(self) -> None:
+        """What a forward reads from the stage before it and leaves behind."""
         device = torch.device("cuda", torch.cuda.current_device())
         self.input_hidden_states = torch.zeros(
             (self.max_num_batched_tokens, self.hidden_size), device=device
@@ -726,196 +642,17 @@ class ModelRunner(
         self.output_residual = torch.zeros(
             (self.max_num_batched_tokens, self.hidden_size), device=device
         )
-        # MTP-head draft CUDA graphs (``MtpHeadDrafter.capture_graphs``). Gated
-        # on MTP active + graphs enabled; DP-attention is excluded until its
-        # phase counts are coordinated. Works for both MLA (DeepSeek) and
-        # non-MLA (Qwen3.5 GDN): the draft step captures ``mtp.forward`` (a
-        # single decoder layer, no dynamic ops / host sync).
-        self._mtp_draft_graph = (
-            self.speculative_backend.capabilities.cuda_graph
-            and isinstance(self._drafter, MtpHeadDrafter)
-            and not is_dp_attn()
-            and not self.disable_cuda_graph
-        )
-        self._mtp_penalties = None
-        # MTP verify CUDA graph: capture the full target verify forward (over the
-        # uniform 1+k query per decode seq) per bucket at init and replay it. The
-        # verify forward is 99% of MTP step time and is pure eager per-layer launch
-        # overhead (~250ms, ~constant vs batch size), so graphing it is the main
-        # speedup lever. Requires the fp8 decode-sparse verify kernel (graph-safe).
-        self._mtp_verify_graph = (
-            self.speculative_backend.capabilities.cuda_graph
-            and self.mtp_enabled
-            and not is_dp_attn()
-            and not self.disable_cuda_graph
-            and getattr(self.model, "supports_mtp_verify_cuda_graph", True)
-            # Works for MLA (DeepSeek fp8 decode-sparse kernel) and non-MLA
-            # (Qwen3.5 GDN): the verify forward reads only static input buffers
-            # (incl. the 2D SSM block table + num_accepted static buffers filled
-            # by copy_to_input_buffer), so it is graph-capturable for both.
-        )
-        self._verify_size_to_graph: Dict[int, torch.cuda.CUDAGraph] = {}
-        self._verify_prefix_size_to_graph: Dict[int, torch.cuda.CUDAGraph] = {}
-        self._verify_prefix_budget = 0
-        # Fused MTP is the only MTP execution mode: one target forward (verify)
-        # per step. Every target forward that samples a seq's next token also
-        # keeps the hidden state that predicted it; that hidden seeds the next
-        # draft. ``_mtp_seeds`` keeps it per engine-core request slot, with the
-        # context ``ctx`` whose single uncached token it predicts.
-        # Piecewise graphs split a dynamic forward at model-declared
-        # Attention/SSM boundaries. ``auto`` (None) preserves the historical
-        # behavior by enabling them only for MTP mixed forwards; explicit True
-        # promotes the same runner to ordinary prefill and mixed batches.
-        # PP and DP need a coordinated cross-rank segment protocol, so they
-        # remain eager until that protocol exists.
-        piecewise_requested = (
-            self.mtp_enabled
-            if self._piecewise_cuda_graph_cfg is None
-            else bool(self._piecewise_cuda_graph_cfg)
-        )
-        piecewise_model_supported = any(
-            getattr(module, "supports_piecewise_cuda_graph", False)
-            for module in self.model.modules()
-        ) and getattr(self.model, "supports_piecewise_cuda_graph", True)
-        self._piecewise_cuda_graph_on = (
-            piecewise_requested
-            and piecewise_model_supported
-            and not self.disable_cuda_graph
-            and not is_dp_attn()
-            and is_first_pp_rank()
-            and is_last_pp_rank()
-        )
-        self._piecewise_generic_on = (
-            self._piecewise_cuda_graph_on and self._piecewise_cuda_graph_cfg is True
-        )
-        if (
-            piecewise_requested
-            and not self.disable_cuda_graph
-            and not piecewise_model_supported
-        ):
-            logger.warning(
-                "Piecewise CUDA graph requested, but model %s declares no "
-                "dynamic Attention/SSM boundaries; using eager prefill/mixed "
-                "forwards.",
-                type(self.model).__name__,
-            )
-        from gllm.layers.ops.fla.layernorm_gated import set_piecewise_cuda_graph_enabled
 
-        set_piecewise_cuda_graph_enabled(self._piecewise_cuda_graph_on)
-        self._piecewise_runner = None
-        if self._piecewise_cuda_graph_on:
-            piecewise_capture_limit = self.max_num_batched_tokens
-            if self._max_piecewise_cuda_graph_tokens_cfg is not None:
-                configured_limit = int(self._max_piecewise_cuda_graph_tokens_cfg)
-                if configured_limit <= 0:
-                    raise ValueError(
-                        "max_piecewise_cuda_graph_tokens must be positive, got "
-                        f"{configured_limit}"
-                    )
-                piecewise_capture_limit = min(piecewise_capture_limit, configured_limit)
-            piecewise_capture_sizes = PiecewiseGraphRunner.build_capture_sizes(
-                piecewise_capture_limit
-            )
-            self._piecewise_runner = PiecewiseGraphRunner(
-                self.model,
-                capture_sizes=piecewise_capture_sizes,
-            )
-            logger.info(
-                "Piecewise CUDA graph enabled (mode=%s, max_tokens=%d, "
-                "bucket_sizes=%s)",
-                ("auto-mtp" if self._piecewise_cuda_graph_cfg is None else "generic"),
-                piecewise_capture_limit,
-                piecewise_capture_sizes,
-            )
-        self._mtp_seeds = DraftSeeds(
-            self.max_running_seqs, self.output_hidden_states.device,
-            self.output_hidden_states.shape[-1] if self.mtp_enabled else 0,
-            self.output_hidden_states.dtype,
-        )
-        # Set only while the worker launches a greedy MTP step.  The accept
-        # path publishes its fixed-width result into this GPU/pinned-host ring
-        # instead of synchronizing on ``Tensor.cpu()`` in the launch call.
-        self._mtp_async_state: Optional[MtpAsyncBatchState] = None
-        # One-shot warning for unsupported visual KV refresh (e.g. a last PP
-        # stage without the encoder's features). Qwen's local encoder supplies
-        # shifted visual rows, including prefill chunk-boundary lookahead.
-        self._mtp_kv_sync_mm_warned = False
-        # Batch-adaptive MTP gate. Speculating multiplies the per-step target
-        # work by ``1+k``; it wins only
-        # while the decode batch leaves the GPU under-utilized. Past the crossover
-        # a plain 1-token step is strictly faster, so skip MTP for that step.
-        # The plain step records fresh draft seeds, so MTP resumes directly.
-        # ``0`` disables the performance gate (always speculate when capacity and
-        # execution mode permit it).
-        self._mtp_max_batch = int(getattr(self, "_mtp_max_batch_cfg", 0) or 0)
-        self._mtp_spec_decision = None
-        if self.mtp_enabled and is_dp_attn() and get_local_rank() == 0:
-            logger.warning(
-                "MTP speculative decoding is disabled under DP-attention: "
-                "draft/verify collective shapes are not yet "
-                "coordinated across DP replicas; using plain decode."
-            )
-        if self.mtp_enabled and self._mtp_max_batch > 0:
-            logger.info(
-                f"MTP batch gate: speculating only while the decode batch is "
-                f"<= {self._mtp_max_batch} seqs; larger batches take a plain "
-                f"decode step."
-            )
-        # GPU-native MTP input prep (see ``python/speculative/gpu_prep.py``). It replaces
-        # the per-step Python rebuild of the
-        # draft / verify input arrays with persistent pinned staging + a few
-        # vectorized CUDA ops writing straight into the static graph buffers.
-        self._mtp_gpu_prep = None
-        if self.mtp_enabled:
-            self._mtp_gpu_prep = MtpGpuPrep(
-                max_bs=max(self.max_running_seqs, 1),
-                page_tables=self.input_data.page_tables,
-                bt_width=(1 + self.speculative_num_draft_tokens if self.memory_manager.use_ssm_cache else 0),
-                page_size=self.page_size,
-                uses_mrope=self.uses_mrope,
-                device=torch.device("cuda", torch.cuda.current_device()),
-            )
-        # MTP rejection sampling: make MTP distribution-lossless under
-        # temperature/top-p instead of greedy-only. Activated per-batch by
-        # RUNTIME DETECTION of any non-greedy seq -- NOT an env flag: a greedy
-        # batch takes the argmax fast path, a batch with any sampling seq takes
-        # the lossless rejection path. ``_mtp_can_sample`` just means "MTP is
-        # active" and gates allocating/capturing the sampled-draft buffers +
-        # graphs at init (any request may sample, so they must always be ready).
-        # TP consistency of the stochastic draws is handled by ``_mtp_rng``
-        # (TP-synced per-step
-        # seed) + broadcasting drawn tokens, since independent per-rank sampling
-        # would otherwise diverge the KV caches.
-        self._mtp_can_sample = self.mtp_enabled
-        self._mtp_rng = None  # lazily built on the compute device
-        self._mtp_step = 0
-        # Persistent staging for the ragged prefill suffix of a mixed MTP
-        # target. These replace per-forward ``torch.as_tensor(list,
-        # device="cuda")`` calls, whose pageable H2D copies introduce a hidden
-        # cudaStreamSynchronize even for one-element lists.
-        mixed_cap = max(self.max_running_seqs, 1)
-        mixed_device = torch.device("cuda", torch.cuda.current_device())
-        # Persistent pinned/device staging avoids per-step allocation and
-        # pageable transfers across draft, verify, and head-KV maintenance.
-        self._mtp_staging = MtpStagingBuffers(
-            capacity=mixed_cap,
-            max_tokens=self.max_num_batched_tokens,
-            hidden_size=self.output_hidden_states.shape[-1],
-            hidden_dtype=self.output_hidden_states.dtype,
-            device=mixed_device,
-        )
-        # Bumped once per ``_mtp_decode`` so the GPU prep can memoize its
-        # per-step staging across the draft and verify phases.
-        self._mtp_prep_epoch = 0
-        # The arena reserves its whole address range but maps only the pages
-        # the warmup forwards touch; the rest is mapped once their peak is
-        # known (``finalize_auto_capacity``).
+    def _warm_up(self) -> None:
+        """Warm up on the final cache addresses before measuring runtime headroom."""
         _, (_, prefill_ids) = self.create_dummy_prefill_seqs(self.max_num_batched_tokens)
         warmup_pages = 1 + sum(-(-len(ids) // self.page_size) for ids in prefill_ids)
         if self._full_cuda_graph_on:
             warmup_pages = max(warmup_pages, max(self.capture_sizes, default=0))
-        self.memory_manager.init(warmup_kv_pages=warmup_pages)
-        lookahead = self.speculative_num_draft_tokens if self.mtp_enabled else 0
+        self.memory_manager.init(
+            warmup_kv_pages=warmup_pages,
+            fixed_context=self.model_max_length if self.fixed_decode_cache else None,
+        )
         if isinstance(self._drafter, DSparkDrafter):
             self._drafter.bind_kv(self.memory_manager.segment)
 
@@ -931,6 +668,9 @@ class ModelRunner(
         if is_last_pp_rank():
             self.sampler.warm_up(self.memory_manager.vocab_size, self.model_loader.dtype,
                                  self.output_hidden_states.device)
+
+    def _size_arena(self) -> None:
+        """Give the caches the memory that serving will not need."""
         # The runtime headroom the rest of the arena must leave: one eager
         # forward at the peak shape (a batch the graphs cannot take falls back
         # to it) with a speculative step's tensors, measured on its own. The
@@ -942,7 +682,7 @@ class ModelRunner(
             "Forward profile: %.2f GiB transient peak, %.2f GiB allocator growth",
             transient_peak / (1 << 30), reserve_growth / (1 << 30),
         )
-        if self.use_mm and is_first_pp_rank() and self.config.disagg_config is None:
+        if self.use_mm and is_first_pp_rank() and not self.config.skip_visual:
             # A step encodes its media before its forward, so the larger of
             # the two peaks bounds it.
             rows = []
@@ -956,6 +696,7 @@ class ModelRunner(
                 transient_peak = max(transient_peak, encoder_peak)
                 reserve_growth = max(reserve_growth, encoder_growth)
         self.memory_manager.finalize_auto_capacity(transient_peak, reserve_growth)
+        lookahead = self.speculative_num_draft_tokens if self.mtp_enabled else 0
         self.memory_manager.validate_model_max_length(self.model_max_length, mtp_lookahead=lookahead)
 
     def _kv_cache_torch_dtype(self) -> Optional[torch.dtype]:
@@ -987,39 +728,30 @@ class ModelRunner(
             self.input_hidden_states[: hidden_states.shape[0]] = hidden_states
             self.input_data.embedding_size = hidden_states.shape[0]
 
-    def prepare_input(
-        self, seqs: List[Request] = None, input_data: InputData = None,
-        *, rows=None, num_decodes: Optional[int] = None, num_mtp_verify_rows: int = 0,
-        layout=None,
-    ):
-        """Stage ``seqs`` over ``rows`` (see :meth:`InputData.stage_sequences`
-        for the rows, partition and row ``layout``) or install a prebuilt
-        input."""
-        # Prebuilt inputs already carry their own rows and partition.
-        if input_data is not None and (
-            rows is not None or num_decodes is not None or num_mtp_verify_rows
-            or layout is not None
-        ):
-            raise ValueError("prebuilt input already owns its decode partition")
-        if input_data is not None:
-            self.input_data.set_input_from_prebuilt(input_data)
-        else:
-            assert seqs is not None
-            self.input_data.stage_and_set_input(
-                seqs, rows, num_decodes=num_decodes or 0,
-                num_mtp_verify_rows=num_mtp_verify_rows, layout=layout,
-            )
+    def prepare_input(self) -> None:
+        """Write the step staged in ``input_data`` to its device buffers and
+        embed its media, all in the current stream's order.
+
+        The buffers are shared with the previous step, whose forward must
+        precede this on the stream; no other synchronization is needed, and
+        nothing here waits for the device.
+        """
+        self.input_data.copy_to_input_buffer()
         if self.use_mm and is_first_pp_rank():
             # Verify rows embed and position like decode rows.
             input_embeddings, mrope_positions = self.mm_prepare_inputs(
                 self.input_data.seqs, num_decodes=self.input_data.num_decode_rows(),
                 rows=self.input_data.staged_rows(),
             )
-            # Kimi keeps the plain 1-D positions set by ``stage_and_set_input``
-            # above; only the Qwen-VL family overrides with 3-D mrope.
+            # Kimi keeps the plain 1-D positions already in the buffer; only
+            # the Qwen-VL family overrides them with 3-D mrope.
             if self.uses_mrope:
                 self.input_data.set_mrope_position(mrope_positions)
             self.prepare_input_embeddings(input_embeddings)
+        elif self.uses_mrope:
+            # A later pipeline stage embeds nothing, but its layers rotate by
+            # the same positions, and its graphs read them from the buffer.
+            self.input_data.set_mrope_position(self.input_data.staged_rows().positions)
 
     def create_dummy_seqs(self, size):
         """``(seqs, rows)`` of ``size`` dummy 1-token decode rows (graph
@@ -1122,11 +854,7 @@ class ModelRunner(
             if is_first_pp_rank():
                 self.model(self.input_data)
             else:
-                self.model(
-                    self.input_data,
-                    self.input_hidden_states[:num_cal_tokens],
-                    self.input_residual[:num_cal_tokens],
-                )
+                self.model(self.input_data, *self._stage_inputs(num_cal_tokens))
         self.input_data.full_width_selection = False
         # Wait for the dummy forward to finish before returning so all lazy
         # init has completed (required by the capture-stream warmup) and the
@@ -1155,20 +883,18 @@ class ModelRunner(
         elif is_first_pp_rank():
             output = self.model(self.input_data)
         else:
-            output = self.model(
-                self.input_data,
-                self.input_hidden_states[:num_cal_tokens],
-                self.input_residual[:num_cal_tokens],
-            )
+            output = self.model(self.input_data, *self._stage_inputs(num_cal_tokens))
+        self._store_output(output, num_cal_tokens)
+
+    def _store_output(self, output, num_tokens: int) -> None:
+        """Keep a forward's output: the final hidden states, or the pair the
+        next pipeline stage continues from."""
         if isinstance(output, tuple):
-            assert len(output) == 2
-            (
-                self.output_hidden_states[:num_cal_tokens],
-                self.output_residual[:num_cal_tokens],
-            ) = output
+            hidden_states, residual = output
+            self.output_residual[:num_tokens] = residual
         else:
-            assert isinstance(output, torch.Tensor)
-            self.output_hidden_states[:num_cal_tokens] = output
+            hidden_states = output
+        self.output_hidden_states[:num_tokens] = hidden_states
 
     def _prepare_attention_metadata(self, input_data: InputData) -> None:
         """Prepare backend metadata through the current forward-level plan."""
@@ -1184,15 +910,11 @@ class ModelRunner(
                 plan.prepare_attention(backend, input_data)
             if sparse_backend is not None and plan is not None:
                 # Sparse layers fall back to unshared per-layer work when a
-                # forward has no plan or its device inputs are still deferred.
-                if plan.device_buffers_ready:
-                    plan.prepare_sparse_attention(sparse_backend, input_data)
-                else:
-                    plan.sparse_attention_metadata = None
+                # forward has no plan.
+                plan.prepare_sparse_attention(sparse_backend, input_data)
 
     def check_decode_batch(self):
         return self.input_data.num_prefills == 0
-
 
     def _compute_prompt_logprobs(self, seqs, hidden_states):
         """Accumulate prompt-token logprobs for prefilling seqs (pp_size==1).
@@ -1295,7 +1017,6 @@ class ModelRunner(
                 del self._prompt_logprobs[req]
                 self._prompt_logprobs_ready[req] = data
 
-
     def free_follower_state(self, seq_id: int, req: Optional[int] = None) -> None:
         """Drop a released request's per-seq runner state; pages and state
         blocks belong to the engine core.
@@ -1307,516 +1028,7 @@ class ModelRunner(
             self.sampler.release(req)
             self._prompt_logprobs.pop(req, None)
             self._prompt_logprobs_ready.pop(req, None)
-            if self.mtp_enabled:
+            if self.mtp_ahead:
+                self.release_ahead(req)
+            elif self.mtp_enabled:
                 self._mtp_seeds.release(req)
-
-
-class OverlapModelRunner(ModelRunner):
-    """ModelRunner with FutureMap-based overlap scheduling across TP and PP."""
-
-    def init(self, mp_load_progress=None):
-        # Create the overlap CUDA streams BEFORE ``super().init()`` so that
-        # ``capture_graph`` (invoked from inside ``super().init()``) can use
-        # ``forward_stream`` as the capture stream. Capture stream must equal
-        # replay stream: a mismatch makes the NCCL kernels baked into the
-        # graph drift TP ranks out of lockstep over many decode steps.
-        device = torch.device(f"cuda:{get_local_rank()}")
-        self.overlap_runtime = OverlapRuntime(device)
-        self.forward_stream = self.overlap_runtime.forward_stream
-        self.copy_stream = self.overlap_runtime.copy_stream
-        self.feedback_stream = self.overlap_runtime.feedback_stream
-        super().init(mp_load_progress)
-        # Route hybrid (GDN/Mamba) prefix-cache snapshot restores onto
-        # ``forward_stream``. The snapshot WRITE runs inside the forward on
-        # this stream; the restore is issued later from the scheduler on the
-        # CPU thread (otherwise the default stream), so without sharing a
-        # stream the restore could read a snapshot the in-flight forward has
-        # not finished writing. Same-stream FIFO ordering closes that race.
-        if getattr(self.memory_manager, "ssm_segment", None) is not None:
-            self.memory_manager.ssm_segment.restore_stream = self.forward_stream
-        self._init_overlap_buffers()
-
-    def capture_graph(self, stream: Optional[torch.cuda.Stream] = None):
-        # Capture stream must equal replay stream (see ``init``), or NCCL
-        # kernels baked into the graph drift TP ranks out of lockstep.
-        super().capture_graph(stream=self.forward_stream)
-
-    # Read-only facades over the overlap-only state built by
-    # ``_init_overlap_buffers`` during ``init``; consumed by the worker.
-
-    @property
-    def overlap_depth(self) -> int:
-        """How many launched batches may stay un-retired."""
-        return self._overlap_depth
-
-    @property
-    def next_tokens_bufs(self):
-        """Pinned CPU staging slots for sampled tokens, keyed by buf idx."""
-        return self._next_tokens_bufs
-
-    @property
-    def lp_sampled_bufs(self):
-        return self._lp_sampled_bufs
-
-    @property
-    def lp_topval_bufs(self):
-        return self._lp_topval_bufs
-
-    @property
-    def lp_topid_bufs(self):
-        return self._lp_topid_bufs
-
-    def _init_overlap_buffers(self, num_prefill_chunks: int = 256) -> None:
-        device = self.forward_stream.device
-        self.future_map = FutureMap(
-            max_running_requests=self.max_running_seqs,
-            context_len=self.model_max_length,
-            chunked_prefill_size=num_prefill_chunks,
-            device=device,
-        )
-        # How many launched batches the overlap worker leaves un-retired.
-        #
-        # Under PP the pipeline stalls once per turn-over of the in-flight set
-        # -- measured as a bubble of ~1.7 ms recurring with a period of exactly
-        # ``depth + 1`` launches, against ~0.44 ms for every other launch --
-        # so a deeper queue amortizes that fixed stall over more batches. The
-        # cost is latency, not throughput: a batch's tokens reach the frontend
-        # ``depth`` launches after it runs, and a finished sequence keeps its
-        # row (and pages) for that long too.
-        # ``pp_size + 2`` for PP: the stall recurs once per ``depth + 1``
-        # launches, and a sweep at PP=2 measured 1983 / 2020 / 2023 / 2019
-        # tok/s at depths 2 / 4 / 6 / 8 -- flat from 4 on, because the stall
-        # itself grows as it is spread thinner. 4 and 6 tie within noise, so
-        # take the shallower one: depth also delays output publication and
-        # EOS detection by that many launches. PP=1 has no cross-stage token
-        # round-trip and keeps the historical lag of one.
-        self._overlap_depth = (
-            get_pp_size() + 2 if get_pp_size() > 1 else 1
-        )
-        # One pinned staging slot per batch that can be live at once: ``depth``
-        # un-retired, the one just launched, and the one being written.
-        self._num_output_bufs = max(2, self._overlap_depth + 2)
-        self._next_tokens_bufs = [
-            torch.zeros(
-                self.max_running_seqs,
-                dtype=torch.long,
-                device="cpu",
-                pin_memory=True,
-            )
-            for _ in range(self._num_output_bufs)
-        ]
-        self._next_tokens_buf_idx = 0
-        # Pinned staging for per-token logprobs, mirroring ``_next_tokens_bufs``
-        # (keyed by the same ``buf_idx``). Only written on the output rank and
-        # only when a batch requested logprobs; sized to the OpenAI
-        # ``top_logprobs`` ceiling so the top-k columns never overflow.
-        self._max_top_logprobs = 20
-        self._lp_sampled_bufs = [
-            torch.zeros(
-                self.max_running_seqs,
-                dtype=torch.float32,
-                device="cpu",
-                pin_memory=True,
-            )
-            for _ in range(self._num_output_bufs)
-        ]
-        self._lp_topval_bufs = [
-            torch.zeros(
-                (self.max_running_seqs, self._max_top_logprobs),
-                dtype=torch.float32,
-                device="cpu",
-                pin_memory=True,
-            )
-            for _ in range(self._num_output_bufs)
-        ]
-        self._lp_topid_bufs = [
-            torch.zeros(
-                (self.max_running_seqs, self._max_top_logprobs),
-                dtype=torch.long,
-                device="cpu",
-                pin_memory=True,
-            )
-            for _ in range(self._num_output_bufs)
-        ]
-        # Holds the context produced by ``_mm_prepare_cpu`` between the CPU
-        # and GPU phases of input prep when the overlap worker drives us.
-        self._pending_mm_ctx: Optional[Dict] = None
-        logger.info(
-            "Overlap scheduling enabled: future_limit=%s tp_size=%s",
-            self.future_map.future_limit,
-            get_tp_size(),
-        )
-
-    def prepare_input_cpu(self, input_data: InputData) -> None:
-        """CPU-only portion of input prep.
-
-        Safe to invoke while the previous batch's forward is still consuming
-        the shared GPU input buffers — this only touches Python attributes
-        and CPU tensors. The companion :meth:`prepare_input_gpu` issues the
-        actual H2D and embed work on ``forward_stream`` behind the previous
-        batch's GPU work.
-        """
-        self.input_data.set_input_from_prebuilt_cpu(input_data)
-        if self.use_mm and is_first_pp_rank():
-            assert self._pending_mm_ctx is None, (
-                "prepare_input_cpu called twice without an intervening "
-                "prepare_input_gpu"
-            )
-            self._pending_mm_ctx = self._mm_prepare_cpu(
-                self.input_data.seqs, num_decodes=self.input_data.num_decode_rows(),
-                rows=self.input_data.staged_rows(),
-            )
-        else:
-            self._pending_mm_ctx = None
-
-    def prepare_input_gpu(self) -> None:
-        """GPU/H2D portion of input prep, fully async.
-
-        All work (H2D copies into the shared input buffers, deferred multimodal
-        embed for prefill seqs, and decode-embedding scatter) is enqueued on
-        ``forward_stream``. Because the buffers are shared, prep must follow
-        the previous forward anyway; stream FIFO provides that ordering without
-        consumed/ready events. Enqueueing remains host-asynchronous.
-        """
-        with torch.cuda.stream(self.forward_stream):
-            self.input_data.copy_to_input_buffer()
-            if self._pending_mm_ctx is not None:
-                ctx = self._pending_mm_ctx
-                self._pending_mm_ctx = None
-                input_embeddings = self._mm_prepare_gpu(ctx)
-                # Kimi uses plain 1-D positions (already copied into the input
-                # buffer above); only Qwen-VL overrides with 3-D mrope.
-                if self.uses_mrope:
-                    self.input_data.set_mrope_position(ctx["mrope_positions"])
-                self.prepare_input_embeddings(input_embeddings)
-
-    def _run_forward_on_stream(
-        self, num_cal_tokens: int, dp_padded_size: Optional[int] = None
-    ) -> int:
-        if dp_padded_size is not None:
-            # DP+EP graph decode: replay the driver-agreed group-wide bucket so
-            # the captured global ``dp_size * bucket`` MoE batch matches.
-            num_cal_tokens = self.input_data.pad_for_cuda_graph(dp_padded_size)
-            self.size_to_graph[dp_padded_size].replay()
-        elif is_dp_attn():
-            # DP+EP eager path (prefill / mixed / bucket miss): the driver
-            # already made the per-group decision, so never fall into the
-            # local-only bucket selection below.
-            self.forward()
-        elif self.check_decode_batch():
-            padded_size = None
-            for bucket in self.capture_sizes:
-                if bucket >= num_cal_tokens:
-                    padded_size = bucket
-            if padded_size is not None and padded_size in self.size_to_graph:
-                num_cal_tokens = self.input_data.pad_for_cuda_graph(padded_size)
-                self.size_to_graph[padded_size].replay()
-            else:
-                if not self._run_generic_piecewise_forward(num_cal_tokens):
-                    self.forward()
-        else:
-            if not self._run_generic_piecewise_forward(num_cal_tokens):
-                self.forward()
-        return num_cal_tokens
-
-    @torch.inference_mode()
-    def run_batch_async(
-        self, dp_padded_size: Optional[int] = None
-    ) -> Tuple[Optional[torch.cuda.Event], int, List[int], int, Optional[int]]:
-        """Launch one pipeline stage on ``forward_stream`` without host waits.
-
-        ``dp_padded_size`` (DP+EP only) forces the graph bucket agreed on by the
-        driver across all DP groups, keeping the captured MoE collectives'
-        shapes identical world-wide; ``None`` runs eager (prefill/mixed) or the
-        normal local bucket selection (non-DP).
-        """
-        num_cal_tokens = self.input_data.tokens_cpu.shape[0]
-        batch_size = len(self.input_data.seqs)
-        buf_idx = self._next_tokens_buf_idx
-        self._next_tokens_buf_idx = (buf_idx + 1) % self._num_output_bufs
-        next_tokens_cpu = self._next_tokens_bufs[buf_idx]
-
-        # ``future_slot_ids`` is purely a CPU concept (used by the scheduler
-        # for deferred output finalize). Derive it from the allocator's CPU
-        # state instead of materializing a GPU tensor and yanking it back
-        # via ``.cpu().tolist()`` -- that round-trip used to insert a hidden
-        # ``cudaStreamSynchronize`` on every batch.
-        future_indices = self.future_map.alloc_future_indices(batch_size)
-        future_slot_ids = self.future_map.slot_ids(future_indices)
-
-        # ``prepare_input_gpu`` enqueued all H2D + (VL) embed work immediately
-        # before this call on ``forward_stream``. FIFO ordering protects the
-        # shared input buffers without cross-stream events.
-        # DP+EP metadata collectives are issued on the worker's default stream
-        # before dispatch and must precede the forward.  The ordinary TP/PP
-        # path has no such producer: input H2D and recurrent-state reset/restore
-        # are already FIFO-ordered on ``forward_stream``. Recording a
-        # default-stream event on
-        # every non-DP batch was therefore pure host/API overhead.
-        default_stream = torch.cuda.current_stream()
-        with torch.cuda.stream(self.forward_stream):
-            if is_dp_attn():
-                self.forward_stream.wait_stream(default_stream)
-            if is_last_pp_rank():
-                has_futures = self.future_map.has_futures(
-                    self.input_data.tokens_cpu
-                )
-            else:
-                has_futures = self.future_map.wait_for_inputs(
-                    self.input_data.tokens_cpu,
-                    self.forward_stream,
-                )
-            if has_futures:
-                self.future_map.resolve_future(
-                    self.input_data.tokens[:num_cal_tokens]
-                )
-
-            # PP followers receive activations directly on the forward stream.
-            # ``irecv`` establishes stream ordering, so the model forward below
-            # consumes the buffer only after its upstream producer has sent it;
-            # the worker thread remains free to prepare later batches.
-            #
-            # Staging this in a two-slot ring on its own stream -- to break the
-            # write-after-read coupling that makes the pipeline critically
-            # damped -- measured 1.2% slower for the send half and 2.3% for both
-            # halves, bitwise-identical output either way: at decode microbatch
-            # widths (16 tokens, 164 KB) the cross-stream handoff costs more
-            # than the slack it buys.
-            if not is_first_pp_rank():
-                recv_pp_data_async(
-                    get_last_pp_rank(),
-                    num_cal_tokens,
-                    self.input_hidden_states,
-                    self.input_residual,
-                    self.model.ret_residual,
-                )
-
-            # The VL re-embed of the leading text tokens.
-            if self.use_mm:
-                self._fixup_vl_decode_embeddings()
-
-            num_cal_tokens = self._run_forward_on_stream(
-                num_cal_tokens, dp_padded_size=dp_padded_size
-            )
-
-            if not is_last_pp_rank():
-                # The input metadata may be overwritten as soon as this stage's
-                # forward completes; activation/token P2P below touches only the
-                # output and FutureMap buffers.
-                output = (
-                    self.output_hidden_states[:num_cal_tokens],
-                    self.output_residual[:num_cal_tokens],
-                )
-                if not self.model.ret_residual:
-                    output = output[0]
-                send_pp_data_async(output, get_next_pp_rank())
-            if not is_last_pp_rank():
-                # Post the sampled-token receive now, outside the
-                # ``forward_stream`` context: this batch's activations are on
-                # their way, so the collective has a full stage time to drain
-                # before any collect asks for it. Deferring it to the collect
-                # step (or to whenever a successor's input happens to reference
-                # the slot) pinned the receive to two launches after dispatch,
-                # i.e. always while the last stage was still forwarding this
-                # batch -- its NCCL kernel then spun ~one forward and the
-                # driver's ``copy_done.synchronize()`` paid for it, no matter
-                # how deep the collect lag was.
-                copy_done = self.complete_pp_token_feedback(
-                    future_slot_ids, batch_size, buf_idx
-                )
-                return copy_done, batch_size, future_slot_ids, buf_idx, None
-
-            hidden = self.output_hidden_states[:num_cal_tokens]
-            logits = self.model.compute_logits(self.input_data, hidden)
-            self.input_data.prepare_sample()
-            self.memory_manager.penalty_pool.apply_resolved_tokens(self.input_data)
-            next_tokens_gpu = None
-            # ``lp_k`` doubles as the "logprobs requested this batch" flag for
-            # the collect side: ``None`` => none requested (skip staging),
-            # >= 0 => number of top alternatives staged. Only the output rank
-            # holds full logits, so only it computes/stages logprobs.
-            lp_k = None
-            lp_gpu = None
-            # Determinism/deadlock note: ``compute_logits`` all-gathers, so EVERY
-            # TP rank holds full logits and CAN sample -- and under the overlap
-            # pipeline every rank MUST. If only the output rank ran the (heavier,
-            # multi-round rejection) sampling kernel, the per-rank GPU-time
-            # asymmetry would drift ranks out of lockstep and interleave the
-            # get_tp_group collective sequence (graph all-reduce -> LM-head
-            # all-gather -> token broadcast) across iterations -> NCCL deadlock.
-            # All ranks therefore run the sampler for timing symmetry; the
-            # broadcast below keeps the output rank's draw authoritative for
-            # correctness (sampling amplifies fp all-reduce epsilon).
-            # MTP verifies on every TP rank, including greedy batches. Keep
-            # grammar histories alive on all ranks already during prefill and
-            # ordinary decode, so entering MTP never starts a fresh matcher
-            # after tokens have been emitted on the output rank.
-            _sample_here = (is_output_rank() or not self.input_data.sample_flags.all_greedy
-                            or self.sampler.structured_step(self.input_data))
-            if _sample_here:
-                # The current forward is already enqueued. Advance grammar
-                # from the previous authoritative D2H result while it runs;
-                # only mask application and sampling follow on the GPU stream.
-                structured = self.sampler.prepare_structured(logits, self.input_data)
-                tops = self.input_data.row_logprobs_cpu
-                if is_output_rank() and (tops >= 0).any():
-                    lp_k = min(self._max_top_logprobs, int(tops.max()))
-                    next_tokens_gpu, lp_gpu = self.sampler.forward_gpu(
-                        logits, self.input_data, True, lp_k, structured=structured
-                    )
-                else:
-                    _nt = self.sampler.forward_gpu(logits, self.input_data, structured=structured)
-                    # Non-output ranks discard their own draw (only run it for
-                    # timing symmetry); the broadcast overwrites it anyway.
-                    next_tokens_gpu = _nt
-            # Prompt logprobs accumulate directly onto the (real) seqs; the
-            # scheduler ships the completed list once the prompt finishes
-            # prefill. Gated inside the helper on the plan's prompt-logprobs
-            # counts.
-            # Run on ALL last-PP TP ranks (outside the output-rank block): it
-            # re-enters the LM head (a TP all-gather) and must stay balanced
-            # across the TP group. Every rank has identical seqs, so the result
-            # is identical; only the output rank's IPC package is forwarded.
-            self._compute_prompt_logprobs(self.input_data.seqs, hidden)
-            if get_tp_size() > 1:
-                if next_tokens_gpu is None:
-                    next_tokens_gpu = torch.empty(
-                        batch_size,
-                        dtype=torch.long,
-                        device=self.input_data.tokens.device,
-                    )
-                # Use the TP group so that this broadcast goes through the
-                # same NCCL communicator as the model's all_reduces. Sharing
-                # one communicator means NCCL's per-communicator FIFO
-                # ordering implicitly serializes broadcast vs all_reduce
-                # within a rank, removing a class of cross-communicator
-                # ordering hazards that were occasionally letting TP ranks
-                # store stale tokens into ``token_ids_buf`` and surface as
-                # repetition loops in long generations.
-                #
-                # ``src`` is a *global* rank. In DP+EP each DP group is its own
-                # TP subgroup, so the group's output rank is its local tp_rank-0
-                # (``get_rank() - get_tp_rank()``), not the world's output rank
-                # 0 (which isn't even a member of group>0's TP subgroup).
-                tp_src = (
-                    get_rank() - get_tp_rank() if is_dp_attn() else get_output_rank()
-                )
-                dist.broadcast(
-                    next_tokens_gpu,
-                    src=tp_src,
-                    group=get_tp_group(),
-                )
-            if next_tokens_gpu is not None:
-                self.sampler.stage_structured_feedback(next_tokens_gpu, stream=self.copy_stream)
-            # MTP head KV maintenance for the non-speculative overlap step (pure prefill, an MTP
-            # batch-size crossover, ...), and without it those tokens leave a
-            # gap the draft would later read off a recycled page.  It must run
-            # AFTER the broadcast -- a rank that wrote different head KV would
-            # propose different drafts and diverge -- and BEFORE
-            # the next batch's FIFO-ordered input writes. ``next_tokens_gpu``
-            # stays on the device; ``_mtp_sync_kv``
-            # scatters it without a host round-trip.
-            if next_tokens_gpu is not None:
-                with torch.profiler.record_function("gllm::mtp_head_kv_sync"):
-                    self._mtp_sync_kv(
-                        self.input_data,
-                        hidden,
-                        tail_seqs=self.input_data.seqs,
-                        tail_next_tokens=next_tokens_gpu,
-                    )
-            self._mtp_record_relay(self.input_data, hidden)
-            self.future_map.store_to_map(future_indices, next_tokens_gpu)
-            if get_pp_size() > 1:
-                # Issue the feedback broadcast on ``feedback_stream``, not on
-                # ``forward_stream``. ``Work.wait()`` blocks the issuing stream
-                # until the collective completes, and a broadcast completes
-                # only once every earlier stage has posted its matching
-                # receive -- which happens on their collect step, several
-                # launches later. Leaving it on ``forward_stream`` therefore
-                # gated this stage's *next* forward on the driver's CPU loop
-                # and serialized the whole pipeline.
-                self.feedback_stream.wait_stream(self.forward_stream)
-                next_tokens_gpu.record_stream(self.feedback_stream)
-                with torch.cuda.stream(self.feedback_stream):
-                    send_pp_tokens_to_previous_stages(next_tokens_gpu)
-            # The last stage keeps sampled tokens on GPU and broadcasts them
-            # back through the PP group. Only PP0 stages D2H-copy those tokens
-            # into their scheduler's pinned output slot; optional logprobs are
-            # staged separately on the output rank.
-            copy_on_this_rank = (
-                is_first_pp_rank() and (get_tp_size() > 1 or is_output_rank())
-            ) or lp_gpu is not None
-            if copy_on_this_rank:
-                with torch.cuda.stream(self.copy_stream):
-                    self.copy_stream.wait_stream(self.forward_stream)
-                    # These sources were allocated on ``forward_stream`` and
-                    # die with this call. Without ``record_stream`` the caching
-                    # allocator hands their blocks to the next batch's
-                    # forward-stream allocations while this D2H is still
-                    # queued, and the copy reads that batch's int32 metadata
-                    # as "tokens".
-                    if is_first_pp_rank():
-                        next_tokens_gpu.record_stream(self.copy_stream)
-                        next_tokens_cpu[:batch_size].copy_(
-                            next_tokens_gpu, non_blocking=True
-                        )
-                    # Stage this batch's logprobs into the same buf_idx slot so
-                    # ``_collect_batch`` can read them once ``copy_done`` fires.
-                    if lp_gpu is not None:
-                        sampled, top_vals, top_ids = lp_gpu
-                        for t in lp_gpu:
-                            t.record_stream(self.copy_stream)
-                        self._lp_sampled_bufs[buf_idx][:batch_size].copy_(
-                            sampled, non_blocking=True
-                        )
-                        if lp_k > 0:
-                            self._lp_topval_bufs[buf_idx][:batch_size, :lp_k].copy_(
-                                top_vals, non_blocking=True
-                            )
-                            self._lp_topid_bufs[buf_idx][:batch_size, :lp_k].copy_(
-                                top_ids, non_blocking=True
-                            )
-
-
-        copy_done = torch.cuda.Event()
-        if (
-            is_first_pp_rank() and (get_tp_size() > 1 or is_output_rank())
-        ) or lp_gpu is not None:
-            copy_done.record(self.copy_stream)
-        else:
-            copy_done.record(self.forward_stream)
-        return copy_done, batch_size, future_slot_ids, buf_idx, lp_k
-
-    def complete_pp_token_feedback(
-        self, future_slot_ids: List[int], batch_size: int, buf_idx: int
-    ) -> torch.cuda.Event:
-        """Post delayed PP sampled-token feedback for one pending batch.
-
-        Delaying this receive until collect keeps the launch-current then
-        correct-previous ordering.  FutureMap still records a slot-specific
-        event, so a dependent successor can wait on the GPU without a global
-        stream synchronization.
-        """
-        if is_last_pp_rank():
-            raise RuntimeError("last PP rank produces rather than receives feedback")
-        if not future_slot_ids:
-            raise ValueError("PP feedback requires at least one future slot")
-        with torch.cuda.stream(self.feedback_stream):
-            future_tokens = self.future_map.feedback_buffer(future_slot_ids)
-            recv_pp_tokens_from_last_stage(future_tokens)
-            self.future_map.commit_feedback(future_slot_ids, future_tokens)
-            feedback_done = torch.cuda.Event()
-            feedback_done.record(self.feedback_stream)
-        self.future_map.mark_ready(future_slot_ids, feedback_done)
-
-        if is_first_pp_rank():
-            with torch.cuda.stream(self.copy_stream):
-                self.copy_stream.wait_event(feedback_done)
-                future_tokens.record_stream(self.copy_stream)
-                self._next_tokens_bufs[buf_idx][:batch_size].copy_(
-                    future_tokens, non_blocking=True
-                )
-            copy_done = torch.cuda.Event()
-            copy_done.record(self.copy_stream)
-            return copy_done
-        return feedback_done

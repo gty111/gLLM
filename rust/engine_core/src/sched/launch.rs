@@ -36,6 +36,7 @@ impl Core {
         });
         let alignment = self.cfg.state.as_ref().map_or(0, |s| s.snapshot_alignment);
         let pd = self.pd;
+        let ahead = self.cfg.drafts_ahead();
         for (i, row) in rows.iter().enumerate() {
             let r = row.req;
             let Some(req) = self.reqs[r as usize].as_mut().filter(|q| q.seq_id == row.seq_id) else {
@@ -101,10 +102,13 @@ impl Core {
             // The device has no last token of a newly imported request.
             // Stage its first sample literally, still as a decode row.
             let imported = req.launches == 0 && pd == Some((r, PdPhase::Decode));
-            let device = decode && !imported;
+            // A pipeline that drafts ahead has every newest token.
+            let device = decode && !imported && !ahead;
             if decode {
                 plan.num_decode += 1;
-                if imported {
+                if verifying && ahead {
+                    plan.drafts.append(&mut req.drafts);
+                } else if !device && !verifying {
                     plan.tokens.push(req.tokens[ctx]);
                 }
             } else {
@@ -181,7 +185,10 @@ impl Core {
                     reads,
                 }
             }).collect();
-            plan.mm = mm_rows::build(cfg, &views, plan.num_decode, &plan.tokens,
+            // Decode rows with host-known inputs hold the first tokens.
+            let prompts: usize = views[plan.num_decode..].iter().map(|v| v.qlen).sum();
+            let tokens = &plan.tokens[plan.tokens.len() - prompts..];
+            plan.mm = mm_rows::build(cfg, &views, plan.num_decode, tokens,
                                      !plan.mm_alloc.is_empty(), self.kv.mm_rows_per_slot());
         }
         // Last: reserving a snapshot may reclaim one, whose reset belongs to
@@ -282,6 +289,7 @@ impl Core {
     pub(super) fn spec_deferred(&mut self, rows: &[Row], verify: usize, width: usize) -> Vec<Deferred> {
         let mut deferred = Vec::new();
         let mut requeue = Vec::new();
+        let ahead = self.cfg.drafts_ahead();
         for (idx, row) in rows.iter().enumerate() {
             if row.chunk || !self.live(row.req, row.seq_id) {
                 continue;
@@ -299,8 +307,9 @@ impl Core {
             let launches = req.launches;
             deferred.push(Deferred { idx, req: row.req, seq_id: row.seq_id, pos, width: slots, launches });
             // Every row commits at least one token; a row that this token
-            // finishes must not be scheduled past its budget.
-            if pos + 1 >= req.raw_prompt_len + req.output_len {
+            // finishes must not be scheduled past its budget. A pipeline
+            // queues the row again when it collects the step.
+            if ahead || pos + 1 >= req.raw_prompt_len + req.output_len {
                 continue;
             }
             requeue.push(row.req);

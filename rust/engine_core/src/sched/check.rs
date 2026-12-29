@@ -56,7 +56,7 @@ impl Core {
                 bail!("handoff lost its dedicated request slot");
             }
             let req = self.rq(r);
-            if let PdPhase::Ready { .. } = phase
+            if let PdPhase::Ready | PdPhase::Exported = phase
                 && (req.retired || queued.contains(&r) || !self.running.is_empty()
                     || self.num_launched() != 0 || req.pending != 0
                     || req.computed != req.raw_prompt_len || req.tokens.len() != req.computed + 1

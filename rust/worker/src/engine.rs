@@ -3,16 +3,19 @@
 use gllm_engine_core::config::{Config, ScheduleMethod, StateConfig, StateKind};
 use gllm_engine_core::mm_rows::{MediaLayout, MmRowsConfig};
 use gllm_engine_core::request::Extras;
-use gllm_protocol::{LogprobRow, PromptLogprob};
+use gllm_protocol::{LogprobRow, MediaItem, PromptLogprob};
 
 use gllm_engine_core::plan::{BatchPlan, Collected};
-use gllm_engine_core::sched::handoff::{CopyFailure, ImportOutcome, PdPrompt};
 use gllm_engine_core::sched::{Core, Runner};
 use gllm_engine_core::EngineError;
+use crate::media::{MediaPlacement, encoder_calls};
 use crate::record::{Records, Request};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
+
+/// Tokens per row of a step.
+type TokenRows = Vec<Vec<i32>>;
 
 /// A runner's `collect` result: token rows, per-row logprobs, prompt logprobs by row.
 type CollectParts<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>, Vec<(usize, Vec<PromptLogprob>)>);
@@ -41,7 +44,7 @@ fn check_len(b: &[u8], unit: usize, what: &str) -> PyResult<()> {
 /// `(grid, width, extra)` (see [`token_rows`]), told apart from the
 /// `(rows, logprobs, prompt)` triple by its integer width.
 fn is_grid(t: &Bound<'_, PyTuple>) -> bool {
-    t.len() == 3
+    matches!(t.len(), 3 | 4)
         && t.get_item(0).is_ok_and(|x| x.is_instance_of::<PyBytes>())
         && t.get_item(1).is_ok_and(|x| x.is_instance_of::<pyo3::types::PyInt>())
 }
@@ -51,37 +54,49 @@ fn is_grid(t: &Bound<'_, PyTuple>) -> bool {
 /// * `(grid, width, extra)` for a speculative step: `grid` holds int64 rows
 ///   of `width` columns, `[committed count, consumed input, tokens...]`,
 ///   and `extra` int64 one-token rows that follow them;
+/// * `(grid, width, extra, k)` from a runner that drafts ahead: the last `k`
+///   columns hold the row's drafts, -1 for a row without any;
 /// * a list of rows, or a flat list with one token per row.
-fn token_rows(v: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<i32>>> {
+///
+/// Returns the rows and, if the runner sent any, each row's drafts.
+fn token_rows(v: &Bound<'_, PyAny>) -> PyResult<(TokenRows, TokenRows)> {
+    let mut drafts = Vec::new();
     if let Ok(b) = v.cast::<PyBytes>() {
         let b = b.as_bytes();
         check_len(b, 8, "token buffer")?;
-        return Ok(le_i64(b).map(|t| vec![t as i32]).collect());
+        return Ok((le_i64(b).map(|t| vec![t as i32]).collect(), drafts));
     }
     if let Ok(t) = v.cast::<PyTuple>()
         && is_grid(t)
     {
-        let (grid, width, extra): (Bound<'_, PyBytes>, usize, Bound<'_, PyBytes>) = t.extract()?;
+        let (grid, width, extra): (Bound<'_, PyBytes>, usize, Bound<'_, PyBytes>) =
+            t.get_slice(0, 3).extract()?;
+        let k: usize = if t.len() == 4 { t.get_item(3)?.extract()? } else { 0 };
         let (grid, extra) = (grid.as_bytes(), extra.as_bytes());
-        if width < 2 || !grid.len().is_multiple_of(8 * width) {
+        if width < 2 + k || !grid.len().is_multiple_of(8 * width) {
             return Err(PyValueError::new_err(format!("token grid of {} bytes, width {width}", grid.len())));
         }
         check_len(extra, 8, "extra token rows")?;
         let mut rows = Vec::with_capacity(grid.len() / (8 * width) + extra.len() / 8);
         for row in grid.chunks_exact(8 * width) {
             let vals: Vec<i64> = le_i64(row).collect();
-            let n = usize::try_from(vals[0]).ok().filter(|&n| n <= width - 2).ok_or_else(|| {
-                PyValueError::new_err(format!("token grid row commits {} of {} tokens", vals[0], width - 2))
+            let n = usize::try_from(vals[0]).ok().filter(|&n| n <= width - 2 - k).ok_or_else(|| {
+                PyValueError::new_err(format!("token grid row commits {} of {} tokens", vals[0], width - 2 - k))
             })?;
+            if k > 0 {
+                let row = &vals[width - k..];
+                drafts.push(if row[0] < 0 { Vec::new() } else { row.iter().map(|&t| t as i32).collect() });
+            }
             rows.push(vals[2..2 + n].iter().map(|&t| t as i32).collect());
         }
         rows.extend(le_i64(extra).map(|t| vec![t as i32]));
-        return Ok(rows);
+        return Ok((rows, drafts));
     }
-    match v.extract::<Vec<i32>>() {
-        Ok(flat) => Ok(flat.into_iter().map(|t| vec![t]).collect()),
-        Err(_) => v.extract(),
-    }
+    let rows = match v.extract::<Vec<i32>>() {
+        Ok(flat) => flat.into_iter().map(|t| vec![t]).collect(),
+        Err(_) => v.extract()?,
+    };
+    Ok((rows, drafts))
 }
 
 /// Per-row logprobs: a list of `None` or `(logprob, top ids, top logprobs)`,
@@ -120,8 +135,6 @@ fn err(e: EngineError) -> PyErr {
     PyRuntimeError::new_err(e.0)
 }
 
-pyo3::create_exception!(gllm._worker, HandoffRejected, PyRuntimeError, "A handoff refused before any KV was written.");
-pyo3::create_exception!(gllm._worker, HandoffUnknown, PyRuntimeError, "A handoff whose outcome cannot be established.");
 
 #[pyclass(module = "gllm._worker", unsendable)]
 pub struct EngineCore {
@@ -129,6 +142,8 @@ pub struct EngineCore {
     pub(crate) records: Records,
     /// Top-k of a request that bounds none.
     vocab_size: i32,
+    /// Rows of input one encoder call takes.
+    pub(crate) encode_budget: usize,
 }
 
 /// A `Runner` backed by a Python object with `launch(plan, released,
@@ -137,6 +152,8 @@ pub struct EngineCore {
 pub(crate) struct PyRunner<'a, 'py> {
     pub(crate) obj: &'a Bound<'py, PyAny>,
     pub(crate) records: &'a mut Records,
+    /// Rows of input one encoder call takes.
+    pub(crate) encode_budget: usize,
     pub(crate) failure: Option<PyErr>,
 }
 
@@ -152,11 +169,11 @@ impl PyRunner<'_, '_> {
 impl Runner for PyRunner<'_, '_> {
     /// The runner gets the plan's [`BatchPlan::encode`] bytes and what its
     /// slots mean: `(request id, slot)` of each released request, `(slot,
-    /// record)` of each admitted one, each row's record, and `(record, item,
-    /// media slots)` of each media item to encode.
+    /// record)` of each admitted one, each row's record, and the encoder calls
+    /// (see [`Encode`]).
     fn launch(&mut self, plan: &BatchPlan) -> gllm_engine_core::Result<()> {
         let py = self.obj.py();
-        let r = resolve(py, self.records, plan).and_then(|(released, admitted, rows, encodes)| {
+        let r = resolve(py, self.records, plan, self.encode_budget).and_then(|(released, admitted, rows, encodes)| {
             let data = PyBytes::new(py, &plan.encode());
             self.obj.call_method1("launch", (data, released, admitted, rows, encodes))
         });
@@ -170,10 +187,13 @@ impl Runner for PyRunner<'_, '_> {
         let r = self.obj.call_method1("collect", (step,)).and_then(|v| {
             let parts = match v.cast::<PyTuple>() {
                 Ok(t) if !is_grid(t) => t,
-                _ => return Ok(Collected::tokens(token_rows(&v)?)),
+                _ => {
+                    let (rows, drafts) = token_rows(&v)?;
+                    return Ok(Collected { rows, drafts, ..Default::default() });
+                }
             };
             let (r, logprobs, prompt): CollectParts<'_> = parts.extract()?;
-            let rows = token_rows(&r)?;
+            let (rows, drafts) = token_rows(&r)?;
             let logprobs = logprob_rows(&logprobs)?;
             let mut by_row = vec![None; if prompt.is_empty() { 0 } else { rows.len() }];
             for (i, p) in prompt {
@@ -182,7 +202,7 @@ impl Runner for PyRunner<'_, '_> {
                 }
                 by_row[i] = Some(p);
             }
-            Ok(Collected { rows, logprobs, prompt: by_row })
+            Ok(Collected { rows, logprobs, prompt: by_row, drafts })
         });
         self.call(r, "collect")
     }
@@ -202,15 +222,24 @@ impl Runner for PyRunner<'_, '_> {
     }
 }
 
+/// A media item to encode: `(record, item, rows, media slots)`.
+pub(crate) type Encode = (Py<Request>, u32, usize, Vec<u32>);
+
 pub(crate) type Resolved = (
     Vec<(u64, u32)>,
     Vec<(u32, Py<Request>)>,
     Vec<Py<Request>>,
-    Vec<(Py<Request>, u32, Vec<u32>)>,
+    Vec<Vec<Encode>>,
 );
 
-/// Apply a plan's releases and admissions to the records, and name its rows.
-pub(crate) fn resolve(py: Python<'_>, records: &mut Records, plan: &BatchPlan) -> PyResult<Resolved> {
+/// Apply a plan's releases and admissions to the records, name its rows, and
+/// split the media it encodes into calls of `encode_budget` rows.
+pub(crate) fn resolve(
+    py: Python<'_>,
+    records: &mut Records,
+    plan: &BatchPlan,
+    encode_budget: usize,
+) -> PyResult<Resolved> {
     let released = plan.released.iter().map(|&r| Ok((records.release(py, r)?, r))).collect::<PyResult<_>>()?;
     let admitted =
         plan.admitted.iter().map(|&(r, seq_id)| Ok((r, records.admit(py, r, seq_id)?))).collect::<PyResult<_>>()?;
@@ -218,17 +247,23 @@ pub(crate) fn resolve(py: Python<'_>, records: &mut Records, plan: &BatchPlan) -
     let encodes = plan
         .mm_alloc
         .iter()
-        .map(|(r, item, slots)| Ok((records.at(py, *r)?, *item, slots.clone())))
+        .map(|(r, item, slots)| {
+            let record = records.at(py, *r)?;
+            let media = record.borrow(py).req.media.as_ref().and_then(|m| m.get(*item as usize)).map(MediaItem::outline);
+            let rows = media.as_ref().map_or(0, MediaItem::rows);
+            Ok((media, (record, *item, rows, slots.clone())))
+        })
         .collect::<PyResult<_>>()?;
-    Ok((released, admitted, rows, encodes))
+    Ok((released, admitted, rows, encoder_calls(encodes, encode_budget)))
 }
 
 fn with_runner(
     runner: &Bound<'_, PyAny>,
     records: &mut Records,
+    encode_budget: usize,
     f: impl FnOnce(&mut dyn Runner) -> gllm_engine_core::Result<()>,
 ) -> PyResult<()> {
-    let mut rn = PyRunner { obj: runner, records, failure: None };
+    let mut rn = PyRunner { obj: runner, records, encode_budget, failure: None };
     let result = f(&mut rn);
     finish(result, rn.failure)
 }
@@ -240,20 +275,6 @@ pub(crate) fn finish(result: gllm_engine_core::Result<()>, failure: Option<PyErr
         (Ok(()), None) => Ok(()),
         (Err(e), None) => Err(err(e)),
     }
-}
-
-/// Where a prompt's media go.
-#[derive(Default)]
-pub(crate) struct MediaPlacement {
-    /// `(content key, rows, first placeholder, last + 1)` per item.
-    pub(crate) items: Vec<(u64, usize, usize, usize)>,
-    /// Each placeholder's position, item and row in the item.
-    pub(crate) placeholders: (Vec<u32>, Vec<u32>, Vec<u32>),
-    pub(crate) mrope_delta: i64,
-    /// The rotary segment table, flattened.
-    pub(crate) segments: Vec<i64>,
-    /// Expansions of items an outside encoder fills: prefill waits there.
-    pub(crate) remote_spans: Vec<(usize, usize)>,
 }
 
 impl EngineCore {
@@ -309,7 +330,7 @@ impl EngineCore {
     #[pyo3(signature = (*, page_size, num_pages, prefix_cache, maxd, maxp,
         max_num_batched_tokens, minp, iterp, init_new_token_ratio,
         min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
-        spec_max_batch=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1,
+        spec_max_batch=0, max_len=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1,
         state_kind="ssm", reserved_pages=Vec::new(), table_rows=0, snapshot_alignment=0,
         vocab_size=0))]
     #[allow(clippy::too_many_arguments)]
@@ -329,6 +350,7 @@ impl EngineCore {
         world_size: usize,
         spec_k: usize,
         spec_max_batch: usize,
+        max_len: usize,
         collect_lag: usize,
         kv_span: usize,
         state_span: usize,
@@ -368,10 +390,16 @@ impl EngineCore {
             world_size,
             spec_k,
             spec_max_batch,
+            max_len,
             collect_lag,
             table_rows,
         };
-        Ok(Self { core: Core::new(cfg).map_err(err)?, records: Records::default(), vocab_size })
+        Ok(Self {
+            core: Core::new(cfg).map_err(err)?,
+            records: Records::default(),
+            vocab_size,
+            encode_budget: max_num_batched_tokens,
+        })
     }
 
     /// Admit a request. The core reads its prompt and settings off the
@@ -414,66 +442,9 @@ impl EngineCore {
         Ok(())
     }
 
-    /// The ready `(seq_id, source step)` ticket, scoped to this core.
-    fn pd_ready(&self) -> Option<(u64, u64)> {
+    /// The request a decode worker may take over (`gllm._worker.Handoff`).
+    fn pd_ready(&self) -> Option<u64> {
         self.core.pd_ready()
-    }
-
-    /// The pages holding the prompt's KV, and what the peer needs to go on.
-    /// Pins them until [`Self::pd_resolve`] with the same `attempt`.
-    fn pd_export(&mut self, ticket: (u64, u64), attempt: u128) -> PyResult<(Vec<u32>, PdPrompt)> {
-        self.core.pd_export(ticket, attempt).map_err(err)
-    }
-
-    fn pd_resolve(&mut self, ticket: (u64, u64), attempt: u128, committed: bool) -> PyResult<()> {
-        self.core.pd_resolve(ticket, attempt, committed).map_err(err)
-    }
-
-    /// Take over a prefilled request: `receive(pages, prompt length, page
-    /// size, slots)` returns `None` once its KV landed, or raises after all
-    /// writes stopped; `HandoffUnknown` if that cannot be established.
-    /// `False` when the prompt does not fit.
-    fn pd_import(
-        &mut self,
-        py: Python<'_>,
-        seq_id: u64,
-        prompt: PdPrompt,
-        receive: &Bound<'_, PyAny>,
-    ) -> PyResult<bool> {
-        let slots = self.core.kv.num_pages;
-        let (history, stops, budget, ignore_eos, _) = &prompt;
-        let ids = |tokens: &[i32]| tokens.iter().map(|&t| t as u32).collect::<Vec<_>>();
-        // As the source admitted it: the first sample is output.
-        let req = gllm_protocol::Request {
-            seq_id,
-            token_ids: ids(history.split_last().map_or(&[], |(_, prompt)| prompt)),
-            finish_tokens: ids(stops),
-            output_len: *budget as u64,
-            ignore_eos: *ignore_eos,
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 1,
-            repetition_penalty: 1.0,
-            ..Default::default()
-        };
-        let record = Py::new(py, Request::new(py, req))?;
-        let outcome = self.core.pd_import(seq_id, prompt, |pages, n, size| {
-            match receive.call1((pages.to_vec(), n, size, slots)) {
-                Ok(value) if value.is_none() => Ok(()),
-                Ok(_) => Err(CopyFailure::Unknown(HandoffUnknown::new_err("synchronous KV copy must return None"))),
-                Err(e) if e.is_instance_of::<HandoffUnknown>(py) => Err(CopyFailure::Unknown(e)),
-                Err(e) => Err(CopyFailure::Stopped(e)),
-            }
-        });
-        match outcome.map_err(err)? {
-            ImportOutcome::Rejected(reason) => Err(HandoffRejected::new_err(reason.0)),
-            ImportOutcome::NoSpace => Ok(false),
-            ImportOutcome::CopyFailed(e) => Err(e),
-            ImportOutcome::Committed => {
-                self.records.insert(seq_id, record);
-                Ok(true)
-            }
-        }
     }
 
     /// Rows `[0, rows)` of media item `idx` of request `seq_id` landed
@@ -545,13 +516,13 @@ impl EngineCore {
     /// One worker iteration against `runner`.
     fn tick(&mut self, runner: &Bound<'_, PyAny>) -> PyResult<()> {
         let core = &mut self.core;
-        with_runner(runner, &mut self.records, |rn| core.tick(rn))
+        with_runner(runner, &mut self.records, self.encode_budget, |rn| core.tick(rn))
     }
 
     /// Collect every launched step and release every deferred page.
     fn drain_all(&mut self, runner: &Bound<'_, PyAny>) -> PyResult<()> {
         let core = &mut self.core;
-        with_runner(runner, &mut self.records, |rn| core.drain_all(rn))
+        with_runner(runner, &mut self.records, self.encode_budget, |rn| core.drain_all(rn))
     }
 
     /// `[(seq_ids, tokens, free_ids, errors), ...]` since the last call.

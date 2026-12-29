@@ -1,7 +1,7 @@
-"""GPU-side overlap scheduling primitives (FutureMap + CUDA streams)."""
+"""What lets a step launch before the previous one ends: the tokens of steps in
+flight, on the device, and the CUDA streams."""
 
-from dataclasses import dataclass
-from typing import Optional, Union
+from typing import List, NamedTuple, Optional, Union
 
 import numpy as np
 import torch
@@ -11,7 +11,7 @@ import triton.language as tl
 
 @triton.jit
 def _resolve_future_kernel(ids_ptr, buf_ptr, n, BLOCK: tl.constexpr):
-    """In-place substitution of FutureMap placeholders by their sampled token.
+    """In-place substitution of placeholders by the sampled tokens they name.
 
     A negative id ``-slot`` stands for "whatever the producer wrote into slot
     ``slot``"; anything else is already a real token.
@@ -42,127 +42,12 @@ def resolve_future_inplace(input_ids: torch.Tensor, token_ids_buf: torch.Tensor)
     )
 
 
-@dataclass
-class FutureIndices:
-    # NOTE: ``indices`` is intentionally optional. Allocating a GPU tensor for
-    # the future slot ids forced a ``.cpu().tolist()`` on the calling stream,
-    # which inserted a hidden host-side sync on every batch. The slot ids are
-    # purely a CPU concept (used by the scheduler) and ``interval`` carries the
-    # information ``store_to_map`` and ``resolve_future`` actually need, so we
-    # avoid materializing the GPU tensor by default.
-    indices: Optional[torch.Tensor] = None
-    interval: Optional[slice] = None
-    # Host copy of the slots, when they are not an interval.
-    slots: Optional[list] = None
+class StepRows(NamedTuple):
+    """The entries of :class:`LastTokens` a step's rows sample into."""
 
-
-class FutureMap:
-    """Circular GPU buffer for sampled token IDs consumed by the next batch."""
-
-    def __init__(
-        self,
-        max_running_requests: int,
-        context_len: int = 8192,
-        chunked_prefill_size: Optional[int] = None,
-        device: Union[torch.device, str] = "cuda:0",
-    ):
-        self.device = (
-            device if isinstance(device, torch.device) else torch.device(device)
-        )
-        if chunked_prefill_size and chunked_prefill_size > 0:
-            max_num_chunks = (
-                context_len + chunked_prefill_size - 1
-            ) // chunked_prefill_size
-        else:
-            max_num_chunks = 1
-        self.future_limit = max_running_requests * (3 + max_num_chunks)
-        self.future_buffer_len = self.future_limit + 2 * max_running_requests
-        self.future_ct = 0
-        self.token_ids_buf = torch.empty(
-            (self.future_buffer_len,), dtype=torch.int64, device=self.device
-        )
-        # PP stages before the sampler receive completed future values on a
-        # dedicated feedback stream.  Keep the completion event per circular
-        # slot so a dependent microbatch waits for exactly the producer it
-        # consumes, rather than for every newer feedback receive already queued.
-        self._slot_ready_events: list[Optional[torch.cuda.Event]] = [
-            None
-        ] * self.future_buffer_len
-
-    def alloc_future_indices(self, batch_size: int) -> FutureIndices:
-        cur = self.future_ct
-        self.future_ct = (cur + batch_size) % self.future_limit
-        start = cur + 1
-        end = cur + 1 + batch_size
-        # ``store_to_map`` and ``resolve_future`` only need ``interval``;
-        # ``indices`` is lazily materialized on the rare paths that want it.
-        return FutureIndices(indices=None, interval=slice(start, end))
-
-    def resolve_future(self, input_ids: torch.Tensor) -> None:
-        resolve_future_inplace(input_ids, self.token_ids_buf)
-
-    @staticmethod
-    def slot_ids(future_indices: FutureIndices) -> list[int]:
-        """The slots a step's rows produce, in row order."""
-        interval = future_indices.interval
-        return list(range(interval.start, interval.stop))
-
-    def store_to_map(
-        self, future_indices: FutureIndices, next_token_ids: torch.Tensor
-    ) -> None:
-        if future_indices.interval is None:
-            raise ValueError("FutureIndices.interval is required")
-        self.token_ids_buf[future_indices.interval] = next_token_ids
-
-    def feedback_buffer(self, slot_ids: list[int]) -> torch.Tensor:
-        """Where an earlier PP stage receives a step's sampled tokens."""
-        return self.token_ids_buf[slot_ids[0] : slot_ids[-1] + 1]
-
-    def commit_feedback(self, slot_ids: list[int], tokens: torch.Tensor) -> None:
-        """Received in place: nothing to do."""
-
-    def mark_ready(self, slot_ids: list[int], event: torch.cuda.Event) -> None:
-        """Associate remotely-produced future slots with their CUDA event."""
-        for slot in slot_ids:
-            self._slot_ready_events[slot] = event
-
-    def wait_for_inputs(
-        self, input_ids_cpu: torch.Tensor, stream: torch.cuda.Stream
-    ) -> bool:
-        """Wait only for remote futures referenced by this input batch.
-
-        ``input_ids_cpu`` is the pinned staging tensor built by the scheduler,
-        so discovering negative FutureMap placeholders is CPU-only and does not
-        introduce a device synchronization.
-        """
-        slots = self.referenced_slots(input_ids_cpu)
-        if not slots:
-            return False
-        seen = set()
-        for slot in slots:
-            event = self._slot_ready_events[slot]
-            if event is None:
-                raise RuntimeError(f"FutureMap slot {slot} has no ready event")
-            event_id = id(event)
-            if event_id not in seen:
-                stream.wait_event(event)
-                seen.add(event_id)
-        return True
-
-    @staticmethod
-    def has_futures(input_ids_cpu: torch.Tensor) -> bool:
-        """Return whether a pinned CPU token batch contains placeholders."""
-        return bool(np.any(input_ids_cpu.numpy() < 0))
-
-    @staticmethod
-    def referenced_slots(input_ids_cpu: torch.Tensor) -> list[int]:
-        """Return the distinct FutureMap slots a pinned token batch reads."""
-        values = input_ids_cpu.numpy()
-        return [int(slot) for slot in np.unique(-values[values < 0])]
-
-    def reset(self) -> None:
-        self.future_ct = 0
-        self._slot_ready_events[:] = [None] * self.future_buffer_len
+    # In row order; the host's copy spares reading the device's back.
+    slots: List[int]
+    device: torch.Tensor
 
 
 class LastTokens:
@@ -173,8 +58,7 @@ class LastTokens:
     the forward resolves it from this array, and the sampler scatters every
     row's sample back into it by the step's ``req`` column. Producer and
     consumer run on the forward stream, so stream order is the only
-    synchronization. Offers the subset of :class:`FutureMap` that one pipeline
-    stage uses.
+    synchronization.
 
     Under pipeline parallelism every stage holds one: the last stage samples
     into it, and each earlier stage receives the step's tokens in row order,
@@ -198,26 +82,16 @@ class LastTokens:
         )
         # PP: where earlier stages scatter fed-back tokens.
         self._feedback = feedback_stream
-        self._rows: Optional[torch.Tensor] = None
-        self._row_slots: list[int] = []
+        self._rows: Optional[StepRows] = None
         # Slot -> the feedback event after which it holds its newest token.
         self._ready: dict = {}
 
-    def set_rows(self, reqs, stream: torch.cuda.Stream) -> None:
-        """Name the request of each row of the step about to launch."""
+    def set_rows(self, reqs, slots: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        """Name the request of each row of the step about to launch; ``slots``
+        are its entries (``req + 1``) on the device."""
         with torch.cuda.stream(stream):
             self._fit(reqs)
-            self._row_slots = [r + 1 for r in reqs]
-            host = torch.tensor(self._row_slots, dtype=torch.int64, pin_memory=True)
-            self._rows = host.to(self.device, non_blocking=True)
-
-    def set_rows_device(self, reqs, slots: torch.Tensor, stream: torch.cuda.Stream) -> None:
-        """:meth:`set_rows` with the rows' slots (``req + 1``) already on
-        the device."""
-        with torch.cuda.stream(stream):
-            self._fit(reqs)
-        self._row_slots = [r + 1 for r in reqs]
-        self._rows = slots
+        self._rows = StepRows([r + 1 for r in reqs], slots)
 
     def _fit(self, reqs) -> None:
         """Grow on the current stream, ordered against the feedback stream:
@@ -247,32 +121,28 @@ class LastTokens:
             self.token_ids_buf.index_copy_(
                 0, index.to(self.device, non_blocking=True), tokens[: len(reqs)].to(torch.int64))
 
-    def alloc_future_indices(self, batch_size: int) -> FutureIndices:
+    def take_rows(self, batch_size: int) -> StepRows:
+        """The rows named for the step being launched."""
         rows, self._rows = self._rows, None
-        if rows is None or rows.numel() != batch_size:
+        if rows is None or len(rows.slots) != batch_size:
             raise RuntimeError("LastTokens.set_rows must name every row of the step")
-        return FutureIndices(indices=rows, interval=slice(0, 0), slots=self._row_slots)
+        return rows
 
     @staticmethod
-    def slot_ids(future_indices: FutureIndices) -> list[int]:
-        return list(future_indices.slots)
+    def has_placeholders(input_ids_cpu: torch.Tensor) -> bool:
+        """Whether a step's pinned host ids name tokens of this array."""
+        return bool(np.any(input_ids_cpu.numpy() < 0))
 
-    has_futures = staticmethod(FutureMap.has_futures)
-    referenced_slots = staticmethod(FutureMap.referenced_slots)
-
-    def resolve_future(self, input_ids: torch.Tensor) -> None:
+    def resolve(self, input_ids: torch.Tensor) -> None:
         resolve_future_inplace(input_ids, self.token_ids_buf)
 
-    def store_to_map(self, future_indices: FutureIndices, next_token_ids: torch.Tensor) -> None:
-        self.token_ids_buf.index_copy_(0, future_indices.indices, next_token_ids)
+    def store(self, rows: StepRows, tokens: torch.Tensor) -> None:
+        """Set each row's entry to its sampled token."""
+        self.token_ids_buf.index_copy_(0, rows.device, tokens)
 
-    def feedback_buffer(self, slot_ids: list[int]) -> torch.Tensor:
-        """A step's tokens in row order; ``commit_feedback`` scatters them."""
-        return torch.empty((len(slot_ids),), dtype=torch.int64, device=self.device)
-
-    def commit_feedback(self, slot_ids: list[int], tokens: torch.Tensor) -> None:
-        """Scatter received tokens by request, on the current stream."""
-        index = torch.tensor(slot_ids, dtype=torch.int64, pin_memory=True)
+    def store_received(self, rows: StepRows, tokens: torch.Tensor) -> None:
+        """:meth:`store` tokens the last stage sent, on the current stream."""
+        index = torch.tensor(rows.slots, dtype=torch.int64, pin_memory=True)
         self.token_ids_buf.index_copy_(0, index.to(self.device, non_blocking=True), tokens)
 
     def mark_ready(self, slot_ids: list[int], event: torch.cuda.Event) -> None:
@@ -285,7 +155,8 @@ class LastTokens:
         A slot's producer is the newest launched step with a row of that
         request, so its event is the newest one recorded for the slot.
         """
-        slots = self.referenced_slots(input_ids_cpu)
+        ids = input_ids_cpu.numpy()
+        slots = np.unique(-ids[ids < 0]).tolist()
         if not slots:
             return False
         seen = set()

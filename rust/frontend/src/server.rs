@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use gllm_protocol::EngineConfig;
 use anyhow::{Context as _, Result};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -16,7 +17,8 @@ use crate::launcher::Launcher;
 
 /// What [`start`] needs; the HTTP server fills it from its command line.
 pub struct EngineOptions {
-    pub model_path: String,
+    /// The model and how the workers run it.
+    pub config: EngineConfig,
     /// Names a request's `model` may use; empty means the model path.
     pub served_model_names: Vec<String>,
     pub tool_call_parser: Option<String>,
@@ -25,8 +27,6 @@ pub struct EngineOptions {
     pub media_arena_gb: f64,
     pub python: Option<String>,
     pub wake_timeout: std::time::Duration,
-    /// Arguments forwarded to every worker.
-    pub engine_args: Vec<String>,
 }
 
 pub struct Engine {
@@ -40,20 +40,20 @@ pub struct Engine {
 pub async fn start(options: EngineOptions) -> Result<Engine> {
     let ipc_prefix = uuid::Uuid::new_v4().simple().to_string();
     let output = GllmLlm::bind_output(&ipc_prefix).await?;
-    let model_path = options.model_path.clone();
+    let model_path = options.config.model_path.clone();
+    let backend_path = model_path.clone();
     let (tool_call_parser, reasoning_parser) =
-        chat_parsers(&options.model_path, options.tool_call_parser.clone(), options.reasoning_parser.clone());
+        chat_parsers(&model_path, options.tool_call_parser.clone(), options.reasoning_parser.clone());
     info!(?tool_call_parser, ?reasoning_parser, "parsers");
     let load = LoadModelBackendsOptions { tool_call_parser, reasoning_parser, ..Default::default() };
-    let backends = tokio::spawn(async move { vllm_chat::load_model_backends(&model_path, load).await });
+    let backends = tokio::spawn(async move { vllm_chat::load_model_backends(&backend_path, load).await });
     let arena = (options.media_arena_gb > 0.0)
         .then(|| MediaArena::create(&format!("gllm_{ipc_prefix}_media"), (options.media_arena_gb * (1u64 << 30) as f64) as usize))
         .transpose()?
         .map(Arc::new);
     let (launcher, exited) = Launcher::new(
         options.python.clone().unwrap_or_else(default_python),
-        options.model_path.clone(),
-        options.engine_args.clone(),
+        options.config.clone(),
         ipc_prefix.clone(),
         arena.as_ref().map(|a| a.path.clone()),
         options.wake_timeout,
@@ -79,19 +79,19 @@ pub async fn start(options: EngineOptions) -> Result<Engine> {
         Default::default()
     };
     let model_names = if options.served_model_names.is_empty() {
-        vec![options.model_path.clone()]
+        vec![model_path.clone()]
     } else {
         options.served_model_names.clone()
     };
     let state = Arc::new(AppState {
         chat,
         responses: Default::default(),
-        model_path: options.model_path.clone(),
+        legacy_v4_effort: legacy_v4_effort(&model_path),
+        model_path,
         model_names,
         max_model_len,
         disagg_lm,
         media_placeholders,
-        legacy_v4_effort: legacy_v4_effort(&options.model_path),
     });
     Ok(Engine { state, launcher, exited })
 }

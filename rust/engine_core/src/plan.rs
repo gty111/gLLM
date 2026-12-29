@@ -41,6 +41,9 @@ pub struct BatchPlan {
     /// rows; 0 for other rows and for a chained row, whose token only the
     /// device holds).
     pub anchor: Vec<i32>,
+    /// The verify rows' drafts, packed by row, when the host has them;
+    /// else empty, and only the device does.
+    pub drafts: Vec<i32>,
     /// Recurrent-state blocks a row's request holds (with rows; 0 without
     /// recurrent state), and each row's blocks, packed by row. The first
     /// holds the request's committed state; a verify step writes its
@@ -120,6 +123,9 @@ pub struct Collected {
     /// The whole prompt's logprobs, for rows that completed a prompt that
     /// asked for them; may be empty.
     pub prompt: Vec<Option<Vec<PromptLogprob>>>,
+    /// Drafts of the tokens after the committed ones, from a runner that
+    /// drafts ahead (empty for a row without any); may be empty.
+    pub drafts: Vec<Vec<i32>>,
 }
 
 impl Collected {
@@ -259,7 +265,8 @@ impl BatchPlan {
     /// in the slot, each a run.
     ///
     /// A step is staged when the core names device page-table rows.
-    /// A verify row's ids are `-(req + 1)` and `width - 1` zeros: the
+    /// A verify row's ids are its anchor token and drafts when the plan has
+    /// them. Otherwise they are `-(req + 1)` and `width - 1` zeros: the
     /// runner replaces them with the anchor token and the drafts, and its
     /// `ctx` with the accepted length, on the device.
     ///
@@ -340,8 +347,13 @@ impl BatchPlan {
                 start += qlen;
             }
             let mut at = 0usize;
+            let k = self.decode_width.saturating_sub(1);
+            debug_assert!(self.drafts.is_empty() || self.drafts.len() == verify * k);
             for i in 0..n {
-                if i < verify {
+                if i < verify && !self.drafts.is_empty() {
+                    w.push(self.anchor[i] as i64);
+                    w.extend(self.drafts[i * k..(i + 1) * k].iter().map(|&t| t as i64));
+                } else if i < verify {
                     w.push(-(self.req[i] as i64 + 1));
                     w.extend(std::iter::repeat_n(0, self.decode_width - 1));
                 } else if self.device_input[i] {

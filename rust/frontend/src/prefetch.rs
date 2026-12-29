@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use gllm_protocol::EngineConfig;
 use tracing::{info, warn};
 
 const BLOCK: u64 = 16 << 20;
@@ -72,27 +73,14 @@ fn available_memory() -> Option<u64> {
     Some(line.trim().trim_end_matches("kB").trim().parse::<u64>().ok()? << 10)
 }
 
-/// Whether the workers read weights at all (`--load-format dummy` does not).
-fn loads_weights(engine_args: &[String]) -> bool {
-    let mut dummy = false;
-    for (i, arg) in engine_args.iter().enumerate() {
-        match arg.strip_prefix("--load-format") {
-            Some("") => dummy = engine_args.get(i + 1).is_some_and(|v| v == "dummy"),
-            Some(value) => dummy = value == "=dummy",
-            None => {}
-        }
-    }
-    !dummy
-}
-
-/// Start reading `model`'s shards in the background. Best effort: a failed
+/// Start reading the model's shards in the background. Best effort: a failed
 /// read is only logged, and the worker reports it when it needs the tensor.
-pub fn start(model: &str, engine_args: &[String]) -> Option<Prefetch> {
-    if !loads_weights(engine_args) {
+pub fn start(config: &EngineConfig) -> Option<Prefetch> {
+    if config.load_format == "dummy" {
         return None;
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let (model, stopped) = (model.to_owned(), stop.clone());
+    let (model, stopped) = (config.model_path.clone(), stop.clone());
     std::thread::spawn(move || {
         let Some(dir) = model_dir(&model) else { return };
         run(&shards(&dir), &stopped);
@@ -153,15 +141,6 @@ fn run(paths: &[PathBuf], stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dummy_weights_are_not_prefetched() {
-        let args = |list: &[&str]| -> Vec<String> { list.iter().map(|s| s.to_string()).collect() };
-        assert!(loads_weights(&args(&["--tp", "2"])));
-        assert!(!loads_weights(&args(&["--load-format", "dummy"])));
-        assert!(!loads_weights(&args(&["--load-format=dummy"])));
-        assert!(loads_weights(&args(&["--load-format=dummy", "--load-format", "auto"])));
-    }
 
     #[test]
     fn indexed_shards_win_and_missing_ones_are_skipped() {

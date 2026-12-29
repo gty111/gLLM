@@ -2,6 +2,8 @@
 over shared memory: P in pytest, D in a process of its own."""
 
 import contextlib
+import signal
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -11,22 +13,19 @@ import frontend_wire
 import test_core_worker as sim
 from engine_core_sim import EOS, PAGE_SIZE, oracle
 from frontend_wire import decode_output
-from gllm._worker import HandoffUnknown, Request
-from gllm.distributed.comm import Links
-from gllm.disagg.pd_manager import PDManager
+from gllm._worker import Handoff, HandoffUnknown, Request
+from gllm._worker import Links
 from gllm.runtime.cache_segments import Segment
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.transfer.pd_connector import compatibility_id
 from gllm.workers import core_worker
-from gllm.workers.pd_worker import PDWorker, build_pd_worker
+from gllm.workers.pd_worker import PDWorker, build_pd_worker, compatibility_id
 from pd_process import FakeAgent, decode_peer, fake_nixl
 from staged_steps import arena_for
 
 
 def _patch(patch):
     fake_nixl(patch)
-    patch.setattr(core_worker, "InputData", sim._InputData)
     patch.setattr(core_worker, "PlanStaging", sim._CpuStaging)
     patch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
 
@@ -65,8 +64,11 @@ def _segment(pages, page_size=PAGE_SIZE):
     return Segment(2, page_size, 2, 8, False, caches[layout.name])
 
 
-def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", staging_bytes=0):
+def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_len=None):
     runner = sim._Runner(pages)
+    runner.fixed_decode_cache = False
+    if max_len is not None:
+        runner.model_max_length = max_len
     runner.enable_prefix_caching = False
     runner.model_path = model_path
     runner.model_loader = SimpleNamespace(load_format=load_format)
@@ -77,12 +79,10 @@ def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", stag
     mm.segment = _segment(pages)
     runner.kv = _TensorKV(mm.segment)
     w = PDWorker.__new__(PDWorker)
-    w.staging_bytes = staging_bytes
     w.model_runner, w.schedule_method = runner, "chunked_prefill"
     w.links, w.sent = Links(), []
     w.emit = lambda data: w.sent.append(decode_output(data))
     w._init_role_state()
-    runner.future_map = sim._LastTokens()
     w._build_loop()
     return w
 
@@ -109,22 +109,17 @@ def _drained(worker):
     assert core.num_free_pages() == worker._num_kv_pages - 1
 
 
-def _decode_child(endpoint, prompt, mode):
+def _decode_child(end, prompt, mode):
     # A process of its own, without the parent's pytest fixtures.
+    handoff = Handoff(end)
     with pytest.MonkeyPatch.context() as patch:
         _patch(patch)
         worker = _worker(3 if mode in ("short", "stall") else 5, dummy=2,
-                         staging_bytes=16384 if mode in ("staged", "scatter_error", "cancelled") else 0,
-                         model_path="other" if mode == "model" else "checkpoint")
-        if mode == "context":
-            worker.model_runner.model_max_length = len(prompt) + 1
-        if mode in ("scatter_error", "cancelled"):
-            def fail(*args):
-                raise RuntimeError("injected local copy failure")
-            patch.setattr(worker.connector, "finish", fail)
-        if mode in ("unknown", "scatter_error"):
+                         model_path="other" if mode == "model" else "checkpoint",
+                         max_len=len(prompt) + 1 if mode == "context" else None)
+        if mode == "unknown":
             with pytest.raises(HandoffUnknown):
-                worker.decode(endpoint)
+                worker.decode(handoff)
             assert not worker.sent and not worker.core.num_records()
             assert not worker.core.idle() and worker.core.num_free_pages() == 1
             worker.core.check()
@@ -135,10 +130,10 @@ def _decode_child(endpoint, prompt, mode):
 
             worker.emit = fail
             with pytest.raises(OSError, match="output sink failed"):
-                worker.decode(endpoint)
+                worker.decode(handoff)
             assert not worker.model_runner.forwards
             return
-        accepted = worker.decode(endpoint)
+        accepted = worker.decode(handoff)
         _drained(worker)
         if mode == "stall":
             # The first write fits. The next page does not, even after preemption.
@@ -147,7 +142,7 @@ def _decode_child(endpoint, prompt, mode):
             last = worker.sent[-1]
             assert len(worker.sent) == 3 and last.finished == [7]
             assert "Insufficient cache" in last.errors[7]
-        elif mode in ("commit", "staged"):
+        elif mode == "commit":
             assert accepted is True
             assert _outputs(worker) == (oracle(prompt, 3), [7])
             assert worker.model_runner.freed == [7]
@@ -158,9 +153,9 @@ def _decode_child(endpoint, prompt, mode):
             assert accepted is (None if mode == "terminal" else False)
             assert not worker.sent and not worker.model_runner.forwards
             if mode == "model":
-                assert "incompatible model" in endpoint.rejection_reason
+                assert "incompatible model" in handoff.reason
             if mode == "context":
-                assert "context window" in endpoint.rejection_reason
+                assert "context window" in handoff.reason
 
 
 def _attempt(worker, req, prompt, mode):
@@ -173,13 +168,12 @@ def test_rejected_admission_preserves_source():
     worker = _worker(4)
     prompt = list(range(11, 43))
     assert not _attempt(worker, _greedy(prompt, 3), prompt, "short")
-    ticket = worker.core.pd_ready()
-    assert ticket is not None
+    assert worker.core.pd_ready() == 7
 
     for seq_id in (7, 8):
         with pytest.raises(RuntimeError, match="dedicated core"):
             worker.core.add_request(_greedy([33], 1, seq_id=seq_id))
-        assert worker.core.num_records() == 1 and worker.core.pd_ready() == ticket
+        assert worker.core.num_records() == 1 and worker.core.pd_ready() == 7
 
     worker.core.add_aborts([7])
     worker._step()
@@ -199,34 +193,17 @@ def test_retry_and_decode(monkeypatch):
     prompt = list(range(11, 43))
     req = _greedy(prompt, 3)
     assert not _attempt(worker, req, prompt, "short")
-    ticket = worker.core.pd_ready()
-    assert ticket is not None and worker.core.num_free_pages() == 1
+    assert worker.core.pd_ready() == 7 and worker.core.num_free_pages() == 1
 
     with monkeypatch.context() as patch:
-        patch.setattr(worker.connector, "write", lambda *_: pytest.fail("unexpected reservation"))
+        patch.setattr(FakeAgent, "add_remote_agent", lambda *_: pytest.fail("unexpected reservation"))
         for mode in ("model", "context"):
             assert not _attempt(worker, None, prompt, mode)
-    assert worker.core.pd_ready() == ticket and worker.core.num_records() == 1
+    assert worker.core.pd_ready() == 7 and worker.core.num_records() == 1
     assert _attempt(worker, None, prompt, "commit")
     assert not worker.sent and len(worker.model_runner.forwards) == 1
     assert worker.model_runner.freed == [7] and req.slot is None
     _drained(worker)
-
-
-def test_staged_decode():
-    worker = _worker(4)
-    prompt = list(range(11, 43))
-    assert _attempt(worker, _greedy(prompt, 3), prompt, "staged")
-    _drained(worker)
-
-
-def test_local_copy_failure_is_not_retryable():
-    worker = _worker(4)
-    prompt = list(range(11, 44))
-    with pytest.raises(HandoffUnknown):
-        _attempt(worker, _greedy(prompt, 3), prompt, "scatter_error")
-    assert worker.core.pd_ready() is None and worker.core.num_free_pages() == 0
-    assert not worker.sent and not worker.model_runner.freed
 
 
 def test_failure_before_the_write_can_retry(monkeypatch):
@@ -242,8 +219,8 @@ def test_failure_before_the_write_can_retry(monkeypatch):
         patch.setattr(FakeAgent, "add_remote_agent", fail)
         with decode_peer(_decode_child, prompt, "cancelled") as source:
             assert worker.prefill(source, _greedy(prompt, 3)) is False
-        assert "injected connect failure" in str(source.copy_error)
-    assert worker.core.pd_ready() is not None and worker.connector.pending is None
+        assert "injected connect failure" in source.reason
+    assert worker.core.pd_ready() == 7
     assert _attempt(worker, None, prompt, "commit")
     _drained(worker)
 
@@ -277,10 +254,9 @@ def _message(**fields):
 ], ids=["sampled", "logprobs", "prompt_logprobs", "penalty", "structured", "media", "encoder"])
 def test_rejects_unsupported_requests(req):
     worker = _worker(4)
-    source, target = PDManager.pair()
-    with source.conn, target.conn:
-        with pytest.raises(ValueError, match="greedy"):
-            worker.prefill(source, req())
+    source, target = socket.socketpair()
+    with target, pytest.raises(ValueError, match="greedy"):
+        worker.prefill(Handoff(source), req())
     _drained(worker)
 
 
@@ -289,16 +265,19 @@ def test_compatibility_id(tmp_path):
     model, link = tmp_path / "model", tmp_path / "link"
     model.mkdir()
     link.symlink_to(model)
-    worker = _worker(4, model_path=str(model))
-    assert worker.compatibility == _worker(4, model_path=f"{link}/").compatibility
-    assert worker.compatibility != _worker(4, model_path="other").compatibility
-    runner = worker.model_runner
-    runner.memory_manager.dtype = torch.float16
-    assert compatibility_id(runner) != worker.compatibility
-    runner.memory_manager.dtype = torch.float32
-    assert compatibility_id(runner) == worker.compatibility
-    runner.memory_manager.segment = _segment(4, page_size=2 * PAGE_SIZE)
-    assert compatibility_id(runner) != worker.compatibility
+
+    def runner(path):
+        return _worker(4, model_path=str(path)).model_runner
+
+    runner_, expected = runner(model), compatibility_id(runner(model))
+    assert compatibility_id(runner(f"{link}/")) == expected != compatibility_id(runner("other"))
+    mm = runner_.memory_manager
+    mm.dtype = torch.float16
+    assert compatibility_id(runner_) != expected
+    mm.dtype = torch.float32
+    assert compatibility_id(runner_) == expected
+    mm.segment = _segment(4, page_size=2 * PAGE_SIZE)
+    assert compatibility_id(runner_) != expected
 
 
 def test_rejects_dummy_weights_at_start():
@@ -306,13 +285,17 @@ def test_rejects_dummy_weights_at_start():
         _worker(4, load_format="dummy")
 
 
-def test_closed_endpoint_preserves_idle_core():
+def test_used_handoff_preserves_idle_core():
     worker = _worker(4)
-    source, target = PDManager.pair()
-    with target.conn:
-        source.conn.close()
-        with pytest.raises(RuntimeError, match="fresh pipe"):
-            worker.prefill(source, _greedy([11], 3))
+    source, target = socket.socketpair()
+    handoff = Handoff(source)
+    target.close()
+    with pytest.raises(HandoffUnknown, match="closed"):
+        worker.decode(handoff)
+    with pytest.raises(ValueError, match="closed"):
+        Handoff(source)
+    with pytest.raises(RuntimeError, match="fresh socket pair"):
+        worker.prefill(handoff, _greedy([11], 3))
     _drained(worker)
     assert not worker.model_runner.forwards
 
@@ -327,13 +310,19 @@ def test_stall_after_commit():
 
 def test_terminal_notification_failure():
     worker = _worker(4)
-    source, target = PDManager.pair()
-    target.conn.close()
-    with pytest.raises(BrokenPipeError):
-        worker.prefill(source, _greedy([11], 1))
+    source, target = socket.socketpair()
+    target.close()
+    with pytest.raises(HandoffUnknown, match="closed"):
+        worker.prefill(Handoff(source), _greedy([11], 1))
     assert _outputs(worker) == (oracle([11], 1), [7])
     _drained(worker)
     assert worker.core.pd_ready() is None
+
+
+def _assert_nothing_to_retry(worker):
+    source, target = socket.socketpair()
+    with target, pytest.raises(RuntimeError, match="no request is ready"):
+        worker.prefill(Handoff(source))
 
 
 def test_ack_precedes_emit():
@@ -342,8 +331,7 @@ def test_ack_precedes_emit():
     assert _attempt(worker, _greedy(prompt, 3, []), prompt, "emit_failure") is True
     _drained(worker)
     assert not worker.sent and worker.core.pd_ready() is None
-    with pytest.raises(RuntimeError, match="no retryable"):
-        worker.prefill(None)
+    _assert_nothing_to_retry(worker)
 
 
 def test_uncertain_copy_is_not_retryable(monkeypatch):
@@ -356,11 +344,27 @@ def test_uncertain_copy_is_not_retryable(monkeypatch):
     monkeypatch.setattr(FakeAgent, "check_xfer_state", timeout)
     with pytest.raises(HandoffUnknown):
         _attempt(worker, _greedy(prompt, 3), prompt, "unknown")
-    assert worker.connector.pending is not None
     assert worker.core.pd_ready() is None and worker.core.num_free_pages() == 0
     assert not worker.sent and not worker.model_runner.freed
-    with pytest.raises(RuntimeError, match="no retryable"):
-        worker.prefill(None)
+    _assert_nothing_to_retry(worker)
+
+
+def test_a_signal_interrupts_a_wait():
+    """Ctrl-C must not have to wait for the handoff's timeout."""
+    worker = _worker(4)
+    source, target = socket.socketpair()
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, 0.1)
+    try:
+        with target, pytest.raises(HandoffUnknown) as error:
+            worker.decode(Handoff(source, timeout=20))
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+    assert isinstance(error.value.__cause__, KeyboardInterrupt)
 
 
 @pytest.mark.parametrize("invalid", [{"tp_size": 2}, {"enable_prefix_caching": True},
@@ -370,3 +374,24 @@ def test_offline_config_guard(invalid):
     options.update(invalid)
     with pytest.raises(ValueError, match="offline PD"):
         build_pd_worker(EngineConfig("checkpoint", **options), lambda data: None)
+
+
+@pytest.mark.parametrize("sleep,graphs", [(True, False), (False, True)])
+def test_fixed_decode_requires_eager_awake_worker(sleep, graphs):
+    config = EngineConfig("checkpoint", enable_prefix_caching=False, speculative_backend="none",
+                          sleep_mode=sleep, disable_cuda_graph=not graphs)
+    with pytest.raises(ValueError, match="fixed decode cache"):
+        build_pd_worker(config, lambda data: None, fixed_decode_cache=True)
+
+
+def test_fixed_decode_rejects_prefill_before_using_socket():
+    worker = _worker(4)
+    worker.model_runner.fixed_decode_cache = True
+    source, target = socket.socketpair()
+    with source, target:
+        handoff = Handoff(source)
+        for req in (_greedy([1], 2), None):
+            with pytest.raises(RuntimeError, match="cannot run prefill"):
+                worker.prefill(handoff, req)
+            assert not handoff.used
+    _drained(worker)

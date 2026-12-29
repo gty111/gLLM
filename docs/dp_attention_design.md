@@ -36,7 +36,7 @@ EP = DP × TP        (per pipeline stage)
 
 i.e. every GPU in a pipeline stage owns `1/EP` of the experts. Each MoE layer
 gathers the global batch across the DP dimension, runs its local expert shard, and
-all-reduces over the EP group (details in §5).
+sums expert contributions across the EP group (details in §5).
 
 ---
 
@@ -56,8 +56,8 @@ up across ranks):
 | Group | Members (fix / vary) | Used for |
 |-------|----------------------|----------|
 | **TP** subgroup | fix `(pp, dp)`, vary `tp` | attention heads, embedding/lm-head, o_proj/down_proj all-reduce; MLA latent KV replicated here |
-| **DP** subgroup (`_DP_GROUP`) | fix `(pp, tp)`, vary `dp` | MoE token all-gather across the DP dimension (`dp_gather_hidden`) + the per-iter barrier (`dp_all_gather_meta`) |
-| **EP** group (`_EP_GROUP`) | fix `pp`, all `(dp, tp)` = the `S` ranks of one stage | routed-expert all-reduce (`ep_all_reduce`) |
+| **DP** subgroup (`_DP_GROUP`) | fix `(pp, tp)`, vary `dp` | MoE token all-gather across the DP dimension (`dp_gather_hidden`) + the per-iter barrier (`dp_all_gather_rows`) |
+| **EP** group (`_EP_GROUP`) | fix `pp`, all `(dp, tp)` = the `S` ranks of one stage | routed-expert reduction (`dp_reduce_routed`) |
 | **PP** | adjacent stages via `rank ± S` | pipeline hidden-state exchange |
 
 Example — `pp1 dp2 tp2` (4 GPUs, `S = 4`):
@@ -115,7 +115,7 @@ Key accessors in `parallel_state.py`: `is_dp_attn()` (`_DP_SIZE > 1`), `get_dp_s
   `next_tokens`/`free_ids`) and keyed by `seq_id`, so ordering across replicas is
   irrelevant; the engine drains *all* queued packages each tick.
 
-Engine flag: `--dp N` (see `python/entrypoints/cli_args.py`). World size is
+Engine flag: `--dp N` (see `rust/protocol/src/config.rs`). World size is
 `pp·dp·tp`; with `--enable-ep` the experts shard across `EP = dp·tp` per stage.
 
 ---
@@ -129,26 +129,26 @@ single unconditional all-gather every iteration (`Worker.dp_join`):
 
 ```python
 # python/workers/worker.py
-real_counts, decode_flags = dp_all_gather_meta(real_ntok, is_decode)  # over _DP_GROUP
-if sum(real_counts) == 0:
-    return                      # every replica idle → all skip in unison
-fwd_counts = [c if c > 0 else 1 for c in real_counts]
-if real_ntok == 0:              # idle replica rides along with a 1-token dummy
-    dummy_seqs = self.model_runner.create_dummy_seqs(1)
-    self.model_runner.prepare_input(dummy_seqs)
+rows, all_idle = dp_all_gather_rows(step, idle)  # over _DP_GROUP
+busy = [ReplicaStep(*row) for row in rows if row[0]]
+if not busy:
+    return None, all_idle       # every replica idle → all skip in unison
+# An idle replica rides along with a one-row filler.
+filler = filler_step(busy, self.model_runner.verify_width)
+return [row if row[0] else filler for row in rows], all_idle
 ```
 
-`dp_all_gather_meta` (in `parallel_state.py`) all-gathers each replica's
-`(token_count, is_decode)` — a fixed-size collective that doubles as the barrier and
-tells everyone (a) whether anyone has work and (b) whether the *whole world* is a
-pure-decode step (needed for the CUDA-graph decision, §6).
+`dp_all_gather_rows` (in `parallel_state.py`) all-gathers each replica's
+`ReplicaStep` (its tokens; its decode, verify and prefill rows; the rows it drafts
+for and how), a fixed-size collective that doubles as the barrier. It tells everyone
+whether anyone has work and which graphs all of them can replay (§6).
 
 **Correctness invariant.** The barrier is per-DP-group (`{0,2}` and `{1,3}` in the
 example). Because the two TP peers of a replica (`rank0`/`rank1`) run an *identical*
 column-driver schedule (same requests via `broadcast_input_to_tp`, same tokens via
-greedy sampling / `broadcast_tokens_to_tp`), both DP groups compute the same
-`sum(real_counts)` and therefore make the same run/skip decision. If that invariant
-were ever violated (TP peers disagreeing on `real_ntok`), one DP group would run the
+greedy sampling / `broadcast_tokens_to_tp`), both DP groups gather the same
+rows and therefore make the same run/skip decision. If that invariant
+were ever violated (TP peers disagreeing on their rows), one DP group would run the
 `ep_all_reduce` while the other skipped it and the stage-wide collective would hang —
 see the determinism fixes in §7.
 
@@ -156,51 +156,72 @@ see the determinism fixes in §7.
 
 ## 5. MoE forward under DP + EP
 
-`DeepseekV2MOE._forward_dp_ep` (in `python/models/deepseek_v2.py`) implements the
-gather → shard → reduce → slice dance. Per MoE layer:
+The worker publishes the token count for each replica before every forward.
+`dp_ep_moe_routed` gathers tokens in DP order, runs the local experts and sums
+the partial results for the rows owned by this replica. Shared experts still
+run on local tokens.
 
 ```python
-# 1. shared (dense) experts on local tokens; TP-reduce their partials
-shared_output = tensor_model_parallel_all_reduce(self.shared_experts(hidden_states))
-
-# 2. gather every replica's tokens into the global batch (over _DP_GROUP)
-counts = get_dp_forward_counts()          # published by the worker this step
 global_hidden = dp_gather_hidden(hidden_states, counts)
-
-# 3. run this rank's local expert shard over the *global* batch
-routed = self.experts(global_hidden, self.gate(global_hidden))  # reduce_results=False
-
-# 4. all-reduce over the EP group so each token sums all its top-k experts
-routed = ep_all_reduce(routed)            # over _EP_GROUP (the whole stage)
-
-# 5. slice this replica's own rows back out, fold in shared output
-routed = dp_local_slice(routed, counts)
+routed = experts(global_hidden, gate(global_hidden))
+local_output = dp_reduce_routed(routed, counts)
 ```
 
-`set_dp_forward_counts(...)` publishes the agreed per-replica row counts each step so
-every MoE layer sizes/slices its gather identically. Two layouts:
+With TP=1 the stage-local DP and EP groups have the same rank order. For
+uniform counts, including padded decode graph buckets, the worker uses
+fixed-size all-gather and reduce-scatter. For uneven prefill or mixed batches
+on NVIDIA GPUs, the worker uses one NCCL4Py communicator per stage.
 
-- **Uniform** (all counts equal — CUDA-graph decode path): the fixed-size all-gather
-  output *is* the contiguous global batch (`dp_size·B` rows), no data-dependent
-  `cat`/alloc → safe to capture in a graph.
-- **Ragged** (variable counts — eager prefill/mixed): pad to `max`, all-gather, then
-  concatenate the real slices.
+- All-GatherV groups one broadcast per nonempty replica. Each broadcast writes
+  directly to its slice of the compact global tensor.
+- Reduce-ScatterV groups one reduce per nonempty replica at every DP size.
+  Each rank allocates only its own output. With more than two contributors,
+  BF16 summation order can differ from all-reduce and change greedy tokens.
+- TP>1 keeps the padded input gather and the EP all-reduce followed by slicing.
+
+Run `torchrun --standalone --nproc-per-node=4 tests/check_ragged_collectives.py`
+to check rank ownership and empty shards. Add `--pp 2` to check stage isolation.
 
 ---
 
 ## 6. CUDA graph & overlap scheduling compatibility
 
-- **CUDA graph.** Only taken when *every* replica is a pure-decode (or idle-dummy)
-  step (`all(decode_flags)`) and a captured bucket covers the largest replica. Then
-  every replica pads to one common bucket (`dp_select_bucket(max(fwd_counts))`), so the
-  global MoE batch is a static `dp_size · bucket` (uniform fixed-length layout) that
-  the captured gather/all-reduce can replay. Any prefill/mixed/bucket-miss → eager,
-  variable-length gather. The graph/eager decision is derived from `decode_flags`
-  gathered in the barrier, so it is identical on all ranks.
+- **CUDA graph.** The MoE collectives are captured inside the graphs, so either
+  every replica replays the same graph or all run eagerly. Each rank decides from
+  the rows the barrier gathered and nothing else (`plan_dp_step` in
+  `python/runtime/dp_step.py`):
+  - every replica decodes (or is idle): the decode graph of the smallest captured
+    bucket that holds the largest replica;
+  - every replica verifies drafts (or is idle): the verify graph, likewise;
+  - otherwise, with `--piecewise-cuda-graph on`, the smallest piecewise bucket that
+    holds the largest replica, if its fixed-shape layout takes each replica's decode
+    and prefill rows;
+  - otherwise eager, with the variable-length gather.
+
+  The global MoE batch of a graph is a static `dp_size · bucket`. When one replica
+  prefills while another decodes, most rows of the latter are padding. A captured MoE
+  layer lowers their router logits for the rank's own experts (`DpPadding`), on every
+  rank, so no expert computes them.
+- **Speculative decoding.** Each replica decides on its own whether its decode rows
+  speculate, so in one step some may verify while others prefill or decode. A step has
+  up to two phases with collectives, and the replicas agree on each:
+  - *Drafting*, if the drafter runs routed experts (an MTP head of a MoE model). If any
+    replica drafts, all of them replay the same draft graph before the target forward: the
+    bucket of the largest, sampled or penalized if any replica's rows are. A replica
+    without rows to draft for replays it on padding rows. A dense drafter (DSpark) runs
+    on its own.
+  - *The target forward*, chosen as above. With speculation the mixed graphs take verify
+    rows and prompts, so a step in which one replica verifies and another runs plain
+    decode rows is eager.
+
+  An idle replica's filler is then one dummy verify row. The refresh of the draft head's
+  KV stops after its attention and needs no agreement. With pipeline stages the last one
+  drafts after it samples, in as many chains as the replica with the most rows needs.
+  Speculation with DP needs CUDA graphs.
 - **Overlap (async) scheduling.** The DP path is compatible; the per-iter barrier and
-  the published counts flow through the same stage message (`DpStep` in `rust/protocol/src/stage.rs`). For `pp > 1`
-  the barrier result (counts + graph bucket) rides the message to PP-other stages so
-  they replay without re-running the barrier.
+  the gathered rows flow through the same stage message (`DpStep` in
+  `rust/protocol/src/stage.rs`). For `pp > 1` they ride the message to the later stages,
+  which reach the same decision without a barrier of their own.
 
 ---
 
@@ -279,7 +300,7 @@ Scheduler stats were gated on `get_rank() == 0`, so only DP0 logged. Changed to
 ## 8. Known behavior: idle busy-spin
 
 When there are no requests the workers still show ~15–30% GPU utilization. This is
-expected, not a leak: the DP path runs the unconditional `dp_all_gather_meta` barrier
+expected, not a leak: the DP path runs the unconditional `dp_all_gather_rows` barrier
 every loop iteration (a small NCCL all-gather that also spin-waits on the SM), and the
 main loop has no idle sleep (frontend poll is non-blocking). It is a coordination cost,
 not real model compute, and does not affect correctness. A future *idle-backoff*

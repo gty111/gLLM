@@ -6,7 +6,6 @@ import torch
 import triton
 import triton.language as tl
 
-from gllm import _custom_ops as ops
 from gllm.distributed.parallel_state import get_tp_size
 from gllm.utils import cdiv
 from logger import logger
@@ -630,20 +629,15 @@ def w8a8_block_fp8_matmul(
     C_shape = A.shape[:-1] + (N,)
     C = A.new_empty(C_shape, dtype=output_dtype)
 
-    configs = None
-    if configs:
-        config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
-    else:
-        # Block-wise quant: BLOCK_SIZE_N must be divisible by block_size[0]
-        # BLOCK_SIZE_K must be divisible by block_size[1]
-        config = {
-            "BLOCK_SIZE_M": 64,
-            "BLOCK_SIZE_N": block_size[0],
-            "BLOCK_SIZE_K": block_size[1],
-            "GROUP_SIZE_M": 32,
-            "num_warps": 4,
-            "num_stages": 2,
-        }
+    # BLOCK_SIZE_N and BLOCK_SIZE_K must divide the quantization block.
+    config = {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": block_size[0],
+        "BLOCK_SIZE_K": block_size[1],
+        "GROUP_SIZE_M": 32,
+        "num_warps": 4,
+        "num_stages": 2,
+    }
 
     def grid(META):
         return (
@@ -762,59 +756,49 @@ def _w8a8_block_fp8_matmul(
     tl.store(c_ptrs, c, mask=c_mask)
 
 
+# E4M3's largest finite value, and the smallest group maximum that is divided by.
+_FP8_MAX = 448.0
+_GROUP_EPS = 1e-10
+
+
+@triton.jit
+def _quantize_group(x, FP8_MAX: tl.constexpr, EPS: tl.constexpr, ROUND_SCALE: tl.constexpr):
+    """``x`` in E4M3 and the scale that maps its largest value to ``FP8_MAX``."""
+    scale = tl.maximum(tl.max(tl.abs(x)), EPS) / FP8_MAX
+    if ROUND_SCALE:
+        # UE8M0: round the scale up to the next power of two (matches the
+        # reference ``fast_pow2(fast_log2_ceil(amax/fp8_max))``).
+        scale = tl.exp2(tl.ceil(tl.log2(scale)))
+    return tl.clamp(x / scale, -FP8_MAX, FP8_MAX).to(tl.float8e4nv), scale
+
+
 @triton.jit
 def _per_token_group_quant_fp8(
-    # Pointers to inputs and output
     y_ptr,
     y_q_ptr,
     y_s_ptr,
     group_size,
-    # Num columns of y
-    y_num_columns,
+    groups_per_row,
     y_row_stride,
-    # Avoid to divide zero
-    eps,
-    # Information for float8
-    fp8_min,
-    fp8_max,
-    # Meta-parameters
+    y_s_row_stride,
+    y_s_col_stride,
     BLOCK: tl.constexpr,
-    ROUND_SCALE: tl.constexpr = False,
+    FP8_MAX: tl.constexpr,
+    EPS: tl.constexpr,
+    ROUND_SCALE: tl.constexpr,
 ):
-    """A Triton-accelerated function to perform per-token-group
-    quantization on a tensor.
-    This function converts the tensor values into float8 values.
-    """
-    groups_per_row = y_num_columns // group_size
-
-    g_id = tl.program_id(0)
+    """Quantize one group of a row; the output rows are compact."""
+    g_id = tl.program_id(0).to(tl.int64)
     row = g_id // groups_per_row
-    row_g_id = g_id % groups_per_row
-
-    # Ensure offset calculations use int64 to prevent overflow
-    y_ptr_offset = (row.to(tl.int64) * y_row_stride) + (
-        row_g_id.to(tl.int64) * group_size
-    )
-    y_ptr += y_ptr_offset
-
-    y_q_ptr_offset = g_id.to(tl.int64) * group_size
-    y_q_ptr += y_q_ptr_offset
-    y_s_ptr += g_id
-
-    cols = tl.arange(0, BLOCK)  # N <= BLOCK
+    group = g_id % groups_per_row
+    cols = tl.arange(0, BLOCK)
     mask = cols < group_size
-
-    y = tl.load(y_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
-    y_s = _absmax / fp8_max
-    if ROUND_SCALE:
-        # UE8M0: round the scale up to the next power of two (matches the
-        # reference ``fast_pow2(fast_log2_ceil(amax/fp8_max))``).
-        y_s = tl.exp2(tl.ceil(tl.log2(y_s)))
-    y_q = tl.clamp(y / y_s, fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
-
-    tl.store(y_q_ptr + cols, y_q, mask=mask)
-    tl.store(y_s_ptr, y_s)
+    y = tl.load(
+        y_ptr + row * y_row_stride + group * group_size + cols, mask=mask, other=0.0
+    ).to(tl.float32)
+    y_q, y_s = _quantize_group(y, FP8_MAX, EPS, ROUND_SCALE)
+    tl.store(y_q_ptr + g_id * group_size + cols, y_q, mask=mask)
+    tl.store(y_s_ptr + row * y_s_row_stride + group * y_s_col_stride, y_s)
 
 
 @triton.jit
@@ -823,11 +807,10 @@ def _per_token_group_fp8_fake_quant_inplace(
     group_size,
     groups_per_row,
     row_stride,
-    eps,
-    fp8_min,
-    fp8_max,
     BLOCK: tl.constexpr,
-    ROUND_SCALE: tl.constexpr = False,
+    FP8_MAX: tl.constexpr,
+    EPS: tl.constexpr,
+    ROUND_SCALE: tl.constexpr,
 ):
     """Quantize and immediately dequantize one logical group in place.
 
@@ -836,24 +819,13 @@ def _per_token_group_fp8_fake_quant_inplace(
     ``row_stride`` deliberately supports a prefix slice of a wider tensor,
     which is the layout used by latent KV caches.
     """
-    group_id = tl.program_id(0)
-    row = group_id // groups_per_row
-    group_in_row = group_id % groups_per_row
-    base = (
-        row.to(tl.int64) * row_stride
-        + group_in_row.to(tl.int64) * group_size
-    )
-
+    g_id = tl.program_id(0).to(tl.int64)
+    base = g_id // groups_per_row * row_stride + g_id % groups_per_row * group_size
     cols = tl.arange(0, BLOCK)
     mask = cols < group_size
     x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
-    absmax = tl.maximum(tl.max(tl.abs(x)), eps)
-    scale = absmax / fp8_max
-    if ROUND_SCALE:
-        scale = tl.exp2(tl.ceil(tl.log2(scale)))
-    quantized = tl.clamp(x / scale, fp8_min, fp8_max).to(tl.float8e4nv)
-    dequantized = quantized.to(tl.float32) * scale
-    tl.store(x_ptr + base + cols, dequantized, mask=mask)
+    quantized, scale = _quantize_group(x, FP8_MAX, EPS, ROUND_SCALE)
+    tl.store(x_ptr + base + cols, quantized.to(tl.float32) * scale, mask=mask)
 
 
 def block_fp8_scale_to_float32(scale: torch.Tensor) -> torch.Tensor:
@@ -875,7 +847,6 @@ def block_fp8_scale_to_float32(scale: torch.Tensor) -> torch.Tensor:
 def per_token_group_fp8_fake_quant_inplace(
     x: torch.Tensor,
     group_size: int,
-    eps: float = 1e-10,
     *,
     round_scale: bool = False,
 ) -> torch.Tensor:
@@ -914,17 +885,15 @@ def per_token_group_fp8_fake_quant_inplace(
     groups_per_row = width // group_size
     if rows == 0:
         return x
-    finfo = torch.finfo(torch.float8_e4m3fn)
     block = triton.next_power_of_2(group_size)
     _per_token_group_fp8_fake_quant_inplace[(rows * groups_per_row,)](
         x,
         group_size,
         groups_per_row,
         row_stride,
-        eps,
-        finfo.min,
-        finfo.max,
         BLOCK=block,
+        FP8_MAX=_FP8_MAX,
+        EPS=_GROUP_EPS,
         ROUND_SCALE=round_scale,
         num_warps=min(max(block // 256, 1), 8),
         num_stages=1,
@@ -932,228 +901,65 @@ def per_token_group_fp8_fake_quant_inplace(
     return x
 
 
-@triton.jit
-def _per_token_group_quant_fp8_colmajor(
-    # Pointers to inputs and output
-    y_ptr,
-    y_q_ptr,
-    y_s_ptr,
-    group_size,
-    # Num columns of y
-    y_num_columns,
-    y_row_stride,
-    # Stride from one column to the next of y_s
-    y_s_col_stride,
-    # Avoid to divide zero
-    eps,
-    # Information for float8
-    fp8_min,
-    fp8_max,
-    # Meta-parameters
-    BLOCK: tl.constexpr,
-    ROUND_SCALE: tl.constexpr = False,
-):
-    """A Triton-accelerated function to perform per-token-group
-    quantization on a tensor.
-    This function converts the tensor values into float8 values.
-    """
-    groups_per_row = y_num_columns // group_size
-
-    g_id = tl.program_id(0)
-    row = g_id // groups_per_row
-    row_g_id = g_id % groups_per_row
-
-    # Ensure offset calculations use int64 to prevent overflow
-    y_ptr_offset = (row.to(tl.int64) * y_row_stride) + (
-        row_g_id.to(tl.int64) * group_size
-    )
-    y_ptr += y_ptr_offset
-
-    y_q_ptr_offset = g_id.to(tl.int64) * group_size
-    y_q_ptr += y_q_ptr_offset
-
-    # Convert g_id the flattened block coordinate to 2D so we can index
-    # into the output y_scales matrix
-    blocks_per_row = y_num_columns // group_size
-    scale_col = g_id % blocks_per_row
-    scale_row = g_id // blocks_per_row
-    # Ensure offset calculation uses int64 for y_s_ptr
-    y_s_ptr_offset = (scale_col.to(tl.int64) * y_s_col_stride) + scale_row.to(tl.int64)
-    y_s_ptr += y_s_ptr_offset
-
-    cols = tl.arange(0, BLOCK)  # group_size <= BLOCK
-    mask = cols < group_size
-
-    y = tl.load(y_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
-    y_s = _absmax / fp8_max
-    if ROUND_SCALE:
-        y_s = tl.exp2(tl.ceil(tl.log2(y_s)))
-    y_q = tl.clamp(y / y_s, fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
-
-    tl.store(y_q_ptr + cols, y_q, mask=mask)
-    tl.store(y_s_ptr, y_s)
-
-
 def per_token_group_quant_fp8(
     x: torch.Tensor,
     group_size: int,
-    eps: float = 1e-10,
-    dtype: Optional[torch.dtype] = None,
+    *,
     column_major_scales: bool = False,
-    out_q: Optional[torch.Tensor] = None,
     round_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Function to perform per-token-group quantization on an input tensor `x`.
-    It converts the tensor values into signed float8 values and returns the
-    quantized tensor along with the scaling factor used for quantization.
-    Args:
-        x: The input tensor with ndim >= 2.
-        group_size: The group size used for quantization.
-        eps: The minimum to avoid dividing zero.
-        dtype: The dype of output tensor. Note that only `torch.float8_e4m3fn`
-        is supported for now.
-        column_major_scales: Outputs scales in column major.
-        out_q: Optional output tensor. If not provided, function will create.
-        round_scale: Round each group scale up to the next power of two (UE8M0),
-        matching ``scale_fmt="ue8m0"`` checkpoints (e.g. DeepSeek-V3.2). Forces
-        the Triton path since the sgl-kernel fast path does not round.
-    Returns:
-        tuple[torch.Tensor, torch.Tensor]: The quantized tensor and the
-        scaling factor for quantization.
+    """Quantize every ``group_size`` values of each row of ``x`` to E4M3.
+
+    Returns the quantized tensor and the FP32 scales ``[rows, groups]``, which
+    ``column_major_scales`` stores as the transpose of a compact tensor.
+    ``round_scale`` rounds each scale up to the next power of two (UE8M0), as
+    ``scale_fmt="ue8m0"`` checkpoints (e.g. DeepSeek-V3.2) expect.
     """
-    dtype = torch.float8_e4m3fn if dtype is None else dtype
-    assert x.shape[-1] % group_size == 0, (
-        f"the last dimension of `x` {x.shape[-1]} must be divisible "
+    assert x.ndim == 2 and x.stride(-1) == 1, "`x` must have contiguous rows"
+    rows, width = x.shape
+    assert width % group_size == 0, (
+        f"the last dimension of `x` {width} must be divisible "
         f"by `group_size` {group_size}"
     )
-    assert x.stride(-1) == 1, "`x` groups must be contiguous"
-
-    finfo = torch.finfo(dtype)
-    fp8_min = finfo.min
-    fp8_max = finfo.max
-
-    assert out_q is None or out_q.shape == x.shape
-    x_q = out_q
-    if x_q is None:
-        x_q = torch.empty_like(x, device=x.device, dtype=dtype)
-
-    # Fast path: fused CUDA quantization kernels, for row-major and 2D
-    # column-major scales. Other layouts fall through to Triton. Those
-    # kernels do not support UE8M0 rounding, so it also uses Triton.
-    sgl_quant = _sgl_group_quant_fp8()
-    if (
-        sgl_quant is not None
-        and not column_major_scales
-        and not round_scale
-        and dtype == torch.float8_e4m3fn
-        and x.is_contiguous()
-    ):
-        x_s = torch.empty(
-            x.shape[:-1] + (x.shape[-1] // group_size,),
-            device=x.device,
-            dtype=torch.float32,
-        )
-        if x.shape[0] > 0:
-            # enable_v2=False keeps the call self-contained: the sgl-kernel
-            # wrapper otherwise imports sglang just to read an env var.
-            sgl_quant(
-                x, x_q, x_s, group_size, eps, fp8_min, fp8_max, enable_v2=False
-            )
-        return x_q, x_s
-    if (
-        sgl_quant is not None
-        and column_major_scales
-        and not round_scale
-        and dtype == torch.float8_e4m3fn
-        and x.dim() == 2
-        and x.is_contiguous()
-        and group_size in (16, 32, 64, 128)
-    ):
-        # The v2 kernel writes scales through their strides, so a transposed
-        # buffer yields the column-major layout directly. Scales match the
-        # Triton kernel exactly; quantized values may differ in rounding.
-        x_s = torch.empty(
-            x.shape[-1] // group_size, x.shape[0], device=x.device, dtype=torch.float32
-        ).t()
-        if x.shape[0] > 0:
-            sgl_quant(x, x_q, x_s, group_size, eps, fp8_min, fp8_max, enable_v2=True)
+    groups = width // group_size
+    x_q = torch.empty((rows, width), device=x.device, dtype=torch.float8_e4m3fn)
+    if column_major_scales:
+        x_s = torch.empty(groups, rows, device=x.device, dtype=torch.float32).t()
+    else:
+        x_s = torch.empty(rows, groups, device=x.device, dtype=torch.float32)
+    if rows == 0:
         return x_q, x_s
 
-    M = x.numel() // group_size
-    N = group_size
-    if column_major_scales:
-        shape = (x.shape[-1] // group_size,) + x.shape[:-1]
-        x_s = torch.empty(shape, device=x.device, dtype=torch.float32).permute(-1, -2)
-    else:
-        shape = x.shape[:-1] + (x.shape[-1] // group_size,)
-        x_s = torch.empty(shape, device=x.device, dtype=torch.float32)
-
-    BLOCK = triton.next_power_of_2(N)
-    num_warps = min(max(BLOCK // 256, 1), 8)
-    num_stages = 1
-    if column_major_scales:
-        _per_token_group_quant_fp8_colmajor[(M,)](
-            x,
-            x_q,
-            x_s,
-            group_size,
-            x.shape[1],
-            x.stride(0),
-            x_s.stride(1),
-            eps,
-            fp8_min=fp8_min,
-            fp8_max=fp8_max,
-            BLOCK=BLOCK,
-            ROUND_SCALE=round_scale,
-            num_warps=num_warps,
-            num_stages=num_stages,
+    # The compiled kernels launch much faster, but do not round the scales.
+    sgl_quant = None if round_scale else _sgl_group_quant_fp8()
+    if sgl_quant is not None and x.is_contiguous() and (
+        not column_major_scales or group_size in (16, 32, 64, 128)
+    ):
+        # The v2 kernel writes the scales through their strides. Its scales
+        # match the Triton kernel exactly, its values may differ in rounding.
+        # The argument is explicit because the wrapper otherwise imports
+        # sglang just to read an env var.
+        sgl_quant(
+            x, x_q, x_s, group_size, _GROUP_EPS, -_FP8_MAX, _FP8_MAX,
+            enable_v2=column_major_scales,
         )
-    else:
-        _per_token_group_quant_fp8[(M,)](
-            x,
-            x_q,
-            x_s,
-            group_size,
-            x.shape[1],
-            x.stride(0),
-            eps,
-            fp8_min=fp8_min,
-            fp8_max=fp8_max,
-            BLOCK=BLOCK,
-            ROUND_SCALE=round_scale,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
+        return x_q, x_s
 
+    block = triton.next_power_of_2(group_size)
+    _per_token_group_quant_fp8[(rows * groups,)](
+        x,
+        x_q,
+        x_s,
+        group_size,
+        groups,
+        x.stride(0),
+        x_s.stride(0),
+        x_s.stride(1),
+        BLOCK=block,
+        FP8_MAX=_FP8_MAX,
+        EPS=_GROUP_EPS,
+        ROUND_SCALE=round_scale,
+        num_warps=min(max(block // 256, 1), 8),
+        num_stages=1,
+    )
     return x_q, x_s
-
-
-def _fp8_quantize(
-    A: torch.Tensor,
-    A_scale: torch.Tensor | None,
-    per_act_token: bool,
-    block_shape: list[int] | None = None,
-    round_scale: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Perform fp8 quantization on the inputs.  If a block_shape
-    is provided, the output will be blocked.
-    """
-    if block_shape is None:
-        A, A_scale = ops.scaled_fp8_quant(
-            A, A_scale, use_per_token_if_dynamic=per_act_token
-        )
-    else:
-        assert not per_act_token
-        assert len(block_shape) == 2
-        _, block_k = block_shape[0], block_shape[1]
-        # Match the dense FP8 path: round the per-group activation scale to a
-        # power of two for ``scale_fmt="ue8m0"`` checkpoints (DeepSeek-V3.2).
-        # This covers the MoE experts, which are the bulk of the FP8 GEMMs.
-        A, A_scale = per_token_group_quant_fp8(
-            A, block_k, round_scale=round_scale
-        )
-        assert cdiv(A.size(-1), block_k) == A_scale.size(-1)
-
-    return A, A_scale

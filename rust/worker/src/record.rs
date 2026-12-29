@@ -18,9 +18,9 @@ use gllm_protocol::{MediaItem, Register, Structured, Tensor};
 ///
 /// The worker sets the compiled output constraint (`structured_output`, from
 /// the raw `structured`) and, for a request with media, the prepared
-/// `mm_contents`. An admission that expands the prompt replaces `token_ids`
-/// (`prompt_len` follows), `hash_token_ids` and `output_len`. Other
-/// attributes go to the instance dict.
+/// `mm_contents` (each item's tensors by name). An admission that expands
+/// the prompt replaces `token_ids` (`prompt_len` follows), `hash_token_ids`
+/// and `output_len`. Other attributes go to the instance dict.
 #[pyclass(module = "gllm._worker", dict, weakref)]
 pub struct Request {
     pub(crate) req: gllm_protocol::Request,
@@ -108,14 +108,14 @@ fn tensor<'py>(py: Python<'py>, t: &Tensor) -> PyResult<Bound<'py, PyTuple>> {
         t.name.as_str(),
         t.dtype.as_str(),
         t.shape.clone(),
-        t.batched,
         PyBytes::new(py, &t.data),
         t.offset,
     )
         .into_pyobject(py)
 }
 
-fn tensors<'py>(py: Python<'py>, ts: &[Tensor]) -> PyResult<Bound<'py, PyList>> {
+/// Tensors as the workers' Python decodes them (`gllm.distributed.wire`).
+pub(crate) fn tensors<'py>(py: Python<'py>, ts: &[Tensor]) -> PyResult<Bound<'py, PyList>> {
     PyList::new(py, ts.iter().map(|t| tensor(py, t)).collect::<PyResult<Vec<_>>>()?)
 }
 
@@ -290,7 +290,7 @@ impl Request {
     }
 
     /// `[(modality, ref, tensors, hash)]` with tensors `[(name, dtype,
-    /// shape, batched, data, offset)]`, or `None`.
+    /// shape, data, offset)]`, or `None`.
     #[getter]
     fn media<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
         items(py, &self.req.media)
@@ -299,11 +299,6 @@ impl Request {
     #[getter]
     fn disagg_items<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
         items(py, &self.req.disagg_items)
-    }
-
-    #[getter]
-    fn media_tensors<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
-        self.req.media_tensors.as_deref().map(|ts| tensors(py, ts)).transpose()
     }
 
     /// `(table, delta)`, or `None`.

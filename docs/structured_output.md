@@ -2,7 +2,7 @@
 
 gLLM supports token-level constrained JSON generation using XGrammar. No model
 forward changes or model-specific JSON parsers are required. Install the pinned
-`xgrammar` and `jsonschema` dependencies from `requirements.txt`.
+`xgrammar` dependency from `requirements.txt`.
 
 Chat Completions uses `response_format`:
 
@@ -59,7 +59,8 @@ Types, object `properties` / `required` / `additionalProperties`, array `items`,
 `enum`, `const`, `anyOf`, local `$ref`, `$defs` and `definitions` are supported.
 String `minLength` / `maxLength` bounds are supported on explicitly typed string
 nodes (including nullable strings). Bounds must be nonnegative integers, with
-`minLength <= maxLength` when both are present. Schemas are passed directly to
+`minLength <= maxLength` when both are present. `minItems` / `maxItems` work the
+same way on array nodes. Schemas are passed directly to
 XGrammar's `compile_json_schema`, including string length constraints; gLLM
 does not rewrite its grammar. This supports ordinary title schemas such as
 `minLength: 1` and `maxLength: 36`.
@@ -71,8 +72,9 @@ strings do not support the full range of valid JSON string representations.
 Compilation uses the existing per-process compiler cache.
 
 `title`, `description`, `default`, and `$schema` are accepted as annotations.
-Other keywords (including numeric ranges, string patterns, and array length
-bounds) are rejected with HTTP 400 rather than silently ignored. Boolean
+Other keywords (including numeric ranges and string patterns) are rejected with
+HTTP 400 rather than silently ignored; the front end checks a schema before the
+request reaches a worker (`rust/frontend/src/http/constraint.rs`). Boolean
 subschemas are not supported (boolean `additionalProperties` is supported).
 Schemas are limited to 64 KiB and 32 nested schema levels.
 
@@ -134,8 +136,8 @@ constrained, but these additional strict-shape requirements are not imposed.
 - PP retains its existing in-flight microbatch depth, including mixed batches;
   it does not serialize structured requests. Qwen3.8-27B PP2 has passed the
   online mixed-concurrency suite. PP sampled-token broadcasts require `int64`
-  on both ends, which random samples and greedy argmax both are. PP uses full decode
-  graphs; the existing runner does not enable piecewise prefill graphs with PP.
+  on both ends, which random samples and greedy argmax both are. Every stage uses
+  the decode and piecewise graphs.
 - MTP supports structured output, including greedy and rejection sampling.
   Target logits are grammar-masked at each speculative position before
   temperature/top-k/top-p; the draft remains an unconstrained proposal. A forked
@@ -156,8 +158,7 @@ constrained, but these additional strict-shape requirements are not imposed.
   `tool_choice="none"` to disable offered tools for a structured text response.
 - The existing custom-tool grammar validation is separate and remains post-hoc.
 - DP carries the constraint with each request and uses replica-local grammar
-  state, but structured output has not yet been GPU-validated with DP. MTP is
-  currently disabled under DP-attention independently of structured output.
+  state, but structured output has not yet been GPU-validated with DP.
   Combined PP + DP disables overlap in the existing engine.
 
 ### Overlap ordering

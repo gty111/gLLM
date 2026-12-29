@@ -244,10 +244,10 @@ the two-plane design and is not gated by `GLLM_DISAGG_OVERLAP`.
 The encoder's Rust process fetches, decodes and preprocesses each item, sends
 its meta (gate A), and hands the vision tower's inputs to the GPU worker. The
 worker serves items through a cross-request pipeline
-(`python/engine/encoder_pipeline.py`): a GPU thread runs the ViT one *segment*
-at a time (a whole image, or a run of a video's temporal groups) from a
-priority queue (FCFS by arrival, then segment order); the main thread posts
-the NIXL writes asynchronously and notifies the LM. Preprocessing, ViT and
+(`rust/worker/src/encoder`): a GPU thread runs the ViT one *segment* at a time
+(a whole image, or a run of a video's temporal groups), first come first
+served; the main thread posts the NIXL writes asynchronously and notifies the
+LM. Finished items stay cached in the send buffer (`--mm-embed-cache-size`). Preprocessing, ViT and
 transfer of different requests overlap.
 
 With `--video-segments N` (N > 1), or when one video's rows exceed

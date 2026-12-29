@@ -99,11 +99,11 @@ rank that holds the gathered full-vocab logits.
 - `sampled` `[B]` — the logprob of the chosen token (always reported), and
 - `top_vals` / `top_ids` `[B, k]` — the top-`k` alternatives.
 
-It runs on the **same logits used to sample**, i.e. *after* temperature scaling
-and repetition penalty. So for greedy decoding (temperature effectively 1 via the
-argmax shortcut) the values are the raw model logprobs; for `temperature != 1` or
-with penalties they reflect the *effective* sampling distribution. (This is a
-deliberate choice — see §6.)
+Generation logprobs are computed **after repetition penalty and temperature
+scaling**, before top-k and top-p filtering. A request with `temperature=0`
+uses an effective temperature of 1. An explicit `top_k=1` also selects the
+argmax, but its logprobs still use the request's resolved temperature,
+regardless of the other requests in the batch.
 
 ### 3.2 Prompt logprobs
 
@@ -250,11 +250,9 @@ latching `_prompt_logprobs_sent` so later decode steps don't resend it.
 
 ## 6. Notes & limitations
 
-- **Generation logprobs use post-temperature/penalty logits.** They match the
-  effective sampling distribution, not necessarily the raw model distribution.
-  For greedy decoding they coincide (argmax skips the temperature divide). If raw
-  logprobs are needed regardless of sampling params, capture them before the
-  in-place temperature/penalty ops in `Sampler.forward_gpu`.
+- **Generation logprobs use post-temperature/penalty logits.** For raw model
+  logprobs, capture the logits before `Sampler.forward_gpu` applies penalties
+  or grammar masks in place (see §3.1).
 - **`prompt_logprobs` is a gLLM extension** (not part of the OpenAI schema),
   attached to the response choice. It is supported across single-GPU, TP>1,
   PP>1, and TP>1+PP>1 (see §5).

@@ -217,6 +217,8 @@ class Gpu:
         self.pos: Dict[object, int] = {}
         self.last: Dict[object, int] = {}
         self.cohort: tuple = ()
+        # The drafts each request's last step returned, if any.
+        self.next_drafts: Dict[object, List[int]] = {}
         # Media slot -> rows written there and not zeroed since.
         self.mm: Dict[int, List[int]] = {}
 
@@ -284,6 +286,13 @@ class Gpu:
         assert got == fold_all(self._read(table, n)), f"request {key}: stale state in block {blk}"
         return got
 
+    def draft(self, key, table, k) -> List[int]:
+        """Drafts of the ``k`` tokens after the request's last one."""
+        context = self._read(table, self.pos[key]) + [self.last[key]]
+        for _ in range(k):
+            context.append(draft(context))
+        return context[len(context) - k:]
+
     def run(self, rows, ops=()) -> List[List[int]]:
         self.apply_ops(ops)
         return self._run(rows)
@@ -302,13 +311,13 @@ class Gpu:
             if verify:
                 # The plan's context is an upper bound; the device knows
                 # how much the previous step accepted.
+                # Inputs the plan brings are the last token and its drafts.
                 start = self.pos[key]
                 assert start <= ctx, (key, start, ctx)
+                assert inputs is None or start == ctx and inputs[0] == self.last[key]
                 assert start + qlen <= len(table) * PAGE_SIZE, "verify window has no page"
-                context = self._read(table, start) + [self.last[key]]
-                inputs = [self.last[key]]
-                for _ in range(qlen - 1):
-                    inputs.append(draft(context + inputs[1:]))
+                if inputs is None:
+                    inputs = [self.last[key]] + self.draft(key, table, qlen - 1)
                 ctx = start
             elif inputs is None:
                 assert self.pos[key] == ctx, (key, self.pos[key], ctx)
@@ -490,6 +499,19 @@ def _one_token(rows):
     return [r if isinstance(r, int) else (r[0] if r else 0) for r in rows]
 
 
+def _ahead_rows(rows, drafts, k):
+    """A step's token rows from a runner that drafts ahead: ``(grid, width,
+    extra, k)``, whose last ``k`` columns are the drafts (-1 for none)."""
+    width = 2 + max((len(r) for r in rows), default=1) + k
+    grid = np.full((len(rows), width), -1, dtype=np.int64)
+    for i, (r, d) in enumerate(zip(rows, drafts)):
+        grid[i, 0] = len(r)
+        grid[i, 2:2 + len(r)] = r
+        if d:
+            grid[i, width - k:] = d
+    return grid.tobytes(), width, b"", k
+
+
 def _host_rows(rows):
     """A step's token rows as the runner's host buffers: int64 bytes, one
     token per row, or a speculative step's ``(grid, width, extra)``."""
@@ -599,6 +621,11 @@ class RustDriver:
                                **hybrid, **dict(LIMITS, maxp=maxp, max_num_batched_tokens=maxp,
                                                 maxd=maxd))
         self.table_rows = 2 * maxd
+        # Drafts per row that a step returns for the next one: a pipeline
+        # drafts ahead, a single stage inside the verify step.
+        self.ahead = spec_k if pp > 1 else 0
+        self.drafts: Dict[int, List[List[int]]] = {}
+        self.spec_steps = 0
         # Media items in arena slots, rows per slot; ``remote_media`` when an
         # outside encoder fills them (claimed before admission, and again
         # when the core wants an item it evicted).
@@ -704,7 +731,10 @@ class RustDriver:
             assert meta[i][6] == 0 and meta[i][7] == int(i < verify)
             assert meta[i][5] >= 0 and (i < verify or meta[i][5] == 0)
             start += qlen
-            if i < verify:
+            if i < verify and self.ahead:
+                assert not plan["device_input"][i] and not plan["chain"]
+                expect.extend([self.gpu.last[self.seq_of[r]]] + self.gpu.next_drafts[self.seq_of[r]])
+            elif i < verify:
                 expect.extend([-(r + 1)] + [0] * (width - 1))
             elif plan["device_input"][i]:
                 expect.append(-(r + 1))
@@ -771,14 +801,18 @@ class RustDriver:
         ops = tuple(tuple(op) for op in plan["state_ops"])
         self.gpu.apply_ops(ops)
         self._media(plan)
-        verify_width = plan["decode_width"] > 1
+        verify = plan["num_decode"] if plan["decode_width"] > 1 else 0
+        self.spec_steps += verify > 0
+        ids = np.frombuffer(plan["staged"][1], dtype=np.int64).tolist()
         # Each row's working state blocks, as the plan names them.
         state = None if plan.state is None else plan.state.tolist()
         rows, at = [], 0
         for i, r in enumerate(plan["req"]):
             ctx, qlen = plan["ctx"][i], plan["qlen"][i]
             device = plan["device_input"][i]
-            if device:
+            if i < verify and self.ahead:
+                inputs = ids[i * qlen:(i + 1) * qlen]
+            elif device:
                 inputs = None
             else:
                 inputs = self.embed(self.seq_of[r], ctx, plan["tokens"][at:at + qlen],
@@ -787,15 +821,28 @@ class RustDriver:
             snapshot = plan["snapshot"][i] if plan["snapshot"] else -1
             snapshot_end = plan["snapshot_end"][i] if plan["snapshot"] else 0
             rows.append((self.seq_of[r], ctx, qlen, inputs, list(self.tables[r]),
-                         plan["samples"][i], device and verify_width,
+                         plan["samples"][i], i < verify,
                          () if state is None else tuple(state[i]), snapshot, snapshot_end))
         self.trace.plans.append(_plan_record(rows, ops))
         assert plan["step"] not in self.results
-        self.results[plan["step"]] = self.gpu._run(rows)
+        self.results[plan["step"]] = out = self.gpu._run(rows)
+        if self.ahead:
+            self.drafts[plan["step"]] = [self._draft_ahead(r, toks) for r, toks in zip(rows, out)]
         self.prompt_rows[plan["step"]] = [
             (i, self.seq_of[r]) for i, r in enumerate(plan["req"])
             if plan["prompt_logprobs"][i] >= 0 and plan["samples"][i]]
         self.row_flags[plan["step"]] = (list(plan["samples"]), list(plan["logprobs"]))
+
+    def _draft_ahead(self, row, committed):
+        """Drafts for a row's next step: none unless it sampled and its
+        pages hold them, and now and then none at all."""
+        key, table = row[0], row[4]
+        self.gpu.next_drafts.pop(key, None)
+        if (not committed or self.gpu.pos[key] + self.ahead > len(table) * PAGE_SIZE
+                or hash((3, key, self.gpu.pos[key])) % 9 == 0):
+            return []
+        got = self.gpu.next_drafts[key] = self.gpu.draft(key, table, self.ahead)
+        return got
 
     def _media(self, plan):
         """Encode the items the plan names into their slots, and note what
@@ -815,12 +862,14 @@ class RustDriver:
         if mm is not None:
             self.mm_at = np.concatenate(([0], np.cumsum(mm.visual)))
             self.mm_tok = np.concatenate(([0], np.cumsum(plan.view("qlen")[plan.num_decode:])))
+            # The prefill rows' tokens follow the decode rows'.
+            self.mm_ids = plan.view("tokens")[-int(self.mm_tok[-1]):]
 
     def _media_reader(self, plan, i, r, ctx, qlen):
         """How prefill row ``i`` (of request ``r``) reads image row ``j``:
         from the slot the plan names for each of its placeholders."""
         mm = self.mm_rows
-        if mm is None:
+        if mm is None or i < plan.num_decode:
             return None
         sid = self.seq_of[r]
         prompt = self.embed.specs[sid].prompt
@@ -828,7 +877,7 @@ class RustDriver:
         mask = mm.mask[self.mm_tok[j]:self.mm_tok[j + 1]].tolist()
         if sid not in self.on_slots:
             # Without a layout, a placeholder is any placeholder id.
-            tokens = plan.view("tokens")[self.mm_tok[j]:self.mm_tok[j + 1]].tolist()
+            tokens = self.mm_ids[self.mm_tok[j]:self.mm_tok[j + 1]].tolist()
             assert mask == [2 * (t == PAD) for t in tokens], "placeholder mask"
             assert mm.visual[j] == 0, "media rows of a prompt without media slots"
             return None
@@ -853,10 +902,13 @@ class RustDriver:
         prompt = self.prompt_rows.pop(step)
         samples, tops = self.row_flags.pop(step)
         logprobs = []
+        drafts = self.drafts.pop(step, None)
         if self.host_buffers is not None:
             logprobs = _logprobs_of(rows, samples, tops, self.host_buffers)
-            if self.host_buffers:
+            if self.host_buffers and not self.ahead:
                 rows = _host_rows(rows)
+        if self.ahead:
+            rows = _ahead_rows(rows, drafts, self.ahead)
         if not prompt and not logprobs:
             return rows
         # A row that finished its prompt returns the prompt's logprobs.

@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
-use pyo3::exceptions::PyRuntimeError;
+use gllm_protocol::EngineConfig;
+use gllm_protocol::config::OptionError;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
@@ -82,33 +84,38 @@ impl Engine {
 
 #[pymethods]
 impl Engine {
-    /// Start the workers with `engine_args` (the worker command line).
+    /// Start the workers with `options`, a JSON object of engine options by
+    /// name (`gllm_protocol::EngineConfig`).
     #[new]
-    #[pyo3(signature = (model_path, engine_args, *, python=None, tool_call_parser=None, reasoning_parser=None,
+    #[pyo3(signature = (model_path, options, *, python=None, tool_call_parser=None, reasoning_parser=None,
                         media_arena_gb=4.0, log_level="warn"))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
-        model_path: String,
-        engine_args: Vec<String>,
+        model_path: &str,
+        options: &str,
         python: Option<String>,
         tool_call_parser: Option<String>,
         reasoning_parser: Option<String>,
         media_arena_gb: f64,
         log_level: &str,
     ) -> PyResult<Self> {
+        let options = serde_json::from_str(options).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let config = EngineConfig::from_options(model_path, &options).map_err(|e| match e {
+            OptionError::Unknown(message) => PyTypeError::new_err(message),
+            OptionError::Invalid(message) => PyValueError::new_err(message),
+        })?;
         let filter = tracing_subscriber::EnvFilter::try_new(log_level).map_err(runtime_error)?;
         let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(runtime_error)?;
         let options = EngineOptions {
-            model_path,
+            config,
             served_model_names: Vec::new(),
             tool_call_parser,
             reasoning_parser,
             media_arena_gb,
             python,
             wake_timeout: Duration::from_secs(1800),
-            engine_args,
         };
         let engine = py.detach(|| runtime.block_on(server::start(options))).map_err(|e| runtime_error(format!("{e:#}")))?;
         Ok(Self { runtime, state: engine.state, launcher: engine.launcher, exited: Mutex::new(engine.exited) })

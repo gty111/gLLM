@@ -89,11 +89,15 @@ Request {
   logprobs, prompt_logprobs,    # number of top entries; None = off
   structured: None | {schema, tag, think_start, think_end, thinking,
                       allow_think_start, prefix_tail},
-  media: None | [MediaItem],    # unused by the Rust front end
-  disagg_items: None | [MediaItem {modality, reference}],   # encoder disaggregation
-  media_tensors: None | [Tensor],                           # merged per name, prompt order
+  media: None | [MediaItem],    # preprocessed items, prompt order
+  disagg_items: None | [MediaItem],  # encoder disaggregation: modality and reference
+  hash_token_ids: None | [u32],      # the prompt as the prefix cache keys it
+  mrope: None | {table, delta},      # rotary segment table and offset
 }
-Tensor  { name, dtype, shape, batched, data: bytes, offset: None | u64 }  # offset => in the arena
+MediaItem { modality, reference: None | str, tensors: None | [Tensor], hash,
+            embeds: [(first, count)] }  # prompt positions of its encoded rows
+# Items encoded together concatenate on dim 0; offset => in the arena
+Tensor  { name, dtype, shape, data: bytes, offset: None | u64 }
 
 Output {
   seq_ids, tokens,              # a token, or a list when MTP commits several
@@ -112,8 +116,11 @@ Output {
   left behind after a crash, and passes `/proc/<pid>/fd/<fd>` instead; every
   local worker maps it during start-up, including workers started again after
   sleep level 2.
-- A request's processor outputs are merged per tensor name and written once;
-  the worker builds tensors with `torch.frombuffer` over the mapping.
+- Each media item's large processor outputs are written once (small ones, such
+  as grids, ride in the message); the worker builds tensors with
+  `torch.frombuffer` over the mapping.
+- The worker's Rust side places the items in the prompt and groups the ones a
+  step encodes into encoder calls; Python only runs the calls.
 - A range is released when its request finishes (the front end sees it
   retire), so no extra message is needed.
 - Arena full: the request waits up to 30 s for space, then gets a 503.

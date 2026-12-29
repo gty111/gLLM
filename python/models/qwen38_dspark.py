@@ -659,9 +659,7 @@ class Qwen38DSpark(nn.Module, DSparkForwardProtocol):
             )
             key = key[0].transpose(0, 1).contiguous()
             value = value[0].transpose(0, 1).contiguous()
-            reshape_and_cache_flash(
-                key, value, k_cache, v_cache, slot_mapping, "auto", key, value,
-            )
+            reshape_and_cache_flash(key, value, k_cache, v_cache, slot_mapping)
 
     @torch.no_grad()
     def propose(self, anchors, context_lens, block_table, kv_views) -> torch.Tensor:
@@ -718,14 +716,13 @@ class Qwen38DSpark(nn.Module, DSparkForwardProtocol):
         return self.norm(hidden)
 
     @torch.no_grad()
-    def load_weights(self, weights, mp_load_progress=None) -> None:
+    def load_weights(self, weights) -> None:
         """Load the standalone draft checkpoint through the shared mapping."""
         mapping = Qwen38DSparkMapping(self)
         run_weight_loader(
             self,
             weights,
             mapping.weight_rules(),
-            mp_load_progress,
             pp_idx_offset=1,
             start_layer=0,
             ctx=mapping.load_context(weights),

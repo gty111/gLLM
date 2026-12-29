@@ -9,7 +9,6 @@ therefore sees a stable address even though the dynamic core ran eagerly.
 from __future__ import annotations
 
 import contextlib
-import gc
 import threading
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -17,101 +16,56 @@ from typing import Callable, Optional
 import torch
 from logger import logger
 
-
-class PausedGC:
-    """Keep the garbage collector from running on its own while graphs are
-    captured. A collection may free CUDA objects in reference cycles (an old
-    graph, a tensor with pending events), and the CUDA calls that takes
-    invalidate the capture under way, at a random point."""
-
-    def __enter__(self):
-        self._enabled = gc.isenabled()
-        gc.disable()
-
-    def __exit__(self, *exc):
-        if self._enabled:
-            gc.enable()
-
-
-class PiecewiseCapture:
-    """A sequence of CUDA graphs interleaved with eager callables."""
-
-    def __init__(self, graph_pool: list | None = None):
-        # All piecewise graphs may use one pool when replay is serialized on
-        # one stream and no graph-owned tensor is live across a segment. The
-        # runner enforces the latter by copying every eager input, passthrough,
-        # and final output into persistent external buffers. This is the same
-        # lifetime rule used by vLLM's global CUDA graph pool: alternative
-        # bucket graphs may then reuse scratch addresses without retaining the
-        # sum of every bucket's peak activation footprint.
-        self.graph_pool = graph_pool if graph_pool is not None else []
-        self.segments: list[Callable[[], object]] = []
-        self.num_graphs = 0
-        self.num_eager_breaks = 0
-        self._graph: Optional[torch.cuda.CUDAGraph] = None
-        self._capturing = False
-
-    def _begin(self):
-        graph = torch.cuda.CUDAGraph()
-        pool = self.graph_pool[0] if self.graph_pool else None
-        graph.capture_begin(pool=pool)
-        self._graph = graph
-        self._capturing = True
-
-    def _end(self):
-        if not self._capturing:
-            return
-        assert self._graph is not None
-        self._graph.capture_end()
-        if not self.graph_pool:
-            self.graph_pool.append(self._graph.pool())
-        # Do not replay during capture. TP graph segments may contain the
-        # repository's registered custom all-reduce, whose cross-rank graph
-        # buffers are exchanged only after the outer capture context closes.
-        # Replaying here dereferences unregistered peer pointers and can
-        # segfault. Adjacent segments are connected through persistent
-        # placeholder/boundary buffers, so their values need not be initialized
-        # while kernels are merely being recorded.
-        self.segments.append(self._graph.replay)
-        self.num_graphs += 1
-        self._graph = None
-        self._capturing = False
-
-    def __enter__(self):
-        self._begin()
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self._end()
-
-    def add_eager(
-        self,
-        fn: Callable[[], object],
-        *,
-        capture_result: object | None = None,
-    ):
-        self._end()
-        # Attention/SSM is intentionally not executed while graphs are being
-        # captured. Its output shape matches the hidden-state input, so the
-        # runtime can supply a persistent zero buffer to connect the adjacent
-        # static segments. The callable itself remains in the replay sequence
-        # and executes with real metadata and the real token count at runtime.
-        # This avoids an O(sequence_length^2) prefill attention pass for every
-        # startup bucket.
-        result = fn() if capture_result is None else capture_result
-        self.segments.append(fn)
-        self.num_eager_breaks += 1
-        self._begin()
-        return result
-
-    def replay(self):
-        for segment in self.segments:
-            segment()
+from gllm.runtime.graph_capture import GraphRecording, PausedGC
 
 
 # Producer-written boundary values pay off where the copies are large; small
 # buckets (speculative verify) measured faster keeping the publishing copy.
 PRODUCER_WRITE_MIN_TOKENS = 1024
+
+
+class BoundaryBuffers:
+    """Persistent storage of the values that cross a segment boundary.
+
+    Buckets replay serially, so they alias buffers sized for the largest one:
+    an input per slot, a passthrough per live skip tensor, and two outputs that
+    alternate. Nothing that crosses a boundary then lives in the graph pool.
+    ``workspaces`` holds layer scratch shared the same way (MoE).
+    """
+
+    def __init__(self, token_sizes: list[int]):
+        self.token_sizes = tuple(token_sizes)
+        self.max_tokens = max(self.token_sizes, default=0)
+        self.workspaces: dict = {}
+        self._buffers: dict = {}
+
+    def get(self, role: str, slot: int, tail, dtype, device) -> torch.Tensor:
+        # Layers of one model may carry different shapes in the same slot
+        # (e.g. a GDN gate vs. an attention output gate), so a slot owns one
+        # buffer per signature.
+        tail = tuple(tail)
+        key = (role, slot, tail, dtype, torch.device(device))
+        buffer = self._buffers.get(key)
+        if buffer is None:
+            buffer = torch.zeros((self.max_tokens, *tail), dtype=dtype, device=device)
+            self._buffers[key] = buffer
+        return buffer
+
+
+def _publish_boundary(value: torch.Tensor, buffer: torch.Tensor) -> torch.Tensor:
+    """Copy ``value`` into ``buffer`` unless its producer wrote it there."""
+    if not _same_storage(value, buffer):
+        buffer.copy_(value)
+    return buffer
+
+
+def _same_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return (
+        a.data_ptr() == b.data_ptr()
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.dtype == b.dtype
+    )
 
 
 class PiecewiseRuntime:
@@ -121,34 +75,18 @@ class PiecewiseRuntime:
 
     def __init__(
         self,
+        buffers: BoundaryBuffers,
         bucket: int,
         num_tokens: int,
         *,
-        warmup: bool = False,
-        workspace_tokens: Optional[int] = None,
-        workspace_token_sizes: Optional[list[int]] = None,
-        break_buffers: Optional[list[torch.Tensor]] = None,
-        break_input_buffers: Optional[list[torch.Tensor]] = None,
-        passthrough_buffers: Optional[list[torch.Tensor]] = None,
-        workspaces: Optional[dict] = None,
+        recording: Optional[GraphRecording] = None,
         mixed_graph=None,
     ):
+        self.buffers = buffers
         self.bucket = bucket
         self.num_tokens = num_tokens
-        self.warmup = warmup
-        self.workspace_tokens = int(workspace_tokens or bucket)
-        self.workspace_token_sizes = tuple(
-            int(size) for size in (workspace_token_sizes or [self.workspace_tokens])
-        )
-        self.capture: Optional[PiecewiseCapture] = None
-        self.break_buffers = break_buffers if break_buffers is not None else []
-        self.break_input_buffers = (
-            break_input_buffers if break_input_buffers is not None else []
-        )
-        self.passthrough_buffers = (
-            passthrough_buffers if passthrough_buffers is not None else []
-        )
-        self.workspaces = workspaces if workspaces is not None else {}
+        # ``None`` while warming up the graph-resident regions.
+        self.recording = recording
         self._break_index = 0
         # Fixed-shape step layout (``runtime.mixed_graph``); when set, GDN
         # and attention layers it covers run inside the graph instead of
@@ -170,54 +108,16 @@ class PiecewiseRuntime:
         finally:
             self._tls.current = previous
 
-    def _passthrough_buffer(self, index: int, value: torch.Tensor) -> torch.Tensor:
-        # Layers of one model may carry different passthrough shapes in the
-        # same slot (e.g. a GDN gate vs. an attention output gate), so a slot
-        # owns one buffer per signature.
-        shape = (self.workspace_tokens, *value.shape[1:])
-        buffer = next(
-            (
-                buffer
-                for buffer in self.passthrough_buffers
-                if buffer.shape == shape
-                and buffer.dtype == value.dtype
-                and buffer.device == value.device
-                and getattr(buffer, "_piecewise_passthrough_slot", 0) == index
-            ),
-            None,
-        )
-        if buffer is None:
-            buffer = torch.zeros(shape, dtype=value.dtype, device=value.device)
-            buffer._piecewise_passthrough_slot = index
-            self.passthrough_buffers.append(buffer)
-        return buffer[: self.bucket]
-
-    def _input_buffer(self, slot, tail, dtype, device) -> torch.Tensor:
-        shape = (self.workspace_tokens, *tail)
-        buffer = next(
-            (
-                buffer
-                for buffer in self.break_input_buffers
-                if buffer.shape == shape
-                and buffer.dtype == dtype
-                and buffer.device == device
-                and getattr(buffer, "_piecewise_input_slot", 0) == slot
-            ),
-            None,
-        )
-        if buffer is None:
-            buffer = torch.zeros(shape, dtype=dtype, device=device)
-            buffer._piecewise_input_slot = slot
-            self.break_input_buffers.append(buffer)
-        return buffer[: self.bucket]
+    def _buffer(self, role, slot, tail, like) -> torch.Tensor:
+        return self.buffers.get(role, slot, tail, like.dtype, like.device)[: self.bucket]
 
     def input_target(self, slot: int, shape, dtype, device) -> Optional[torch.Tensor]:
         """Persistent storage for input ``slot`` (0 is ``x``, then
         ``inputs``) of the next eager boundary, or ``None`` outside a
         capture. A producer writing there spares the boundary its copy."""
-        if self.warmup or self.capture is None or shape[0] != self.bucket:
+        if self.recording is None or shape[0] != self.bucket:
             return None
-        return self._input_buffer(slot, tuple(shape[1:]), dtype, device)
+        return self.buffers.get("input", slot, shape[1:], dtype, device)[: self.bucket]
 
     def passthrough_target(self, index: int, like: torch.Tensor) -> Optional[torch.Tensor]:
         """Persistent storage for a value the next boundary passes through.
@@ -229,13 +129,12 @@ class PiecewiseRuntime:
         outside a capture.
         """
         if (
-            self.warmup
-            or self.capture is None
+            self.recording is None
             or like.shape[0] != self.bucket
             or self.bucket < PRODUCER_WRITE_MIN_TOKENS
         ):
             return None
-        return self._passthrough_buffer(index, like)
+        return self._buffer("passthrough", index, like.shape[1:], like)
 
     def dynamic_tensor(
         self,
@@ -256,7 +155,7 @@ class PiecewiseRuntime:
         valid until the next boundary, so the following segment can read the
         rest of a projection without passing a strided slice through.
         """
-        if self.warmup:
+        if self.recording is None:
             # Warm only the graph-resident regions without advancing KV/GDN.
             output = (
                 x.new_zeros((x.shape[0], *output_shape))
@@ -264,78 +163,28 @@ class PiecewiseRuntime:
                 else torch.zeros_like(x)
             )
             return _boundary_result(output, x, passthrough, return_input)
-        if self.capture is None:
-            output = fn(
-                x[: self.num_tokens], *(value[: self.num_tokens] for value in inputs)
-            )
-            return _boundary_result(output, x, passthrough, return_input)
 
-        break_index = self._break_index
-        self._break_index += 1
-
-        def bridge_input(value, slot):
-            bridged = self._input_buffer(slot, value.shape[1:], value.dtype, value.device)
-            # A producer that wrote into :meth:`input_target` already
-            # published the value.
-            if not (
-                value.data_ptr() == bridged.data_ptr()
-                and value.shape == bridged.shape
-                and value.stride() == bridged.stride()
-            ):
-                bridged.copy_(value)
-            return bridged
-
-        boundary_input = bridge_input(x, 0)
-        boundary_inputs = tuple(
-            bridge_input(value, index + 1) for index, value in enumerate(inputs)
+        # The graph publishes everything that crosses the boundary into
+        # persistent storage: the eager callable then retains no graph-owned
+        # tensor, and the shared pool cannot overwrite a residual before the
+        # segment after the break reads it.
+        boundary_input, *boundary_inputs = (
+            _publish_boundary(value, self._buffer("input", slot, value.shape[1:], value))
+            for slot, value in enumerate((x, *inputs))
         )
-        # Make the graph publish its boundary into one persistent address.
-        # The eager callable then no longer retains the graph-owned ``x``
-        # tensor. Segments sharing this bucket's CUDA graph pool can therefore
-        # recycle internal activations instead of keeping one live output per
-        # layer and token bucket.
-
-        bridged_passthrough = []
-        for index, value in enumerate(passthrough):
-            bridged = self._passthrough_buffer(index, value)
-            # Residual/skip tensors bypass the eager operator but remain live
-            # in the following graph segment. Publish them just like the
-            # dynamic operator input so a shared graph pool cannot overwrite
-            # their storage before the consumer runs. A producer that wrote
-            # into :meth:`passthrough_target` already published it.
-            if not (
-                value.data_ptr() == bridged.data_ptr()
-                and value.shape == bridged.shape
-                and value.stride() == bridged.stride()
-            ):
-                bridged.copy_(value)
-            bridged_passthrough.append(bridged)
-
+        bridged_passthrough = [
+            _publish_boundary(value, self._buffer("passthrough", slot, value.shape[1:], value))
+            for slot, value in enumerate(passthrough)
+        ]
         # Adjacent boundaries use different buffers; boundary i+2 may safely
         # reuse boundary i's storage because graph i+1 and its eager call are
         # ordered on the same replay stream. This bounds persistent eager
         # activations at two max-token buffers regardless of layer count.
-        buffer_slot = break_index % 2
-        expected_shape = (
-            self.workspace_tokens,
-            *(x.shape[1:] if output_shape is None else output_shape),
+        output = self._buffer(
+            "output", self._break_index % 2,
+            x.shape[1:] if output_shape is None else output_shape, x,
         )
-        output_buffer = next(
-            (
-                buffer
-                for buffer in self.break_buffers
-                if buffer.shape == expected_shape
-                and buffer.dtype == x.dtype
-                and buffer.device == x.device
-                and buffer._piecewise_buffer_slot == buffer_slot
-            ),
-            None,
-        )
-        if output_buffer is None:
-            output_buffer = torch.zeros(expected_shape, dtype=x.dtype, device=x.device)
-            output_buffer._piecewise_buffer_slot = buffer_slot
-            self.break_buffers.append(output_buffer)
-        output = output_buffer[: self.bucket]
+        self._break_index += 1
 
         def eager_call():
             n = self.num_tokens
@@ -349,20 +198,12 @@ class PiecewiseRuntime:
                 )
             if out_fn is None:
                 output[:n].copy_(value)
-            elif (
-                value.data_ptr() != output.data_ptr()
-                or value.stride() != output[:n].stride()
-                or value.dtype != output.dtype
-            ):
+            elif not _same_storage(value, output[:n]):
                 raise RuntimeError("piecewise out_fn must return its output buffer")
             if n < self.bucket:
                 output[n:].zero_()
-            return output
 
-        output = self.capture.add_eager(
-            eager_call,
-            capture_result=output,
-        )
+        self.recording.add_eager(eager_call)
         return _boundary_result(output, boundary_input, bridged_passthrough, return_input)
 
 
@@ -421,11 +262,16 @@ def piecewise_dynamic_tensor(
 @dataclass
 class _PiecewiseGraph:
     bucket: int
-    static_input: torch.Tensor
+    inputs: tuple[torch.Tensor, ...]
     runtime: PiecewiseRuntime
-    capture: PiecewiseCapture
-    # ``None`` for a forward that only writes cache state.
-    output: Optional[torch.Tensor]
+    recording: GraphRecording
+    # Empty for a forward that only writes cache state.
+    outputs: tuple[torch.Tensor, ...]
+
+    def rows(self, n: int):
+        """The first ``n`` rows of the output, as the model returns it."""
+        rows = tuple(output[:n] for output in self.outputs)
+        return rows[0] if len(rows) == 1 else rows or None
 
 
 class PiecewiseGraphRunner:
@@ -435,6 +281,11 @@ class PiecewiseGraphRunner:
     which can contain the real batch. All buckets are captured during model
     initialization; request-time execution is replay-only, with eager fallback
     if initialization did not produce a graph for a bucket.
+
+    The model is called as ``model(input_data, *inputs)`` with one row per
+    token in each input: the embeddings, or the hidden states and residual a
+    pipeline stage receives. It returns one tensor, or the pair the next stage
+    reads.
 
     A forward that runs right after another runner's, on the same batch (the
     draft head's KV refresh after the target), can follow it with
@@ -452,18 +303,14 @@ class PiecewiseGraphRunner:
             {int(size) for size in capture_sizes if int(size) > 0}
         )
         self.size_to_graph: dict[int, _PiecewiseGraph] = {}
-        self.graph_pool: list = []
-        # Buckets replay serially, so they can safely alias one maximum-size
-        # model input, one boundary input, two ping-pong eager outputs, one
-        # passthrough per live skip tensor, and one final output. Since those
-        # buffers externalize every value that crosses a segment boundary, all
-        # buckets can share one graph scratch pool under serialized replay.
-        self.static_input: Optional[torch.Tensor] = None
-        self.break_buffers: list[torch.Tensor] = []
-        self.break_input_buffers: list[torch.Tensor] = []
-        self.passthrough_buffers: list[torch.Tensor] = []
-        self.static_output: Optional[torch.Tensor] = None
-        self.workspaces: dict = {}
+        # Shared with every other graph of the runner once capture starts
+        # (see ``runtime.graph_capture``).
+        self.pool = None
+        # One maximum-size buffer per model input and per output, which every
+        # bucket aliases.
+        self.static_inputs: tuple[torch.Tensor, ...] = ()
+        self.static_outputs: tuple[torch.Tensor, ...] = ()
+        self.buffers = BoundaryBuffers(self.capture_sizes)
         # ``MixedGraphLayout`` when GDN/attention cores are captured; a step
         # it cannot describe runs eagerly.
         self.mixed_graph = None
@@ -478,15 +325,13 @@ class PiecewiseGraphRunner:
         in the pool, and is dead once its consumer ran. Call after the leader
         captured its first bucket, so its output buffer exists.
         """
-        if leader.static_output is None:
+        if not leader.static_outputs:
             raise RuntimeError("follow() needs a leader with a captured bucket")
         runner = cls(model, leader.capture_sizes)
-        runner.graph_pool = leader.graph_pool
+        runner.pool = leader.pool
         runner.mixed_graph = leader.mixed_graph
-        runner.break_buffers = leader.break_buffers
-        runner.break_input_buffers = leader.break_input_buffers
-        runner.passthrough_buffers = leader.passthrough_buffers
-        runner.static_input = leader.static_output
+        runner.buffers = leader.buffers
+        runner.static_inputs = leader.static_outputs
         return runner
 
     @staticmethod
@@ -528,9 +373,24 @@ class PiecewiseGraphRunner:
     def can_run(self, num_tokens: int) -> bool:
         return self.bucket_for(num_tokens) is not None
 
+    def fits(self, steps) -> bool:
+        """Whether one captured bucket holds each of ``steps`` (the DP
+        replicas' :class:`~gllm.runtime.dp_step.ReplicaStep`), so that
+        :meth:`run` takes it with that bucket."""
+        bucket = self.bucket_for(max(step.tokens for step in steps))
+        if bucket not in self.size_to_graph:
+            return False
+        layout = self.mixed_graph
+        return layout is None or all(layout.takes(bucket, step) for step in steps)
+
+    def _static_like(self, value: torch.Tensor) -> torch.Tensor:
+        return torch.zeros(
+            (self.capture_sizes[-1], *value.shape[1:]), dtype=value.dtype, device=value.device
+        )
+
     @torch.inference_mode()
-    def capture_bucket(self, input_data, hidden_states: torch.Tensor):
-        n = int(hidden_states.shape[0])
+    def capture_bucket(self, input_data, *inputs: torch.Tensor):
+        n = int(inputs[0].shape[0])
         bucket = self.bucket_for(n)
         if bucket is None:
             return None
@@ -539,89 +399,64 @@ class PiecewiseGraphRunner:
                 f"initial piecewise capture needs an exact bucket, got {n}->{bucket}"
             )
         if bucket in self.size_to_graph:
-            return self.size_to_graph[bucket].output[:n]
+            return self.size_to_graph[bucket].rows(n)
 
-        if self.static_input is None:
-            self.static_input = torch.zeros(
-                (self.capture_sizes[-1], hidden_states.shape[-1]),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
-            )
-        elif (
-            self.static_input.shape[1:] != hidden_states.shape[1:]
-            or self.static_input.dtype != hidden_states.dtype
-            or self.static_input.device != hidden_states.device
-        ):
+        if not self.static_inputs:
+            self.static_inputs = tuple(self._static_like(value) for value in inputs)
+        elif [_signature(value) for value in self.static_inputs] != [
+            _signature(value) for value in inputs
+        ]:
             raise RuntimeError("piecewise model input signature changed")
-        static_input = self.static_input[:bucket]
-        _publish(static_input, hidden_states, n)
+        static_inputs = tuple(value[:bucket] for value in self.static_inputs)
+        _publish(static_inputs, inputs, n)
         if self.mixed_graph is not None and not self.mixed_graph.prepare(
             input_data, bucket, capture=True
         ):
             raise RuntimeError(f"piecewise capture request does not fit bucket {bucket}")
 
+        def runtime(recording=None):
+            return PiecewiseRuntime(
+                self.buffers, bucket, n, recording=recording, mixed_graph=self.mixed_graph
+            )
+
         # Shape/JIT warmup without touching attention or recurrent state.
-        warmup = PiecewiseRuntime(
-            bucket,
-            n,
-            warmup=True,
-            workspace_tokens=self.capture_sizes[-1],
-            workspace_token_sizes=self.capture_sizes,
-            break_buffers=self.break_buffers,
-            break_input_buffers=self.break_input_buffers,
-            passthrough_buffers=self.passthrough_buffers,
-            workspaces=self.workspaces,
-            mixed_graph=self.mixed_graph,
-        )
-        with warmup.activate():
-            self.model(input_data, static_input)
+        with runtime().activate():
+            self.model(input_data, *static_inputs)
         torch.cuda.synchronize()
-        _publish(static_input, hidden_states, n)
+        _publish(static_inputs, inputs, n)
 
-        runtime = PiecewiseRuntime(
-            bucket,
-            n,
-            workspace_tokens=self.capture_sizes[-1],
-            workspace_token_sizes=self.capture_sizes,
-            break_buffers=self.break_buffers,
-            break_input_buffers=self.break_input_buffers,
-            passthrough_buffers=self.passthrough_buffers,
-            workspaces=self.workspaces,
-            mixed_graph=self.mixed_graph,
-        )
-        capture = PiecewiseCapture(graph_pool=self.graph_pool)
-        runtime.capture = capture
-        with PausedGC(), runtime.activate(), capture:
-            output = self.model(input_data, static_input)
-            if output is not None:
-                if self.static_output is None:
-                    self.static_output = torch.zeros(
-                        (self.capture_sizes[-1], *output.shape[1:]),
-                        dtype=output.dtype,
-                        device=output.device,
-                    )
-                static_output = self.static_output[:bucket]
+        recording = GraphRecording(self.pool)
+        active = runtime(recording)
+        with PausedGC(), active.activate(), recording:
+            outputs = self.model(input_data, *static_inputs)
+            if not isinstance(outputs, tuple):
+                outputs = () if outputs is None else (outputs,)
+            if not self.static_outputs:
+                self.static_outputs = tuple(self._static_like(value) for value in outputs)
+            static_outputs = tuple(value[:bucket] for value in self.static_outputs)
+            for static_output, output in zip(static_outputs, outputs, strict=True):
                 static_output.copy_(output)
-                output = static_output
 
-        graph = _PiecewiseGraph(bucket, static_input, runtime, capture, output)
+        graph = _PiecewiseGraph(bucket, static_inputs, active, recording, static_outputs)
         self.size_to_graph[bucket] = graph
         logger.debug(
             "Captured piecewise CUDA graph: token_bucket=%d real_tokens=%d "
             "graph_segments=%d eager_breaks=%d",
             bucket,
             n,
-            capture.num_graphs,
-            capture.num_eager_breaks,
+            recording.num_graphs,
+            recording.num_eager_breaks,
         )
-        return None if output is None else output[:n]
+        return graph.rows(n)
 
     @torch.inference_mode()
-    def run(self, input_data, hidden_states: torch.Tensor):
-        """Replay the bucket holding ``hidden_states``; ``None`` means the
-        caller must run eagerly. A forward without output returns ``True``."""
-        n = int(hidden_states.shape[0])
-        bucket = self.bucket_for(n)
+    def run(self, input_data, *inputs: torch.Tensor, bucket: Optional[int] = None):
+        """Replay ``bucket``, by default the smallest holding ``inputs``;
+        ``None`` means the caller must run eagerly. A forward without output
+        returns ``True``."""
+        n = int(inputs[0].shape[0])
+        if bucket is None:
+            bucket = self.bucket_for(n)
         if bucket is None:
             return None
         graph = self.size_to_graph.get(bucket)
@@ -632,7 +467,7 @@ class PiecewiseGraphRunner:
         if self.mixed_graph is not None and not self.mixed_graph.prepare(input_data, bucket):
             return None
         graph.runtime.num_tokens = n
-        _publish(graph.static_input, hidden_states, n)
+        _publish(graph.inputs, inputs, n)
         if n < bucket:
             # Segments may store K/V for every bucket row; a negative slot
             # makes the cache write skip the padding rows.
@@ -646,15 +481,20 @@ class PiecewiseGraphRunner:
                 mrope = getattr(input_data, "mrope_positions", None)
                 if mrope is not None:
                     mrope[:, n:bucket].zero_()
-        graph.capture.replay()
-        return True if graph.output is None else graph.output[:n]
+        graph.recording.replay()
+        return graph.rows(n) if graph.outputs else True
 
 
-def _publish(static_input: torch.Tensor, hidden_states: torch.Tensor, n: int) -> None:
-    """Copy the real rows into the bucket input and zero its padding; a
+def _signature(value: torch.Tensor):
+    return value.shape[1:], value.dtype, value.device
+
+
+def _publish(static_inputs, inputs, n: int) -> None:
+    """Copy the real rows into the bucket inputs and zero their padding; a
     follower already reading its leader's output in place copies nothing."""
-    if hidden_states.data_ptr() == static_input.data_ptr():
-        return
-    static_input[:n].copy_(hidden_states)
-    if n < static_input.shape[0]:
-        static_input[n:].zero_()
+    for static_input, value in zip(static_inputs, inputs, strict=True):
+        if value.data_ptr() == static_input.data_ptr():
+            continue
+        static_input[:n].copy_(value)
+        if n < static_input.shape[0]:
+            static_input[n:].zero_()

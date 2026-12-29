@@ -11,7 +11,7 @@ from staged_rows import staged
 
 def image_seq(sid=2):
     seq = Request(sid, [10, 126, 126, 126, 20, 127, 127, 30], [],
-                             output_len=16, mm_contents={'image': ['unused']})
+                             output_len=16, mm_contents=[{}, {}])
     return seq
 
 

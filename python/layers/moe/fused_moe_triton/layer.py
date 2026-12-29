@@ -11,11 +11,10 @@ from gllm.distributed.parallel_state import (
     tensor_model_parallel_all_reduce,
 )
 from gllm import _custom_ops as ops
+from gllm.layers.moe.batch_rows import moe_batch_rows
 from gllm.layers.moe.fused_moe_triton.fused_moe import (
     fused_experts,
-    get_config_dtype_str,
     make_fused_moe_workspace,
-    use_fused_moe_workspace,
 )
 from gllm.layers.moe.topk import select_experts
 from gllm.utils import set_weight_attrs
@@ -24,7 +23,6 @@ from gllm.utils import set_weight_attrs
 class FusedMoEMethod(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        self._piecewise_workspaces = {}
         self.backend = "triton"
         self._weights_processed = False
 
@@ -59,16 +57,7 @@ class FusedMoEMethod(torch.nn.Module):
         layer.w2_weight.data = w2
         self.backend = "flashinfer_trtllm_bf16"
 
-    def _piecewise_workspace(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        top_k: int,
-        global_num_experts: int,
-        *,
-        use_fp8_w8a8: bool = False,
-        block_shape=None,
-    ):
+    def _piecewise_workspace(self, layer: torch.nn.Module, x: torch.Tensor, block_shape):
         # Import lazily so the generic MoE layer does not depend on the model
         # runner unless piecewise capture is actually active.
         from gllm.runtime.piecewise_cuda_graph import PiecewiseRuntime
@@ -76,55 +65,42 @@ class FusedMoEMethod(torch.nn.Module):
         runtime = PiecewiseRuntime.current()
         if runtime is None:
             return None
-        workspace_tokens = runtime.workspace_tokens
-        key = (
-            workspace_tokens,
-            x.shape[-1],
-            x.dtype,
-            x.device,
-            tuple(layer.w13_weight.shape),
-            tuple(layer.w2_weight.shape),
-            layer.w13_weight.dtype,
-            layer.w13_weight.device,
-            layer.w2_weight.dtype,
-            layer.w2_weight.device,
-            top_k,
-            global_num_experts,
-            use_fp8_w8a8,
-            tuple(block_shape or ()),
-            runtime.workspace_token_sizes,
-        )
+        buffers = runtime.buffers
+        batch_rows = moe_batch_rows(buffers.token_sizes)
+        w13, w2 = layer.w13_weight, layer.w2_weight
         # Piecewise segments and transformer layers replay serially on one
-        # stream. A shape-compatible MoE scratch allocation can therefore be
-        # shared across layers instead of retaining one maximum-token workspace
-        # per layer. Standalone callers without a runner-owned registry keep
-        # the historical per-layer cache.
-        workspace_cache = getattr(
-            runtime, "workspaces", self._piecewise_workspaces
+        # stream, so layers of the same shapes share one maximum-token scratch.
+        key = (
+            x.dtype,
+            tuple(w13.shape),
+            tuple(w2.shape),
+            layer.top_k,
+            layer.global_num_experts,
+            tuple(block_shape or ()),
+            tuple(batch_rows),
         )
-        workspace = workspace_cache.get(key)
+        workspace = buffers.workspaces.get(key)
         if workspace is None:
-            workspace_input = x
-            if x.shape[0] != workspace_tokens:
-                workspace_input = x.new_empty(
-                    (workspace_tokens, x.shape[-1])
-                )
-            config_dtype = get_config_dtype_str(
-                dtype=x.dtype,
-                use_fp8_w8a8=use_fp8_w8a8,
+            workspace = buffers.workspaces[key] = make_fused_moe_workspace(
+                x.dtype, w13, w2, layer.top_k, layer.global_num_experts,
+                batch_rows, block_shape,
             )
-            workspace = make_fused_moe_workspace(
-                workspace_input,
-                layer.w13_weight,
-                layer.w2_weight,
-                top_k,
-                global_num_experts=global_num_experts,
-                config_dtype=config_dtype,
-                block_shape=block_shape,
-                token_counts=runtime.workspace_token_sizes,
-            )
-            workspace_cache[key] = workspace
         return workspace
+
+    def _run_triton(self, layer, x, topk_weights, topk_ids, block_shape=None, **fp8):
+        return fused_experts(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            topk_weights,
+            topk_ids,
+            inplace=layer.inplace,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            block_shape=block_shape,
+            workspace=self._piecewise_workspace(layer, x, block_shape),
+            **fp8,
+        )
 
     def create_weights(
         self,
@@ -164,21 +140,7 @@ class FusedMoEMethod(torch.nn.Module):
         set_weight_attrs(w2_weight, extra_weight_attrs)
 
     def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        router_logits: torch.Tensor,
-        top_k: int,
-        renormalize: bool,
-        activation: str = "silu",
-        apply_router_weight_on_input: bool = False,
-        global_num_experts: int = -1,
-        expert_map: Optional[torch.Tensor] = None,
-        use_grouped_topk: bool = False,
-        topk_group: Optional[int] = None,
-        num_expert_group: Optional[int] = None,
-        scoring_func: str = "softmax",
-        e_score_correction_bias: Optional[torch.Tensor] = None,
+        self, layer: torch.nn.Module, x: torch.Tensor, router_logits: torch.Tensor
     ) -> torch.Tensor:
         self.process_weights_after_loading(layer)
         if self.backend == "flashinfer_trtllm_bf16":
@@ -186,34 +148,9 @@ class FusedMoEMethod(torch.nn.Module):
 
             return trtllm_bf16_moe(layer, x, router_logits)
 
-        topk_weights, topk_ids = select_experts(
-            hidden_states=x,
-            router_logits=router_logits,
-            top_k=top_k,
-            renormalize=renormalize,
-            use_grouped_topk=use_grouped_topk,
-            topk_group=topk_group,
-            num_expert_group=num_expert_group,
-            scoring_func=scoring_func,
-            e_score_correction_bias=e_score_correction_bias,
-        )
+        topk_weights, topk_ids = select_experts(layer, router_logits)
 
-        workspace = self._piecewise_workspace(
-            layer, x, top_k, global_num_experts
-        )
-        with use_fused_moe_workspace(workspace):
-            return fused_experts(
-                hidden_states=x,
-                w1=layer.w13_weight,
-                w2=layer.w2_weight,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                inplace=layer.inplace,
-                activation=activation,
-                apply_router_weight_on_input=apply_router_weight_on_input,
-                global_num_experts=global_num_experts,
-                expert_map=expert_map,
-            )
+        return self._run_triton(layer, x, topk_weights, topk_ids)
 
 
 class Fp8MoEMethod(FusedMoEMethod):
@@ -308,21 +245,7 @@ class Fp8MoEMethod(FusedMoEMethod):
         assert self.quant_config["activation_scheme"] == "dynamic"
 
     def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        router_logits: torch.Tensor,
-        top_k: int,
-        renormalize: bool,
-        activation: str = "silu",
-        apply_router_weight_on_input: bool = False,
-        global_num_experts: int = -1,
-        expert_map: Optional[torch.Tensor] = None,
-        use_grouped_topk: bool = False,
-        topk_group: Optional[int] = None,
-        num_expert_group: Optional[int] = None,
-        scoring_func: str = "softmax",
-        e_score_correction_bias: Optional[torch.Tensor] = None,
+        self, layer: torch.nn.Module, x: torch.Tensor, router_logits: torch.Tensor
     ) -> torch.Tensor:
         self.process_weights_after_loading(layer)
         if self.backend == "flashinfer_trtllm_fp8":
@@ -330,49 +253,19 @@ class Fp8MoEMethod(FusedMoEMethod):
 
             return trtllm_fp8_moe(layer, x, router_logits)
 
-        topk_weights, topk_ids = select_experts(
-            hidden_states=x,
-            router_logits=router_logits,
-            top_k=top_k,
-            renormalize=renormalize,
-            use_grouped_topk=use_grouped_topk,
-            topk_group=topk_group,
-            num_expert_group=num_expert_group,
-            scoring_func=scoring_func,
-            e_score_correction_bias=e_score_correction_bias,
-        )
+        topk_weights, topk_ids = select_experts(layer, router_logits)
 
         if self.backend == "marlin_fp8_w8a16":
             from gllm.layers.moe.fp8_marlin import fp8_marlin_moe
 
             return fp8_marlin_moe(layer, x, topk_weights, topk_ids)
 
-        workspace = self._piecewise_workspace(
-            layer,
-            x,
-            top_k,
-            global_num_experts,
-            use_fp8_w8a8=True,
-            block_shape=self.weight_block_size,
+        return self._run_triton(
+            layer, x, topk_weights, topk_ids, self.weight_block_size,
+            w1_scale=layer.w13_weight_scale_inv,
+            w2_scale=layer.w2_weight_scale_inv,
+            use_ue8m0=self.use_ue8m0,
         )
-        with use_fused_moe_workspace(workspace):
-            return fused_experts(
-                hidden_states=x,
-                w1=layer.w13_weight,
-                w2=layer.w2_weight,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                inplace=layer.inplace,
-                activation=activation,
-                apply_router_weight_on_input=apply_router_weight_on_input,
-                global_num_experts=global_num_experts,
-                expert_map=expert_map,
-                use_fp8_w8a8=True,
-                w1_scale=layer.w13_weight_scale_inv,
-                w2_scale=layer.w2_weight_scale_inv,
-                block_shape=self.weight_block_size,
-                use_ue8m0=self.use_ue8m0,
-            )
 
 
 class Int4FlashInferMoEMethod(FusedMoEMethod):
@@ -503,39 +396,12 @@ class Int4FlashInferMoEMethod(FusedMoEMethod):
         layer._int4_flashinfer_ready = True
 
     def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        router_logits: torch.Tensor,
-        top_k: int,
-        renormalize: bool,
-        activation: str = "silu",
-        apply_router_weight_on_input: bool = False,
-        global_num_experts: int = -1,
-        expert_map: Optional[torch.Tensor] = None,
-        use_grouped_topk: bool = False,
-        topk_group: Optional[int] = None,
-        num_expert_group: Optional[int] = None,
-        scoring_func: str = "softmax",
-        e_score_correction_bias: Optional[torch.Tensor] = None,
+        self, layer: torch.nn.Module, x: torch.Tensor, router_logits: torch.Tensor
     ) -> torch.Tensor:
-        if activation != "silu":
-            raise ValueError(f"int4_moe only supports silu activation, got {activation}")
-        if apply_router_weight_on_input:
-            raise ValueError(
-                "FlashInfer MXINT4 MoE does not support applying router "
-                "weights before the expert activation"
-            )
-
         self.process_weights_after_loading(layer)
-        if global_num_experts == -1:
-            global_num_experts = layer.w13_weight_packed.shape[0]
-        local_expert_offset = 0
-        if expert_map is not None:
-            local_expert_offset = layer.ep_rank * (
-                global_num_experts // layer.ep_size
-            )
-
+        offset = 0
+        if layer.expert_map is not None:
+            offset = layer.ep_rank * (layer.global_num_experts // layer.ep_size)
         return ops.flashinfer_mxint4_moe(
             hidden_states=x,
             router_logits=router_logits,
@@ -543,17 +409,17 @@ class Int4FlashInferMoEMethod(FusedMoEMethod):
             gemm1_scales=layer.w13_weight_scale,
             gemm2_weights=layer.w2_weight_packed,
             gemm2_scales=layer.w2_weight_scale,
-            global_num_experts=global_num_experts,
+            global_num_experts=layer.global_num_experts,
             local_num_experts=layer.local_num_experts,
-            local_expert_offset=local_expert_offset,
-            top_k=top_k,
+            local_expert_offset=offset,
+            top_k=layer.top_k,
             intermediate_size=layer.intermediate_size_per_partition,
-            renormalize=renormalize,
-            use_grouped_topk=use_grouped_topk,
-            num_expert_group=num_expert_group,
-            topk_group=topk_group,
-            scoring_func=scoring_func,
-            correction_bias=e_score_correction_bias,
+            renormalize=layer.renormalize,
+            use_grouped_topk=layer.use_grouped_topk,
+            num_expert_group=layer.num_expert_group,
+            topk_group=layer.topk_group,
+            scoring_func=layer.scoring_func,
+            correction_bias=layer.e_score_correction_bias,
         )
 
 
@@ -592,8 +458,6 @@ class FusedMoE(torch.nn.Module):
         renormalize: bool = True,
         scoring_func: str = "softmax",
         e_score_correction_bias: Optional[torch.Tensor] = None,
-        activation: str = "silu",
-        apply_router_weight_on_input: bool = False,
         quant_config=None,
     ):
         super().__init__()
@@ -633,8 +497,6 @@ class FusedMoE(torch.nn.Module):
         self.topk_group = topk_group
         self.scoring_func = scoring_func
         self.e_score_correction_bias = e_score_correction_bias
-        self.activation = activation
-        self.apply_router_weight_on_input = apply_router_weight_on_input
         # In-place output is the fast default for routed-only MoE blocks. A
         # caller that also consumes the original input (most notably a shared
         # expert running concurrently) must opt out before the first forward;
@@ -718,23 +580,7 @@ class FusedMoE(torch.nn.Module):
             )
 
     def forward(self, hidden_states: torch.Tensor, router_logits: torch.Tensor):
-        # Matrix multiply.
-        final_hidden_states = self.quant_method.apply(
-            layer=self,
-            x=hidden_states,
-            router_logits=router_logits,
-            top_k=self.top_k,
-            renormalize=self.renormalize,
-            activation=self.activation,
-            apply_router_weight_on_input=self.apply_router_weight_on_input,
-            global_num_experts=self.global_num_experts,
-            expert_map=self.expert_map,
-            use_grouped_topk=self.use_grouped_topk,
-            topk_group=self.topk_group,
-            num_expert_group=self.num_expert_group,
-            scoring_func=self.scoring_func,
-            e_score_correction_bias=self.e_score_correction_bias,
-        )
+        final_hidden_states = self.quant_method.apply(self, hidden_states, router_logits)
 
         if self.reduce_results and self.tp_size > 1:
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)

@@ -28,12 +28,11 @@ between starting P and D.
 
 Start one process per worker (`spawn` or `forkserver`) and set its
 `CUDA_VISIBLE_DEVICES` before importing the engine. Every attempt takes a fresh
-`PDManager.pair()`; close the ends a process does not use, so that a dead peer
-is noticed.
+`socket.socketpair()`, one end per worker, which carries the control messages.
+Close the ends a process does not use, so that a dead peer is noticed.
 
 ```python
-from gllm._worker import Request
-from gllm.disagg.pd_manager import PDManager
+from gllm._worker import Handoff, Request
 from gllm.runtime.config import EngineConfig
 from gllm.workers.pd_worker import build_pd_worker
 
@@ -42,15 +41,35 @@ worker = build_pd_worker(EngineConfig(model_path=path, enable_prefix_caching=Fal
                                       speculative_backend="none"), emit)
 
 # In P, with one end of the pair.
+handoff = Handoff(source, timeout=30)
 request = Request(seq_id, token_ids, stop_token_ids, max_tokens, temperature=0)
-result = worker.prefill(source, request)
+result = worker.prefill(handoff, request)
 
 # In D, with the other one.
-result = worker.decode(target)
+result = worker.decode(Handoff(target, timeout=30))
 ```
 
 `tests/test_pd_handoff_cuda.py` is a complete example, including process
 supervision.
+
+## Fixed decode cache
+
+To receive KV directly into a regular CUDA allocation on D, replace the
+worker construction in the decode process with:
+
+```python
+config = EngineConfig(model_path=path, enable_prefix_caching=False,
+                      speculative_backend="none", model_max_length=8192,
+                      sleep_mode=False, disable_cuda_graph=True)
+worker = build_pd_worker(config, emit, fixed_decode_cache=True)
+```
+
+This can help when UCX cannot map the default VMM allocation over CUDA IPC.
+The worker reserves space for one full context plus the dummy page, or more
+if warmup needs it. The allocation stays fixed and must leave enough memory
+for the measured forward peak. KV pages are still allocated and released per
+request. This mode requires eager execution and cannot run prefill or sleep.
+Leave P unchanged. Both workers use automatic sizing by default.
 
 ## Outcomes
 
@@ -58,9 +77,9 @@ supervision.
 |---|---|---|
 | `True` | D took over the request and emits its whole output, first token included | Read errors from D's output. Never replay the request |
 | `None` | The first token ended the request. P emitted it | Nothing |
-| `False` | Refused; no KV was committed. P keeps the prompt's KV | See `rejection_reason` and `copy_error` on the manager. Retry with a fresh pair and `worker.prefill(source)`, or cancel with `worker.core.add_aborts([seq_id])` and a tick |
+| `False` | Refused; no KV was committed. P keeps the prompt's KV | See `handoff.reason`. Retry with a fresh pair and `worker.prefill(handoff)`, or cancel with `worker.core.add_aborts([seq_id])` and a tick |
 | raises `HandoffUnknown` | The peer vanished or timed out: the write may still be running | Discard both workers. Do not retry on them |
 
-The timeout given to `PDManager.pair()` bounds P's write and each wait for a
-reply (D waits twice as long for the write). It does not bound a peer that
-stalls in the middle of a message, so supervise both processes with a deadline.
+The timeout bounds P's write, every message and each wait for a reply (D waits
+twice as long for the write). It does not bound the model's own steps, so
+supervise both processes with a deadline too.

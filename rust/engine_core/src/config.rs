@@ -81,6 +81,8 @@ pub struct Config {
     pub spec_k: usize,
     /// Largest decode batch that speculates; 0 means no limit.
     pub spec_max_batch: usize,
+    /// Longest sequence a request's pages may cover; 0 for no limit.
+    pub max_len: usize,
     /// Launched steps that may stay uncollected.
     pub collect_lag: usize,
     /// Rows of the runner's device page table. Each request holding pages
@@ -89,6 +91,21 @@ pub struct Config {
 }
 
 impl Config {
+    /// Whether a pipeline speculates. Its last stage then drafts for the
+    /// next step of every row that samples, right after sampling it, so the
+    /// host has the drafts of each verify row (see `sched/pipeline.rs`).
+    pub fn drafts_ahead(&self) -> bool {
+        self.spec_k > 0 && self.pp_size > 1
+    }
+
+    /// Groups the running requests are split into, each launched as a step
+    /// of its own.
+    pub fn cohorts(&self) -> usize {
+        // A speculating pipeline launches a request again only once the host
+        // has its last step: one group more than stages hides that trip.
+        self.pp_size.max(1) + self.drafts_ahead() as usize
+    }
+
     /// Query tokens reserved per decode row for `num_decode` rows: the
     /// verify window when such a batch may speculate, else one.
     pub fn reservation_width(&self, num_decode: usize) -> usize {

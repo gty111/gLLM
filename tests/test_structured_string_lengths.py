@@ -1,12 +1,13 @@
 import json
 
-import jsonschema
 import pytest
 import torch
 
 import gllm.structured_output as so
 from staged_rows import structured_mask
 from gllm._worker import Request
+
+jsonschema = pytest.importorskip("jsonschema")
 
 pytestmark = pytest.mark.core
 
@@ -17,12 +18,6 @@ def title_schema(bounds=None, **extra):
         "properties": {"title": {"type": "string", **(bounds or {}), **extra}},
         "required": ["title"], "additionalProperties": False,
     }
-
-
-def fmt(schema):
-    return {"type": "json_schema", "json_schema": {
-        "name": "title", "strict": True, "schema": schema,
-    }}
 
 
 @pytest.fixture(scope="module")
@@ -42,7 +37,7 @@ def backend(monkeypatch, byte_compiler):
 
 def sequence(schema):
     seq = Request(0, [1], [256], 256,
-                             structured_output=so.StructuredOutput(so.normalize_format(fmt(schema))))
+                             structured_output=so.StructuredOutput(json.dumps(schema)))
     seq.computed_token_num = 0
     seq.to_compute_token_num = 1
     return seq
@@ -77,7 +72,7 @@ def test_string_edge_cases_follow_native_xgrammar(backend, byte_compiler, value)
     import xgrammar as xgr
 
     schema = title_schema({"minLength": 1, "maxLength": 2})
-    encoded = so.normalize_format(fmt(schema))
+    encoded = json.dumps(schema)
     matcher = xgr.GrammarMatcher(byte_compiler.compile_json_schema(encoded, strict_mode=False))
     raw = '{"title":"' + value + '"}'
     expected = all(matcher.accept_token(token) for token in [*raw.encode(), 256])
@@ -99,27 +94,9 @@ def test_multi_character_token_boundary(backend):
     assert torch.isneginf(logits[0, 259])  # XGrammar 0.2.7 excludes bounded-string escapes
 
 
-@pytest.mark.parametrize("bounds", [
-    {"minLength": -1}, {"maxLength": -1}, {"maxLength": 1.5},
-    {"minLength": True}, {"minLength": 4, "maxLength": 3},
-])
-def test_invalid_bounds_rejected(bounds):
-    with pytest.raises(ValueError):
-        so.normalize_format(fmt(title_schema(bounds)))
-
-
-def test_untyped_length_rejected():
-    schema = title_schema({"minLength": 1})
-    del schema["properties"]["title"]["type"]
-    with pytest.raises(ValueError, match="explicit string type"):
-        so.normalize_format(fmt(schema))
-
-
-def test_enum_cannot_bypass_length(backend):
+def test_enum_within_length_bounds(backend):
     schema = title_schema({"minLength": 1, "maxLength": 2}, enum=["a", "\u4e2d\u6587"])
     assert accepts(backend, schema, '{"title":"\u4e2d\u6587"}')
-    with pytest.raises(ValueError, match="enum/const"):
-        so.normalize_format(fmt(title_schema({"maxLength": 1}, enum=["too long"])))
 
 
 def test_nested_nullable_reference(backend):

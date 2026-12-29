@@ -1,7 +1,6 @@
 import pytest
 import torch
 
-from gllm.multimodal.media import local_media
 from gllm._worker import Request
 from mm_reference import mrope_segments, span_positions
 from mm_slots import media_of, place
@@ -68,7 +67,7 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
     text = Request(2, [20, 21, 22, 23, 24], [], output_len=8)
     text.computed_token_num = 2
     text.to_compute_token_num = 2
-    media = Request(3, [30, 126, 126, 33], [], output_len=8, mm_contents={'image': ['unused'], 'video': []})
+    media = Request(3, [30, 126, 126, 33], [], output_len=8, mm_contents=[{}])
     media.mrope_table, media.mrope_delta = mrope_segments(
         media.token_ids, [[1, 1, 2]], [], image_token_id=126, video_token_id=127, spatial_merge_size=1)
     media.computed_token_num = 1
@@ -100,7 +99,7 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
 
 @torch.inference_mode()
 def test_visual_chunks_cross_items_prefix_hits_and_preemption(make_mm_runner):
-    """A prompt's media encoded as one item into the slots the plan names,
+    """A prompt's media encoded in one call into the slots the plan names,
     then read by every chunk, after a prefix hit, and again after a
     recompute encodes it anew."""
     runner, weight, calls = make_mm_runner(False, True)
@@ -117,18 +116,14 @@ def test_visual_chunks_cross_items_prefix_hits_and_preemption(make_mm_runner):
     cleared, written = [], []
     runner.model._clear_deepstack_input_embeds = lambda n: cleared.append(n)
     runner.model._set_deepstack_input_embeds = lambda chunk, offset: written.append(chunk.clone())
-    seq = Request(4, tokens, [], output_len=8, mm_contents={'image': ['first', 'second'], 'video': []})
-    seq._media = local_media(torch.tensor(tokens), mask, {}, None, [], b'bundle')
-    seq._mm_parts, seq.slot = None, 0
-    seq._mm_precomputed = {'mm_input': {'pixel_values': torch.empty(1)}}
-    assert seq._media.rows == [5] and seq._media.encode == [None]
-    slots = [7, 2, 4]
+    seq = Request(4, tokens, [], output_len=8, mm_contents=[{'pixel_values': torch.empty(1)}] * 2)
+    assert media_of(seq, [(1, 4), (5, 7)]).rows == [3, 2]
     expected = weight[torch.tensor(tokens).masked_fill(mask, 0)].clone()
     expected[mask] = features[:, :4]
     full_deepstack = torch.zeros(1, len(tokens), 4)
     full_deepstack[0, mask] = features[:, 4:]
-    runner._mm_encodes = [(seq, 0, slots)]
-    runner.plan_reads = {0: [slots]}
+    runner._mm_encodes = [[(seq, 0, 3, [7, 2]), (seq, 1, 2, [4])]]
+    runner.plan_reads = {seq.slot: [[7, 2], [4]]}
     for start, end in [(2, 5), (5, 8), (8, 10)]:
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
@@ -146,15 +141,15 @@ def test_visual_chunks_cross_items_prefix_hits_and_preemption(make_mm_runner):
     assert [len(ids) for ids in calls] == [3, 3, 2]
     # Preempted, its rows reclaimed: the whole history is prefilled again.
     runner._mm_pool.zero_()
-    runner._mm_encodes = [(seq, 0, [1, 3, 5])]
-    runner.plan_reads = {0: [[1, 3, 5]]}
+    runner._mm_encodes = [[(seq, 0, 3, [1, 3]), (seq, 1, 2, [5])]]
+    runner.plan_reads = {seq.slot: [[1, 3], [5]]}
     seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
     seq.to_compute_token_num = 3
     output, _ = runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
     torch.testing.assert_close(output, expected[:3])
     assert len(encode_calls) == 2
     # Rows without slots named for them are an error, not zeros.
-    runner.plan_reads = {0: [[]]}
+    runner.plan_reads = {seq.slot: [[], []]}
     with pytest.raises(RuntimeError, match='without slots'):
         runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
 

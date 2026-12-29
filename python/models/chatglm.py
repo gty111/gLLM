@@ -3,6 +3,7 @@ import torch
 from torch import nn
 
 from gllm.distributed.parallel_state import (
+    get_cache_id,
     get_pp_layers,
     get_tp_size,
     is_first_pp_rank,
@@ -54,7 +55,8 @@ class GLMAttention(AttentionLayerBase):
             False,
         )
         self.attn = QKVAttention(
-            layer_id, self.scaling, self.num_heads, self.num_kv_heads, self.head_dim
+            get_cache_id(layer_id, config.num_layers),
+            self.scaling, self.num_heads, self.num_kv_heads, self.head_dim,
         )
 
         self.projection_size = config.kv_channels * self.num_heads
@@ -169,7 +171,7 @@ class GLMTransformer(nn.Module):
         self.start_layer, self.end_layer = get_pp_layers(config.num_layers)
         self.layers = nn.ModuleList(
             [
-                GLMBlock(i - self.start_layer, config)
+                GLMBlock(i, config)
                 for i in range(self.start_layer, self.end_layer)
             ]
         )
@@ -261,7 +263,7 @@ class ChatGLMForCausalLM(StandardCausalLMMixin, nn.Module):
             ),
         ]
 
-    def load_weights(self, weights, mp_load_progress=None):
+    def load_weights(self, weights):
         attn = self.transformer.encoder.layers[0].self_attention
         q_index = attn.num_heads * attn.head_dim * get_tp_size()
         k_index = (attn.num_heads + attn.num_kv_heads) * attn.head_dim * get_tp_size()
@@ -282,7 +284,6 @@ class ChatGLMForCausalLM(StandardCausalLMMixin, nn.Module):
             self,
             weights,
             self._chatglm_rules(),
-            mp_load_progress,
             pp_idx_offset=3,
             start_layer=self.transformer.encoder.start_layer,
             ctx=ctx,

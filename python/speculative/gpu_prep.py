@@ -28,14 +28,12 @@ token per seq for a draft step, a uniform ``1+k`` query over a cached context
 for a verify step).
 """
 
-from dataclasses import dataclass
 from typing import List, Optional
 
 import numpy as np
 import torch
 
 from gllm.runtime.device_page_table import DevicePageTables
-from gllm.runtime.forward_metadata import ForwardMetadataPlan, MetadataMaterialization
 from gllm.runtime.input_kernels import ROW_W, RowField, derive_token_metadata
 from gllm._worker import Request
 
@@ -63,60 +61,6 @@ PAD_ROW = {
     RowField.NUM_ACCEPTED: 1,
     RowField.PAGES: 1,
 }
-
-
-@dataclass(frozen=True)
-class MtpDraftMaterializer:
-    """Per-forward binding for a uniform GPU-native MTP draft batch."""
-
-    prep: "MtpGpuPrep"
-    seqs: List[Request]
-    materialization = MetadataMaterialization.GPU_UNIFORM
-
-    def materialize_buffers(
-        self, input_data, plan: ForwardMetadataPlan
-    ) -> None:
-        if plan.num_decodes != plan.batch_size or plan.max_query_len != 1:
-            raise ValueError("MTP draft materializer requires one-token decode rows")
-        self.prep._write_draft_buffers(input_data)
-        input_data.mark_gpu_buffer_shapes(seqs=self.seqs, plan=plan)
-
-
-@dataclass(frozen=True)
-class MtpVerifyMaterializer:
-    """Per-forward binding for a uniform GPU-native MTP verify batch."""
-
-    prep: "MtpGpuPrep"
-    seqs: List[Request]
-    drafts_gpu: torch.Tensor
-    materialization = MetadataMaterialization.GPU_UNIFORM
-
-    def materialize_buffers(
-        self, input_data, plan: ForwardMetadataPlan
-    ) -> None:
-        if plan.num_mtp_verify_rows != plan.batch_size:
-            raise ValueError("uniform MTP materializer requires all rows to verify")
-        qlen = plan.fast_q_len_per_req
-        self.prep._write_verify_buffers(input_data, qlen, self.drafts_gpu)
-        input_data.mark_gpu_buffer_shapes(seqs=self.seqs, plan=plan)
-
-
-@dataclass(frozen=True)
-class MtpMixedPatchMaterializer:
-    """Per-forward binding for GPU patching of mixed MTP rows."""
-
-    prep: "MtpGpuPrep"
-    drafts_gpu: torch.Tensor
-    materialization = MetadataMaterialization.CPU_WITH_GPU_PATCH
-
-    def materialize_buffers(
-        self, input_data, plan: ForwardMetadataPlan
-    ) -> None:
-        self.prep._write_mixed_patch_buffers(
-            input_data,
-            plan.fast_q_len_per_req,
-            self.drafts_gpu,
-        )
 
 
 class MtpGpuPrep:
@@ -254,6 +198,22 @@ class MtpGpuPrep:
                 rows[:, RowField.TABLE], rows[:, RowField.PAGES], self._d_pt[:bucket]
             )
 
+    def staged_for(self, epoch: int) -> bool:
+        """Whether the rows of MTP step ``epoch`` are laid out."""
+        return self._staged[0] == epoch
+
+    def push_padding(self, bucket: int, dummy_page: int) -> None:
+        """Lay out ``bucket`` padding rows and no request's."""
+        self._staged = (-1, -1)
+        self.nd, self.bucket, self.pt_cols = 0, bucket, 1
+        self.page_tables.set_dummy_page(dummy_page)
+        rows = self._d_rows[:bucket]
+        rows.copy_(self._d_pad[:bucket])
+        self._d_bt[:bucket].zero_()
+        if self._d_pt is not None:
+            self.page_tables.gather_block_table(
+                rows[:, RowField.TABLE], rows[:, RowField.PAGES], self._d_pt[:bucket])
+
     def pad_row(self) -> np.ndarray:
         """A full padding row (:data:`PAD_ROW`, dummy page-table row)."""
         row = np.zeros(ROW_W, dtype=np.int64)
@@ -273,27 +233,6 @@ class MtpGpuPrep:
     def ctx_gpu(self, n: int) -> torch.Tensor:
         """The staged context lengths on the device (int64 ``[n]``)."""
         return self._d_rows[:n, RowField.CTX]
-
-    def verify_materializer(
-        self,
-        *,
-        seqs: List[Request],
-        drafts_gpu: torch.Tensor,
-    ) -> MtpVerifyMaterializer:
-        """Bind this persistent writer to one uniform verify forward."""
-        return MtpVerifyMaterializer(self, seqs, drafts_gpu)
-
-    def draft_materializer(
-        self, *, seqs: List[Request]
-    ) -> MtpDraftMaterializer:
-        """Bind this persistent writer to one uniform draft forward."""
-        return MtpDraftMaterializer(self, seqs)
-
-    def mixed_patch_materializer(
-        self, *, drafts_gpu: torch.Tensor
-    ) -> MtpMixedPatchMaterializer:
-        """Bind this persistent writer to one mixed-forward GPU patch."""
-        return MtpMixedPatchMaterializer(self, drafts_gpu)
 
     # device: per-token arrays straight into the static input buffers
     def _derive_rows(self, input_data, rows: int, qlen: int, ctx_offset: int) -> None:
@@ -350,7 +289,7 @@ class MtpGpuPrep:
                 self._d_rows[:bucket, RowField.NUM_ACCEPTED].to(torch.int32)
             )
 
-    def _write_draft_buffers(self, input_data) -> None:
+    def prepare_draft(self, input_data, seqs: List[Request]) -> None:
         """Prepare a draft-chain step: one query token per row.
 
         The query lands at ``ctx + MTP_DRAFT_POS_OFFSET`` -- the position of the
@@ -362,12 +301,10 @@ class MtpGpuPrep:
         during a draft.
         """
         self._fill_common(input_data, 1, MTP_DRAFT_POS_OFFSET)
+        input_data.set_uniform_batch(seqs, self.bucket, 1, verify=False)
 
-    def _write_verify_buffers(
-        self,
-        input_data,
-        qlen: int,
-        drafts_gpu: torch.Tensor,
+    def prepare_verify(
+        self, input_data, seqs: List[Request], qlen: int, drafts_gpu: torch.Tensor,
     ) -> None:
         """Prepare the uniform ``1+k`` verify batch.
 
@@ -388,13 +325,9 @@ class MtpGpuPrep:
         if bucket > nd:
             # Same filler the dummy pad seqs used (``[1] * (ctx + qlen)``).
             tok[nd:].fill_(1)
+        input_data.set_uniform_batch(seqs, bucket, qlen, verify=True)
 
-    def _write_mixed_patch_buffers(
-        self,
-        input_data,
-        qlen: int,
-        drafts_gpu: torch.Tensor,
-    ) -> None:
+    def patch_verify_rows(self, input_data, qlen: int, drafts_gpu: torch.Tensor) -> None:
         """Patch the MTP verify rows of a ragged mixed target batch on the GPU.
 
         The staged step deliberately carries the successor's optimistic
@@ -406,6 +339,12 @@ class MtpGpuPrep:
         the following ragged prefill rows remain untouched.
         """
         nd = self.nd
+        # The patch changes the rows' values, never the staged geometry.
+        plan = input_data.forward_metadata_plan
+        if (nd, qlen) != (plan.num_mtp_verify_rows, plan.fast_q_len_per_req):
+            raise RuntimeError(
+                f"{nd} rows of {qlen} tokens patched into a step of "
+                f"{plan.num_mtp_verify_rows} verify rows of {plan.fast_q_len_per_req}")
         if nd == 0:
             return
         ntok = nd * qlen

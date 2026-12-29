@@ -39,12 +39,12 @@ def load_dspark_draft(
     BF16 embedding/head and FP32 temporal/BF16 conv configuration are required
     here; no second tokenizer, embedding, or LM head is constructed.
     """
-    from gllm.distributed.parallel_state import get_dp_size, get_pp_size, get_tp_size
+    from gllm.distributed.parallel_state import get_pp_size, get_tp_size
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
     from gllm.models.qwen38_dspark import Qwen38DSpark, Qwen38DSparkConfig
 
-    if (get_tp_size(), get_pp_size(), get_dp_size()) != (1, 1, 1):
-        raise ValueError("DSpark requires TP=PP=DP=1")
+    if (get_tp_size(), get_pp_size()) != (1, 1):
+        raise ValueError("DSpark requires TP=PP=1")
     text = getattr(target, "language_model", target)
     if not isinstance(text, Qwen3_5ForCausalLM) or getattr(text, "mtp", None) is not None:
         raise ValueError("DSpark requires a Qwen3.5 text target without an MTP head")
@@ -396,9 +396,8 @@ class ModelLoader:
     ):
         self.model_path = model_path
         self.max_num_batched_tokens = max_num_batched_tokens
-        # Encoder-disaggregation role flags, threaded explicitly from the
-        # entrypoint (gllm.disagg.config.DisaggConfig) rather than read from the
-        # environment. Set before ``load_config`` stamps them onto ``self.config``.
+        # Encoder-disaggregation role flags. Set before ``load_config`` stamps
+        # them onto ``self.config``.
         self.skip_visual = skip_visual
         self.skip_language = skip_language
         self.load_config()
@@ -496,6 +495,9 @@ class ModelLoader:
         else:
             assert hasattr(self.config, "text_config")
             self.dtype = self.config.text_config.dtype
+        if self.dtype == torch.float32:
+            # The attention and rotary kernels take half precision only.
+            self.dtype = torch.bfloat16
         self.architecture = self.config.architectures[0]
         self.vocab_size = get_attr_from_config(self.config, "vocab_size")
         self.hidden_size = get_attr_from_config(self.config, "hidden_size")
@@ -523,7 +525,6 @@ class ModelLoader:
         # encoder process. The encoder passes ``skip_language=True`` to build
         # ONLY the vision tower (no language model, KV cache, scheduler, or
         # sampler). Both default to False so the monolith path is unaffected.
-        # See ``gllm.disagg.config.DisaggConfig``.
         self.config.skip_visual = self.skip_visual
         self.config.skip_language = self.skip_language
 
@@ -609,7 +610,7 @@ class ModelLoader:
             "dense/shared bf16"
         )
 
-    def load_model(self, mp_load_progress=None):
+    def load_model(self):
         model_type = self.get_model_type()
 
         torch.set_default_dtype(self.dtype)
@@ -659,7 +660,7 @@ class ModelLoader:
         )
 
         if self.load_format == "auto":
-            model.load_weights(self.weights, mp_load_progress)
+            model.load_weights(self.weights)
             # Every parameter has its values: drop the blocks they came from.
             if isinstance(self.weights, LazySafetensors):
                 self.weights.close()
@@ -677,6 +678,11 @@ class ModelLoader:
             backend = getattr(quant_method, "backend", None)
             if backend is not None:
                 moe_backends[backend] = moe_backends.get(backend, 0) + 1
+        # Tensors derived from a layer's final weights.
+        for module in model.modules():
+            derive = getattr(module, "derive_weights", None)
+            if derive is not None:
+                derive()
         if moe_backends:
             summary = ", ".join(
                 f"{backend}={count}" for backend, count in sorted(moe_backends.items())

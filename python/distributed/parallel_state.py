@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -107,12 +108,14 @@ def warmup_pp_communicators():
     torch.cuda.synchronize()
 
 
-def send_obj_list(obj_list, dst):
-    dist.send_object_list(obj_list, dst=dst)
+def send_object(obj, dst):
+    dist.send_object_list([obj], dst=dst)
 
 
-def recv_obj_list(obj_list, src):
-    dist.recv_object_list(obj_list, src=src)
+def recv_object(src):
+    received = [None]
+    dist.recv_object_list(received, src=src)
+    return received[0]
 
 
 _RANK = 0
@@ -134,8 +137,8 @@ _WORLD_SIZE = 1
 # With ``--enable-ep`` the *experts* are, in contrast, sharded across all
 # replicas with ``EP = DP x TP``: every replica holds ``1/DP`` of the routed
 # experts. Each MoE layer therefore all-gathers the per-replica tokens into the
-# global batch, runs its local expert shard, and all-reduces the result back
-# before each replica slices out its own rows. Without EP every replica holds
+# global batch, runs its local expert shard, and reduces the contributions
+# for each replica's rows. Without EP every replica holds
 # all experts (TP-sharding each expert's projections) and its MoE runs on its
 # own tokens only.
 #
@@ -152,6 +155,8 @@ _DP_SIZE = 1
 # variable-length all-gather. ``None`` outside a driven forward (profile /
 # graph-warmup), where the MoE falls back to a symmetric gather.
 _DP_FWD_COUNTS = None
+# Set while a graph is captured: marks the padding rows (``DpPadding``).
+_DP_PADDING = None
 _ASSIGNED_LAYERS = None
 _TP_GROUP = None
 # One communicator per fixed ``(dp,tp)`` column across pipeline stages.  PP
@@ -165,7 +170,7 @@ _PP_GROUP = None
 _DP_GROUP = None
 # EP process group: the routed experts are sharded across the ranks of a single
 # pipeline stage (``dp_size * tp_size`` ranks). For ``pp_size == 1`` this is the
-# whole world; :func:`ep_all_reduce` sums the expert shards over it. ``None``
+# whole world. Both routed-output reductions use this group. ``None``
 # outside DP+EP (the non-DP MoE path reduces over the TP group instead).
 _EP_GROUP = None
 _USE_EP = True
@@ -189,6 +194,10 @@ def get_tp_rank():
 
 def get_ep_rank():
     return _EP_RANK
+
+
+def get_dp_rank():
+    return _DP_RANK
 
 
 def get_dp_size():
@@ -227,6 +236,28 @@ def set_dp_info(dp_rank, dp_size, local_rank=None):
         _LOCAL_RANK = local_rank
 
 
+def _init_process_group(master_addr, master_port, master_fd):
+    """Join this rank to the world's NCCL group at ``master_addr:master_port``.
+
+    ``master_fd`` is rank 0's listening socket on that port when the launcher
+    has held it since choosing it; without one rank 0 binds the port here.
+
+    Every rank passes a store: torch prefixes the keys of a store it opens from
+    an ``init_method``, so ranks that mix the two never see each other.
+    """
+    timeout = dist.constants.default_pg_nccl_timeout
+    if master_fd is not None:
+        store = dist.TCPStore(
+            master_addr, int(master_port), _WORLD_SIZE, is_master=True,
+            timeout=timeout, master_listen_fd=master_fd,
+        )
+    else:
+        store, _, _ = next(dist.rendezvous(
+            f"tcp://{master_addr}:{master_port}", _RANK, _WORLD_SIZE, timeout=timeout,
+        ))
+    dist.init_process_group("nccl", store=store, world_size=_WORLD_SIZE, rank=_RANK)
+
+
 def init_dp_ep(
     pp_size,
     dp_size,
@@ -239,6 +270,7 @@ def init_dp_ep(
     master_addr,
     master_port,
     assigned_layers=None,
+    master_fd=None,
 ):
     """Bring up (PP x) DP-attention with optional EP (``EP = DP x TP``).
 
@@ -258,10 +290,10 @@ def init_dp_ep(
       replicated across these ``tp_size`` ranks and sharded across DP groups.
     * **DP subgroups** -- fix ``(pp, tp)``, vary ``dp``. Used by the MoE to
       all-gather tokens across the DP dimension *within a stage*
-      (:func:`dp_gather_hidden`, :func:`dp_all_gather_meta`).
+      (:func:`dp_gather_hidden`, :func:`dp_all_gather_rows`).
     * **Optional EP groups** -- fix ``pp``, all ``(dp, tp)`` (the ``S`` ranks of one
       stage). The routed experts are sharded across a stage's ``S`` ranks;
-      :func:`ep_all_reduce` sums the shards over :func:`get_ep_group`.
+      :func:`dp_reduce_routed` sums the shards over :func:`get_ep_group`.
     * **PP** -- adjacent stages talk via ``rank +/- S`` (same ``(dp, tp)``),
       see :func:`get_next_pp_rank` / :func:`get_last_pp_rank`.
 
@@ -298,12 +330,7 @@ def init_dp_ep(
         f"PP {pp_rank}/{pp_size}, DP {dp_rank}/{dp_size}, TP {tp_rank}/{tp_size}, "
         f"EP size {_EP_SIZE}, World_size {world_size}"
     )
-    dist.init_process_group(
-        init_method=init_method,
-        backend="nccl",
-        world_size=world_size,
-        rank=global_rank,
-    )
+    _init_process_group(master_addr, master_port, master_fd)
 
     def _stage_base(pp):
         return pp * stage_size
@@ -351,41 +378,86 @@ def init_dp_ep(
             _PP_GROUP = g
 
 
-def set_dp_forward_counts(counts):
-    """Publish this forward's per-replica token counts (see ``_DP_FWD_COUNTS``)."""
-    global _DP_FWD_COUNTS
+def set_dp_forward_counts(counts, padding: Optional["DpPadding"] = None):
+    """Publish this forward's per-replica token counts (see ``_DP_FWD_COUNTS``),
+    and what marks the padding rows if a graph is being captured."""
+    global _DP_FWD_COUNTS, _DP_PADDING
     _DP_FWD_COUNTS = counts
+    _DP_PADDING = padding
 
 
 def get_dp_forward_counts():
     return _DP_FWD_COUNTS
 
 
-def dp_all_gather_meta(local_ntok: int, is_decode: bool, idle: bool = False):
-    """All-gather each DP group's ``(token count, is_decode, idle)`` this iteration.
+def get_dp_padding() -> Optional["DpPadding"]:
+    return _DP_PADDING
 
-    A single fixed-size collective (one row per DP group) that doubles as the
-    per-iter lockstep barrier. ``is_decode`` lets the driver decide whether the
-    whole world can take the CUDA-graph path (only when *every* group is a pure
-    decode / idle-dummy step; any prefill forces the eager, variable-length
-    gather). ``idle`` says the group has nothing left to run, so every group
-    may block for input once all of them are. Returns ``(counts,
-    decode_flags, all_idle)``: two lists of length ``dp_size`` and whether
-    every group is idle.
+
+class DpPadding:
+    """Keeps the padding rows of a captured DP step off the experts.
+
+    A graph's global MoE batch has ``bucket`` rows of every replica, however
+    few of them are real. A captured MoE layer lowers the router logits of a
+    padding row for this rank's own experts, so the row routes to experts of
+    other ranks; as every rank does so, nobody computes it. The rows' outputs
+    are never read, so this only saves work.
     """
-    t = torch.tensor(
-        [local_ntok, 1 if is_decode else 0, 1 if idle else 0], dtype=torch.long, device="cuda"
-    )
-    out = torch.empty(_DP_SIZE, 3, dtype=torch.long, device="cuda")
+
+    LOGIT = -1e4
+
+    def __init__(self, max_bucket: int, expert_map: torch.Tensor):
+        self._local = expert_map >= 0
+        self._mask = torch.zeros(
+            (_DP_SIZE * max_bucket, expert_map.shape[0]), dtype=torch.bool,
+            device=expert_map.device,
+        )
+
+    def set(self, counts, bucket: int) -> None:
+        """Mark the padding rows of a step, before its graph replays."""
+        mask = self._mask[: _DP_SIZE * bucket]
+        mask.zero_()
+        for replica, count in enumerate(counts):
+            if count < bucket:
+                mask[replica * bucket + count: (replica + 1) * bucket] = self._local
+
+    def apply(self, router_logits: torch.Tensor) -> torch.Tensor:
+        return router_logits.masked_fill(self._mask[: router_logits.shape[0]], self.LOGIT)
+
+
+def dp_all_gather_rows(row, idle: bool = False):
+    """All-gather what each DP replica runs this iteration.
+
+    A single fixed-size collective (one row per replica) that doubles as the
+    per-iteration lockstep barrier. ``idle`` says the replica has nothing left
+    to run, so every replica may block for input once all of them are. Returns
+    each replica's ``row`` (integers, equally many everywhere) and whether every
+    replica is idle.
+    """
+    t = torch.tensor([*row, int(idle)], dtype=torch.long, device="cuda")
+    out = torch.empty(_DP_SIZE, t.shape[0], dtype=torch.long, device="cuda")
     dist.all_gather_single(out, t, group=_DP_GROUP)
     out = out.tolist()
-    counts = [row[0] for row in out]
-    decode_flags = [row[1] for row in out]
-    return counts, decode_flags, all(row[2] for row in out)
+    return [tuple(row[:-1]) for row in out], all(row[-1] for row in out)
 
 
 def _dp_counts_uniform(counts) -> bool:
     return all(c == counts[0] for c in counts)
+
+
+_RAGGED_OPS = None
+
+
+def init_ragged_collectives():
+    """Share one NCCL communicator across both variable-length operations."""
+    global _RAGGED_OPS
+    if _TP_SIZE != 1 or not is_dp_attn() or not is_use_ep() or torch.version.cuda is None:
+        return
+    from gllm.distributed.ragged_collectives import RaggedCollectives
+
+    # TP=1 gives the DP and EP groups identical rank order within this stage.
+    _RAGGED_OPS = RaggedCollectives(_EP_GROUP)
+    return _RAGGED_OPS
 
 
 def dp_gather_hidden(x: torch.Tensor, counts) -> torch.Tensor:
@@ -398,16 +470,23 @@ def dp_gather_hidden(x: torch.Tensor, counts) -> torch.Tensor:
       the fixed-size all-gather output *is* the contiguous global batch
       ``[dp_size*B, H]`` already, so we return it directly. No ``torch.cat`` ->
       no data-dependent allocation, so this is safe to capture in a CUDA graph.
-    * **Ragged** (variable ``counts`` -- eager prefill / mixed): pad to the max,
-      all-gather, then concatenate the real slices into ``[sum(counts), H]``.
+    * **Ragged** (variable ``counts`` -- eager prefill / mixed): gather directly into
+      compact slices with NCCL4Py, otherwise pad, gather and concatenate.
     """
+    uniform = _dp_counts_uniform(counts)
+    if not uniform and _RAGGED_OPS is not None:
+        return _RAGGED_OPS.all_gatherv(x, counts)
+
     max_n = max(counts)
     hidden = x.shape[1]
-    padded = x.new_zeros((max_n, hidden))
-    padded[: x.shape[0]] = x
+    if x.shape[0] == max_n:
+        padded = x.contiguous()
+    else:
+        padded = x.new_zeros((max_n, hidden))
+        padded[: x.shape[0]] = x
     gathered = x.new_empty((_DP_SIZE * max_n, hidden))
     dist.all_gather_single(gathered, padded, group=_DP_GROUP)
-    if _dp_counts_uniform(counts):
+    if uniform:
         return gathered
     gathered = gathered.view(_DP_SIZE, max_n, hidden)
     parts = [gathered[d, : counts[d]] for d in range(_DP_SIZE)]
@@ -428,6 +507,26 @@ def dp_local_slice(x_global: torch.Tensor, counts) -> torch.Tensor:
     start = sum(counts[:_DP_RANK])
     end = start + counts[_DP_RANK]
     return x_global[start:end]
+
+
+def dp_reduce_routed(x: torch.Tensor, counts) -> torch.Tensor:
+    """Sum DP+EP expert contributions and return this replica's token rows.
+
+    At TP=1 the stage's EP ranks are in DP order, so one reduce-scatter
+    returns exactly the slice each replica consumes. With TP>1 each slice
+    is needed by multiple ranks. All ranks decide from the same counts.
+    """
+    if _TP_SIZE != 1 or not is_dp_attn() or not is_use_ep():
+        return dp_local_slice(ep_all_reduce(x), counts)
+
+    if not _dp_counts_uniform(counts):
+        if _RAGGED_OPS is None:
+            return dp_local_slice(ep_all_reduce(x), counts)
+        return _RAGGED_OPS.reduce_scatterv(x, counts)
+
+    local = x.new_empty((counts[0], x.shape[1]))
+    dist.reduce_scatter_single(local, x.contiguous(), group=_EP_GROUP)
+    return local
 
 
 def ep_all_reduce(x: torch.Tensor) -> torch.Tensor:
@@ -539,6 +638,7 @@ def init_dist(
     master_addr,
     master_port,
     assigned_layers,
+    master_fd=None,
 ):
     global _RANK, _PP_RANK, _TP_RANK, _PP_SIZE, _TP_SIZE, _WORLD_SIZE, _ASSIGNED_LAYERS, _LOCAL_RANK
     global _EP_SIZE, _EP_RANK, _USE_EP
@@ -557,19 +657,16 @@ def init_dist(
     self_tp_ranks = list(range(pp_rank * tp_size, (pp_rank + 1) * tp_size))
 
     init_method = f"tcp://{master_addr}:{master_port}"
-    backend = "nccl"
     tp_ep_log = "TP Groups" if not use_ep or tp_size == 1 else "TP/EP Groups"
     logger.info(
-        f"NCCL: Init_method {init_method}, Backend {backend}, Rank {_RANK}, {tp_ep_log} {self_tp_ranks}, Word_size {_WORLD_SIZE}"
+        f"NCCL: Init_method {init_method}, Backend nccl, Rank {_RANK}, {tp_ep_log} {self_tp_ranks}, Word_size {_WORLD_SIZE}"
     )
-    dist.init_process_group(
-        init_method=init_method, backend=backend, world_size=_WORLD_SIZE, rank=_RANK
-    )
+    _init_process_group(master_addr, master_port, master_fd)
 
     init_tp_group()
 
 
-def get_pp_layers(num_layers):
+def _stage_layers(num_layers):
     if _ASSIGNED_LAYERS is None:
         num_layers_pp = num_layers // get_pp_size()
 
@@ -592,7 +689,17 @@ def get_pp_layers(num_layers):
             sum(total_assigned_layers[: get_pp_rank()]),
             sum(total_assigned_layers[: get_pp_rank() + 1]),
         ]
+    return assigned_layers
 
+
+def get_cache_id(layer_id, num_layers):
+    """A layer's index in this stage's KV cache, from its place ``layer_id`` in
+    the whole model of ``num_layers``."""
+    return layer_id - _stage_layers(num_layers)[0]
+
+
+def get_pp_layers(num_layers):
+    assigned_layers = _stage_layers(num_layers)
     if get_pp_size() > 1:
         logger.info(
             "Assigned %2d layers: (%3d,%3d)"

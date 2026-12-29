@@ -9,6 +9,7 @@ from mtp_reference import proposal_probs
 from gllm.layers.repetition_penalty import apply_scaling_penalties
 from gllm.layers.repetition_penalty import RepetitionPenaltyPool
 from gllm._worker import Request
+from gllm.speculative.drafter import DraftRequest
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.repetition_penalty import (
     SpeculativeRepetitionPenalty, apply_speculative_penalties,
@@ -64,6 +65,26 @@ def test_verify_matches_ordinary_sampling_for_each_causal_prefix(dtype, width):
     # Both argmax and sampling distributions must see the transformed logits.
     assert torch.equal(logits.argmax(-1), expected.argmax(-1))
     torch.testing.assert_close(logits.float().softmax(-1), expected.float().softmax(-1))
+
+
+@cuda
+@pytest.mark.parametrize("vocab", [1301, 2048])
+def test_a_grammar_mask_joins_the_penalty_pass(vocab):
+    batch, width = 3, 4
+    generator = torch.Generator("cuda").manual_seed(5)
+    logits = torch.randn(batch * width, vocab, device="cuda", generator=generator).bfloat16()
+    history = torch.where(torch.rand(batch, vocab, device="cuda", generator=generator) < .1, 1.3, 1.
+                          ).bfloat16()
+    values = torch.full((batch,), 1.3, device="cuda", dtype=torch.bfloat16)
+    candidates = torch.randint(0, vocab, (batch, width), device="cuda", generator=generator)
+    keep = torch.rand(batch * width, vocab, device="cuda", generator=generator) < .5
+    bits = torch.nn.functional.pad(keep, (0, -vocab % 32)).view(batch * width, -1, 32).long()
+    words = (bits << torch.arange(32, device="cuda")).sum(-1)
+    allowed = torch.where(words >= 2 ** 31, words - 2 ** 32, words).to(torch.int32)
+    expected = logits.clone()
+    apply_speculative_penalties(expected, history, values, candidates)
+    apply_speculative_penalties(logits, history, values, candidates, allowed=allowed)
+    assert torch.equal(logits, expected.masked_fill(~keep, float("-inf")))
 
 
 def _pool(vocab=64, capacity=2):
@@ -142,8 +163,9 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
         logits_from_hidden=lambda hidden: source.clone(),
     )
     runner = SimpleNamespace(
-        model=SimpleNamespace(mtp=mtp), input_data=None, _mtp_penalties=state,
-        prepare_input=lambda seqs, layout=None, **kwargs: None,
+        model=SimpleNamespace(mtp=mtp),
+        input_data=SimpleNamespace(stage_sequences=lambda seqs, rows, **kwargs: None), _mtp_penalties=state,
+        prepare_input=lambda: None,
         _prepare_attention_metadata=lambda inputs: None,
         _mtp_staged=lambda nd: (SimpleNamespace(meta=np.zeros((nd, 8), dtype=np.int64), state=None), None),
         _mtp_bcast_tp=lambda token: token,
@@ -153,12 +175,13 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
             torch.ones(nd, device='cuda')),
     )
     # History [0, 1]: one cached token before the uncached x1 = 1.
-    args = ([SimpleNamespace()], [1], [1], torch.zeros(1, 2, device='cuda'))
+    result = MtpHeadDrafter(runner)._chain_eager(DraftRequest(
+        seqs=[SimpleNamespace()], ctx_lens=[1], x1=torch.tensor([1], device='cuda'),
+        hidden=torch.zeros(1, 2, device='cuda'), k=3, sampled=sampled,
+        gen=torch.Generator(device='cuda').manual_seed(7) if sampled else None,
+    ))
+    drafts, q = result.drafts.tolist(), result.q
     if sampled:
-        result = MtpHeadDrafter(runner)._chain_eager(
-            *args, k=3, nd=1, gen=torch.Generator(device='cuda').manual_seed(7),
-        )
-        drafts, q = result.drafts, result.q
         mask = history.clone()
         for pos, token in enumerate([1] + drafts[0][:-1]):
             mask[0, token] = 2
@@ -166,6 +189,5 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
             apply_scaling_penalties(expected, mask)
             torch.testing.assert_close(proposal_probs(q)[:, pos], expected.softmax(-1))
     else:
-        drafts = MtpHeadDrafter(runner)._chain_eager(*args, k=3, nd=1).drafts
         assert drafts == [[2, 3, 0]]
     torch.testing.assert_close(history, torch.tensor([[2., 1., 1., 1.]], device='cuda'))

@@ -150,9 +150,8 @@ class Sampler:
         When ``return_logprobs`` is set the return value becomes
         ``(next_tokens, logprobs)`` where ``logprobs`` is the tuple produced by
         :meth:`compute_logprobs` (sampled-token logprob + top-``num_logprobs``
-        alternatives). Logprobs are computed from the same (penalty- and
-        temperature-adjusted) logits used to sample, so they match the
-        effective sampling distribution.
+        alternatives). Logprobs are computed after penalties, grammar masks
+        and temperature scaling, before top-k and top-p filtering.
         """
         flags = input_data.sample_flags
 
@@ -166,27 +165,21 @@ class Sampler:
             active = self._structured.apply(logits, structured)
 
         if flags.all_greedy:
-            # argmax is invariant to positive temperature scaling.
+            # Positive temperature scaling preserves argmax but changes logprobs.
             next_tokens = torch.argmax(logits, dim=-1)
-            if active is not None:
-                self._structured.record(active, next_tokens)
-            if return_logprobs:
-                return next_tokens, self.compute_logprobs(
-                    logits, next_tokens, num_logprobs
-                )
-            return next_tokens
+        else:
+            probs = scaled_softmax(logits, input_data.temperature)
+            greedy_mask = None
+            top_p = input_data.top_p
+            if flags.has_greedy:
+                greedy_mask = input_data.top_k == 1
+                top_p = torch.where(greedy_mask, 1.0, top_p)
+            next_tokens = _fused_top_k_top_p_sample(
+                probs, input_data.top_k, top_p
+            )
+            if greedy_mask is not None:
+                next_tokens = torch.where(greedy_mask, logits.argmax(dim=-1), next_tokens)
 
-        probs = scaled_softmax(logits, input_data.temperature)
-        greedy_mask = None
-        top_p = input_data.top_p
-        if flags.has_greedy:
-            greedy_mask = input_data.top_k == 1
-            top_p = torch.where(greedy_mask, 1.0, top_p)
-        next_tokens = _fused_top_k_top_p_sample(
-            probs, input_data.top_k, top_p
-        )
-        if greedy_mask is not None:
-            next_tokens = torch.where(greedy_mask, logits.argmax(dim=-1), next_tokens)
         if active is not None:
             self._structured.record(active, next_tokens)
         if return_logprobs:
