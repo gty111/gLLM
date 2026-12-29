@@ -1,6 +1,5 @@
 import gc
 import json
-import pickle
 from types import SimpleNamespace
 
 import pytest
@@ -21,12 +20,6 @@ SCHEMA = {
 }
 
 
-def fmt(schema=SCHEMA, strict=True):
-    return {"type": "json_schema", "json_schema": {
-        "name": "answer", "schema": schema, "strict": strict,
-    }}
-
-
 @pytest.fixture
 def backend(monkeypatch):
     import xgrammar as xgr
@@ -42,7 +35,7 @@ def backend(monkeypatch):
 
 def seq(spec=None, seq_id=0, **kw):
     s = Request(seq_id, [1], [128], 128, **kw,
-                structured_output=spec or so.StructuredOutput(so.normalize_format(fmt())))
+                structured_output=spec or so.StructuredOutput(json.dumps(SCHEMA)))
     s.computed_token_num = 0
     s.to_compute_token_num = 1
     return s
@@ -64,24 +57,21 @@ def emit(backend, seqs, tokens, spans=None):
     return result
 
 
-def test_format_normalization_and_pickle():
-    assert so.normalize_format(None) is None
-    assert so.normalize_format({"type": "text"}) is None
-    assert json.loads(so.normalize_format({"type": "json_object"})) == {"type": "object"}
-    chat = fmt()
-    response = {"type": "json_schema", **chat["json_schema"]}
-    assert so.normalize_format(chat) == so.normalize_format(response)
-    spec = so.StructuredOutput(so.normalize_format(chat))
-    assert pickle.loads(pickle.dumps(spec)) == spec
+def test_array_length_bounds_are_enforced(backend):
+    schema = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
+    a = seq(so.StructuredOutput(json.dumps(schema)))
+    emit(backend, [a], [ord(c) for c in "["])
 
+    def allowed(char):
+        logits = torch.zeros(1, 131)
+        structured_mask(backend, logits, [a])
+        return logits[0, ord(char)] == 0
 
-@pytest.mark.parametrize("schema", [
-    {"type": "bad"}, {"type": "string", "pattern": "a"},
-    {"$ref": "https://example.com/schema"}, {"type": "object"},
-])
-def test_bad_or_unsupported_schemas_rejected(schema):
-    with pytest.raises(ValueError):
-        so.normalize_format(fmt(schema))
+    emit(backend, [a], [ord("1")])
+    assert allowed(",") and not allowed("]")
+    for char in ", 2":
+        emit(backend, [a], [ord(char)])
+    assert allowed("]") and not allowed(",")
 
 
 def test_batched_different_schemas_and_row_reorder(backend):
@@ -223,9 +213,9 @@ def _follower(s):
     ({"type": "object", "properties": {"x": {"type": "integer"}}}, '{"extra":true}'),
 ])
 def test_schema_subset_is_actually_enforced(backend, schema, text):
-    import jsonschema
+    jsonschema = pytest.importorskip("jsonschema")
 
-    a = seq(so.StructuredOutput(so.normalize_format(fmt(schema, strict=False))))
+    a = seq(so.StructuredOutput(json.dumps(schema)))
     for token in [*map(ord, text), 128]:
         emit(backend, [a], [token])
     jsonschema.validate(json.loads(text), schema)
@@ -390,7 +380,7 @@ def test_reprefill_keeps_grammar_on_the_same_record(backend, follower, chunk_end
     """A preemption keeps the request's slot, so the record (a later
     stage's included) and its grammar outlive it: the re-prefill's spans
     alone bring the grammar back to the committed outputs."""
-    spec = so.StructuredOutput(so.normalize_format(fmt()), 129, 130, thinking)
+    spec = so.StructuredOutput(json.dumps(SCHEMA), 129, 130, thinking)
     s = seq(spec)
     current = s
     if follower:
@@ -425,25 +415,6 @@ def test_reprefill_keeps_grammar_on_the_same_record(backend, follower, chunk_end
     emit(backend, [current], [128], [span])
 
 
-@pytest.mark.parametrize("schema", [
-    {"type": "object", "properties": {"x": {"$ref": "#/$defs/X", "enum": [1]}},
-     "required": ["x"], "additionalProperties": False, "$defs": {"X": {"type": "integer"}}},
-    {"type": "object", "properties": {"x": {"type": "integer", "anyOf": [{"const": 1}] }},
-     "required": ["x"], "additionalProperties": False},
-])
-def test_unenforced_schema_intersections_are_rejected(schema):
-    chat = fmt(schema)
-    response = {"type": "json_schema", **chat["json_schema"]}
-    for value in (chat, response):
-        with pytest.raises(ValueError):
-            so.normalize_format(value)
-
-
-def test_required_properties_without_schema_are_rejected():
-    with pytest.raises(ValueError, match="Required properties"):
-        so.normalize_format(fmt({"type": "object", "required": ["x"]}, strict=False))
-
-
 def test_reprefill_same_object_discards_uncommitted_feedback(backend):
     s = seq()
     prefix = list(map(ord, '{"answer":1'))
@@ -466,21 +437,6 @@ def test_reprefill_same_object_discards_uncommitted_feedback(backend):
 def test_supported_schema_combinations_still_enforced(backend, value):
     schema = {"type": "object", "properties": {"x": value}, "required": ["x"],
               "additionalProperties": False, "$defs": {"X": {"type": "integer", "enum": [1, 2]}}}
-    s = seq(so.StructuredOutput(so.normalize_format(fmt(schema))))
+    s = seq(so.StructuredOutput(json.dumps(schema)))
     for token in [*map(ord, '{"x":1}'), 128]:
         emit(backend, [s], [token])
-
-
-def test_legacy_structural_tag_becomes_triggered_tags():
-    legacy = {"structures": [{"begin": "<a>", "schema": {"type": "object"}, "end": "</a>"}],
-              "triggers": ["<a>"]}
-    tag = json.loads(so.normalize_structural_tag(json.dumps(legacy)))
-    assert tag["type"] == "structural_tag"
-    assert tag["format"]["type"] == "triggered_tags"
-    assert tag["format"]["tags"][0]["content"]["json_schema"] == {"type": "object"}
-
-
-@pytest.mark.parametrize("bad", ["[]", "not json", '{"format": 1}'])
-def test_malformed_structural_tags_are_refused(bad):
-    with pytest.raises(ValueError):
-        so.normalize_structural_tag(bad)

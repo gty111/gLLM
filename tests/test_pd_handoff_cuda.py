@@ -3,6 +3,7 @@
 import json
 import multiprocessing as mp
 import os
+import socket
 from itertools import chain
 from pathlib import Path
 from time import monotonic
@@ -66,11 +67,11 @@ def _collect(worker, events, free, sid, *, owner):
     return tokens
 
 
-def _run_worker(role, gpu, pipes, output, build):
+def _run_worker(role, gpu, ends, output, build):
     # Spawn a fresh interpreter and select the device before importing the engine.
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     os.environ["HF_HUB_OFFLINE"] = "1"
-    from gllm.disagg.pd_manager import PDManager
+    from gllm._worker import Handoff
 
     worker, events = build()
     free = worker.core.num_free_pages()
@@ -79,8 +80,8 @@ def _run_worker(role, gpu, pipes, output, build):
         text = "Explain why the sky looks blue on a clear day. " * 10
         prompt = worker.model_runner.tokenizer.encode(text, add_special_tokens=False)
         assert len(prompt) >= 33
-    for sid, ((n, limit), pipe) in enumerate(zip(CASES, pipes, strict=True), 1):
-        endpoint = PDManager(pipe, timeout=TIMEOUT)
+    for sid, ((n, limit), end) in enumerate(zip(CASES, ends, strict=True), 1):
+        handoff = Handoff(end, timeout=TIMEOUT)
         split = sid <= 2  # Both one-token cases must finish entirely on P.
         if role == "P":
             stops = baseline[0][:1] if sid == 4 else []
@@ -93,22 +94,22 @@ def _run_worker(role, gpu, pipes, output, build):
             else:
                 assert len(ids) == limit
             baseline.append(ids)
-            status = worker.prefill(endpoint, _request(sid, prompt[:n], limit, stops))
+            status = worker.prefill(handoff, _request(sid, prompt[:n], limit, stops))
             owner = not split
         else:
-            status = worker.decode(endpoint)
+            status = worker.decode(handoff)
             owner = split
-        assert status is (True if split else None), (role, sid, endpoint.rejection_reason, endpoint.copy_error)
+        assert status is (True if split else None), (role, sid, handoff.reason)
         actual.append(_collect(worker, events, free, sid, owner=owner))
     output.write_text(json.dumps((baseline, actual)))
 
 
 def _run_pair(tmp_path, devices, build):
     ctx = mp.get_context("spawn")
-    pairs = [ctx.Pipe() for _ in CASES]
+    pairs = [socket.socketpair() for _ in CASES]
     children = []
-    for role, gpu, pipes in zip(("P", "D"), devices, zip(*pairs), strict=True):
-        children.append(ctx.Process(name=role, target=_run_worker, args=(role, gpu, pipes, tmp_path / role, build)))
+    for role, gpu, ends in zip(("P", "D"), devices, zip(*pairs), strict=True):
+        children.append(ctx.Process(name=role, target=_run_worker, args=(role, gpu, ends, tmp_path / role, build)))
     deadline = monotonic() + TIMEOUT
     with workers(*children, close=chain.from_iterable(pairs)):
         wait_workers(children, deadline)

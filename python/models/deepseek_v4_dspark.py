@@ -313,13 +313,12 @@ class DeepseekV4DSpark(nn.Module, DSparkForwardProtocol):
         return output_ids, logits, confidence
 
     @torch.no_grad()
-    def load_weights(self, weights, parent, mp_load_progress=None) -> None:
+    def load_weights(self, weights, parent) -> None:
         mapping = DeepseekV4DSparkMapping(parent, self)
         run_weight_loader(
             self,
             weights,
             mapping.weight_rules(),
-            mp_load_progress,
             pp_idx_offset=2,
             start_layer=0,
             ctx=mapping.load_context(weights),

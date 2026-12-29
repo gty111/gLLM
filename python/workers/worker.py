@@ -13,13 +13,15 @@ import os
 import sys
 import time
 import traceback
-from typing import TYPE_CHECKING, List, Optional, Union
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 import torch.distributed as dist
 from logger import logger
 
-from gllm.distributed import comm, wire
+from gllm._worker import Links, connect
+from gllm.distributed import wire
 from gllm.distributed.parallel_state import (
     dp_all_gather_rows,
     get_pp_group,
@@ -32,6 +34,8 @@ from gllm.distributed.parallel_state import (
     is_dp_attn,
     is_first_pp_rank,
     is_last_pp_rank,
+    recv_object,
+    send_object,
     warmup_pp_communicators,
 )
 from gllm.runtime.config import EngineConfig
@@ -40,63 +44,66 @@ from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
 
 if TYPE_CHECKING:
-    from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
+    from gllm.runtime.overlap_runner import OverlapModelRunner
+
+
+@dataclass
+class Launch:
+    """How the front end starts one worker (``rust/protocol/src/launch.rs``);
+    the defaults describe the only rank of an engine without one."""
+
+    engine: EngineConfig
+    rank: int = 0
+    local_rank: int = 0
+    pp_rank: int = 0
+    dp_rank: int = 0
+    tp_rank: int = 0
+    # The address other nodes reach this node's workers at.
+    node_addr: Optional[str] = None
+    ipc_prefix: str = ""
+    # Path of the front end's media arena.
+    media_arena: Optional[str] = None
+    # Inherited listening socket on the rendezvous port (rank 0 only).
+    master_fd: Optional[int] = None
+
+    @classmethod
+    def from_json(cls, text: str) -> "Launch":
+        fields = json.loads(text)
+        return cls(engine=EngineConfig.resolved(fields.pop("engine")), **fields)
 
 
 class Worker(TorchProfilerMixin):
-    # Path of the front end's media arena (set by ``gllm.engine.llm.build_worker``).
-    media_arena = None
     # Encoder disaggregation on an LM node: this rank's NIXL receiver over the
     # cache arena (every first-stage TP rank), and the control plane (TP0).
     _disagg_recv = None
     _control_plane = None
 
-    def __init__(
-        self,
-        config: EngineConfig,
-        model_runner: Union["ModelRunner", "OverlapModelRunner"],
-        local_rank,
-        pp_rank,
-        tp_rank,
-        socket_paths,
-        host_addr,
-        mp_alive,
-        mp_load_progress,
-    ):
+    def __init__(self, launch: Launch, model_runner: "OverlapModelRunner",
+                 on_ready: Callable[[], None] = lambda: None):
+        config = launch.engine
+        self.launch_info = launch
         self.config = config
         self.model_runner = model_runner
-        self.local_rank = local_rank
-        self.pp_rank = pp_rank
-        self.tp_rank = tp_rank
+        self.on_ready = on_ready
+        self.local_rank = launch.local_rank
+        self.pp_rank = launch.pp_rank
+        self.dp_rank = launch.dp_rank
+        self.tp_rank = launch.tp_rank
         self.pp_size = config.pp_size
+        self.dp_size = config.dp_size
         self.tp_size = config.tp_size
-        self.use_ep = config.use_ep
-        self.master_addr = config.master_addr
-        self.master_port = config.master_port
-        self.socket_paths = socket_paths
-        self.host_addr = host_addr
-        self.mp_alive = mp_alive
-        self.mp_load_progress = mp_load_progress
-        self.assigned_layers = config.assigned_layers
         self.schedule_method = config.schedule_method
-        self.use_mla = model_runner.model_loader.use_mla
-        # Encoder-disaggregation config (gllm.disagg.config.DisaggConfig),
-        # pickled here from the parent across the spawn boundary; ``None`` on the
-        # monolith path.
-        self.disagg_config = config.disagg_config
         self.init_profiler_state()
 
     def init_logger(self):
         from gllm.runtime.model_loader import quiet_hub_logging
 
         quiet_hub_logging()
-        tp_ep_log = "TP" if not self.use_ep or self.tp_size == 1 else "TP/EP"
-        dp_size = getattr(self, "dp_size", 1)
-        dp_rank = getattr(self, "dp_rank", 0)
-        if dp_size > 1:
+        tp_ep_log = "TP" if not self.config.use_ep or self.tp_size == 1 else "TP/EP"
+        if self.dp_size > 1:
             # DP replicas keep gLLM rank 0 (only EP uses the NCCL group), so
             # label them by DP rank to keep per-replica logs distinguishable.
-            worker_id = f"DP{dp_rank}"
+            worker_id = f"DP{self.dp_rank}"
         else:
             worker_id = f"Worker{self.pp_rank*self.tp_size+self.tp_rank}"
         formatter = logging.Formatter(
@@ -108,17 +115,15 @@ class Worker(TorchProfilerMixin):
             handler.setFormatter(formatter)
 
     def init(self):
-        # DP-attention bookkeeping (set as attributes by the engine's
-        # build_worker; default to the single-replica case for any other
-        # construction path).
         from gllm.distributed.parallel_state import (
             init_dp_ep,
             init_ragged_collectives,
             set_dp_info,
         )
 
-        self.dp_rank = getattr(self, "dp_rank", 0)
-        self.dp_size = getattr(self, "dp_size", 1)
+        config = self.config
+        rendezvous = (
+            config.master_addr, config.master_port, config.assigned_layers, self.launch_info.master_fd)
         if self.dp_size > 1:
             # (PP x) DP-attention + Expert-Parallel (EP = dp_size * tp_size).
             # Forms the world NCCL group with TP subgroups (attention within a
@@ -132,30 +137,26 @@ class Worker(TorchProfilerMixin):
                 self.pp_rank,
                 self.dp_rank,
                 self.tp_rank,
-                self.use_ep,
+                config.use_ep,
                 self.local_rank,
-                self.master_addr,
-                self.master_port,
-                self.assigned_layers,
+                *rendezvous,
             )
             self.init_logger()
         else:
             # Record local_rank in parallel state: the pp=tp=1 path skips init_dist,
             # so without this every process reports get_local_rank()==0 and
-            # collides on the weight-load progress slot.
+            # draws the weight-load progress bar.
             set_dp_info(self.dp_rank, self.dp_size, local_rank=self.local_rank)
             self.init_logger()
             if self.pp_size > 1 or self.tp_size > 1:
                 init_dist(
                     self.pp_size,
                     self.tp_size,
-                    self.use_ep,
+                    config.use_ep,
                     self.local_rank,
                     self.pp_rank,
                     self.tp_rank,
-                    self.master_addr,
-                    self.master_port,
-                    self.assigned_layers,
+                    *rendezvous,
                 )
         self.rank = get_rank()
         torch.cuda.set_device(f"cuda:{self.local_rank}")
@@ -189,7 +190,7 @@ class Worker(TorchProfilerMixin):
 
         # Before the model runner sizes the cache from the free memory.
         warmup_pp_communicators()
-        self.model_runner.init(self.mp_load_progress)
+        self.model_runner.init()
         self.hidden_size = self.model_runner.hidden_size
         self.ret_residual = self.model_runner.model.ret_residual
 
@@ -197,10 +198,10 @@ class Worker(TorchProfilerMixin):
 
         self._maybe_init_disagg()
 
-        if self.media_arena:
-            wire.map_media_arena(self.media_arena)
+        if self.launch_info.media_arena:
+            wire.map_media_arena(self.launch_info.media_arena)
 
-        self.mp_alive[self.local_rank] = 1
+        self.on_ready()
 
         if is_last_pp_rank() or self._is_driver():
             # Only now: it holds the GIL about half of its 1-2 s, which would
@@ -209,31 +210,25 @@ class Worker(TorchProfilerMixin):
 
         logger.info(f"Initialization complete")
 
-    def _connect(self) -> comm.Links:
-        return comm.connect(
-            self.host_addr, self.config.launch_mode, self.master_addr, *self.socket_paths,
-            dp_rank=self.dp_rank, dp_size=self.dp_size,
-        )
+    def _connect(self) -> Links:
+        exchange = (send_object, recv_object) if self.config.nnodes > 1 else None
+        return connect(self.launch_info, exchange)
 
     def _maybe_init_disagg(self):
         """Bring up the LM-side disagg state on every PP0 TP rank.
 
-        Gated by ``disagg_config.is_lm`` (the entrypoint builds the config; see
-        ``gllm.disagg.config.DisaggConfig``). Each PP0 TP rank builds a
+        Each PP0 TP rank builds a
         :class:`DisaggReceiver` (its arena registered with NIXL); the per-rank NIXL
         handshakes are gathered to TP0, which additionally starts the control
         plane. TP>1 is supported natively: the encoder multi-writes the full
         embedding into every rank's arena, and the worker loop fans the
         control plane's decisions out with the input.
         """
-        cfg = self.disagg_config
-        if cfg is None or not cfg.is_lm:
-            return
-        if not is_first_pp_rank():
+        if not self.config.receives_embeddings or not is_first_pp_rank():
             return
         from gllm.disagg.lm_manager import DisaggReceiver, start_control_plane
 
-        lm_id = cfg.lm_id if cfg.lm_id is not None else "lm0"
+        lm_id = "lm0"
 
         if sleep_mode.sleep_mode_enabled():
             # UCX's registration cache keeps GPU-direct RDMA registrations --
@@ -253,7 +248,7 @@ class Worker(TorchProfilerMixin):
             self.model_runner,
             lm_id=lm_id,
             tp_rank=self.tp_rank,
-            nixl_backend=cfg.nixl_backend,
+            nixl_backend=self.config.nixl_backend,
         )
         recv.setup()
         self._disagg_recv = recv
@@ -274,7 +269,7 @@ class Worker(TorchProfilerMixin):
 
         if self.tp_rank == 0:
             self._control_plane = start_control_plane(
-                self.model_runner, recv, rank_handshakes, lm_id, cfg)
+                self.model_runner, recv, rank_handshakes, lm_id)
 
     def _init_role_state(self):
         """Set up what this rank's pipeline stage needs, before it serves."""
@@ -438,9 +433,8 @@ class Worker(TorchProfilerMixin):
         # collective ``dist.destroy_process_group()``. Ranks receive SIGINT at
         # slightly different points (some mid-collective), so a coordinated
         # destroy can block forever inside NCCL waiting on a rank that already
-        # left. Signal the watchdog and hard-exit; the OS reclaims CUDA/NCCL.
+        # left. Hard-exit; the OS reclaims CUDA/NCCL.
         logger.info("Exit")
-        self.mp_alive[self.local_rank] = -1
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(0)
@@ -448,16 +442,15 @@ class Worker(TorchProfilerMixin):
     def handle_exception(self, e):
         logger.error(e)
         traceback.print_exc()
-        # Signal the parent watchdog FIRST, then hard-exit. Do NOT call
+        # Hard-exit. Do NOT call
         # ``dist.destroy_process_group()`` on the crash path: it is a COLLECTIVE
         # op that needs every rank to participate, but a crashed rank means the
         # group is already unhealthy -- the other ranks are still blocked in the
         # in-flight NCCL collective (e.g. forward's all-reduce) and will never
         # join the destroy, so ``destroy_process_group`` would block forever
         # inside NCCL. ``os._exit`` skips atexit/GC and lets the OS reclaim the
-        # CUDA context / NCCL fds / memory immediately; the parent's
-        # ``mp_alive == -1`` watchdog then tears down the rest of the group.
-        self.mp_alive[self.local_rank] = -1
+        # CUDA context / NCCL fds / memory immediately; the front
+        # end sees the exit and tears down the rest of the group.
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(1)

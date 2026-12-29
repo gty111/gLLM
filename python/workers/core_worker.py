@@ -55,7 +55,6 @@ from gllm.distributed.parallel_state import (
     is_last_pp_rank,
     is_output_rank,
 )
-from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.dp_step import ReplicaStep
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
@@ -206,10 +205,6 @@ class CoreWorker(Worker):
         self._page_tables = tables
         # Later stages follow the plans.
         self._pipelined = pp > 1
-        # Sampled tokens by request slot; replaces the runner's future map.
-        mr.future_map = LastTokens(
-            mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
-        )
         self._launched: deque = deque()
         # Pinned and device copies of the plans in flight.
         self._staging = PlanStaging(mr.forward_stream.device)
@@ -422,11 +417,11 @@ class CoreWorker(Worker):
             mr.mtp_begin_iter(None)
         step = self._upload(plan)
         mr.input_data.stage_plan(seqs, plan, step, num_decodes=num_decode)
-        mr.future_map.set_rows_device(plan.view("req").tolist(), step.slots, mr.forward_stream)
+        mr.last_tokens.set_rows(plan.view("req").tolist(), step.slots, mr.forward_stream)
         self._prepare_input()
-        copy_done, batch_size, _, buf_idx, lp_k = mr.run_batch_async(dp)
+        copy_done, buf_idx, lp_k = mr.run_batch_async(dp)
         return _Launched(
-            plan.step, copy_done, batch_size, buf_idx, lp_k, seqs,
+            plan.step, copy_done, len(seqs), buf_idx, lp_k, seqs,
             plan.view("samples").tolist(), *self._row_logprobs(plan),
         )
 
@@ -443,7 +438,6 @@ class CoreWorker(Worker):
         """A verify step for the decode prefix, with any prefill rows fused."""
         mr = self.model_runner
         mr._mtp_dp = dp
-        decode, prefill = seqs[:num_decode], seqs[num_decode:]
         default_stream = torch.cuda.current_stream()
         forward_stream = mr.forward_stream
         with torch.cuda.stream(forward_stream):
@@ -451,17 +445,13 @@ class CoreWorker(Worker):
             mr._mtp_staged_step = (plan, self._upload(plan))
             if plan["chain"]:
                 mr.mtp_async_remap(num_decode)
-            if prefill:
-                completion = mr.step_once_mtp_mixed(decode, prefill)
-            else:
-                mr.prepare_input_mtp(decode)
-                completion = mr.step_once_mtp_async()
+            completion = mr.step_once_mtp(seqs, num_decode)
             # A plain step that follows reads each row's last committed token.
             mr.mtp_publish_last_tokens()
             mr._mtp_staged_step = mr._mtp_dp = None
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
-            *self._row_logprobs(plan), completion=completion, decode=decode,
+            *self._row_logprobs(plan), completion=completion, decode=seqs[:num_decode],
             seq_ids=tuple(plan.view("seq").tolist()),
         )
 
@@ -551,9 +541,6 @@ class CoreWorker(Worker):
     def _init_follower(self) -> None:
         mr = self.model_runner
         self._init_state(mr.memory_manager)
-        mr.future_map = LastTokens(
-            mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
-        )
         # Rows of the device page table are the first stage's core's.
         self._page_tables = mr.input_data.page_tables
         self._staging = PlanStaging(mr.forward_stream.device)
@@ -579,10 +566,10 @@ class CoreWorker(Worker):
             copy_done, buf_idx, lp_k = mr.run_ahead(seqs, plan, step, dp)
         else:
             mr.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
-            mr.future_map.set_rows_device(
+            mr.last_tokens.set_rows(
                 plan.view("req").tolist(), step.slots, mr.forward_stream)
             self._prepare_input()
-            copy_done, _, _, buf_idx, lp_k = mr.run_batch_async(dp)
+            copy_done, buf_idx, lp_k = mr.run_batch_async(dp)
         self._in_flight.append(copy_done)
         report = None
         tops, prompt_tops = plan.view("logprobs"), plan.view("prompt_logprobs")

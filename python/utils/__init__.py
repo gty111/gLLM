@@ -60,9 +60,10 @@ def get_lock(model_name_or_path: Union[str, Path], cache_dir: Optional[str] = No
     return lock
 
 
-def get_model_load_pbar(num_totals):
+def get_model_load_pbar(num_totals, show=True):
     return tqdm.tqdm(
         total=num_totals,
+        disable=not show,
         ncols=100,
         bar_format="Loading model weights: {l_bar}{bar}{r_bar}",
     )

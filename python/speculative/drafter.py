@@ -16,7 +16,7 @@ target's own MTP head) and :class:`gllm.speculative.dspark_drafter.DSparkDrafter
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional
+from typing import Callable, List, Optional
 
 import torch
 
@@ -27,20 +27,19 @@ from gllm.runtime.graph_capture import GraphBuckets
 
 @dataclass
 class DraftRequest:
-    """One draft step over the ``nd`` decode rows of a speculative batch."""
+    """One draft step over the decode rows ``seqs`` of a speculative batch."""
 
     seqs: list
-    ctx_lens: List[int]
-    # Host token ids after each row's cached context; placeholders when the
-    # predecessor's tokens are still on the device (``x1_is_gpu``).
-    x1: List[int]
-    x1_tokens: Any  # what the caller passed: a host list or a device tensor
-    x1_gpu: torch.Tensor
-    x1_is_gpu: bool
-    # Target hidden state that predicted ``x1`` (relay seed), ``[nd, H]``.
+    # Each row's uncached last token ``[nd]`` and the target hidden state that
+    # predicted it ``[nd, H]``.
+    x1: torch.Tensor
     hidden: torch.Tensor
     k: int
-    nd: int
+    # Each row's cached tokens: on the host an upper bound while a step is in
+    # flight, on the device ``[nd]`` exact. Only drafts outside a graph read
+    # them, which never follow a step in flight.
+    ctx_lens: List[int] = ()
+    contexts: Optional[torch.Tensor] = None
     sampled: bool = False
     # TP-synchronized generator of this step (sampled requests only).
     gen: Optional[torch.Generator] = None
@@ -56,11 +55,10 @@ class DraftRequest:
 
 @dataclass
 class DraftResult:
-    """Drafts on the device (graph paths) or on the host (eager fallbacks),
-    plus the proposal distribution for sampled requests."""
+    """Drafts ``[nd, k]`` on the device, and the distribution they were drawn
+    from for sampled requests."""
 
-    drafts_gpu: Optional[torch.Tensor] = None
-    drafts: Optional[List[List[int]]] = None
+    drafts: torch.Tensor
     q: Optional[ProposalDist] = None
 
 

@@ -15,8 +15,6 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 
 import tqdm
 
-from gllm.entrypoints import cli_args
-
 
 @dataclass
 class GenerateOutput:
@@ -54,9 +52,10 @@ def _sampling(**kwargs) -> dict:
 class LLM:
     """Offline engine.
 
-    ``engine_kwargs`` are the engine arguments of ``gllm-frontend ... --``
-    with underscores (``tp_size`` for ``--tp``, ``pp_size`` for ``--pp``);
-    ones left out keep the server's defaults.
+    ``engine_kwargs`` are the fields of Rust's ``EngineConfig``: the engine
+    arguments of ``gllm-frontend ... --`` with underscores, and ``tp_size``,
+    ``pp_size``, ``dp_size`` and ``use_ep`` for ``--tp``, ``--pp``, ``--dp``
+    and ``--enable-ep``. Ones left out keep the server's defaults.
     """
 
     def __init__(
@@ -71,11 +70,10 @@ class LLM:
     ):
         from gllm._frontend import Engine
 
-        argv = cli_args.engine_argv(**engine_kwargs)
         self.model_path = model_path
         self._engine = Engine(
-            model_path,
-            argv,
+            str(model_path),
+            json.dumps(engine_kwargs),
             python=sys.executable,
             tool_call_parser=tool_call_parser,
             reasoning_parser=reasoning_parser,

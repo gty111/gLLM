@@ -2,24 +2,70 @@
 
 A prefill worker (P) computes one prompt and its first token, a decode worker
 (D) takes over the prompt's KV and generates the rest. Each serves one request
-at a time, without the online loop: the caller hands over requests and pipes,
+at a time, without the online loop: the caller hands over requests and sockets,
 and gets the front end's encoded messages through ``emit``.
 """
 
+import os
+from functools import partial
+from hashlib import sha256
 from typing import Callable, Optional
+from uuid import uuid4
 
-from gllm.disagg.pd_manager import PDManager
-from gllm.distributed.comm import Links
+import torch
+
+from gllm._worker import Handoff, KvTransfer, Links
 from gllm.distributed.parallel_state import get_world_size
-from gllm.transfer.pd_connector import PDConnector, compatibility_id
+from gllm.transfer.nixl_transfer import NixlEndpoint
 from gllm.workers.core_worker import CoreWorker
+from gllm.workers.worker import Launch
+
+
+def compatibility_id(runner) -> str:
+    """Hash what decides whether a peer can use this worker's KV: the model,
+    its dtype and the KV layout (layers, heads, page size, cache dtype).
+
+    The weights are named, not read: hashing them would cost every start a
+    pass over the checkpoint. Different weights under one name go unnoticed.
+    """
+    model = str(runner.model_path)
+    if os.path.isdir(model):
+        model = os.path.realpath(model)
+    mm = runner.memory_manager
+    factors = (model, str(mm.dtype), mm.segment.cache.layout.tensors)
+    return sha256(repr(factors).encode()).hexdigest()
+
+
+def kv_transfer(runner) -> KvTransfer:
+    """Register the worker's cache arena with NIXL and describe its KV pages."""
+    segment = runner.memory_manager.segment
+    if tuple(bank.name for bank in segment.cache.layout.tensors) != ("key", "value"):
+        raise ValueError("KV handoff requires plain GQA key and value banks")
+    arena = segment.cache.arena.mapped
+    endpoint = NixlEndpoint(f"pd-{uuid4().hex}")
+    region = endpoint.register(arena)
+    # Layers are strided across pages; the rows of one page are dense.
+    banks = segment.k_cache + segment.v_cache
+    assert all(bank[0].is_contiguous() for bank in banks)
+    return KvTransfer(
+        endpoint,
+        partial(torch.cuda.synchronize, arena.device) if arena.is_cuda else lambda: None,
+        base=region.base_addr,
+        length=region.length,
+        device=region.dev_id,
+        page_stride=banks[0].stride(0) * banks[0].element_size(),
+        num_pages=segment.cache.num_slots,
+        banks=[(bank.data_ptr() - region.base_addr, bank[0, 0].nbytes) for bank in banks],
+        max_len=runner.model_max_length,
+        compatibility=compatibility_id(runner),
+    )
 
 
 class PDWorker(CoreWorker):
     """A single-rank worker driven by its caller, one handoff at a time."""
 
     def __init__(self, config, model_runner, emit: Callable[[bytes], None]):
-        super().__init__(config, model_runner, 0, 0, 0, None, None, [0], None)
+        super().__init__(Launch(config), model_runner)
         self.emit = emit
 
     def _connect(self) -> Links:
@@ -36,8 +82,7 @@ class PDWorker(CoreWorker):
             raise ValueError("PD handoff requires a dedicated plain GQA worker")
         if mr.model_loader.load_format != "auto":
             raise ValueError("PD requires checkpoint weights, not dummy loading")
-        self.connector = PDConnector(mm.segment)
-        self.compatibility = compatibility_id(mr)
+        self.kv = kv_transfer(mr)
 
     def _publish(self) -> None:
         """Hand out what the last tick left: releases, then the output."""
@@ -52,48 +97,38 @@ class PDWorker(CoreWorker):
         self.core.tick(self)
         self._publish()
 
-    def _check_budget(self, prompt_len: int, output_len: int) -> None:
-        # The budget is already resolved, but each worker has its own limit.
-        if output_len <= 0 or prompt_len + output_len > self.model_runner.model_max_length:
-            raise ValueError("PD requires a positive output budget within the context window")
-
-    def prefill(self, manager: PDManager, req=None) -> Optional[bool]:
+    def prefill(self, handoff: Handoff, req=None) -> Optional[bool]:
         """P: run a fresh request (``gllm._worker.Request``), or retry a
         definitive refusal without one.
 
-        ``None`` when the request finished here, ``False`` when D refused it
-        and ``True`` when D took over. An unknown outcome raises and leaves
-        the core pinned.
+        ``None`` when the request finished here, ``False`` when it was
+        refused (see ``handoff.reason``) and ``True`` when D took over. An
+        unknown outcome raises and leaves the core pinned.
         """
         if req is not None:
-            self._check_budget(len(req), req.output_len)
-            manager.check_available()
+            # The budget is already resolved.
+            if req.output_len <= 0 or len(req) + req.output_len > self.model_runner.model_max_length:
+                raise ValueError("PD requires a positive output budget within the context window")
+            if handoff.used:
+                raise RuntimeError("a handoff takes a fresh socket pair per attempt")
             self.core.add_pd_prefill(req)
             while self.core.pd_ready() is None:
                 self._step()
                 if self.core.idle():
-                    manager.finish_on_source()
+                    handoff.finish(self.kv)
                     return None
-        ticket = self.core.pd_ready()
-        if ticket is None:
-            raise RuntimeError("no retryable prefill")
-        committed = manager.transfer(self.core, ticket, self.connector.write, compatibility=self.compatibility)
+        committed = handoff.send(self.core, self.kv)
         self._publish()  # P's slot, released only by the ACK
         return committed
 
-    def decode(self, manager: PDManager) -> Optional[bool]:
+    def decode(self, handoff: Handoff) -> Optional[bool]:
         """D: take over a request and generate its output.
 
         ``True`` once D committed the handoff; generation errors are in the
         output. The ACK precedes the output, so a failure after the commit
         must not trigger a replay.
         """
-        def validate(prompt):
-            if prompt.compatibility != self.compatibility:
-                raise ValueError("incompatible model or KV layout")
-            self._check_budget(prompt.prompt_len, prompt.output_len)
-
-        committed = manager.receive(self.core, self.connector.reserve, validate=validate)
+        committed = handoff.receive(self.core, self.kv)
         if committed:
             self._publish()  # the first token, before any decode step
             while not self.core.idle():
@@ -110,17 +145,15 @@ def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
     if config.load_format != "auto":
         raise ValueError("offline PD requires checkpoint weights, not dummy loading")
     if (config.tp_size, config.pp_size, config.dp_size) != (1, 1, 1) or (
-        config.enable_prefix_caching or config.disagg_config is not None
+        config.enable_prefix_caching or config.skip_visual
         or config.mtp_enabled or config.speculative_backend != "none"
     ):
         raise ValueError("offline PD requires single rank, no prefix cache or speculation")
 
-    import torch
-
     if torch.cuda.device_count() != 1:
         raise ValueError("expose exactly one CUDA device per offline PD worker")
 
-    from gllm.runtime.model_runner import OverlapModelRunner
+    from gllm.runtime.overlap_runner import OverlapModelRunner
 
     worker = PDWorker(config, OverlapModelRunner(config), emit)
     worker.init()

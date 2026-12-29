@@ -198,6 +198,10 @@ class MtpGpuPrep:
                 rows[:, RowField.TABLE], rows[:, RowField.PAGES], self._d_pt[:bucket]
             )
 
+    def staged_for(self, epoch: int) -> bool:
+        """Whether the rows of MTP step ``epoch`` are laid out."""
+        return self._staged[0] == epoch
+
     def push_padding(self, bucket: int, dummy_page: int) -> None:
         """Lay out ``bucket`` padding rows and no request's."""
         self._staged = (-1, -1)

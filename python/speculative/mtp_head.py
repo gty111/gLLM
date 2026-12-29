@@ -60,14 +60,11 @@ class MtpHeadDrafter(Drafter):
         if graph is None:
             mode = dict(sampled=req.sampled,
                         penalized=getattr(r, "_mtp_penalties", None) is not None)
-            bucket = self.graphs(**mode).bucket_for(req.nd)
+            bucket = self.graphs(**mode).bucket_for(len(req.seqs))
             graph = None if bucket is None else DraftGraph(bucket, **mode)
         if graph is not None:
             return self._chain_graph(req, graph)
-        return self._chain_eager(
-            req.seqs, req.ctx_lens, req.x1, req.hidden, req.k, req.nd,
-            gen=req.gen if req.sampled else None,
-        )
+        return self._chain_eager(req)
 
     # The head is a full-attention decoder layer that owns one KV layer
     # (``kv_layer_id == num_kv_layers``) of the SHARED paged arena and attends
@@ -253,45 +250,36 @@ class MtpHeadDrafter(Drafter):
 
     # Draft chains
     @torch.inference_mode()
-    def _chain_eager(
-        self, decode_seqs, ctx_lens, x1, hidden, k, nd, gen=None
-    ) -> DraftResult:
+    def _chain_eager(self, req: DraftRequest) -> DraftResult:
         """Eager k-step MTP draft chain (fallback / graph-disabled path).
-
-        One per-step D2H (``.tolist()``) instead of a ``.item()`` per token --
-        unavoidable in the eager path since the next step's positions/slots are
-        rebuilt from python token_ids each step.
 
         Two modes, differing only in how each step's draft token is picked (the
         ``sample_step`` closure below; the seq-state advance, ``prepare_input``,
         ``mtp.forward`` and penalty application are shared):
 
-        * **greedy** (``gen=None``): argmax.
-        * **sampled** (``gen`` given, rejection mode): draws each draft token
+        * **greedy**: argmax.
+        * **sampled** (rejection mode): draws each draft token
           from the per-seq transformed distribution ``q`` and records that ``q``
           so the accept step can compute ``min(1, p/q)`` and the residual
           ``(p-q)+``.
         """
         r = self.runner
         mtp = r.model.mtp
-        dev = hidden.device
-        drafts_cols = [[] for _ in range(nd)]
-        tok = torch.tensor(x1, device=dev, dtype=torch.int64)
-        cur_hidden = hidden
-        sampled = gen is not None
+        nd, k = len(req.seqs), req.k
+        tok, cur_hidden, drafts = req.x1, req.hidden, []
         q = None
         penalties = getattr(r, "_mtp_penalties", None)
         penalty_history = penalties.history.clone() if penalties is not None else None
 
-        if not sampled:
+        if not req.sampled:
             def sample_step(logits):
                 return logits.argmax(dim=-1).to(torch.int64)
         else:
             params = r._mtp_sample_params(nd)
-            q = ProposalDist.zeros(nd, k, r.memory_manager.vocab_size, hidden.dtype, dev)
+            q = ProposalDist.zeros(nd, k, r.memory_manager.vocab_size, cur_hidden.dtype, tok.device)
 
             def sample_step(logits):
-                return r._mtp_bcast_tp(q.draw(j, logits, *params, generator=gen))
+                return r._mtp_bcast_tp(q.draw(j, logits, *params, generator=req.gen))
 
         # The draft rows read and write KV through the requests' own rows,
         # which the step's plan names, and cover its verify window.
@@ -299,10 +287,10 @@ class MtpHeadDrafter(Drafter):
         for j in range(k):
             # One query per request at its shifted draft position. That
             # position can lie inside a request's prompt on its first decode,
-            # so the decode partition is the caller's, not re-inferred.
-            r.input_data.stage_sequences(decode_seqs, (
-                [ctx_lens[i] + j + MTP_DRAFT_POS_OFFSET for i in range(nd)],
-                [[x1[i] if j == 0 else drafts_cols[i][-1]] for i in range(nd)],
+            # so the decode partition is the caller's, not re-inferred. The
+            # head takes its token directly; the rows hold a placeholder.
+            r.input_data.stage_sequences(req.seqs, (
+                [ctx + j + MTP_DRAFT_POS_OFFSET for ctx in req.ctx_lens], [[1]] * nd,
             ), num_decodes=nd, layout=layout)
             r.prepare_input()
             # ``mtp.forward`` reaches the same attention backend as an ordinary
@@ -321,11 +309,9 @@ class MtpHeadDrafter(Drafter):
             # the SAME token into the next draft forward (multinomial isn't
             # TP-deterministic).
             tok = sample_step(logits)
-            tok_cpu = tok.tolist()
-            for i in range(nd):
-                drafts_cols[i].append(tok_cpu[i])
+            drafts.append(tok)
             cur_hidden = out_hidden
-        return DraftResult(drafts=drafts_cols, q=q)
+        return DraftResult(torch.stack(drafts, dim=1), q)
 
     @torch.inference_mode()
     def join_chain(self, graph: DraftGraph) -> None:
@@ -338,9 +324,8 @@ class MtpHeadDrafter(Drafter):
 
         r._mtp_penalties = None
         self._chain_graph(DraftRequest(
-            seqs=[], ctx_lens=[], x1=[], x1_tokens=None, x1_gpu=self._d_tok[:0],
-            x1_is_gpu=True, hidden=self._d_hidden[:0], k=r.speculative_num_draft_tokens,
-            nd=0, prepare=prepare,
+            seqs=[], x1=self._d_tok[:0], hidden=self._d_hidden[:0],
+            k=r.speculative_num_draft_tokens, prepare=prepare,
             sampling=(self._d_temp[:0], self._d_topk[:0], self._d_topp[:0]),
         ), graph)
 
@@ -369,11 +354,10 @@ class MtpHeadDrafter(Drafter):
           token lists.
 
         KV pages for the whole speculative window were pre-allocated once by
-        ``_mtp_decode``, so the page tables are frozen for this step.
+        the engine core, so the page tables are frozen for this step.
         """
         r = self.runner
-        decode_seqs, x1, hidden = req.seqs, req.x1_tokens, req.hidden
-        k, nd = req.k, req.nd
+        decode_seqs, k, nd = req.seqs, req.k, len(req.seqs)
         bucket, sampled, penalized = graph
         if penalized:
             self._stage_penalties(getattr(r, "_mtp_penalties", None), nd, bucket)
@@ -382,15 +366,13 @@ class MtpHeadDrafter(Drafter):
         # graph reads these exact buffers). Padded rows [nd:bucket] are written
         # as dummy rows by the GPU prep (no throwaway records).
         gp = (req.prepare(bucket) if req.prepare is not None
-              else r._mtp_gpu_prep_batch(decode_seqs, x1, bucket))
+              else r._mtp_gpu_prep_batch(decode_seqs, bucket))
         gp.prepare_draft(self.input, decode_seqs)
         self._d_nd = bucket
-        # x1 already sits in the staged metadata on the device -> D2D copy
-        # instead of another pageable H2D of the host ``x1`` list.
-        self._d_tok[:nd].copy_(gp.x1_gpu(nd))
+        self._d_tok[:nd].copy_(req.x1)
         if bucket > nd:
             self._d_tok[nd:bucket].zero_()
-        self._d_hidden[:nd].copy_(hidden)
+        self._d_hidden[:nd].copy_(req.hidden)
         if bucket > nd:
             self._d_hidden[nd:bucket].zero_()
         if sampled:
@@ -410,10 +392,9 @@ class MtpHeadDrafter(Drafter):
         # them here would wait for the chain and break launch-current /
         # collect-previous overlap before target verification.
         self.graphs(sampled=sampled, penalized=penalized)[bucket].replay()
-        drafts_gpu = self._d_drafts[:nd, :k]
-        # The accept reads q's views later on the same stream, before the next
+        # The accept reads these views later on the same stream, before the next
         # chain overwrites them.
-        return DraftResult(drafts_gpu=drafts_gpu, q=self._d_q.rows(0, nd, k) if req.sampled else None)
+        return DraftResult(self._d_drafts[:nd, :k], self._d_q.rows(0, nd, k) if req.sampled else None)
 
     def _chain_steps(self, bucket, k, step):
         """Run ``step(j)`` for the k draft positions, advancing the static
@@ -490,14 +471,13 @@ class MtpHeadDrafter(Drafter):
         # Sampled-draft (rejection sampling) static buffers: per-seq sampling
         # params + the drawn q distribution the accept step reads. The sampled
         # draft is one k-step graph like greedy, so q gets one slot per step.
-        if r._mtp_can_sample:
-            V = r.memory_manager.vocab_size
-            S = r.speculative_num_draft_tokens
-            self._d_temp = torch.ones(B, dtype=torch.float32, device=dev)
-            self._d_topk = torch.full((B,), V, dtype=torch.int32, device=dev)
-            self._d_topp = torch.ones((B,), dtype=torch.float32, device=dev)
-            # The only large buffer: ``B * S`` vocabulary rows.
-            self._d_q = ProposalDist.zeros(B, S, V, dt, dev)
+        V = r.memory_manager.vocab_size
+        S = r.speculative_num_draft_tokens
+        self._d_temp = torch.ones(B, dtype=torch.float32, device=dev)
+        self._d_topk = torch.full((B,), V, dtype=torch.int32, device=dev)
+        self._d_topp = torch.ones((B,), dtype=torch.float32, device=dev)
+        # The only large buffer: ``B * S`` vocabulary rows.
+        self._d_q = ProposalDist.zeros(B, S, V, dt, dev)
         self.input = InputData(
             max_running_seqs=r.max_running_seqs,
             max_seq_length=r.model_max_length,
@@ -518,9 +498,7 @@ class MtpHeadDrafter(Drafter):
         if not r._mtp_draft_graph:
             return
         self._ensure_buffers()
-        steps = {False: self._step_forward}
-        if r._mtp_can_sample:
-            steps[True] = self._step_forward_sampled
+        steps = {False: self._step_forward, True: self._step_forward_sampled}
         for bucket in capture_sizes_progress("MTP draft", r.capture_sizes):
             seqs, rows = r.create_dummy_seqs(bucket)
             self._d_nd = bucket

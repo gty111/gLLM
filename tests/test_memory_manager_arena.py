@@ -272,7 +272,7 @@ def _segment_reads(manager, layout):
         # DeepSeek V3.2 (DSA): MLA latent, index keys and their FP8 copy.
         (dict(num_layers=4, page_size=64, kv_head_num=1, kv_head_dim=576, use_mla=True,
               index_head_dim=128, index_key_fp8=True, qk_rope_head_dim=64),
-         {"mla", "index_key", "index_key_fp8"}),
+         {"mla", "index_key", "index_key_fp8", "layer_row_pad"}),
     ],
 )
 def test_kv_entry_holds_only_banks_the_model_reads(kwargs, banks):

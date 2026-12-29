@@ -6,8 +6,6 @@ sampler consumes its previous *authoritative* GPU token, not the scheduler's
 potentially lagging overlap placeholders.
 """
 
-import json
-import re
 import sys
 import threading
 import time
@@ -19,110 +17,6 @@ from weakref import WeakKeyDictionary
 
 import torch
 from logger import logger
-
-
-def normalize_format(fmt):
-    """Return a JSON schema string, rejecting constraints we cannot enforce."""
-    if hasattr(fmt, "model_dump"):
-        fmt = fmt.model_dump(by_alias=True, exclude_none=True)
-    if fmt is None or fmt == {"type": "text"}:
-        return None
-    if not isinstance(fmt, dict):
-        raise ValueError("Output format must be an object.")
-    kind = fmt.get("type", "text")
-    if kind == "text":
-        return None
-    if kind == "json_object":
-        return '{"type":"object"}'
-    if kind != "json_schema":
-        raise ValueError("Supported output formats are text, json_object and json_schema.")
-    definition = fmt.get("json_schema", fmt)
-    if not isinstance(definition, dict) or not isinstance(definition.get("schema"), dict):
-        raise ValueError("json_schema requires an object-valued schema.")
-    if not isinstance(definition.get("name"), str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", definition["name"]):
-        raise ValueError("json_schema requires a name of 1-64 letters, digits, underscores or dashes.")
-    strict = definition.get("strict", False)
-    if strict is not None and not isinstance(strict, bool):
-        raise ValueError("strict must be a boolean.")
-    schema = definition["schema"]
-    encoded = json.dumps(schema, ensure_ascii=False, allow_nan=False)
-    if len(encoded.encode()) > 65536:
-        raise ValueError("JSON schema exceeds the 64 KiB limit.")
-    from jsonschema import Draft202012Validator
-
-    try:
-        Draft202012Validator.check_schema(schema)
-    except Exception as exc:
-        raise ValueError(f"Invalid JSON schema: {exc.message}") from exc
-    allowed = {
-        "type", "properties", "required", "additionalProperties", "items",
-        "anyOf", "enum", "const", "$ref", "$defs", "definitions",
-        "title", "description", "default", "$schema",
-        "minLength", "maxLength",
-    }
-    annotations = {"title", "description", "default", "$schema", "$defs", "definitions"}
-    literal_nodes = []
-
-    def visit(node, depth=0):
-        if depth > 32:
-            raise ValueError("JSON schema nesting exceeds 32 levels.")
-        if isinstance(node, bool):
-            raise ValueError("Boolean subschemas are not supported yet.")
-        unknown = set(node) - allowed
-        if unknown:
-            raise ValueError(f"Unsupported JSON schema keywords: {sorted(unknown)}")
-        if "$ref" in node and not node["$ref"].startswith("#"):
-            raise ValueError("Only local JSON schema references are supported.")
-        # XGrammar gives these keywords precedence over sibling assertions;
-        # JSON Schema instead requires their intersection. Do not silently
-        # compile a weaker grammar, even when strict=false.
-        for keyword in ("$ref", "anyOf"):
-            if keyword in node and set(node) - annotations - {keyword}:
-                raise ValueError(f"{keyword} with sibling constraints is not supported.")
-        if set(node.get("required", [])) - set(node.get("properties", {})):
-            raise ValueError("Required properties must have an explicit properties schema.")
-        if "const" in node or "enum" in node:
-            literal_nodes.append(node)
-        types = node.get("type", [])
-        types = [types] if isinstance(types, str) else types
-        if "minLength" in node or "maxLength" in node:
-            if "string" not in types:
-                raise ValueError("String length constraints require an explicit string type (optionally nullable).")
-            if node.get("minLength", 0) > node.get("maxLength", float("inf")):
-                raise ValueError("minLength must not exceed maxLength.")
-        if strict and ("object" in types or "properties" in node):
-            if node.get("additionalProperties") is not False:
-                raise ValueError("strict objects require additionalProperties=false.")
-            if set(node.get("required", [])) != set(node.get("properties", {})):
-                raise ValueError("strict objects must list every property in required.")
-        for key in ("properties", "$defs", "definitions"):
-            for child in node.get(key, {}).values():
-                visit(child, depth + 1)
-        for key in ("items", "additionalProperties"):
-            child = node.get(key)
-            if key == "items" and isinstance(child, bool):
-                raise ValueError("Boolean items schemas are not supported yet.")
-            if isinstance(child, dict):
-                visit(child, depth + 1)
-        for child in node.get("anyOf", []):
-            visit(child, depth + 1)
-
-    visit(schema)
-    # enum/const also take precedence in the backend. Keep common type+enum
-    # schemas, but reject literals that would bypass another assertion. Do
-    # this after visiting every node so references are known to be local.
-    validator = Draft202012Validator(schema)
-    for node in literal_nodes:
-        values = [node["const"]] if "const" in node else node["enum"]
-        try:
-            valid = all(validator.evolve(schema=node).is_valid(value) for value in values)
-        except Exception as exc:
-            raise ValueError("Cannot validate enum/const constraints.") from exc
-        if not valid:
-            raise ValueError("enum/const values must satisfy all sibling constraints.")
-    if strict and (schema.get("type") != "object" or "anyOf" in schema):
-        raise ValueError("strict output requires an object root without anyOf.")
-    return encoded
 
 
 @lru_cache(maxsize=4)
@@ -146,56 +40,13 @@ class StructuredOutput:
     tag: str | None = None
 
 
-def normalize_structural_tag(text):
-    """Return an XGrammar structural-tag JSON string.
-
-    Takes the current ``{"type": "structural_tag", "format": ...}`` form (the
-    ``type`` key may be absent) or the older
-    ``{"structures": [{"begin", "schema", "end"}], "triggers": [...]}`` form,
-    which is rewritten into a ``triggered_tags`` format.
-    """
-    try:
-        tag = json.loads(text)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("structural_tag must be a JSON object.") from exc
-    if not isinstance(tag, dict):
-        raise ValueError("structural_tag must be a JSON object.")
-    if "structures" in tag:
-        structures, triggers = tag.get("structures"), tag.get("triggers")
-        if not isinstance(structures, list) or not isinstance(triggers, list):
-            raise ValueError("structural_tag structures and triggers must be lists.")
-        tags = []
-        for item in structures:
-            if not isinstance(item, dict) or not isinstance(item.get("schema"), dict):
-                raise ValueError("Each structural_tag structure needs an object schema.")
-            tags.append({
-                "type": "tag", "begin": item.get("begin", ""), "end": item.get("end", ""),
-                "content": {"type": "json_schema", "json_schema": item["schema"]},
-            })
-        tag = {"format": {"type": "triggered_tags", "triggers": triggers, "tags": tags}}
-    if not isinstance(tag.get("format"), dict):
-        raise ValueError("structural_tag requires a format object.")
-    tag["type"] = "structural_tag"
-    return json.dumps(tag, ensure_ascii=False)
-
-
 def _compile(schema, tag, grammar_compiler):
-    """The compiled grammar of a request's constraint.
-
-    A front end that cannot compile grammars itself sends the constraint as
-    is; a bad one is refused here with a client-facing ``ValueError``.
-    """
+    """The compiled grammar of a request's constraint. The front end checked
+    it, so what the compiler still refuses is told to the client."""
     try:
         if tag is not None:
-            return grammar_compiler.compile_structural_tag(normalize_structural_tag(tag))
-        # Same checks and rewrites the server applied to response formats:
-        # refuse constraints the grammar cannot enforce.
-        schema = normalize_format(
-            {"type": "json_schema", "json_schema": {"name": "output", "schema": json.loads(schema)}}
-        )
+            return grammar_compiler.compile_structural_tag(tag)
         return grammar_compiler.compile_json_schema(schema, strict_mode=False)
-    except ValueError:
-        raise
     except Exception as exc:
         raise ValueError(f"Invalid structured output constraint: {exc}") from exc
 

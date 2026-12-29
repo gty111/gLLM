@@ -39,8 +39,29 @@ class StandardCausalLMMixin:
 
 
 class NestedLanguageModelMixin:
-    """Logits delegation for multimodal wrappers that nest the text model as
-    ``self.language_model``."""
+    """What multimodal wrappers that nest the text model as
+    ``self.language_model`` share."""
+
+    def _set_language_model(self, model) -> None:
+        """Nest ``model`` and take on its K/V geometry; ``None`` in an encoder
+        process, which runs the vision tower alone."""
+        self.language_model = model
+        self.num_layers = getattr(model, "num_layers", 0)
+        self.num_kv_heads = getattr(model, "num_kv_heads", 0)
+        self.head_dim = getattr(model, "head_dim", 0)
+        self.ret_residual = getattr(model, "ret_residual", False)
+
+    def embed_multimodal_single(self, **mm_input) -> torch.Tensor:
+        """The rows of the one media item in ``mm_input``."""
+        embedding, = self.embed_multimodal(**mm_input)
+        return embedding
+
+    def _embed_text(self, input_ids: torch.Tensor, is_multimodal) -> torch.Tensor:
+        """Token embeddings; the rows of media placeholders, whose ids may lie
+        outside the vocabulary, are left for the caller to overwrite."""
+        if is_multimodal is not None:
+            input_ids = input_ids.masked_fill(is_multimodal, 0)
+        return self.language_model.embed_input_ids(input_ids)
 
     @property
     def ssm_prefill_checkpoint_alignment(self) -> int:

@@ -3,13 +3,12 @@
 
 use std::time::Duration;
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use gllm_disagg::coordinator::{Events, Ranks, Region, Settings};
 use gllm_disagg::lm::{Lm, Transfer};
-use gllm_disagg::paging::{Paged, copy_pieces};
 use gllm_protocol::MropeSpec;
 
 type RegionTuple = (String, u64, u64, i64);
@@ -147,55 +146,6 @@ impl DisaggControl {
     fn republish(&mut self, agent_names: Vec<String>, metas: Vec<Vec<u8>>, regions: Vec<RegionTuple>) -> PyResult<()> {
         self.lm.republish(ranks(agent_names, metas, regions)).map_err(failed)
     }
-}
-
-type Piece = (u64, u64, u32);
-
-/// The paired NIXL pieces of one staged segment: `(local, [(agent,
-/// remote)])`, the local pieces in the send buffer and, per destination
-/// region `(agent, base, dev)`, the matching pieces of its pages.
-#[pyfunction]
-#[pyo3(signature = (
-    src_pages, src_rows_per_page, src_base, src_dev,
-    dst_pages, dst_rows_per_page, dst_first_row, dst_page_stride, dst_regions,
-    rows, row_bytes,
-))]
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::type_complexity)]
-pub fn nixl_write_pieces(
-    src_pages: Vec<u64>,
-    src_rows_per_page: u64,
-    src_base: u64,
-    src_dev: u32,
-    dst_pages: Vec<u64>,
-    dst_rows_per_page: u64,
-    dst_first_row: u64,
-    dst_page_stride: u64,
-    dst_regions: Vec<(String, u64, u32)>,
-    rows: u64,
-    row_bytes: u64,
-) -> PyResult<(Vec<Piece>, Vec<(String, Vec<Piece>)>)> {
-    let src = Paged {
-        pages: &src_pages,
-        rows_per_page: src_rows_per_page,
-        first_row: 0,
-        base: 0,
-        page_stride: src_rows_per_page * row_bytes,
-    };
-    let dst = Paged {
-        pages: &dst_pages,
-        rows_per_page: dst_rows_per_page,
-        first_row: dst_first_row,
-        base: 0,
-        page_stride: dst_page_stride,
-    };
-    let pieces = copy_pieces(&src, &dst, rows, row_bytes).map_err(PyValueError::new_err)?;
-    let local = pieces.iter().map(|&(s, _, n)| (src_base + s, n, src_dev)).collect();
-    let remote = dst_regions
-        .into_iter()
-        .map(|(agent, base, dev)| (agent, pieces.iter().map(|&(_, d, n)| (base + d, n, dev)).collect()))
-        .collect();
-    Ok((local, remote))
 }
 
 /// The address peers connect back to: `advertise` unless empty or `auto`,

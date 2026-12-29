@@ -1,22 +1,39 @@
 //! Transfer one plain greedy request between dedicated engine cores.
 
 use gllm_protocol::Output;
+use serde::{Deserialize, Serialize};
 
 use super::Core;
 use crate::request::{Extras, Request};
 use crate::{bail, Result};
 
-/// History (prompt followed by y1), stop ids, budget, ignore_eos, page size.
+/// What a decode worker needs to go on with a request, apart from its KV.
 /// Device slots and page numbers never cross the process boundary.
-pub type PdPrompt = (Vec<i32>, Vec<i32>, usize, bool, usize);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdPrompt {
+    pub seq_id: u64,
+    /// The prompt followed by the first sampled token, whose KV is not
+    /// computed yet.
+    pub history: Vec<i32>,
+    pub finish_tokens: Vec<i32>,
+    pub output_len: usize,
+    pub ignore_eos: bool,
+    pub page_size: usize,
+}
 
-/// A synchronous handoff uses one request per core. The source launch
-/// step distinguishes retries from stale calls after a slot or id is reused.
+impl PdPrompt {
+    pub fn prompt_len(&self) -> usize {
+        self.history.len().saturating_sub(1)
+    }
+}
+
+/// A synchronous handoff uses one request per core.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PdPhase {
     Prefill,
-    // A pending attempt pins the source until a matching reply.
-    Ready { step: u64, attempt: Option<u128> },
+    Ready,
+    // Pinned until the peer's answer is known.
+    Exported,
     Decode,
     // Never schedule or release pages a failed writer might still touch.
     Quarantined,
@@ -25,9 +42,10 @@ pub(super) enum PdPhase {
 pub enum ImportOutcome<E> {
     Rejected(crate::EngineError),
     NoSpace,
-    /// The copy failed; its pages are free again or, after an unknown
-    /// outcome, quarantined.
-    CopyFailed(E),
+    /// The copy ended without a writer; its pages are free again.
+    Stopped(E),
+    /// The copy's outcome is unknown; its pages are quarantined.
+    Unknown(E),
     Committed,
 }
 
@@ -69,91 +87,99 @@ impl Core {
         Ok(())
     }
 
-    /// A stable (sequence id, source step) until success or cancellation.
-    pub fn pd_ready(&self) -> Option<(u64, u64)> {
-        let (r, PdPhase::Ready { step, attempt: None }) = self.pd? else { return None };
+    /// The request whose prompt is computed and which a decode worker may
+    /// take, until one did or it is aborted.
+    pub fn pd_ready(&self) -> Option<u64> {
+        let (r, PdPhase::Ready) = self.pd? else { return None };
         let id = self.rq(r).seq_id;
-        (!self.abort_ids.contains(&id)).then_some((id, step))
+        (!self.abort_ids.contains(&id)).then_some(id)
     }
 
-    pub fn pd_export(&mut self, ticket: (u64, u64), attempt: u128) -> Result<(Vec<u32>, PdPrompt)> {
-        if self.pd_ready() != Some(ticket) {
-            bail!("stale or unready handoff");
-        }
-        let src = self.rq(self.by_seq[&ticket.0]);
-        let size = self.cfg.page_size;
+    /// The pages holding the ready prompt's KV, and what the peer needs to
+    /// go on. Pins the request until [`Self::pd_resolve`].
+    pub fn pd_export(&mut self) -> Result<(Vec<u32>, PdPrompt)> {
+        let Some(seq_id) = self.pd_ready() else { bail!("no request is ready for a handoff") };
+        let r = self.by_seq[&seq_id];
+        let src = self.rq(r);
+        let page_size = self.cfg.page_size;
         let n = src.raw_prompt_len;
-        if src.page_table.len() != n.div_ceil(size) || src.tokens.len() != n + 1 || src.tokens[n] < 0 {
+        if src.page_table.len() != n.div_ceil(page_size) || src.tokens.len() != n + 1 || src.tokens[n] < 0 {
             bail!("incomplete prompt or invalid first token for handoff");
         }
-        let prompt = (src.tokens.clone(), src.finish_tokens.clone(), src.output_len, src.ignore_eos, size);
+        let prompt = PdPrompt {
+            seq_id,
+            history: src.tokens.clone(),
+            finish_tokens: src.finish_tokens.clone(),
+            output_len: src.output_len,
+            ignore_eos: src.ignore_eos,
+            page_size,
+        };
         let pages = src.page_table.clone();
-        self.pd = Some((self.by_seq[&ticket.0], PdPhase::Ready { step: ticket.1, attempt: Some(attempt) }));
+        self.pd = Some((r, PdPhase::Exported));
         Ok((pages, prompt))
     }
 
-    /// Only a matching explicit rejection may reopen the same source ticket.
-    pub fn pd_resolve(&mut self, ticket: (u64, u64), attempt: u128, committed: bool) -> Result<()> {
-        let Some((r, PdPhase::Ready { step, attempt: Some(active) })) = self.pd else {
-            bail!("stale handoff reply");
-        };
-        if active != attempt || (self.rq(r).seq_id, step) != ticket {
-            bail!("stale handoff reply");
-        }
+    /// The exported request's peer took it over, or refused it for certain:
+    /// it is ready again then.
+    pub fn pd_resolve(&mut self, committed: bool) -> Result<()> {
+        let Some((r, PdPhase::Exported)) = self.pd else { bail!("no handoff to resolve") };
         if !committed {
-            self.pd = Some((r, PdPhase::Ready { step, attempt: None }));
+            self.pd = Some((r, PdPhase::Ready));
             return Ok(());
         }
         // retire() would also tell the client the sequence is finished.
-        self.abort_ids.remove(&ticket.0);
+        let seq_id = self.rq(r).seq_id;
+        self.abort_ids.remove(&seq_id);
         self.rq_mut(r).retired = true;
         self.free_pages(r)
     }
 
     // Only failures of this read-only check are safe to report as a refusal.
-    fn validate_import(&self, seq_id: u64, prompt: &PdPrompt) -> Result<()> {
-        self.check_handoff_admission(seq_id)?;
-        let (history, stops, budget, ignore, size) = prompt;
-        if *size != self.cfg.page_size {
+    fn validate_import(&self, prompt: &PdPrompt) -> Result<()> {
+        self.check_handoff_admission(prompt.seq_id)?;
+        if prompt.page_size != self.cfg.page_size {
             bail!("incompatible handoff page sizes");
         }
-        if history.len() < 2 || history.iter().any(|&t| t < 0) || *budget < 2
-            || (!ignore && stops.contains(history.last().unwrap()))
+        let history = &prompt.history;
+        if history.len() < 2 || history.iter().any(|&t| t < 0) || prompt.output_len < 2
+            || (!prompt.ignore_eos && prompt.finish_tokens.contains(history.last().unwrap()))
         {
             bail!("invalid or terminal handoff history");
         }
         Ok(())
     }
 
-    /// Reserve privately. Only a stopped writer may return its pages for reuse.
+    /// Take over a prefilled request: `copy(pages)` returns once the KV of
+    /// its prompt is in `pages`. Reserves privately; only a stopped writer
+    /// may return its pages for reuse.
     pub fn pd_import<E>(
-        &mut self, seq_id: u64, prompt: PdPrompt,
-        copy: impl FnOnce(&[u32], usize, usize) -> std::result::Result<(), CopyFailure<E>>,
+        &mut self, prompt: PdPrompt, copy: impl FnOnce(&[u32]) -> std::result::Result<(), CopyFailure<E>>,
     ) -> Result<ImportOutcome<E>> {
+        let seq_id = prompt.seq_id;
         // A local conflict for this id cannot authorize another attempt.
         if self.by_seq.contains_key(&seq_id) || self.abort_ids.contains(&seq_id) {
             bail!("conflicting handoff for request {seq_id}");
         }
-        if let Err(reason) = self.validate_import(seq_id, &prompt) {
+        if let Err(reason) = self.validate_import(&prompt) {
             return Ok(ImportOutcome::Rejected(reason));
         }
-        let (mut history, stops, budget, ignore, size) = prompt;
+        let PdPrompt { mut history, finish_tokens, output_len, ignore_eos, page_size, .. } = prompt;
         let first = history.pop().expect("validated first sample");
         let n = history.len();
         let Some(pages) = self.kv.reserve_handoff(n)? else { return Ok(ImportOutcome::NoSpace) };
-        let mut pending = Request::new(seq_id, history, stops, budget, ignore, Extras::default());
+        let mut pending = Request::new(seq_id, history, finish_tokens, output_len, ignore_eos, Extras::default());
         pending.page_table = pages;
-        let count = n.div_ceil(size);
-        match copy(&pending.page_table[..count], n, size) {
+        // The rest is for the first decoded token.
+        match copy(&pending.page_table[..n.div_ceil(page_size)]) {
             Ok(()) => {}
             Err(CopyFailure::Stopped(e)) => {
                 self.kv.free(&mut pending)?;
-                return Ok(ImportOutcome::CopyFailed(e));
+                return Ok(ImportOutcome::Stopped(e));
             }
             Err(CopyFailure::Unknown(e)) => {
                 let slot = self.insert_request(pending);
                 self.pd = Some((slot, PdPhase::Quarantined));
-                return Ok(ImportOutcome::CopyFailed(e));
+                return Ok(ImportOutcome::Unknown(e));
             }
         }
 

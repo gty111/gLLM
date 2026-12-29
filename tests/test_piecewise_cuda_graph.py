@@ -1,4 +1,3 @@
-import argparse
 import gc
 from itertools import product
 from types import SimpleNamespace
@@ -7,12 +6,11 @@ import pytest
 import torch
 
 import gllm.runtime.model_runner as model_runner_module
-from gllm.entrypoints.cli_args import engine_argv
-from gllm.entrypoints.cli_args import add_runtime_args
 from gllm.runtime.dp_step import DraftGraph, ReplicaStep, filler_step
 from gllm.runtime.graph_capture import GraphBuckets, GraphRecording, PausedGC
 from gllm.runtime.mixed_graph import MixedGraphLayout
-from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
+from gllm.runtime.model_runner import ModelRunner
+from gllm.runtime.overlap_runner import OverlapModelRunner
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner, piecewise_dynamic_tensor
 from gllm.speculative.drafter import Drafter
 
@@ -26,15 +24,6 @@ def test_capture_sizes_preserve_dense_padding_policy():
     non_power_of_two = PiecewiseGraphRunner.build_capture_sizes(6000)
     assert non_power_of_two[-1] == 6000
     assert PiecewiseGraphRunner.build_capture_sizes(0) == []
-
-
-def test_piecewise_cuda_graph_defaults_on_for_cli_and_library():
-    parser = argparse.ArgumentParser()
-    add_runtime_args(parser)
-    assert parser.parse_args([]).piecewise_cuda_graph == "on"
-    # The offline engine starts workers with the CLI defaults.
-    assert engine_argv() == []
-    assert engine_argv(piecewise_cuda_graph=False) == ["--piecewise-cuda-graph", "off"]
 
 
 def test_no_garbage_collection_starts_during_a_capture():

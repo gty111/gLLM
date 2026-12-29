@@ -58,7 +58,7 @@ impl Core {
             self.abort_ids.remove(id);
         }
         // A ready export is live but deliberately in neither queue.
-        if let Some((r, PdPhase::Ready { attempt: None, .. })) = self.pd {
+        if let Some((r, PdPhase::Ready)) = self.pd {
             let id = self.rq(r).seq_id;
             if self.abort_ids.remove(&id) {
                 self.retire(r, &mut out, Release::Now)?;

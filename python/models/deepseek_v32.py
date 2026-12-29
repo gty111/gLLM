@@ -57,11 +57,10 @@ class DeepseekV32Indexer(nn.Module):
     instance with ``is_neox_style=True``.
     """
 
-    def __init__(self, config, layer_id: int):
+    def __init__(self, config):
         super().__init__()
         quant_config = getattr(config, "quantization_config", None)
 
-        self.layer_id = layer_id
         self.hidden_size: int = config.hidden_size
         self.n_heads: int = config.index_n_heads
         self.head_dim: int = config.index_head_dim
@@ -192,7 +191,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
 
     def __init__(self, layer_id: int, config):
         super().__init__(layer_id, config)
-        self.indexer = DeepseekV32Indexer(config, layer_id)
+        self.indexer = DeepseekV32Indexer(config)
 
     @torch.no_grad()
     def _select_topk_decode_fp8(
@@ -214,7 +213,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         if meta is None or meta.num_decodes == 0:
             return None
         seg = input_data.memory_manager.segment
-        fp8_cache = seg.index_k_fp8_cache[self.layer_id]  # [pages, page_sz*132] uint8
+        fp8_cache = seg.index_k_fp8_cache[self.cache_id]  # [pages, page_sz*132] uint8
         pages = fp8_cache.shape[0]
         page_sz = seg.page_size
         dim = seg.index_head_dim
@@ -290,9 +289,8 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         meta = input_data.metadata
         prefill = meta.prefill
         seg = input_data.memory_manager.segment
-        index_cache = seg.index_k_cache[self.layer_id]  # [pages, page_sz, D]
-        pages, page_sz, dim = index_cache.shape
-        flat = index_cache.view(pages * page_sz, dim)  # [num_slots, D]
+        index_cache = seg.index_k_cache[self.cache_id]  # [pages, page_sz, D]
+        page_sz = index_cache.shape[1]
 
         block_table = prefill.block_table  # [num_prefills, max_blocks]
         # [num_prefills + 1], [num_prefills], [num_prefills]; synced once per forward.
@@ -302,7 +300,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         num_prefill_tokens = q_idx.shape[0]
         topk = self.indexer.index_topk
         scale = self.indexer.softmax_scale
-        device = flat.device
+        device = index_cache.device
         hdim = q_idx.shape[-1]
 
         out = q_idx.new_full((num_prefill_tokens, topk), -1, dtype=torch.int32)
@@ -329,7 +327,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
             posk = torch.arange(seq_len, device=device)
             blk = block_table[i, posk // page_sz]
             seq_slots = (blk * page_sz + (posk % page_sz)).to(torch.int64)  # [seq_len]
-            k_bf16 = flat[seq_slots]  # [seq_len, D]
+            k_bf16 = index_cache[blk, posk % page_sz]  # [seq_len, D]
 
             q_seq = q_idx[q0:q1]  # [qlen, n_heads, D]
             w_seq = weights[q0:q1]  # [qlen, n_heads]
@@ -350,6 +348,9 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
                 w_folded.contiguous(),
                 ks, ke, clean_logits=False,
             )  # [qlen, seq_len]
+            # The kernel leaves the scores past a query's bound unwritten; they
+            # must not take places of the top-k.
+            logits = logits.masked_fill(posk >= ke.unsqueeze(1), float("-inf"))
 
             k_sel = min(topk, seq_len)
             sel = logits.topk(k_sel, dim=-1).indices  # [qlen, k_sel] positions
@@ -381,7 +382,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         meta = input_data.metadata
         prefill = meta.prefill
         seg = input_data.memory_manager.segment
-        fp8_cache = seg.index_k_fp8_cache[self.layer_id]  # [pages, page_sz*132] uint8
+        fp8_cache = seg.index_k_fp8_cache[self.cache_id]  # [pages, page_sz*132] uint8
         pages = fp8_cache.shape[0]
         page_sz = seg.page_size
         dim = seg.index_head_dim
@@ -463,12 +464,12 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
             weights = self.indexer.head_weights(hidden_states)
             # Store this step's index keys into the paged index cache.
             mm.store_index_k(
-                self.layer_id, idx_k, input_data.get_slot_mapping()
+                self.cache_id, idx_k, input_data.get_slot_mapping()
             )
             # DSA FP8 scoring also needs the key in the persistent paged FP8
             # index cache (block-contiguous 132B layout for fp8_paged_mqa_logits).
             mm.store_index_k_fp8(
-                self.layer_id, idx_k, input_data.get_slot_mapping(),
+                self.cache_id, idx_k, input_data.get_slot_mapping(),
                 use_ue8m0=self.indexer.use_ue8m0,
             )
             num_dec = meta.num_decode_tokens
@@ -525,8 +526,8 @@ class DeepseekV32DecoderLayer(DeepseekV2DecoderLayer):
     (``config.use_mla`` forced True), so ``self_attn`` is always the MLA path.
     """
 
-    def __init__(self, glb_layer_id: int, layer_id: int, config):
-        super().__init__(glb_layer_id, layer_id, config)
+    def __init__(self, layer_id: int, config):
+        super().__init__(layer_id, config)
         self.self_attn = DeepseekV32MLAAttention(layer_id, config)
 
 
@@ -593,14 +594,14 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
         base = len(self.model.layers)
         return base + 1 if self.mtp is not None else base
 
-    def load_weights(self, weights, mp_load_progress=None):
+    def load_weights(self, weights):
         # The base loader iterates ``self.named_parameters()`` and looks each up
         # in the checkpoint by its parameter path. The MTP head's params live
         # under ``mtp.*`` (no such checkpoint key -- they are ``model.layers.N.*``)
         # and are loaded separately below, so detach the head for the base pass.
         with detached_head(self, "mtp") as mtp:
-            super().load_weights(weights, mp_load_progress)
+            super().load_weights(weights)
         # Then the MTP head's layer-``num_hidden_layers`` weights, reusing this
         # model's own rule table + load context (see DeepseekMTP.load_weights).
         if mtp is not None:
-            mtp.load_weights(weights, self, mp_load_progress)
+            mtp.load_weights(weights, self)

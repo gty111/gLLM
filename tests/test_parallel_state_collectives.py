@@ -1,3 +1,5 @@
+import socket
+
 import pytest
 import torch
 
@@ -241,3 +243,19 @@ def test_ragged_collective_selection(monkeypatch, dp, tp, ep, cuda, expected):
     ps.init_ragged_collectives()
     assert (ps._RAGGED_OPS is not None) == expected
     assert groups == ([ps.get_ep_group()] if expected else [])
+
+
+def test_ranks_meet_on_the_launchers_socket(monkeypatch):
+    joined = []
+    monkeypatch.setattr(parallel_state, "_WORLD_SIZE", 1)
+    monkeypatch.setattr(parallel_state.dist, "init_process_group", lambda *a, **kw: joined.append(kw))
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = str(listener.getsockname()[1])
+    # Rank 0's store takes ownership of the descriptor.
+    for rank, fd in ((0, listener.detach()), (1, None)):
+        monkeypatch.setattr(parallel_state, "_RANK", rank)
+        parallel_state._init_process_group("127.0.0.1", port, fd)
+    # Torch adds a key prefix only when it opens the store itself.
+    assert not any("init_method" in kw for kw in joined)
+    joined[1]["store"].set("key", "value")
+    assert joined[0]["store"].get("key") == b"value"

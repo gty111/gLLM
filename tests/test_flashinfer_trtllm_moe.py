@@ -14,8 +14,6 @@ def make_layer(**overrides):
         "w13_weight": torch.empty(2, 256, 128, dtype=torch.bfloat16),
         "w2_weight": torch.empty(2, 128, 128, dtype=torch.bfloat16),
         "global_num_experts": 2,
-        "activation": "silu",
-        "apply_router_weight_on_input": False,
         "scoring_func": "softmax",
         "use_grouped_topk": False,
         "e_score_correction_bias": None,
@@ -34,7 +32,7 @@ def test_support_reason_accepts_sm100_bf16(monkeypatch):
 @pytest.mark.parametrize(
     ("override", "reason"),
     [
-        ({"activation": "gelu"}, "activation"),
+        ({"scoring_func": "sigmoid"}, "scoring_func"),
         ({"intermediate_size_per_partition": 96}, "aligned"),
     ],
 )

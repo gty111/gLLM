@@ -4,7 +4,8 @@ Triton kernels for KV cache operations.
 These kernels provide the paged-cache operations needed by the engine:
 - reshape_and_cache_flash: Store K/V tensors into paged KV cache
 - concat_and_cache_mla: Store MLA (kv_c + k_pe) into a single paged cache
-- gather_and_maybe_dequant_cache: Load from paged cache with optional dequantization
+- gather_mla_cache: Load MLA latents of token ranges into a contiguous buffer
+- *_fp8: the same for DeepSeek Sparse Attention's packed FP8 caches
 
 Ported/adapted from sglang's Triton implementations.
 """
@@ -21,8 +22,6 @@ def _reshape_and_cache_flash_kernel(
     key_cache_ptr,
     value_cache_ptr,
     slot_mapping_ptr,
-    k_scale_ptr,
-    v_scale_ptr,
     block_stride,
     key_stride,
     value_stride,
@@ -31,7 +30,6 @@ def _reshape_and_cache_flash_kernel(
     block_size,
     HEAD_BLOCK: tl.constexpr,
     BLOCK_D: tl.constexpr,
-    USE_SCALE: tl.constexpr,
 ):
     """
     Triton kernel for reshaping per-token K/V tensors into paged KV cache layout.
@@ -72,13 +70,6 @@ def _reshape_and_cache_flash_kernel(
     k = tl.load(key_ptr + src_key, mask=mask)
     v = tl.load(value_ptr + src_value, mask=mask)
 
-    # optional scale (divide by scale for FP8 cache storage)
-    if USE_SCALE:
-        k_scale = tl.load(k_scale_ptr)
-        v_scale = tl.load(v_scale_ptr)
-        k = k / k_scale
-        v = v / v_scale
-
     # target layout: [block_idx, block_offset, head, dim]
     tgt = block_idx * block_stride + block_offset * num_heads * head_size + offs
 
@@ -92,9 +83,6 @@ def reshape_and_cache_flash(
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
-    kv_cache_dtype: str,
-    k_scale: torch.Tensor,
-    v_scale: torch.Tensor,
 ) -> None:
     """
     Store K/V tensors into paged KV cache.
@@ -105,15 +93,10 @@ def reshape_and_cache_flash(
         key_cache: [num_blocks, block_size, num_heads, head_size]
         value_cache: [num_blocks, block_size, num_heads, head_size]
         slot_mapping: [num_tokens] - maps each token to a cache slot
-        kv_cache_dtype: dtype string (e.g., "auto", "fp8", "fp8_e4m3")
-        k_scale: scalar tensor for key scaling (used with FP8)
-        v_scale: scalar tensor for value scaling (used with FP8)
     """
     num_tokens = key.shape[0]
     num_heads = key.shape[1]
     head_size = key.shape[2]
-
-    use_scale = kv_cache_dtype != "auto"
 
     HEAD_BLOCK = 4
     BLOCK_D = triton.next_power_of_2(head_size)
@@ -129,8 +112,6 @@ def reshape_and_cache_flash(
         key_cache,
         value_cache,
         slot_mapping,
-        k_scale if use_scale else key,  # dummy pointer if not used
-        v_scale if use_scale else key,
         key_cache.stride(0),
         key.stride(0),
         value.stride(0),
@@ -139,9 +120,7 @@ def reshape_and_cache_flash(
         key_cache.shape[1],  # block_size
         HEAD_BLOCK=HEAD_BLOCK,
         BLOCK_D=BLOCK_D,
-        USE_SCALE=use_scale,
     )
-
 
 
 @triton.jit
@@ -150,7 +129,6 @@ def _concat_and_cache_mla_kernel(
     k_pe_ptr,
     kv_cache_ptr,
     slot_mapping_ptr,
-    scale_ptr,
     kv_c_stride,
     k_pe_stride,
     cache_stride_block,
@@ -160,7 +138,6 @@ def _concat_and_cache_mla_kernel(
     block_size,
     BLOCK_D_C: tl.constexpr,
     BLOCK_D_PE: tl.constexpr,
-    USE_SCALE: tl.constexpr,
 ):
     """
     Triton kernel for concatenating kv_c and k_pe into a single MLA cache entry.
@@ -192,12 +169,6 @@ def _concat_and_cache_mla_kernel(
     pe_mask = pe_offs < k_pe_dim
     k_pe = tl.load(k_pe_ptr + token_idx * k_pe_stride + pe_offs, mask=pe_mask)
 
-    # Optional scale (for FP8 quantized cache)
-    if USE_SCALE:
-        scale = tl.load(scale_ptr)
-        kv_c = kv_c / scale
-        k_pe = k_pe / scale
-
     tgt_base = block_idx * cache_stride_block + block_offset * total_dim
 
     tl.store(kv_cache_ptr + tgt_base + c_offs, kv_c, mask=c_mask)
@@ -209,8 +180,6 @@ def concat_and_cache_mla(
     k_pe: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
-    kv_cache_dtype: str,
-    scale: torch.Tensor,
 ) -> None:
     """
     Store MLA kv_c and k_pe concatenated into paged cache.
@@ -220,16 +189,12 @@ def concat_and_cache_mla(
         k_pe: [num_tokens, qk_rope_head_dim]
         kv_cache: [num_blocks, block_size, kv_lora_rank + qk_rope_head_dim]
         slot_mapping: [num_tokens]
-        kv_cache_dtype: dtype string
-        scale: scalar tensor for cache scaling
     """
     num_tokens = kv_c.shape[0]
     kv_c_dim = kv_c.shape[-1]
     k_pe_dim = k_pe.shape[-1]
     total_dim = kv_c_dim + k_pe_dim
     block_size = kv_cache.shape[1]
-
-    use_scale = kv_cache_dtype != "auto"
 
     BLOCK_D_C = triton.next_power_of_2(kv_c_dim)
     BLOCK_D_PE = triton.next_power_of_2(k_pe_dim)
@@ -241,7 +206,6 @@ def concat_and_cache_mla(
         k_pe,
         kv_cache,
         slot_mapping,
-        scale if use_scale else kv_c,  # dummy pointer if not used
         kv_c.stride(0),
         k_pe.stride(0),
         kv_cache.stride(0),
@@ -251,7 +215,6 @@ def concat_and_cache_mla(
         block_size,
         BLOCK_D_C=BLOCK_D_C,
         BLOCK_D_PE=BLOCK_D_PE,
-        USE_SCALE=use_scale,
     )
 
 
@@ -350,7 +313,7 @@ def concat_and_cache_mla_fp8(
         f"fp8 MLA cache last dim {dim_q} != expected "
         f"{kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2}"
     )
-    cache_stride_block = block_size * dim_q  # bytes per block (fp8 = 1 byte)
+    cache_stride_block = fp8_cache.stride(0)  # bytes per block (fp8 = 1 byte)
 
     _concat_and_cache_mla_fp8_kernel[(num_tokens,)](
         kv_c,
@@ -368,13 +331,53 @@ def concat_and_cache_mla_fp8(
     )
 
 
-# Inverse of ``concat_and_cache_mla_fp8``: gathers a sequence's tokens from the
-# 656-byte FP8-packed paged cache and *dequantizes* them back to a contiguous
-# bf16 ``[gathered_tokens, kv_lora_rank + qk_rope_head_dim]`` buffer, which the
-# MLA prefill context path (``_compute_prefill_context``) consumes exactly as it
-# would the bf16 latent cache. Symmetric with the write kernel above:
-#   nope[i] = fp8[i].to(f32) * scale[i // tile_size]   (scale = amax/448)
-#   rope    = bf16 read verbatim
+@triton.jit
+def _gathered_position(
+    block_table_ptr,
+    cu_seq_lens_ptr,
+    seq_starts_ptr,
+    block_table_stride,
+    block_size,
+    HAS_SEQ_STARTS: tl.constexpr,
+):
+    """This program's token (axis 0) of its sequence (axis 1): whether the
+    sequence has it, its page, its row in the page and its row in the output."""
+    pos_in_seq = tl.program_id(0)
+    batch_idx = tl.program_id(1)
+    seq_start = tl.load(cu_seq_lens_ptr + batch_idx)
+    present = pos_in_seq < tl.load(cu_seq_lens_ptr + batch_idx + 1) - seq_start
+    position = pos_in_seq
+    if HAS_SEQ_STARTS:
+        position += tl.load(seq_starts_ptr + batch_idx)
+    page = tl.load(
+        block_table_ptr + batch_idx * block_table_stride + position // block_size,
+        mask=present,
+        other=0,
+    ).to(tl.int64)  # page * page stride overflows int32 in large caches
+    return present, page, position % block_size, seq_start + pos_in_seq
+
+
+@triton.jit
+def _dequant_mla_fp8_row(
+    row_ptr,  # one token of the packed cache
+    dst_ptr,  # [kv_lora_rank + qk_rope_head_dim]
+    kv_lora_rank: tl.constexpr,
+    qk_rope_head_dim: tl.constexpr,
+    tile_size: tl.constexpr,
+    num_tiles: tl.constexpr,
+):
+    """Inverse of ``_concat_and_cache_mla_fp8_kernel`` for one token."""
+    for t in tl.static_range(num_tiles):
+        offs = t * tile_size + tl.arange(0, tile_size)
+        q = tl.load(row_ptr + offs).to(tl.float32)
+        scale = tl.load(
+            (row_ptr + kv_lora_rank + t * 4).cast(tl.pointer_type(tl.float32))
+        )
+        tl.store(dst_ptr + offs, (q * scale).to(dst_ptr.dtype.element_ty))
+    rope_offs = tl.arange(0, qk_rope_head_dim)
+    rope_ptr = (row_ptr + kv_lora_rank + num_tiles * 4).cast(tl.pointer_type(tl.bfloat16))
+    rope = tl.load(rope_ptr + rope_offs)
+    tl.store(dst_ptr + kv_lora_rank + rope_offs, rope.to(dst_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -394,48 +397,17 @@ def _gather_and_dequant_mla_fp8_kernel(
     block_size: tl.constexpr,
     HAS_SEQ_STARTS: tl.constexpr,
 ):
-    pos_in_seq = tl.program_id(0)
-    batch_idx = tl.program_id(1)
-
-    seq_start = tl.load(cu_seq_lens_ptr + batch_idx)
-    seq_end = tl.load(cu_seq_lens_ptr + batch_idx + 1)
-    if pos_in_seq >= seq_end - seq_start:
+    present, page, page_row, dst_row = _gathered_position(
+        block_table_ptr, cu_seq_lens_ptr, seq_starts_ptr, block_table_stride,
+        block_size, HAS_SEQ_STARTS,
+    )
+    if not present:
         return
-
-    if HAS_SEQ_STARTS:
-        actual_pos = tl.load(seq_starts_ptr + batch_idx) + pos_in_seq
-    else:
-        actual_pos = pos_in_seq
-
-    block_idx_in_table = actual_pos // block_size
-    block_offset = actual_pos % block_size
-    physical_block = tl.load(
-        block_table_ptr + batch_idx * block_table_stride + block_idx_in_table
-    )
-
     dim_q = kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2
-    row = physical_block * cache_stride_block + block_offset * dim_q
-    dst_row = (seq_start + pos_in_seq) * dst_stride
-
-    # ---- nope: per-128-tile dequant (fp8 * per-tile fp32 scale) ----
-    for t in tl.static_range(num_tiles):
-        offs = t * tile_size + tl.arange(0, tile_size)
-        q = tl.load(src_cache_ptr + row + offs).to(tl.float32)
-        scale_byte = kv_lora_rank + t * 4
-        scale = tl.load(
-            (src_cache_ptr + row + scale_byte).cast(tl.pointer_type(tl.float32))
-        )
-        tl.store(dst_ptr + dst_row + offs, (q * scale).to(dst_ptr.dtype.element_ty))
-
-    # ---- rope: bf16 verbatim ----
-    rope_offs = tl.arange(0, qk_rope_head_dim)
-    rope_byte = kv_lora_rank + num_tiles * 4
-    rope = tl.load(
-        (src_cache_ptr + row + rope_byte).cast(tl.pointer_type(tl.bfloat16)) + rope_offs
-    )
-    tl.store(
-        dst_ptr + dst_row + kv_lora_rank + rope_offs,
-        rope.to(dst_ptr.dtype.element_ty),
+    _dequant_mla_fp8_row(
+        src_cache_ptr + page * cache_stride_block + page_row * dim_q,
+        dst_ptr + dst_row * dst_stride,
+        kv_lora_rank, qk_rope_head_dim, tile_size, num_tiles,
     )
 
 
@@ -466,8 +438,7 @@ def gather_and_dequant_mla_fp8(
         f"{kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2}"
     )
     assert dst.shape[-1] == kv_lora_rank + qk_rope_head_dim
-    # Bytes per block: fp8 element == 1 byte, and the cache is
-    # [num_blocks, block_size, 1, dim_q] so stride(0) == block_size * dim_q.
+    # Bytes from one block of the layer to the next (fp8 = 1 byte).
     cache_stride_block = src_cache.stride(0)
 
     max_seq_len = int((cu_seq_lens[1:] - cu_seq_lens[:-1]).max().item())
@@ -491,22 +462,19 @@ def gather_and_dequant_mla_fp8(
     )
 
 
-# Dequantizes ONLY the physical
-# slots listed in ``slot_ids`` (the unique slots the DSA prefill top-k actually
-# references) into a full-width ``[num_slots, dim]`` bf16 buffer. Unreferenced
-# rows are left uninitialized -- the sparse kernel never reads them -- so absolute
-# physical slots still index the output directly (NO index remapping needed),
-# while the dequant compute scales with the referenced-slot count, not the whole
-# cache. One program per referenced slot.
+# Dequantizes only the physical slots listed in ``slot_ids`` (the ones a DSA
+# prefill's top-k names), one row each, so that the cost follows their count and
+# not the size of the cache. One program per slot.
 
 
 @triton.jit
 def _dequant_mla_fp8_slots_kernel(
-    src_ptr,           # [num_slots, dim_q] float8_e4m3fn
-    dst_ptr,           # [num_slots, kv_lora_rank + qk_rope_head_dim] bf16
-    slot_ids_ptr,      # [num_ref] int32 physical slots to dequant
-    src_stride,
+    src_ptr,           # [num_blocks, block_size, 1, dim_q] float8_e4m3fn
+    dst_ptr,           # [num_ref, kv_lora_rank + qk_rope_head_dim] bf16
+    slot_ids_ptr,      # [num_ref] int64 physical slots to dequant
+    cache_stride_block,
     dst_stride,
+    block_size: tl.constexpr,
     kv_lora_rank: tl.constexpr,
     qk_rope_head_dim: tl.constexpr,
     tile_size: tl.constexpr,
@@ -514,65 +482,41 @@ def _dequant_mla_fp8_slots_kernel(
 ):
     i = tl.program_id(0)
     slot = tl.load(slot_ids_ptr + i)
-    if slot < 0:
-        return
-    row = slot * src_stride
-    dst_row = slot * dst_stride
-
-    for t in tl.static_range(num_tiles):
-        offs = t * tile_size + tl.arange(0, tile_size)
-        q = tl.load(src_ptr + row + offs).to(tl.float32)
-        scale_byte = kv_lora_rank + t * 4
-        scale = tl.load(
-            (src_ptr + row + scale_byte).cast(tl.pointer_type(tl.float32))
-        )
-        tl.store(dst_ptr + dst_row + offs, (q * scale).to(dst_ptr.dtype.element_ty))
-
-    rope_offs = tl.arange(0, qk_rope_head_dim)
-    rope_byte = kv_lora_rank + num_tiles * 4
-    rope = tl.load(
-        (src_ptr + row + rope_byte).cast(tl.pointer_type(tl.bfloat16)) + rope_offs
-    )
-    tl.store(
-        dst_ptr + dst_row + kv_lora_rank + rope_offs,
-        rope.to(dst_ptr.dtype.element_ty),
+    dim_q = kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2
+    _dequant_mla_fp8_row(
+        src_ptr + slot // block_size * cache_stride_block + slot % block_size * dim_q,
+        dst_ptr + i * dst_stride,
+        kv_lora_rank, qk_rope_head_dim, tile_size, num_tiles,
     )
 
 
 def dequant_mla_fp8_slots(
     src_cache: torch.Tensor,   # [num_blocks, block_size, 1, dim_q] float8_e4m3fn
-    slot_ids: torch.Tensor,    # [num_ref] int32/int64 physical slots (>=0)
+    slot_ids: torch.Tensor,    # [num_ref] physical slots (>=0)
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     tile_size: int = 128,
 ) -> torch.Tensor:
-    """Dequant only ``slot_ids`` of the FP8-packed MLA cache -> flat bf16 buffer.
-
-    Unlike :func:`gather_and_dequant_mla_fp8`, which packs a batch's sequences
-    contiguously, this keeps the physical slot order and fills only the rows (the
-    DSA prefill top-k's unique slots), so dequant cost scales with usage not
-    cache size. Returns ``[num_slots, kv_lora_rank + qk_rope_head_dim]`` bf16;
-    absolute physical slots index it directly (unreferenced rows are never read).
-    """
+    """Dequantize the tokens in ``slot_ids`` of the FP8-packed MLA cache:
+    ``[num_ref, kv_lora_rank + qk_rope_head_dim]`` bf16, in their order."""
     assert kv_lora_rank % tile_size == 0
     num_tiles = kv_lora_rank // tile_size
     dim_q = src_cache.shape[-1]
     assert dim_q == kv_lora_rank + num_tiles * 4 + qk_rope_head_dim * 2
-    src = src_cache.reshape(-1, dim_q)  # [num_slots, dim_q]
-    num_slots = src.shape[0]
-    slot_ids = slot_ids.to(torch.int32).contiguous()
+    slot_ids = slot_ids.to(torch.int64).contiguous()
     dst = torch.empty(
-        (num_slots, kv_lora_rank + qk_rope_head_dim),
+        (slot_ids.numel(), kv_lora_rank + qk_rope_head_dim),
         dtype=torch.bfloat16,
         device=src_cache.device,
     )
     if slot_ids.numel() > 0:
         _dequant_mla_fp8_slots_kernel[(slot_ids.numel(),)](
-            src,
+            src_cache,
             dst,
             slot_ids,
-            src.stride(0),
+            src_cache.stride(0),
             dst.stride(0),
+            block_size=src_cache.shape[1],
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
             tile_size=tile_size,
@@ -661,86 +605,44 @@ def store_index_k_fp8(
 
 
 @triton.jit
-def _gather_and_maybe_dequant_cache_kernel(
-    src_cache_ptr,
-    dst_ptr,
+def _gather_mla_cache_kernel(
+    src_cache_ptr,     # [num_blocks, block_size, total_dim]
+    dst_ptr,           # [gathered_tokens, total_dim]
     block_table_ptr,
     cu_seq_lens_ptr,
     seq_starts_ptr,
-    scale_ptr,
     cache_stride_block,
     dst_stride,
     block_table_stride,
     total_dim,
     block_size,
     BLOCK_D: tl.constexpr,
-    USE_SCALE: tl.constexpr,
     HAS_SEQ_STARTS: tl.constexpr,
 ):
-    """
-    Triton kernel for gathering entries from paged MLA cache into a contiguous
-    destination buffer. Optionally dequantizes (multiplies by scale).
-
-    Source cache layout:
-        src_cache: [num_blocks, block_size, total_dim]
-
-    Destination layout:
-        dst: [total_gathered_tokens, total_dim]
-
-    Each Triton program instance handles:
-        - one token position within a sequence (program_id(0))
-        - one batch item (program_id(1))
-    """
-    pos_in_seq = tl.program_id(0)
-    batch_idx = tl.program_id(1)
-
-    seq_start = tl.load(cu_seq_lens_ptr + batch_idx)
-    seq_end = tl.load(cu_seq_lens_ptr + batch_idx + 1)
-    seq_len = seq_end - seq_start
-
-    if pos_in_seq >= seq_len:
+    present, page, page_row, dst_row = _gathered_position(
+        block_table_ptr, cu_seq_lens_ptr, seq_starts_ptr, block_table_stride,
+        block_size, HAS_SEQ_STARTS,
+    )
+    if not present:
         return
-
-    if HAS_SEQ_STARTS:
-        actual_pos = tl.load(seq_starts_ptr + batch_idx) + pos_in_seq
-    else:
-        actual_pos = pos_in_seq
-
-    block_idx_in_table = actual_pos // block_size
-    block_offset = actual_pos % block_size
-
-    physical_block = tl.load(
-        block_table_ptr + batch_idx * block_table_stride + block_idx_in_table
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < total_dim
+    data = tl.load(
+        src_cache_ptr + page * cache_stride_block + page_row * total_dim + offs, mask=mask
     )
-
-    dim_offs = tl.arange(0, BLOCK_D)
-    dim_mask = dim_offs < total_dim
-
-    src_offset = (
-        physical_block * cache_stride_block + block_offset * total_dim + dim_offs
-    )
-    data = tl.load(src_cache_ptr + src_offset, mask=dim_mask)
-
-    if USE_SCALE:
-        scale = tl.load(scale_ptr)
-        data = data * scale
-
-    dst_offset = (seq_start + pos_in_seq) * dst_stride + dim_offs
-    tl.store(dst_ptr + dst_offset, data, mask=dim_mask)
+    tl.store(dst_ptr + dst_row * dst_stride + offs, data, mask=mask)
 
 
-def gather_and_maybe_dequant_cache(
+def gather_mla_cache(
     src_cache: torch.Tensor,
     dst: torch.Tensor,
     block_table: torch.Tensor,
     cu_seq_lens: torch.Tensor,
     batch_size: int,
-    kv_cache_dtype: str,
-    scale: torch.Tensor,
     seq_starts: torch.Tensor | None = None,
 ) -> None:
     """
-    Gather entries from paged MLA cache into contiguous destination.
+    Gather token ranges of a paged MLA cache into a contiguous buffer.
 
     Args:
         src_cache: [num_blocks, block_size, total_dim]
@@ -748,34 +650,21 @@ def gather_and_maybe_dequant_cache(
         block_table: [batch_size, max_blocks_per_seq]
         cu_seq_lens: [batch_size + 1] - cumulative sequence lengths
         batch_size: number of sequences
-        kv_cache_dtype: dtype string ("auto" means no dequant)
-        scale: scalar tensor for dequantization
         seq_starts: [batch_size] - optional starting positions within each sequence
     """
     total_dim = src_cache.shape[-1]
-    block_size = src_cache.shape[1]
-
-    use_scale = kv_cache_dtype != "auto"
-
-    BLOCK_D = triton.next_power_of_2(total_dim)
-
     max_seq_len = int((cu_seq_lens[1:] - cu_seq_lens[:-1]).max().item())
-
-    grid = (max_seq_len, batch_size)
-
-    _gather_and_maybe_dequant_cache_kernel[grid](
+    _gather_mla_cache_kernel[(max_seq_len, batch_size)](
         src_cache,
         dst,
         block_table,
         cu_seq_lens,
         seq_starts if seq_starts is not None else cu_seq_lens,  # dummy
-        scale if use_scale else src_cache,  # dummy pointer if not used
         src_cache.stride(0),
         dst.stride(0),
         block_table.stride(0),
         total_dim,
-        block_size,
-        BLOCK_D=BLOCK_D,
-        USE_SCALE=use_scale,
-        HAS_SEQ_STARTS=(seq_starts is not None),
+        src_cache.shape[1],
+        BLOCK_D=triton.next_power_of_2(total_dim),
+        HAS_SEQ_STARTS=seq_starts is not None,
     )

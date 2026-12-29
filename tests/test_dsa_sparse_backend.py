@@ -58,7 +58,7 @@ def _setup(layers=2):
     indexer = SimpleNamespace(
         index_topk=TOPK, n_heads=HEADS, softmax_scale=DIM**-0.5, use_ue8m0=True
     )
-    attention = [SimpleNamespace(layer_id=i, indexer=indexer) for i in range(layers)]
+    attention = [SimpleNamespace(cache_id=i, indexer=indexer) for i in range(layers)]
     return segment, indexer, attention
 
 

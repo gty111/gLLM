@@ -108,12 +108,14 @@ def warmup_pp_communicators():
     torch.cuda.synchronize()
 
 
-def send_obj_list(obj_list, dst):
-    dist.send_object_list(obj_list, dst=dst)
+def send_object(obj, dst):
+    dist.send_object_list([obj], dst=dst)
 
 
-def recv_obj_list(obj_list, src):
-    dist.recv_object_list(obj_list, src=src)
+def recv_object(src):
+    received = [None]
+    dist.recv_object_list(received, src=src)
+    return received[0]
 
 
 _RANK = 0
@@ -234,6 +236,28 @@ def set_dp_info(dp_rank, dp_size, local_rank=None):
         _LOCAL_RANK = local_rank
 
 
+def _init_process_group(master_addr, master_port, master_fd):
+    """Join this rank to the world's NCCL group at ``master_addr:master_port``.
+
+    ``master_fd`` is rank 0's listening socket on that port when the launcher
+    has held it since choosing it; without one rank 0 binds the port here.
+
+    Every rank passes a store: torch prefixes the keys of a store it opens from
+    an ``init_method``, so ranks that mix the two never see each other.
+    """
+    timeout = dist.constants.default_pg_nccl_timeout
+    if master_fd is not None:
+        store = dist.TCPStore(
+            master_addr, int(master_port), _WORLD_SIZE, is_master=True,
+            timeout=timeout, master_listen_fd=master_fd,
+        )
+    else:
+        store, _, _ = next(dist.rendezvous(
+            f"tcp://{master_addr}:{master_port}", _RANK, _WORLD_SIZE, timeout=timeout,
+        ))
+    dist.init_process_group("nccl", store=store, world_size=_WORLD_SIZE, rank=_RANK)
+
+
 def init_dp_ep(
     pp_size,
     dp_size,
@@ -246,6 +270,7 @@ def init_dp_ep(
     master_addr,
     master_port,
     assigned_layers=None,
+    master_fd=None,
 ):
     """Bring up (PP x) DP-attention with optional EP (``EP = DP x TP``).
 
@@ -305,12 +330,7 @@ def init_dp_ep(
         f"PP {pp_rank}/{pp_size}, DP {dp_rank}/{dp_size}, TP {tp_rank}/{tp_size}, "
         f"EP size {_EP_SIZE}, World_size {world_size}"
     )
-    dist.init_process_group(
-        init_method=init_method,
-        backend="nccl",
-        world_size=world_size,
-        rank=global_rank,
-    )
+    _init_process_group(master_addr, master_port, master_fd)
 
     def _stage_base(pp):
         return pp * stage_size
@@ -618,6 +638,7 @@ def init_dist(
     master_addr,
     master_port,
     assigned_layers,
+    master_fd=None,
 ):
     global _RANK, _PP_RANK, _TP_RANK, _PP_SIZE, _TP_SIZE, _WORLD_SIZE, _ASSIGNED_LAYERS, _LOCAL_RANK
     global _EP_SIZE, _EP_RANK, _USE_EP
@@ -636,19 +657,16 @@ def init_dist(
     self_tp_ranks = list(range(pp_rank * tp_size, (pp_rank + 1) * tp_size))
 
     init_method = f"tcp://{master_addr}:{master_port}"
-    backend = "nccl"
     tp_ep_log = "TP Groups" if not use_ep or tp_size == 1 else "TP/EP Groups"
     logger.info(
-        f"NCCL: Init_method {init_method}, Backend {backend}, Rank {_RANK}, {tp_ep_log} {self_tp_ranks}, Word_size {_WORLD_SIZE}"
+        f"NCCL: Init_method {init_method}, Backend nccl, Rank {_RANK}, {tp_ep_log} {self_tp_ranks}, Word_size {_WORLD_SIZE}"
     )
-    dist.init_process_group(
-        init_method=init_method, backend=backend, world_size=_WORLD_SIZE, rank=_RANK
-    )
+    _init_process_group(master_addr, master_port, master_fd)
 
     init_tp_group()
 
 
-def get_pp_layers(num_layers):
+def _stage_layers(num_layers):
     if _ASSIGNED_LAYERS is None:
         num_layers_pp = num_layers // get_pp_size()
 
@@ -671,7 +689,17 @@ def get_pp_layers(num_layers):
             sum(total_assigned_layers[: get_pp_rank()]),
             sum(total_assigned_layers[: get_pp_rank() + 1]),
         ]
+    return assigned_layers
 
+
+def get_cache_id(layer_id, num_layers):
+    """A layer's index in this stage's KV cache, from its place ``layer_id`` in
+    the whole model of ``num_layers``."""
+    return layer_id - _stage_layers(num_layers)[0]
+
+
+def get_pp_layers(num_layers):
+    assigned_layers = _stage_layers(num_layers)
     if get_pp_size() > 1:
         logger.info(
             "Assigned %2d layers: (%3d,%3d)"

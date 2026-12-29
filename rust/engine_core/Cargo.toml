@@ -8,3 +8,4 @@ description = "Request lifecycle, scheduling and cache-page ownership for the gL
 
 [dependencies]
 gllm-protocol.workspace = true
+serde.workspace = true

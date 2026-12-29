@@ -40,21 +40,19 @@ def test_conv_program_table_matches_host_grid_at_absolute_offsets():
     expected_states = states.clone()
     end = bounds[-1]
     expected = causal_conv1d_fn(
-        x[prefix:end].T, weight, None,
-        conv_states=expected_states,
+        x[prefix:end].T, weight, expected_states,
         query_start_loc=torch.tensor([b - prefix for b in bounds], device="cuda", dtype=torch.int32),
         seq_lens_cpu=lengths,
-        cache_indices=torch.tensor(slots, device="cuda", dtype=torch.int32),
+        state_indices=torch.tensor(slots, device="cuda", dtype=torch.int32),
         has_initial_state=torch.tensor(init, device="cuda"),
     ).T
 
     # Padded to four sequences: the pad is empty and uses dummy slot 0.
     actual = causal_conv1d_fn(
-        x.T, weight, None,
-        conv_states=states,
+        x.T, weight, states,
         query_start_loc=torch.tensor(bounds + [end], device="cuda", dtype=torch.int32),
         seq_lens_cpu=None,
-        cache_indices=torch.tensor(slots + [0], device="cuda", dtype=torch.int32),
+        state_indices=torch.tensor(slots + [0], device="cuda", dtype=torch.int32),
         has_initial_state=torch.tensor(init + [False], device="cuda", dtype=torch.int32),
         program_table=_conv_table(lengths, bucket // CONV_BLOCK_M + 4),
     ).T
@@ -80,11 +78,10 @@ def test_paged_conv_row_count_stops_at_the_device_count():
     expected_state = state.clone()
     expected = causal_conv1d_update_paged(
         x[:live].transpose(1, 2), expected_state, weight, table[:live], accepted[:live],
-        activation="silu",
     )
     count = torch.tensor([live], device="cuda", dtype=torch.int32)
     actual = causal_conv1d_update_paged(
-        x.transpose(1, 2), state, weight, table, accepted, activation="silu", row_count=count,
+        x.transpose(1, 2), state, weight, table, accepted, row_count=count,
     )
     torch.testing.assert_close(actual[:live], expected, atol=0, rtol=0)
     torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
@@ -148,7 +145,7 @@ def test_decode_kernels_row_count_match_the_exact_batch():
 
     def run(n, conv_state, ssm_state, out, **kw):
         mixed = causal_conv1d_update(
-            x[:n], conv_state, weight, None, "silu", conv_state_indices=slots[:n], **kw
+            x[:n], conv_state, weight, slots[:n], **kw
         )
         fused_recurrent_gated_delta_rule_packed_decode(
             mixed_qkv=mixed, a=a[:n], b=b[:n], A_log=a_log, dt_bias=dt_bias,

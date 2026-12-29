@@ -105,8 +105,7 @@ class DSparkDrafter(Drafter):
                 gp.x1_gpu(bucket), gp.ctx_gpu(bucket), block_table[:bucket]))
 
         self._capture_proposals(propose, buckets, pool, sampled=False)
-        if r._mtp_can_sample:
-            self._capture_sampled_graphs(pool, buckets)
+        self._capture_sampled_graphs(pool, buckets)
 
     def _capture_proposals(self, propose, buckets, pool, *, sampled):
         graphs = self.graphs(sampled=sampled)
@@ -157,7 +156,7 @@ class DSparkDrafter(Drafter):
         r, req = self.runner, request
         decode_seqs, sampled = req.seqs, req.sampled
         nd = len(decode_seqs)
-        dev = req.x1_gpu.device
+        dev = req.x1.device
         if sampled:
             temps, top_ks, top_ps = r._mtp_sample_params(nd)
         graphs = self.graphs(sampled=sampled)
@@ -165,10 +164,10 @@ class DSparkDrafter(Drafter):
         if bucket is not None:
             # Stages anchor/context/page tables once; the verify graph of the
             # same bucket reuses this staging (memoized per step and bucket).
-            r._mtp_gpu_prep_batch(decode_seqs, req.x1_tokens, bucket)
+            r._mtp_gpu_prep_batch(decode_seqs, bucket)
             if not sampled:
                 graphs[bucket].replay()
-                return DraftResult(drafts_gpu=self._drafts[:nd])
+                return DraftResult(drafts=self._drafts[:nd])
             self._temp[:nd].copy_(temps)
             self._topk[:nd].copy_(top_ks)
             self._topp[:nd].copy_(top_ps)
@@ -179,16 +178,7 @@ class DSparkDrafter(Drafter):
             graphs[bucket].replay()
             # The accept reads these views on this stream, before the next
             # draft overwrites them.
-            return DraftResult(drafts_gpu=self._sampled_drafts[:nd], q=self._q.rows(0, nd))
-        async_state = r._mtp_async_state
-        if (
-            req.x1_is_gpu and async_state is not None and r._mtp_chained()
-        ):
-            context_lens = async_state.context_lens[:nd]
-        else:
-            context_lens = torch.tensor(
-                req.ctx_lens, dtype=torch.int32
-            ).to(dev, non_blocking=True)
+            return DraftResult(drafts=self._sampled_drafts[:nd], q=self._q.rows(0, nd))
         # Block table straight from the shared device page tables, at the
         # rows and page counts the step's plan names (already on the device).
         plan, step = r._mtp_staged(nd)
@@ -197,11 +187,10 @@ class DSparkDrafter(Drafter):
         r.input_data.page_tables.gather_block_table(
             step.meta[:nd, RowField.TABLE], step.meta[:nd, RowField.PAGES], block_table
         )
-        anchors = req.x1_gpu[:nd]
         if not sampled:
-            return DraftResult(drafts_gpu=self.propose(anchors, context_lens, block_table))
+            return DraftResult(drafts=self.propose(req.x1, req.contexts, block_table))
         q = ProposalDist.zeros(nd, self.num_draft_tokens, r.memory_manager.vocab_size,
                                r.memory_manager.dtype, dev)
-        drafts = self.propose_with(anchors, context_lens, block_table,
+        drafts = self.propose_with(req.x1, req.contexts, block_table,
                                    self._sampled_pick(q, temps, top_ks, top_ps))
-        return DraftResult(drafts_gpu=drafts, q=q)
+        return DraftResult(drafts=drafts, q=q)

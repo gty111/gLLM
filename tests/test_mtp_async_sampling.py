@@ -9,6 +9,7 @@ from gllm.layers import sampling_kernels as kernels
 from gllm.layers.sampler import Sampler
 from gllm._worker import sampling_params
 from gllm.speculative import mtp as mtp_module
+from gllm.runtime.input_kernels import RowField
 from gllm.runtime.graph_capture import GraphBuckets
 from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter
@@ -68,17 +69,16 @@ def _proposal(q):
 
 
 class _StubDrafter:
-    """Drafter whose ``propose`` stub stashes ``runner._drafts_gpu`` and
-    returns ``(drafts, q)`` for sampled requests."""
+    """Drafter that returns fixed ``drafts``, and ``q`` for sampled steps."""
 
-    def __init__(self, runner, propose):
-        self.runner, self.propose = runner, propose
+    def __init__(self, drafts, q=None):
+        self.drafts, self.q = drafts, q
 
     def draft_step(self, req):
-        out = self.propose(req.seqs, req.ctx_lens, req.x1_tokens, req.hidden, req.k, req.nd,
-                           sampled=req.sampled)
-        return DraftResult(drafts_gpu=self.runner._drafts_gpu,
-                           q=out[1] if isinstance(out, tuple) else None)
+        assert req.sampled or self.q is None
+        assert req.x1.tolist() == [5] * len(req.seqs)
+        assert req.contexts.tolist() == req.ctx_lens
+        return DraftResult(self.drafts, self.q)
 
 
 def _runner(monkeypatch, *, top_k=-1, tp_override=False):
@@ -94,18 +94,9 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     runner.memory_manager = SimpleNamespace(
         vocab_size=vocab, dtype=torch.float32, ssm_segment=object(),
     )
-    host = torch.empty(n, dtype=torch.int64, pin_memory=True)
-    runner._mtp_staging = SimpleNamespace(
-        seed_hidden=torch.empty(n, hidden, device="cuda"),
-        x1_host=host, x1_host_np=host.numpy(),
-        x1_gpu=torch.empty(n, device="cuda", dtype=torch.int64),
-        row_idx=torch.arange(n, device="cuda"),
-        install_ctx_host=host.clone().pin_memory(),
-    )
-    runner._mtp_staging.install_ctx_host_np = runner._mtp_staging.install_ctx_host.numpy()
+    runner._mtp_staging = SimpleNamespace(row_idx=torch.arange(n, device="cuda"))
     runner.speculative_num_draft_tokens = k
     runner.max_running_seqs = n
-    runner._mtp_can_sample = True
     runner._mtp_async_state = None
     runner._mtp_prep_epoch = 0
     runner._mtp_seeds = DraftSeeds(n, "cuda", hidden, torch.float32)
@@ -122,12 +113,8 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     logits.scatter_(1, pred.reshape(-1, 1), 0)
     vhidden = torch.arange(n*4*hidden, device="cuda", dtype=torch.float32).reshape(n*4, hidden)
 
-    def draft(*args, **kwargs):
-        runner._drafts_gpu = drafts
-        return None, _proposal(q)
-
-    runner._drafter = _StubDrafter(runner, draft)
-    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden, None)
+    runner._drafter = _StubDrafter(drafts, _proposal(q))
+    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden)
     runner._mtp_sample_params = lambda *args, **kwargs: (
         torch.ones(n, device="cuda"), torch.full((n,), 2, device="cuda"),
         torch.ones(n, device="cuda"),
@@ -139,16 +126,20 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     )
     monkeypatch.setattr(mtp_module.SpeculativeRepetitionPenalty, "prepare", lambda *args: penalty)
     monkeypatch.setattr(mtp_module, "get_tp_size", lambda: 2 if tp_override else 1)
-    decode = runner._mtp_decode
+    step = runner.step_once_mtp
 
-    def staged_decode(*args, **kwargs):
+    def staged_step(hidden=torch.zeros(n, 2, device="cuda")):
         # The worker stages every speculative step from the live requests.
         live = runner.input_data.seqs[:runner.input_data.num_decodes]
         runner._mtp_staged_step = staged_verify_step(
             live, runner.memory_manager.vocab_size, k + 1)
-        return decode(*args, **kwargs)
+        meta = runner._mtp_staged_step[1].meta
+        meta[:, RowField.X1] = 5
+        runner._mtp_seeds.record(
+            [seq.slot for seq in live], [len(seq.token_ids) - 1 for seq in live], hidden)
+        return step(live, len(live))
 
-    runner._mtp_decode = staged_decode
+    runner.step = staged_step
     if tp_override:
         # Emulate rank zero overriding this rank's independently drawn result.
         decisions = torch.tensor([[2, 0, 1], [3, 3, 3]], device="cuda")
@@ -167,7 +158,6 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     seqs = [SimpleNamespace(seq_id=1, temperature=temperature, top_k=top_k, top_p=1.0)]
     if sampled_peer:
         seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2, top_p=1.0))
-    runner._mtp_can_sample = True
     runner._mtp_async_state = SimpleNamespace(batch_size=len(seqs))
     runner._mtp_draft_graph = runner._mtp_verify_graph = True
     # Only greedy graphs are available. Sampled rows must not chain through them.
@@ -202,21 +192,16 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     expected = Sampler().forward_gpu(logits.clone(), data)
     assert expected.tolist() == [1, 1, 1]
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
-        logits.repeat_interleave(4, dim=0), hidden, None)
+        logits.repeat_interleave(4, dim=0), hidden)
     drafts = expected[:, None].expand(3, 3).clone()
 
-    def propose(*args, **kwargs):
-        assert not kwargs.get("sampled", False)
-        runner._drafts_gpu = drafts
-        return drafts if backend == "dspark" else None
-
-    runner._drafter = _StubDrafter(runner, propose)
+    runner._drafter = _StubDrafter(drafts)
 
     def sampled_path(*args, **kwargs):
         pytest.fail("An ordinary all-greedy batch entered rejection sampling")
 
     runner._mtp_sample_params = runner._mtp_rng_step = sampled_path
-    result = runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
+    result = runner.step()
     valid, result = result.collect()
     assert valid == [4, 4, 4]
     assert result == [[1, 1, 1, 1]] * 3
@@ -257,18 +242,14 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     if top_k == -1:
         assert bool((expected[:, 65:] > 0).all())
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
-        logits.repeat_interleave(4, dim=0), hidden, None)
+        logits.repeat_interleave(4, dim=0), hidden)
     drafts = torch.ones((3, 3), device="cuda", dtype=torch.int64)
     dense_q = torch.zeros((3, 3, vocab), device="cuda")
     dense_q[:, :, 1] = 1.
     q = _proposal(dense_q)
     saved_q = {name: getattr(q, name).clone() for name in ("probs", "cutoff", "mass")}
 
-    def propose(*args, **kwargs):
-        runner._drafts_gpu = drafts
-        return None, q
-
-    runner._drafter = _StubDrafter(runner, propose)
+    runner._drafter = _StubDrafter(drafts, q)
     accept, seen = runner._mtp_target_accept, []
 
     def inspect(values, temps, ks, ps, *args, **kwargs):
@@ -283,7 +264,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
         return result
 
     runner._mtp_target_accept = inspect
-    result = runner._mtp_decode(torch.zeros(3, 2, device="cuda"), [5, 5, 5])
+    result = runner.step()
     valid, result = result.collect()
     assert all(1 <= n <= 4 for n in valid)
     assert seen and len(result) == 3

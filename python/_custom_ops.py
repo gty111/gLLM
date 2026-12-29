@@ -6,6 +6,7 @@ All kernel calls go through this abstraction, making it the single point
 where we can swap backends (sgl-kernel, Triton, etc.).
 
 The current backends are FlashInfer, sgl-kernel, and in-tree Triton kernels.
+Kernels whose interface needs no adapting are re-exported (``name as name``).
 """
 
 from typing import Optional
@@ -29,7 +30,7 @@ from flashinfer.norm import (
     rmsnorm as _flashinfer_rmsnorm,
 )
 from flashinfer.rope import (
-    apply_rope_with_cos_sin_cache_inplace as _flashinfer_rotary_embedding,
+    apply_rope_with_cos_sin_cache_inplace as rotary_embedding,
 )
 
 # sgl-kernel imports
@@ -37,149 +38,29 @@ from sgl_kernel import (
     moe_align_block_size as _sgl_moe_align_block_size,
     moe_sum as _sgl_moe_sum,
     moe_sum_reduce as _sgl_moe_sum_reduce,
-    topk_softmax as _sgl_topk_softmax,
-    topk_sigmoid as _sgl_topk_sigmoid,
+    topk_softmax as topk_softmax,
+    topk_sigmoid as topk_sigmoid,
     merge_state_v2 as _sgl_merge_state_v2,
-    sgl_per_token_quant_fp8 as _sgl_per_token_quant_fp8,
 )
 
 # Custom Triton kernels
 from gllm.layers.ops.cache_kernels import (
-    concat_and_cache_mla as _triton_concat_and_cache_mla,
-    concat_and_cache_mla_fp8 as _triton_concat_and_cache_mla_fp8,
-    dequant_mla_fp8_slots as _triton_dequant_mla_fp8_slots,
-    gather_and_dequant_mla_fp8 as _triton_gather_and_dequant_mla_fp8,
-    gather_and_maybe_dequant_cache as _triton_gather_and_maybe_dequant_cache,
-    reshape_and_cache_flash as _triton_reshape_and_cache_flash,
-    store_index_k_fp8 as _triton_store_index_k_fp8,
+    concat_and_cache_mla as concat_and_cache_mla,
+    concat_and_cache_mla_fp8 as concat_and_cache_mla_fp8,
+    dequant_mla_fp8_slots as dequant_mla_fp8_slots,
+    gather_and_dequant_mla_fp8 as gather_and_dequant_mla_fp8,
+    gather_mla_cache as gather_mla_cache,
+    reshape_and_cache_flash as reshape_and_cache_flash,
+    store_index_k_fp8 as store_index_k_fp8,
 )
 from gllm.layers.ops.batched_rotary_kernel import (
-    batched_rotary_embedding as _triton_batched_rotary_embedding,
+    batched_rotary_embedding as batched_rotary_embedding,
 )
 from gllm.layers.ops.gemma_rmsnorm import (
-    gemma_fused_add_rms_norm as _triton_gemma_fused_add_rms_norm,
-    gemma_rms_norm as _triton_gemma_rms_norm,
+    gemma_fused_add_rms_norm as gemma_fused_add_rms_norm,
+    gemma_rms_norm as gemma_rms_norm,
 )
 from gllm.layers.ops.silu_and_mul import silu_and_mul as _triton_silu_and_mul
-
-
-# =============================================================================
-# Cache ops
-# =============================================================================
-
-
-def reshape_and_cache_flash(
-    key: torch.Tensor,
-    value: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    kv_cache_dtype: str,
-    k_scale: torch.Tensor,
-    v_scale: torch.Tensor,
-) -> None:
-    _triton_reshape_and_cache_flash(
-        key, value, key_cache, value_cache, slot_mapping, kv_cache_dtype, k_scale, v_scale
-    )
-
-
-def concat_and_cache_mla(
-    kv_c: torch.Tensor,
-    k_pe: torch.Tensor,
-    kv_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    kv_cache_dtype: str,
-    scale: torch.Tensor,
-) -> None:
-    _triton_concat_and_cache_mla(kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale)
-
-
-def concat_and_cache_mla_fp8(
-    kv_c: torch.Tensor,
-    k_pe: torch.Tensor,
-    fp8_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-) -> None:
-    """Native FP8-packed MLA cache store (DeepSeek Sparse Attention).
-
-    Writes each token's latent into FlashMLA's FP8 sparse-decode layout
-    (nope FP8 + per-128-tile fp32 scales + rope bf16) at its ``slot_mapping``
-    slot. See :func:`gllm.layers.ops.cache_kernels.concat_and_cache_mla_fp8`.
-    """
-    _triton_concat_and_cache_mla_fp8(kv_c, k_pe, fp8_cache, slot_mapping)
-
-
-def gather_and_maybe_dequant_cache(
-    src_cache: torch.Tensor,
-    dst: torch.Tensor,
-    block_table: torch.Tensor,
-    cu_seq_lens: torch.Tensor,
-    batch_size: int,
-    kv_cache_dtype: str,
-    scale: torch.Tensor,
-    seq_starts: torch.Tensor | None = None,
-) -> None:
-    _triton_gather_and_maybe_dequant_cache(
-        src_cache, dst, block_table, cu_seq_lens, batch_size, kv_cache_dtype, scale, seq_starts
-    )
-
-
-def gather_and_dequant_mla_fp8(
-    src_cache: torch.Tensor,
-    dst: torch.Tensor,
-    block_table: torch.Tensor,
-    cu_seq_lens: torch.Tensor,
-    batch_size: int,
-    kv_lora_rank: int,
-    qk_rope_head_dim: int,
-    seq_starts: torch.Tensor | None = None,
-) -> None:
-    """Gather + dequant the native FP8-packed MLA cache into a bf16 buffer.
-
-    Inverse of :func:`concat_and_cache_mla_fp8` (DeepSeek Sparse Attention). See
-    :func:`gllm.layers.ops.cache_kernels.gather_and_dequant_mla_fp8`.
-    """
-    _triton_gather_and_dequant_mla_fp8(
-        src_cache,
-        dst,
-        block_table,
-        cu_seq_lens,
-        batch_size,
-        kv_lora_rank,
-        qk_rope_head_dim,
-        seq_starts,
-    )
-
-
-def dequant_mla_fp8_slots(
-    src_cache: torch.Tensor,
-    slot_ids: torch.Tensor,
-    kv_lora_rank: int,
-    qk_rope_head_dim: int,
-) -> torch.Tensor:
-    """Dequant only ``slot_ids`` of the FP8-packed MLA cache -> flat bf16 buffer.
-
-    Fills only the referenced physical slots (DSA prefill top-k's unique slots), physical-slot-indexed. See
-    :func:`gllm.layers.ops.cache_kernels.dequant_mla_fp8_slots`.
-    """
-    return _triton_dequant_mla_fp8_slots(
-        src_cache, slot_ids, kv_lora_rank, qk_rope_head_dim
-    )
-
-
-def store_index_k_fp8(
-    idx_k: torch.Tensor,
-    cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    page_size: int,
-    index_head_dim: int,
-    use_ue8m0: bool = False,
-) -> None:
-    """Quantize + write the DSA indexer key into the paged FP8 index cache. See
-    :func:`gllm.layers.ops.cache_kernels.store_index_k_fp8`."""
-    _triton_store_index_k_fp8(
-        idx_k, cache, slot_mapping, page_size, index_head_dim, use_ue8m0=use_ue8m0
-    )
 
 
 # =============================================================================
@@ -254,41 +135,6 @@ def gelu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
 
 
 # =============================================================================
-# Position encoding ops
-# =============================================================================
-
-
-def rotary_embedding(
-    positions: torch.Tensor,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    head_size: int,
-    cos_sin_cache: torch.Tensor,
-    is_neox: bool,
-) -> None:
-    """Apply rotary positional embedding in-place."""
-    _flashinfer_rotary_embedding(
-        positions, query, key, head_size, cos_sin_cache, is_neox
-    )
-
-
-def batched_rotary_embedding(
-    positions: torch.Tensor,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    head_size: int,
-    cos_sin_cache: torch.Tensor,
-    is_neox: bool,
-    rot_dim: int,
-    cos_sin_cache_offsets: torch.Tensor,
-) -> None:
-    """Apply batched rotary embedding with per-token cache offsets."""
-    _triton_batched_rotary_embedding(
-        positions, query, key, head_size, cos_sin_cache, is_neox, rot_dim, cos_sin_cache_offsets
-    )
-
-
-# =============================================================================
 # Layer norm ops
 # =============================================================================
 
@@ -330,85 +176,9 @@ def fused_add_rms_norm(
         _flashinfer_fused_add_rmsnorm(input, residual, weight, eps=epsilon)
 
 
-def gemma_rms_norm(
-    out: torch.Tensor, input: torch.Tensor, weight: torch.Tensor, epsilon: float
-) -> None:
-    """Gemma RMSNorm with the learned ``weight + 1`` applied in fp32.
-
-    Keep the established FP32 ``aten::mean`` reduction order while fusing the
-    surrounding casts and pointwise work into compact Triton kernels.
-    """
-    _triton_gemma_rms_norm(out, input, weight, epsilon)
-
-
-def gemma_fused_add_rms_norm(
-    input: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, epsilon: float
-) -> None:
-    """In-place residual add followed by fp32-reference Gemma RMSNorm."""
-    _triton_gemma_fused_add_rms_norm(input, residual, weight, epsilon)
-
-
 # =============================================================================
 # MoE ops
 # =============================================================================
-
-
-def topk_softmax(
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    gating_output: torch.Tensor,
-    renormalize: bool = False,
-) -> None:
-    """
-    Compute top-k softmax for MoE routing.
-
-    ``renormalize`` is plumbed through to the kernel so callers can fold the
-    "divide topk_weights by their sum" pass into the same launch instead of
-    chaining a ``topk_weights / topk_weights.sum(-1, keepdim=True)`` after
-    the kernel call (which costs an extra reduce + elementwise per MoE
-    layer; profile of Qwen3-VL-30B-A3B TP=4 H20-3e shows ~20 ms / 100
-    decode forwards spent on these two kernels plus their launch overhead).
-    The kernel also accepts bf16 / fp16 gating logits directly -- callers
-    should drop their pre-call ``.float()`` cast, which is another wasted
-    elementwise + ~6 MB scratch per layer.
-    """
-    _sgl_topk_softmax(
-        topk_weights,
-        topk_ids,
-        gating_output,
-        renormalize,
-    )
-
-
-def topk_sigmoid(
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    gating_output: torch.Tensor,
-    renormalize: bool = False,
-    correction_bias: Optional[torch.Tensor] = None,
-) -> None:
-    """
-    Compute top-k sigmoid for MoE routing (DeepSeek-V3 noaux_tc style).
-
-    Internally applies sigmoid then adds correction_bias for ranking,
-    but returns the unbiased sigmoid value as the topk weight.
-    Has no grouped-routing constraints.
-    Suitable when there is no group hierarchy (or num_expert_group=topk_group=1).
-
-    Args:
-        topk_weights: [num_tokens, topk], float32, pre-allocated
-        topk_ids: [num_tokens, topk], int32, pre-allocated
-        gating_output: [num_tokens, num_experts], float32/16/bf16
-        renormalize: whether to renormalize topk weights
-        correction_bias: [num_experts], float32 (kernel requirement)
-    """
-    _sgl_topk_sigmoid(
-        topk_weights,
-        topk_ids,
-        gating_output,
-        renormalize,
-        correction_bias,
-    )
 
 
 def moe_sum(input: torch.Tensor, output: torch.Tensor):
@@ -463,100 +233,50 @@ def moe_align_block_size(
     )
 
 
-def grouped_topk(
-    gating_output: torch.Tensor,
+def supports_fused_grouped_topk(
+    num_experts: int, num_expert_group: int, topk_group: int, topk: int
+) -> bool:
+    """Whether the routing is within the limits of :func:`fused_grouped_topk`."""
+    if topk > 8:
+        return False
+    if num_expert_group == 1:
+        return topk_group == topk == 1 and num_experts <= 384
+    group_size = num_experts // num_expert_group
+    return (
+        num_expert_group <= 32
+        and num_experts % num_expert_group == 0
+        and topk_group <= num_expert_group
+        and topk_group * num_expert_group >= topk
+        and group_size <= 32
+        and group_size * topk_group <= 128
+    )
+
+
+def fused_grouped_topk(
+    router_logits: torch.Tensor,
     correction_bias: torch.Tensor,
     num_expert_group: int,
     topk_group: int,
     topk: int,
-    renormalize: bool,
-    routed_scaling_factor: float,
-    scoring_func: str = "sigmoid",
-):
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Renormalized DeepSeek routing by sigmoid + ``correction_bias`` (fp32).
+
+    The kernel applies the sigmoid itself, so it must receive raw logits, in
+    fp32 like the reference.
     """
-    Two-stage expert selection (DeepSeek-V2/V3 style).
-
-    Uses FlashInfer for normalized DeepSeek routing and a native Torch fallback
-    for configurations outside FlashInfer's fused-kernel limits.
-
-    The score function is applied internally, so this function must receive the
-    raw router logits and correction bias rather than pre-sigmoid scores.
-    """
-    assert scoring_func == "sigmoid", (
-        "grouped_topk only implements sigmoid scoring; "
-        f"got {scoring_func!r}."
+    rows, device = router_logits.shape[0], router_logits.device
+    topk_weights = torch.empty(rows, topk, dtype=torch.float32, device=device)
+    topk_ids = torch.empty(rows, topk, dtype=torch.int32, device=device)
+    _flashinfer_fused_topk_deepseek(
+        scores=router_logits.float().contiguous(),
+        bias=correction_bias.contiguous(),
+        n_group=num_expert_group,
+        topk_group=topk_group,
+        topk=topk,
+        routed_scaling_factor=1.0,
+        topk_values=topk_weights,
+        topk_indices=topk_ids,
     )
-    # The fused kernels require input and bias to share a dtype, and do the
-    # sigmoid + group reduction internally. Route in float32 (matches the HF
-    # reference, which casts router logits to float32 before sigmoid) so the
-    # bias add and top-2 group sum are done at full precision.
-    num_experts = gating_output.shape[1]
-    experts_per_group = (
-        num_experts // num_expert_group if num_expert_group > 0 else num_experts
-    )
-    flashinfer_supported = topk <= 8 and (
-        (
-            num_expert_group == 1
-            and topk_group == 1
-            and topk == 1
-            and num_experts <= 384
-        )
-        or (
-            1 < num_expert_group <= 32
-            and num_experts % num_expert_group == 0
-            and topk_group <= num_expert_group
-            and topk_group * num_expert_group >= topk
-            and experts_per_group <= 32
-            and experts_per_group * topk_group <= 128
-        )
-    )
-    if renormalize and flashinfer_supported:
-        scores = gating_output.float().contiguous()
-        bias = correction_bias.float().contiguous()
-        topk_weights = torch.empty(
-            scores.shape[0], topk, dtype=scores.dtype, device=scores.device
-        )
-        topk_ids = torch.empty(
-            scores.shape[0], topk, dtype=torch.int32, device=scores.device
-        )
-        _flashinfer_fused_topk_deepseek(
-            scores=scores,
-            bias=bias,
-            n_group=num_expert_group,
-            topk_group=topk_group,
-            topk=topk,
-            routed_scaling_factor=routed_scaling_factor,
-            topk_values=topk_weights,
-            topk_indices=topk_ids,
-        )
-        # FlashInfer already performs normalize-then-scale in its fused kernel.
-        return topk_weights, topk_ids
-    # Preserve the exact noaux_tc routing semantics when the configuration is
-    # outside FlashInfer's fused-kernel limits.
-    scores = gating_output.float().sigmoid()
-    biased_scores = scores + correction_bias.float().unsqueeze(0)
-    num_tokens, num_experts = scores.shape
-    grouped = biased_scores.view(num_tokens, num_expert_group, -1)
-    group_score_k = min(2, grouped.shape[-1])
-    group_scores = grouped.topk(group_score_k, dim=-1).values.sum(dim=-1)
-    selected_groups = group_scores.topk(topk_group, dim=-1).indices
-    group_mask = torch.zeros_like(group_scores, dtype=torch.bool)
-    group_mask.scatter_(1, selected_groups, True)
-    expert_mask = (
-        group_mask.unsqueeze(-1)
-        .expand_as(grouped)
-        .reshape(num_tokens, num_experts)
-    )
-    topk_ids = biased_scores.masked_fill(~expert_mask, float("-inf")).topk(
-        topk, dim=-1
-    ).indices
-    topk_weights = scores.gather(1, topk_ids)
-
-    if renormalize:
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-    if routed_scaling_factor != 1.0:
-        topk_weights = topk_weights * routed_scaling_factor
-
     return topk_weights, topk_ids
 
 
@@ -755,26 +475,3 @@ def flashinfer_mxint4_moe(
     if isinstance(output, (tuple, list)):
         output = output[0]
     return output.to(hidden_states.dtype)
-
-
-# =============================================================================
-# Quantization ops
-# =============================================================================
-
-
-def scaled_fp8_quant(
-    input: torch.Tensor,
-    scale: Optional[torch.Tensor] = None,
-    use_per_token_if_dynamic: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Quantize input tensor to FP8.
-
-    Uses sgl_kernel.sgl_per_token_quant_fp8 for per-token quantization.
-    """
-    output_q = torch.empty_like(input, dtype=torch.float8_e4m3fn)
-    output_s = torch.empty(
-        input.shape[0], dtype=torch.float32, device=input.device
-    )
-    _sgl_per_token_quant_fp8(input, output_q, output_s)
-    return output_q, output_s

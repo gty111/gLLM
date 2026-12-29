@@ -52,7 +52,9 @@ pub struct Config {
 
 /// The GPU worker's channels.
 pub struct Worker {
+    /// Connected to `command_addr`, which the worker binds, once it is ready.
     pub commands: zeromq::PushSocket,
+    pub command_addr: String,
     pub events: zeromq::PullSocket,
     pub exited: oneshot::Receiver<String>,
 }
@@ -431,6 +433,7 @@ pub async fn serve(cfg: Config, mut worker: Worker, arena: Arc<MediaArena>) -> R
     let Event::Ready { agent_name, nixl_meta, feat_dim, processor_config_hash, staging_rows, dtype } = ready else {
         bail!("encoder worker sent {ready:?} before ready");
     };
+    worker.commands.connect(&worker.command_addr).await.context("connecting to the encoder worker")?;
     let prep = MediaPrep::load(&cfg.model_path, &dtype).await?;
     if !llm_multimodal::jpeg_turbo::turbojpeg_available() {
         warn!("libturbojpeg not found: JPEGs decode with another decoder, whose pixels differ slightly from PIL's");

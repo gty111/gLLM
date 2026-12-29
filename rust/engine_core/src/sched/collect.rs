@@ -84,7 +84,7 @@ impl Core {
                     continue;
                 }
                 if !eos && !at_max {
-                    self.pd = Some((d.req, PdPhase::Ready { step: launched.step, attempt: None }));
+                    self.pd = Some((d.req, PdPhase::Ready));
                     continue;
                 }
             }

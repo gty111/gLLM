@@ -170,7 +170,7 @@ class RepetitionPenaltyPool:
     def apply_resolved_tokens(self, input_data) -> None:
         """Add overlap-resolved decode tokens to persistent penalty rows.
 
-        In the overlap path, CPU metadata may contain FutureMap placeholders
+        In the overlap path, CPU metadata may contain token placeholders
         while ``input_data.tokens`` already contains their real GPU values.
         Update both the persistent pool and this batch's gathered mask before
         sampling so PP followers never need a CPU token round trip merely to

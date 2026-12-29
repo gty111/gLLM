@@ -1,10 +1,4 @@
-"""Vendored Mamba/Mamba2 Triton kernels.
-
-Currently exposes the causal 1D conv kernels needed by the GDN linear-
-attention layer. The file is copied verbatim from sglang
-(``srt/layers/attention/mamba/causal_conv1d_triton.py``); it was originally
-authored by the Mamba-SSM and vLLM teams.
-"""
+"""Causal 1D conv kernels of the GDN linear-attention layer."""
 
 from gllm.layers.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,

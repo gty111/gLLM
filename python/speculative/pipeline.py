@@ -196,11 +196,11 @@ class MtpPipelineMixin:
             lp_k = None
         else:
             self.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
-            self.future_map.set_rows_device(
+            self.last_tokens.set_rows(
                 plan.view("req").tolist(), step.slots, self.forward_stream)
             with torch.cuda.stream(self.forward_stream):
                 self.prepare_input()
-            done, _, _, buf_idx, lp_k = self.run_batch_async(dp)
+            done, buf_idx, lp_k = self.run_batch_async(dp)
         self._mtp_staged_step = self._mtp_dp = None
         return done, buf_idx, lp_k
 
@@ -263,7 +263,7 @@ class MtpPipelineMixin:
             self.prepare_input()
             return None
         bucket, graph = selected
-        prep = self._mtp_gpu_prep_batch(seqs, None, bucket)
+        prep = self._mtp_gpu_prep_batch(seqs, bucket)
         prep.prepare_verify(self.input_data, seqs, width, step.ids.view(nd, width)[:, 1:])
         return graph
 
@@ -474,12 +474,11 @@ class MtpPipelineMixin:
 
             with torch.profiler.record_function("gllm::mtp_draft_chain"):
                 proposal = self._drafter.draft_step(DraftRequest(
-                    seqs=chosen, ctx_lens=[], x1=[], x1_tokens=newest, x1_gpu=newest,
-                    x1_is_gpu=True, hidden=take(hidden), k=out.shape[1], nd=len(part),
+                    seqs=chosen, x1=newest, hidden=take(hidden), k=out.shape[1],
                     prepare=prepare, sampled=any_sampled,
                     sampling=(temps, top_ks, top_ps), graph=graph,
                 ))
-                drafts = proposal.drafts_gpu
+                drafts = proposal.drafts
                 if drawn:
                     self._draft_store.put(reqs[part[:drawn]].tolist(), proposal.q.rows(0, drawn))
             if pick is None:

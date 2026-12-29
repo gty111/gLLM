@@ -867,8 +867,8 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
             hidden_states, _ = self.model.hyper_connection_mixer.mix(hidden_states)
         return self.lm_head(hidden_states)
 
-    def load_weights(self, weights, mp_load_progress=None):
-        super().load_weights(weights, mp_load_progress)
+    def load_weights(self, weights):
+        super().load_weights(weights)
         for module in self.modules():
             if isinstance(module, GatedResidual):
                 module.process_weights_after_loading()

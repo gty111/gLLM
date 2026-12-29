@@ -615,11 +615,6 @@ class InputData:
         # capture time), so keep ``get_position`` on the same branch.
         self.mrope_positions_cpu = None
 
-    def set_deferred_mtp(self, seqs: List[Request]) -> None:
-        """Batch bookkeeping of a speculative step whose device buffers the
-        MTP GPU prep fills later, once for each of its forwards."""
-        self._set_partition(seqs, ForwardMetadataPlan.deferred_mtp(len(seqs)))
-
     def _set_partition(self, seqs: List[Request], plan: ForwardMetadataPlan) -> None:
         """Install the sole description of the current buffers."""
         self.forward_metadata_plan = plan

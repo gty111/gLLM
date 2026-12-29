@@ -2,8 +2,10 @@
 
 pub mod chat;
 mod completions;
+mod constraint;
 mod convert;
 pub mod generate;
+pub mod reserve;
 mod responses;
 pub mod types;
 

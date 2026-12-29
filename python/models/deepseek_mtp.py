@@ -35,9 +35,9 @@ from .mtp_utils import load_remapped_weights
 class DeepseekMTP(nn.Module):
     """A single DeepSeek MTP head (one nextn layer).
 
-    ``layer_id`` is the block's global layer index (61 for V3.2), which is also
-    the ``layer_id`` its MLA attention + DSA indexer use to index the shared
-    paged KV / index cache in the MemoryManager.
+    ``layer_id`` is the block's place after the whole model's layers (61 for
+    V3.2), so its MLA attention and DSA indexer use the slot after this stage's
+    layers in the shared paged KV / index cache.
     """
 
     write_kv_is_forward = True
@@ -58,10 +58,9 @@ class DeepseekMTP(nn.Module):
         # Own token embedding (checkpoint stores model.layers.61.embed_tokens).
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, hidden)
 
-        # One full V3.2 decoder layer (MLA + DSA indexer + MoE). glb_layer_id ==
-        # layer_id so the MoE branch is selected (>= first_k_dense_replace) and
-        # the DSA indexer keys into slot ``layer_id`` of the shared index cache.
-        self.mtp_block = DeepseekV32DecoderLayer(layer_id, layer_id, config)
+        # One full V3.2 decoder layer (MLA + DSA indexer + MoE): ``layer_id`` is
+        # past first_k_dense_replace, which selects the MoE branch.
+        self.mtp_block = DeepseekV32DecoderLayer(layer_id, config)
 
         # Self-contained head: RMSNorm + LM head (separate from base lm_head).
         self.shared_head_norm = RMSNorm(hidden, eps=eps)
@@ -121,7 +120,7 @@ class DeepseekMTP(nn.Module):
             rest = param_name
         return f"model.layers.{L}.{rest}"
 
-    def load_weights(self, weights, parent_lm, mp_load_progress=None):
+    def load_weights(self, weights, parent_lm):
         """Load the layer-L MTP head weights, reusing the base V3.2 rule table.
 
         ``parent_lm`` is the already-built ``DeepseekV32ForCausalLM`` — we borrow
