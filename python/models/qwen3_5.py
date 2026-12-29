@@ -32,8 +32,8 @@ Architectural cheat-sheet (Qwen3.5-0.8B config):
 
 KV-cache layer accounting:
 
-* gllm's ``QKVAttention(layer_id, ...)`` indexes ``segment.k_cache[layer_id]``
-  / ``v_cache[layer_id]``. With 24 hybrid layers but only 6 full-attn layers,
+* gllm's ``QKVAttention(cache_id, ...)`` indexes ``segment.k_cache[cache_id]``
+  / ``v_cache[cache_id]``. With 24 hybrid layers but only 6 full-attn layers,
   we MUST hand each full-attn layer the dense *kv-layer* index ``0..5``, not
   its global decoder index. The companion ``ssm_layer_id`` (``0..17``)
   selects the slice of the GDN state tensors in :class:`SSMSegment`. Both

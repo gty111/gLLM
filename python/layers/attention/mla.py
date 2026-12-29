@@ -50,7 +50,7 @@ _mla_decode_backend_startup_logged = False
 class MLAAttention:
     def __init__(
         self,
-        layer_id: int,
+        cache_id: int,
         scale: float,
         num_heads: int,
         num_key_value_heads: int,
@@ -70,7 +70,7 @@ class MLAAttention:
         page_size: Optional[int] = None,
     ):
         self.scale = scale
-        self.layer_id = layer_id
+        self.cache_id = cache_id
         self.num_heads = num_heads
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
@@ -895,7 +895,7 @@ class MLAAttention:
         if getattr(input_data.memory_manager, "segment", None) is None:
             return output
 
-        kv_cache = input_data.memory_manager.segment.kv_cache[self.layer_id]
+        kv_cache = input_data.memory_manager.segment.kv_cache[self.cache_id]
 
         attn_metadata = input_data.metadata
         if attn_metadata is None:

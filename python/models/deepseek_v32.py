@@ -57,11 +57,10 @@ class DeepseekV32Indexer(nn.Module):
     instance with ``is_neox_style=True``.
     """
 
-    def __init__(self, config, layer_id: int):
+    def __init__(self, config):
         super().__init__()
         quant_config = getattr(config, "quantization_config", None)
 
-        self.layer_id = layer_id
         self.hidden_size: int = config.hidden_size
         self.n_heads: int = config.index_n_heads
         self.head_dim: int = config.index_head_dim
@@ -192,7 +191,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
 
     def __init__(self, layer_id: int, config):
         super().__init__(layer_id, config)
-        self.indexer = DeepseekV32Indexer(config, layer_id)
+        self.indexer = DeepseekV32Indexer(config)
 
     @torch.no_grad()
     def _select_topk_decode_fp8(
@@ -214,7 +213,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         if meta is None or meta.num_decodes == 0:
             return None
         seg = input_data.memory_manager.segment
-        fp8_cache = seg.index_k_fp8_cache[self.layer_id]  # [pages, page_sz*132] uint8
+        fp8_cache = seg.index_k_fp8_cache[self.cache_id]  # [pages, page_sz*132] uint8
         pages = fp8_cache.shape[0]
         page_sz = seg.page_size
         dim = seg.index_head_dim
@@ -290,7 +289,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         meta = input_data.metadata
         prefill = meta.prefill
         seg = input_data.memory_manager.segment
-        index_cache = seg.index_k_cache[self.layer_id]  # [pages, page_sz, D]
+        index_cache = seg.index_k_cache[self.cache_id]  # [pages, page_sz, D]
         page_sz = index_cache.shape[1]
 
         block_table = prefill.block_table  # [num_prefills, max_blocks]
@@ -383,7 +382,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
         meta = input_data.metadata
         prefill = meta.prefill
         seg = input_data.memory_manager.segment
-        fp8_cache = seg.index_k_fp8_cache[self.layer_id]  # [pages, page_sz*132] uint8
+        fp8_cache = seg.index_k_fp8_cache[self.cache_id]  # [pages, page_sz*132] uint8
         pages = fp8_cache.shape[0]
         page_sz = seg.page_size
         dim = seg.index_head_dim
@@ -465,12 +464,12 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
             weights = self.indexer.head_weights(hidden_states)
             # Store this step's index keys into the paged index cache.
             mm.store_index_k(
-                self.layer_id, idx_k, input_data.get_slot_mapping()
+                self.cache_id, idx_k, input_data.get_slot_mapping()
             )
             # DSA FP8 scoring also needs the key in the persistent paged FP8
             # index cache (block-contiguous 132B layout for fp8_paged_mqa_logits).
             mm.store_index_k_fp8(
-                self.layer_id, idx_k, input_data.get_slot_mapping(),
+                self.cache_id, idx_k, input_data.get_slot_mapping(),
                 use_ue8m0=self.indexer.use_ue8m0,
             )
             num_dec = meta.num_decode_tokens
@@ -527,8 +526,8 @@ class DeepseekV32DecoderLayer(DeepseekV2DecoderLayer):
     (``config.use_mla`` forced True), so ``self_attn`` is always the MLA path.
     """
 
-    def __init__(self, glb_layer_id: int, layer_id: int, config):
-        super().__init__(glb_layer_id, layer_id, config)
+    def __init__(self, layer_id: int, config):
+        super().__init__(layer_id, config)
         self.self_attn = DeepseekV32MLAAttention(layer_id, config)
 
 

@@ -153,7 +153,7 @@ def test_prefill_selection_ignores_the_scores_the_kernel_leaves_unwritten(monkey
         return scores.masked_fill(torch.arange(6) >= ke.unsqueeze(1), 1e9)
 
     monkeypatch.setitem(sys.modules, "deep_gemm", NS(fp8_mqa_logits=fp8_mqa_logits))
-    layer = NS(layer_id=0, indexer=NS(index_topk=2, softmax_scale=1.0, use_ue8m0=False))
+    layer = NS(cache_id=0, indexer=NS(index_topk=2, softmax_scale=1.0, use_ue8m0=False))
     memory = NS(segment=NS(index_k_cache=[torch.randn(4, 4, 128)]))
     prefill = NS(
         block_table=torch.tensor([[2, 1]]), query_start_loc=torch.tensor([0, 6]),

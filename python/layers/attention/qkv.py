@@ -16,14 +16,14 @@ class QKVAttention:
 
     def __init__(
         self,
-        layer_id: int,
+        cache_id: int,
         scale: float,
         num_heads: int,
         num_key_value_heads: int,
         head_dim: int,
     ):
         self.scale = scale
-        self.layer_id = layer_id
+        self.cache_id = cache_id
         self.num_heads = num_heads
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
@@ -58,7 +58,7 @@ class QKVAttention:
         if getattr(input_data.memory_manager, "segment", None) is None:
             return
         input_data.memory_manager.batch_store(
-            self.layer_id,
+            self.cache_id,
             k.view(-1, self.num_key_value_heads, self.head_dim),
             v.view(-1, self.num_key_value_heads, self.head_dim),
             slot_mapping,
@@ -74,8 +74,8 @@ class QKVAttention:
         if getattr(input_data.memory_manager, "segment", None) is None:
             return q
         q = q.view(-1, self.num_heads, self.head_dim)
-        k_cache = input_data.memory_manager.segment.k_cache[self.layer_id]
-        v_cache = input_data.memory_manager.segment.v_cache[self.layer_id]
+        k_cache = input_data.memory_manager.segment.k_cache[self.cache_id]
+        v_cache = input_data.memory_manager.segment.v_cache[self.cache_id]
 
         if self.backend is None:
             raise RuntimeError(

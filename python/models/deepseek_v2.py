@@ -5,7 +5,7 @@ import torch.nn as nn
 from logger import logger
 
 from gllm.distributed.parallel_state import (
-    get_pp_layers,
+    get_cache_id,
     get_tp_size,
     is_dp_attn,
     is_use_ep,
@@ -234,7 +234,7 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
             self.rope_scaling.setdefault(
                 "original_max_position_embeddings", self.max_poistion_embeddings
             )
-        self.layer_id = layer_id
+        self.cache_id = get_cache_id(layer_id, config.num_hidden_layers)
 
         if self.q_lora_rank is not None:
             self.fused_qkv_a_proj = MergedColumnParallelLinear(
@@ -328,7 +328,7 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
             mla_decode_backend = "fa4"
 
         self.mla_attn = MLAAttention(
-            layer_id=layer_id,
+            cache_id=self.cache_id,
             scale=self.scaling,
             num_heads=self.num_heads,
             head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
@@ -394,15 +394,15 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
 class DeepseekV2DecoderLayer(nn.Module):
     supports_piecewise_cuda_graph = True
 
-    def __init__(self, glb_layer_id: int, layer_id: int, config):
+    def __init__(self, layer_id: int, config):
         super().__init__()
         quant_config = getattr(config, "quantization_config", None)
         self.self_attn = DeepseekV2MLAAttention(layer_id, config)
 
         if (
             config.n_routed_experts is not None
-            and glb_layer_id >= config.first_k_dense_replace
-            and glb_layer_id % config.moe_layer_freq == 0
+            and layer_id >= config.first_k_dense_replace
+            and layer_id % config.moe_layer_freq == 0
         ):
             self.mlp = DeepseekV2MOE(config)
         else:
@@ -425,8 +425,6 @@ class DeepseekV2DecoderLayer(nn.Module):
         # reduced before sending -- and the default here keeps a standalone
         # layer (the MTP block) safe.
         self._fuse_input = False
-
-        self.layer_id = layer_id
 
     def forward(
         self,
@@ -461,13 +459,7 @@ class DeepseekV2DecoderLayer(nn.Module):
 
 class DeepseekV2Model(Qwen2Model):
     def __init__(self, config, decoder_layer_type=DeepseekV2DecoderLayer):
-        # A layer's kind depends on its place in the whole model, its cache on
-        # its place in this stage.
-        start_layer, _ = get_pp_layers(config.num_hidden_layers)
-        super().__init__(
-            config,
-            lambda layer_id, config: decoder_layer_type(start_layer + layer_id, layer_id, config),
-        )
+        super().__init__(config, decoder_layer_type)
 
 
 class DeepseekV2ForCausalLM(Qwen2MoeForCausalLM):

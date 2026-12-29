@@ -664,7 +664,7 @@ def init_dist(
     init_tp_group()
 
 
-def get_pp_layers(num_layers):
+def _stage_layers(num_layers):
     if _ASSIGNED_LAYERS is None:
         num_layers_pp = num_layers // get_pp_size()
 
@@ -687,7 +687,17 @@ def get_pp_layers(num_layers):
             sum(total_assigned_layers[: get_pp_rank()]),
             sum(total_assigned_layers[: get_pp_rank() + 1]),
         ]
+    return assigned_layers
 
+
+def get_cache_id(layer_id, num_layers):
+    """A layer's index in this stage's KV cache, from its place ``layer_id`` in
+    the whole model of ``num_layers``."""
+    return layer_id - _stage_layers(num_layers)[0]
+
+
+def get_pp_layers(num_layers):
+    assigned_layers = _stage_layers(num_layers)
     if get_pp_size() > 1:
         logger.info(
             "Assigned %2d layers: (%3d,%3d)"

@@ -5,6 +5,7 @@ from torch import nn
 
 from gllm.distributed.parallel_state import (
     tensor_model_parallel_all_reduce,
+    get_cache_id,
     get_pp_layers,
     is_first_pp_rank,
     is_last_pp_rank,
@@ -169,7 +170,8 @@ class Qwen2Attention(AttentionLayerBase):
         )
         self.rotary_emb = self._make_rotary_emb(config, rope_scaling)
         self.attn = QKVAttention(
-            layer_id, self.scaling, self.num_heads, self.num_kv_heads, self.head_dim
+            get_cache_id(layer_id, config.num_hidden_layers),
+            self.scaling, self.num_heads, self.num_kv_heads, self.head_dim,
         )
 
     def _make_rotary_emb(self, config, rope_scaling):
@@ -262,7 +264,7 @@ class Qwen2Model(nn.Module):
 
         self.layers = nn.ModuleList(
             [
-                decoder_layer_type(i - self.start_layer, config)
+                decoder_layer_type(i, config)
                 for i in range(self.start_layer, self.end_layer)
             ]
         )
