@@ -7,7 +7,6 @@ import torch
 
 from gllm.layers import sampling_kernels as kernels
 from gllm.layers.sampler import Sampler
-from gllm._worker import sampling_params
 from gllm.speculative import mtp as mtp_module
 from gllm.runtime.input_kernels import RowField
 from gllm.runtime.graph_capture import GraphBuckets
@@ -33,7 +32,7 @@ from mtp_reference import (
     reference_target_probs,
     target_probs,
 )
-from staged_steps import sample_rows, staged_verify_step
+from staged_steps import pack_sampling, sample_rows, staged_verify_step
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
@@ -43,7 +42,6 @@ def _staged_sample_input(seqs, memory_manager):
     """An input whose sampling rows ``seqs`` give, as ordinary sampling
     reads them from a staged step."""
     from gllm.runtime.input_data import InputData
-    from staged_steps import pack_sampling
 
     data = InputData.__new__(InputData)
     data.seqs, data.memory_manager = seqs, memory_manager
@@ -167,7 +165,7 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     runner.verify_graphs = GraphBuckets({4: object()})
     flags = sample_rows(seqs)["sample_flags"]
     # The engine core passes each row's top-k as the plan stages it.
-    top_ks = [sampling_params(seq, 1024)[2] for seq in seqs]
+    top_ks = pack_sampling(seqs, 1024)[2].tolist()
     assert runner.mtp_async_can_chain(top_ks) == flags.all_greedy
 
 

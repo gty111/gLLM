@@ -13,11 +13,11 @@ from functools import cached_property
 import torch
 from logger import logger
 
-from gllm.distributed.parallel_state import is_dp_attn, is_first_pp_rank
+from gllm.distributed.parallel_state import is_dp_lockstep, is_first_pp_rank
 from gllm.layers.moe import FusedMoE
 from gllm.runtime.dp_step import DraftGraph
 from gllm.runtime.graph_capture import capture_sizes_progress
-from gllm.runtime.input_data import InputData, RowLayout
+from gllm.runtime.input_data import InputData
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter
 from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
@@ -283,15 +283,11 @@ class MtpHeadDrafter(Drafter):
 
         # The draft rows read and write KV through the requests' own rows,
         # which the step's plan names, and cover its verify window.
-        layout = RowLayout.of_plan(r._mtp_staged(nd)[0], nd)
+        plan = r._mtp_staged(nd)[0]
         for j in range(k):
-            # One query per request at its shifted draft position. That
-            # position can lie inside a request's prompt on its first decode,
-            # so the decode partition is the caller's, not re-inferred. The
-            # head takes its token directly; the rows hold a placeholder.
-            r.input_data.stage_sequences(req.seqs, (
-                [ctx + j + MTP_DRAFT_POS_OFFSET for ctx in req.ctx_lens], [[1]] * nd,
-            ), num_decodes=nd, layout=layout)
+            # One query per request at its shifted draft position.
+            r.input_data.stage_draft_rows(
+                [ctx + j + MTP_DRAFT_POS_OFFSET for ctx in req.ctx_lens], plan)
             r.prepare_input()
             # ``mtp.forward`` reaches the same attention backend as an ordinary
             # model forward.  The graph path prepares its static draft plan in
@@ -500,9 +496,8 @@ class MtpHeadDrafter(Drafter):
         self._ensure_buffers()
         steps = {False: self._step_forward, True: self._step_forward_sampled}
         for bucket in capture_sizes_progress("MTP draft", r.capture_sizes):
-            seqs, rows = r.create_dummy_seqs(bucket)
             self._d_nd = bucket
-            if is_dp_attn():
+            if is_dp_lockstep():
                 r._set_dp_capture(bucket)
             # Separate graphs leave neutral requests on the original fast path.
             # The penalized variants read fixed-address scratch masks, updated
@@ -516,7 +511,8 @@ class MtpHeadDrafter(Drafter):
                     def reset():
                         # A chain run advances positions / slots / lengths in
                         # place; start each one from the dummy batch.
-                        self.input.stage_and_set_input(seqs, rows, num_decodes=bucket)
+                        self.input.stage_padding(decodes=bucket)
+                        self.input.copy_to_input_buffer()
                         self._d_tok[:bucket].zero_()
                         self._d_hidden[:bucket].zero_()
 

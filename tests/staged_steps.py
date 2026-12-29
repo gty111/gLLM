@@ -1,11 +1,16 @@
-"""Staged MTP verify steps for tests that drive the runner without a worker."""
+"""Staged steps for tests that drive the runner without a worker.
+
+In serving only Rust encodes a step. :func:`encode_rows` lays out, in the same
+words, steps the engine core would plan for the requests a test makes up; its
+layout is checked against Rust's in ``test_forward_metadata_plan.py``."""
+from typing import NamedTuple, Optional
+
 import numpy as np
 import torch
 
 from gllm.runtime.cache_arena import CacheArena, page_grid
-from gllm.runtime.core_plan import DeviceStep, Plan
-from gllm._worker import encode_host_rows, pack_sampling as _pack
-from gllm.runtime.input_data import InputData, RowLayout, sample_flags
+from gllm.runtime.core_plan import HEADER, VERSION, DeviceStep, Plan, shared_host_plan_staging
+from gllm.runtime.input_data import InputData, sample_flags
 
 
 def commit(seq, token):
@@ -17,9 +22,80 @@ def commit(seq, token):
 
 
 def pack_sampling(seqs, vocab_size):
-    """``int32 [5, n]``: the rows' settings as the engine core packs a
-    host-built step's."""
-    return np.frombuffer(_pack(seqs, vocab_size), dtype=np.int32).reshape(5, len(seqs))
+    """``int32 [5, n]``: the rows' settings as the engine core resolves and
+    packs them. Greedy is top-k 1 at temperature 1, no top-k the whole
+    vocabulary; no row holds a row of the penalty pool."""
+    out = np.zeros((5, len(seqs)), dtype=np.int32)
+    floats = out.view(np.float32)
+    for i, s in enumerate(seqs):
+        floats[0, i] = s.temperature if s.temperature > 1e-5 else 1.0
+        floats[1, i] = s.top_p
+        out[2, i] = 1 if s.temperature == 0 else vocab_size if s.top_k == -1 else s.top_k
+        floats[3, i] = getattr(s, "repetition_penalty", 1.0)
+    return out
+
+
+class RowLayout(NamedTuple):
+    """Where a step's rows live: each row's device page-table row and page
+    count, and its recurrent-state blocks (``[n, w]``, or ``None``)."""
+
+    table: np.ndarray
+    pages: np.ndarray
+    state: Optional[np.ndarray] = None
+
+
+def _halves(x):
+    """``int32`` values, two to a word, the last word padded."""
+    x = np.asarray(x, dtype=np.int32).reshape(-1)
+    return np.concatenate([x, np.zeros(x.size % 2, dtype=np.int32)]).view(np.int64)
+
+
+def encode_rows(ctx, ids, layout, sampling, *, num_decode=0, decode_width=1, snapshots=None,
+                req=None, seq=None):
+    """The words of a staged step (``BatchPlan::encode`` in
+    ``rust/engine_core/src/plan.rs``) of rows that sample nothing: ``ids[i]``
+    after ``ctx[i]`` cached tokens, the leading ``num_decode`` rows verify
+    rows if ``decode_width`` is above 1. ``snapshots`` is ``(blocks, ends)``:
+    per row the snapshot block (-1 for none) and the position it is taken at."""
+    n = len(ctx)
+    ctx = np.asarray(ctx, dtype=np.int64)
+    qlen = np.asarray([len(row) for row in ids], dtype=np.int64)
+    pages = np.asarray(layout.pages, dtype=np.int64)
+    state = np.zeros((n, 0), dtype=np.int64) if layout.state is None else np.asarray(layout.state, dtype=np.int64)
+    req = np.zeros(n, dtype=np.int64) if req is None else np.asarray(req, dtype=np.int64)
+    seq = np.zeros(n, dtype=np.int64) if seq is None else np.asarray(seq, dtype=np.int64)
+    verify = np.arange(n) < (num_decode if decode_width > 1 else 0)
+    flat = np.asarray([t for row in ids for t in row], dtype=np.int64)
+    tokens = np.asarray([t for row, v in zip(ids, verify) if not v for t in row], dtype=np.int64)
+    starts = np.concatenate([[0], np.cumsum(qlen)])
+    blocks, ends = ([], []) if snapshots is None else snapshots
+    zero, none = np.zeros(n, dtype=np.int64), np.full(n, -1, dtype=np.int64)
+
+    header = np.zeros(HEADER, dtype=np.int64)
+    header[[0, 2, 3, 5, 6, 7, 8, 12, 14, 15]] = [
+        VERSION, num_decode, decode_width, n, len(tokens), 1, len(flat), len(blocks), n, state.shape[1]]
+    meta = np.stack([ctx, qlen, starts[:-1], np.asarray(layout.table, dtype=np.int64), pages,
+                     np.where(verify, flat[starts[:-1]], 0), zero, verify], axis=1)
+    lens = np.concatenate([ctx, qlen, pages, ctx + qlen, starts,
+                           [(ctx + qlen).max(), qlen.max(), max(pages.max(), 1)]])
+    device = [req + 1, meta, flat, starts, _halves(sampling), state]
+    host = [req, layout.table, ctx, qlen, zero, zero, none, none, none, none, seq, tokens,
+            blocks, ends, _halves(lens)]
+    if state.shape[1]:
+        targets = none.copy()
+        checkpoints = np.full((n, 2), -1, dtype=np.int32)
+        copies = np.zeros((3, n), dtype=np.int64)  # rows, committed blocks, snapshot blocks
+        at = 0
+        for i, (block, end) in enumerate(zip(blocks, ends)):
+            if block >= 0 and end == ctx[i] + qlen[i]:
+                targets[i] = block
+                copies[:, at] = i, state[i, 0], block
+                at += 1
+            elif block >= 0:
+                checkpoints[i] = end - ctx[i], block
+        device += [ctx > 0, targets]
+        host += [[(checkpoints[:, 1] >= 0).sum(), at], _halves(checkpoints), copies]
+    return np.concatenate([np.asarray(x, dtype=np.int64).reshape(-1) for x in (header, *device, *host)])
 
 
 def sample_rows(seqs, vocab_size=1 << 16, reqs=None):
@@ -80,17 +156,26 @@ def recorded_rows(seqs):
     return ctx, ids
 
 
+def stage_rows(data, seqs, rows, layout, *, num_decodes=0, num_mtp_verify_rows=0, snapshots=None):
+    """Stage ``rows`` (``(ctx, ids)``) of ``seqs`` in ``data``, as if the
+    engine core had planned them at ``layout``."""
+    mm = data.memory_manager
+    staging = shared_host_plan_staging(mm, data.page_tables.table.device)
+    width = len(rows[1][0]) if num_mtp_verify_rows else 1
+    plan = staging.load(encode_rows(
+        *rows, layout, pack_sampling(seqs, mm.vocab_size), num_decode=num_mtp_verify_rows or num_decodes,
+        decode_width=width, snapshots=snapshots).tobytes())
+    data.stage_plan(seqs, plan, staging.upload(plan, torch.cuda.current_stream()),
+                    num_decodes=num_decodes, num_mtp_verify_rows=num_mtp_verify_rows)
+
+
 class RecordedInputData(InputData):
-    """Host staging of the spans, pages and state blocks the test recorded
-    on each sequence, for tests that drive the runner without an engine
-    core."""
+    """Stages the spans, pages and state blocks the test recorded on each
+    sequence, for tests that drive the runner without an engine core."""
 
     def stage_sequences(self, seqs, rows=None, *, layout=None, **kwargs):
-        if rows is None:
-            rows = recorded_rows(seqs)
-        if layout is None:
-            layout = recorded_layout(self, seqs)
-        return super().stage_sequences(seqs, rows, layout=layout, **kwargs)
+        stage_rows(self, seqs, recorded_rows(seqs) if rows is None else rows,
+                   recorded_layout(self, seqs) if layout is None else layout, **kwargs)
 
     def stage_and_set_input(self, seqs, rows=None, **kwargs):
         self.stage_sequences(seqs, rows, **kwargs)
@@ -109,16 +194,10 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
     blocks = [getattr(s, "state_blocks", None) for s in seqs]
     state = (np.asarray(blocks, dtype=np.int64)
              if blocks and all(b is not None for b in blocks) else np.zeros((n, 0), dtype=np.int64))
-    words = np.frombuffer(encode_host_rows(
-        seqs, ctx, [[0] * width] * n, vocab_size=vocab_size,
-        layout=(np.zeros(n, dtype=np.int64).tobytes(), np.ones(n, dtype=np.int64).tobytes(),
-                state.tobytes()),
-        state_width=state.shape[1], num_decode=n, decode_width=width,
-    ), dtype=np.int64).copy()
-    plan = Plan(None, words)
-    # The rows' requests, as the engine core names them.
-    plan.view("seq")[:] = [getattr(s, "seq_id", 0) for s in seqs]
-    plan.view("req")[:] = [getattr(s, "slot", None) or 0 for s in seqs]
+    plan = Plan(None, encode_rows(
+        ctx, [[0] * width] * n, RowLayout(np.zeros(n), np.ones(n), state), pack_sampling(seqs, vocab_size),
+        num_decode=n, decode_width=width, req=[getattr(s, "slot", None) or 0 for s in seqs],
+        seq=[getattr(s, "seq_id", 0) for s in seqs]))
     return plan, DeviceStep(plan, torch.from_numpy(plan.words.copy()).to(device))
 
 

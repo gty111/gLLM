@@ -95,12 +95,6 @@ class _InputData:
                 assert i >= num_decodes, "a decode row takes a snapshot"
                 self.ssm_snapshot_write_slot_per_seq_cpu[i] = block
 
-    def stage_sequences(self, seqs, rows, *, num_decodes, stream):
-        """A DP filler, on the dummy page."""
-        self.seqs, self.staged = list(seqs), True
-        for seq in seqs:
-            self.page_tables.pages[seq.seq_id] = [self.memory_manager.dummy_page]
-
 
 class _Tables:
     """The device page table on the host, written only by the plans'
@@ -871,7 +865,7 @@ def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path, spec_k
     """While another replica has work, each iteration joins the barrier once
     and runs a step: a filler one without requests of its own. All of them
     know what the others draft and verify."""
-    monkeypatch.setattr(core_worker, "is_dp_attn", lambda: True)
+    monkeypatch.setattr(core_worker, "is_dp_lockstep", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     w = _worker(tmp_path, 60, spec_k=spec_k)
     mr = w.model_runner

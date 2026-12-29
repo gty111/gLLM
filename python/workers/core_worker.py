@@ -50,7 +50,7 @@ from gllm.distributed.parallel_state import (
     get_dp_rank,
     get_pp_size,
     get_world_size,
-    is_dp_attn,
+    is_dp_lockstep,
     is_first_pp_rank,
     is_last_pp_rank,
     is_output_rank,
@@ -111,7 +111,7 @@ class CoreWorker(Worker):
             self.core,
             requests=links.requests, output=links.output, peers=links.peers,
             driver=links.driver, stages=links.stages, logprobs=links.logprobs,
-            cross_node=self.config.nnodes > 1, dp=self._dp,
+            cross_node=self.config.nnodes > 1, lockstep=is_dp_lockstep(),
             disagg=self._disagg_recv is not None, control_plane=self._control_plane,
         )
 
@@ -161,7 +161,6 @@ class CoreWorker(Worker):
         return hybrid
 
     def _init_role_state(self):
-        self._dp = is_dp_attn()
         # Idle DP filler steps on the device, oldest first.
         self._dummies: deque = deque()
         if not is_first_pp_rank():

@@ -164,7 +164,7 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
     )
     runner = SimpleNamespace(
         model=SimpleNamespace(mtp=mtp),
-        input_data=SimpleNamespace(stage_sequences=lambda seqs, rows, **kwargs: None), _mtp_penalties=state,
+        input_data=SimpleNamespace(stage_draft_rows=lambda ctx, plan: None), _mtp_penalties=state,
         prepare_input=lambda: None,
         _prepare_attention_metadata=lambda inputs: None,
         _mtp_staged=lambda nd: (SimpleNamespace(meta=np.zeros((nd, 8), dtype=np.int64), state=None), None),

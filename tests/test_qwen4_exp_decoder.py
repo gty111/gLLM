@@ -806,7 +806,7 @@ def test_native_vision_outputs(tmp_path, grid):
         dtype=torch.bfloat16,
     )
     expected = reference(pixels, grid_thw=grid_tensor).pooler_output
-    actual = model.visual(pixels, grid_tensor)
+    actual = model.visual(pixels, grid_tensor.tolist())
     torch.testing.assert_close(actual, expected, atol=0.006, rtol=0.04)
     assert model.index_head_dim == model.language_model.index_head_dim
     assert model.ssm_cache_config is model.language_model.ssm_cache_config

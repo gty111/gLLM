@@ -7,15 +7,10 @@ import torch
 
 from gllm.runtime.forward_metadata import ForwardMetadataPlan
 from gllm.runtime.input_kernels import RowField, derive_token_metadata
-from gllm._worker import Request, encode_host_rows, mla_context_chunks
+from gllm._worker import Request, draft_step, mla_context_chunks, padding_step
 from gllm.runtime.core_plan import DeviceStep, shared_host_plan_staging
 from gllm.runtime.device_page_table import shared_device_page_tables
 from gllm.runtime.memory_manager import MemoryManager
-
-
-def _words(x) -> bytes:
-    """``x`` as int64 bytes."""
-    return np.ascontiguousarray(x, dtype=np.int64).tobytes()
 
 
 class SampleFlags(NamedTuple):
@@ -36,24 +31,6 @@ def sample_flags(sampling: np.ndarray, lo: int, hi: int) -> SampleFlags:
     temperature = sampling[lo:hi].view(np.float32)
     return SampleFlags(bool(greedy.all()), bool(greedy.any()),
                        bool((temperature != 1.0).any()))
-
-
-class RowLayout(NamedTuple):
-    """Where a host-built step's rows live: each row's device page-table
-    row and page count, and its recurrent-state blocks (``[n, w]``, or
-    ``None`` without recurrent state)."""
-
-    table: np.ndarray
-    pages: np.ndarray
-    state: Optional[np.ndarray] = None
-
-    @classmethod
-    def of_plan(cls, plan, n: Optional[int] = None) -> "RowLayout":
-        """The first ``n`` rows (all by default) of an engine-core plan."""
-        meta = plan.meta[:n]
-        state = plan.state
-        return cls(meta[:, RowField.TABLE], meta[:, RowField.PAGES],
-                   None if state is None else state[:n])
 
 
 class StagedRows(NamedTuple):
@@ -84,7 +61,7 @@ class StagedRows(NamedTuple):
 
     def finishes_prompt(self, i: int) -> bool:
         """Whether prefill row ``i`` reaches its prompt end: it samples, or
-        no next prompt token follows it (a step built on the host covers
+        no next prompt token follows it (a step the core did not plan covers
         whole prompts and carries neither flag)."""
         return bool(self.samples[i]) or self.next[i] < 0
 
@@ -94,8 +71,8 @@ class InputData:
     addresses captured graphs keep, and the host facts of the batch in them.
 
     A step is staged (:meth:`stage_plan` for the engine core's,
-    :meth:`stage_sequences` for one built on the host), which touches only
-    host state, then written to the buffers by :meth:`copy_to_input_buffer`
+    :meth:`stage_padding` and :meth:`stage_draft_rows` for one it does not
+    plan), which touches only host state, then written to the buffers by :meth:`copy_to_input_buffer`
     in the forward stream's order."""
 
     def __init__(self, memory_manager: MemoryManager, max_seq_length, max_running_seqs):
@@ -262,56 +239,41 @@ class InputData:
         self.sample_flags = sample_flags(sampling, lo, hi)
         return lo, hi
 
-    def stage_sequences(
-        self, seqs: List[Request], rows, *, num_decodes: int = 0,
-        num_mtp_verify_rows: int = 0, layout: Optional[RowLayout] = None,
-        stream: Optional[torch.cuda.Stream] = None, snapshots=None,
-    ):
-        """Stage a step built on the host, for the forwards the
-        engine core does not plan: warmup and graph capture, eager
-        speculative forwards and DP fillers.
+    def stage_padding(self, *, decodes: int = 0, width: int = 1, prefills=()):
+        """Stage a step no request owns, for warm-up, graph capture and the
+        filler of an idle DP replica: ``decodes`` rows of ``width`` tokens
+        after one cached token (verify rows if ``width`` is above 1), then a
+        whole prompt of each length in ``prefills``.
 
-        ``rows = (ctx, ids)`` gives each row's cached context and the token
-        ids it computes; ``seqs`` give only the rows' sampling settings. The
-        leading ``num_decodes`` rows are decode rows, or the leading
-        ``num_mtp_verify_rows`` rows verify rows. The step's input and
-        page-table growth are uploaded on ``stream`` (the current stream by
-        default), which must order them before the forward. ``snapshots``
-        is ``(blocks, ends)``: per row the recurrent-state snapshot block (-1
-        for none) and the position it is taken at."""
-        n = len(seqs)
-        if num_mtp_verify_rows and (num_decodes or not 0 < num_mtp_verify_rows <= n):
-            raise ValueError("verify rows lead a batch without decode rows")
-        if not 0 <= num_decodes <= n:
-            raise ValueError("decode rows outside the batch")
-        row_ctx, row_ids = rows
-        if len(row_ctx) != n or len(row_ids) != n:
-            raise ValueError(f"{len(row_ctx)} staged rows for a batch of {n}")
+        Every row reads and writes the page table's dummy row, which maps the
+        reserved dummy page, and the padding state block 0. Any other page
+        belongs to a live request or, at start-up, to another cache."""
         mm = self.memory_manager
-        stream = torch.cuda.current_stream() if stream is None else stream
         tables = mm._device_page_tables
-        if layout is None:
-            # Every row on the page table's dummy row, which maps the
-            # reserved dummy page, and its state on the padding block 0.
-            if mm.dummy_page is not None:
-                tables.set_dummy_page(mm.dummy_page)
-            host = dict(dummy_row=tables.dummy_row, page_size=mm.page_size,
-                        max_pages=tables.table.shape[1], state_width=self.state_width())
-        else:
-            if len(layout.table) != n:
-                raise ValueError(f"row layout of {len(layout.table)} rows, batch of {n}")
-            state = np.zeros((n, 0)) if layout.state is None else np.asarray(layout.state)
-            host = dict(layout=(_words(layout.table), _words(layout.pages), _words(state)),
-                        state_width=state.shape[1])
-        staging = shared_host_plan_staging(mm, tables.table.device)
-        plan = staging.load(encode_host_rows(
-            seqs, list(row_ctx), [list(row) for row in row_ids],
-            vocab_size=mm.vocab_size, snapshots=snapshots, **host))
-        step = staging.upload(plan, stream)
-        self.stage_plan(
-            seqs, plan, step, num_decodes=num_decodes,
-            num_mtp_verify_rows=num_mtp_verify_rows,
-        )
+        if mm.dummy_page is not None:
+            tables.set_dummy_page(mm.dummy_page)
+        self._stage_unplanned(padding_step(
+            decodes, width, list(prefills), row=tables.dummy_row, page_size=mm.page_size,
+            max_pages=tables.table.shape[1], state_width=self.state_width()))
+
+    def stage_draft_rows(self, ctx: List[int], plan):
+        """Stage one token per context in ``ctx``, on the leading rows'
+        pages and state blocks of the engine core's ``plan``. The ids are
+        placeholders: the draft head takes its token directly."""
+        n = len(ctx)
+        meta, state = plan.meta[:n], plan.state
+        self._stage_unplanned(draft_step(
+            ctx, meta[:, RowField.TABLE].tolist(), meta[:, RowField.PAGES].tolist(),
+            [] if state is None else state[:n].reshape(-1).tolist()))
+
+    def _stage_unplanned(self, encoded: bytes):
+        """Upload an encoded step on the current stream, which must order it
+        before the forward, and stage it."""
+        staging = shared_host_plan_staging(self.memory_manager, self.page_tables.table.device)
+        plan = staging.load(encoded)
+        verify = plan.num_decode if plan.decode_width > 1 else 0
+        self.stage_plan((), plan, staging.upload(plan, torch.cuda.current_stream()),
+                        num_decodes=plan.num_decode - verify, num_mtp_verify_rows=verify)
 
     def state_width(self) -> int:
         """Recurrent-state blocks per row: the committed block, plus one per
@@ -330,7 +292,8 @@ class InputData:
         writes are already applied. The host facts are views of the pinned
         plan; the device buffers stay as they are.
 
-        A verify step's leading ``num_mtp_verify_rows`` rows hold the
+        ``seqs`` are the rows' records, none for a step no request owns. A
+        verify step's leading ``num_mtp_verify_rows`` rows hold the
         predecessor's upper-bound context and placeholder ids; the caller
         patches them on the device before the forward."""
         plan = ForwardMetadataPlan(
@@ -338,11 +301,11 @@ class InputData:
             num_decodes=num_decodes,
             num_mtp_verify_rows=num_mtp_verify_rows,
         )
-        n = len(seqs)
-        if (n, step.ids.shape[0]) != (plan.batch_size, plan.num_tokens):
+        n = plan.batch_size
+        if len(seqs) not in (0, n) or step.ids.shape[0] != plan.num_tokens:
             raise RuntimeError(
                 f"step of {plan.batch_size} rows and {plan.num_tokens} tokens staged with "
-                f"{n} requests and {step.ids.shape[0]} ids")
+                f"{len(seqs)} requests and {step.ids.shape[0]} ids")
         self._set_partition(seqs, plan)
         meta = step.meta
         # The device section is on its way.
@@ -359,7 +322,7 @@ class InputData:
         self.max_seq_len, _, self.block_table_cols = lens[5 * n + 1:].tolist()
         self.row_ctx_cpu = ctx
         self.row_qlen_cpu = qlen
-        # Each row's request slot and whether it samples (a host-built step
+        # Each row's request slot and whether it samples (a step the core did not plan
         # names no requests and samples no row).
         self.row_req_cpu = step.view("req")
         self.row_seq_cpu = step.view("seq")
@@ -497,20 +460,8 @@ class InputData:
         if self.use_mla:
             self._set_mla_metadata()
 
-    def stage_and_set_input(
-        self, seqs: List[Request], rows, *, num_decodes: int = 0,
-        num_mtp_verify_rows: int = 0, layout: Optional[RowLayout] = None,
-    ):
-        """:meth:`stage_sequences`, written to the buffers at once."""
-        self.stage_sequences(
-            seqs, rows, num_decodes=num_decodes,
-            num_mtp_verify_rows=num_mtp_verify_rows, layout=layout,
-        )
-        self.copy_to_input_buffer()
-
     def _derive_device_metadata(self) -> None:
         """Positions, KV slots, seq lens and block table from per-row facts."""
-        num_rows = len(self.seqs)
         # The step's table writes were applied when it was uploaded.
         meta_dev = self.staged_dev.meta
         derive_token_metadata(
@@ -520,7 +471,7 @@ class InputData:
             self.slot_mapping,
             self.seq_lens,
             self.block_table,
-            num_rows=num_rows,
+            num_rows=meta_dev.shape[0],
             max_query_len=int(self.max_query_len),
             cols=self.block_table_cols,
             page_size=self.page_size,
@@ -800,6 +751,7 @@ class InputData:
         dummy_slot = dummy_page * self.page_size  # slot index within dummy page
 
         num_pad = padded_size - num_real_tokens
+        rows = num_real_tokens  # one token each
 
         # tokens / positions / mrope_positions: pad with 0
         self.tokens[num_real_tokens:padded_size].zero_()
@@ -808,13 +760,13 @@ class InputData:
         # slot_mapping: pad with dummy slot so writes go to the reserved page
         self.slot_mapping[num_real_tokens:padded_size].fill_(dummy_slot)
         # seq_lens: pad with 1 (avoid division-by-zero in attention kernels)
-        self.seq_lens[len(self.seqs):len(self.seqs) + num_pad].fill_(1)
+        self.seq_lens[rows:rows + num_pad].fill_(1)
         # block_table: pad rows with dummy_page
-        self.block_table[len(self.seqs):len(self.seqs) + num_pad].fill_(dummy_page)
+        self.block_table[rows:rows + num_pad].fill_(dummy_page)
         # query_start_loc: continue the cumulative sum — each dummy token counts
         # as 1 query token, so the padded entries are last_loc+1, last_loc+2, ...
-        last_loc = self.query_start_loc[len(self.seqs)]
-        self.query_start_loc[len(self.seqs) + 1:len(self.seqs) + num_pad + 1].copy_(
+        last_loc = self.query_start_loc[rows]
+        self.query_start_loc[rows + 1:rows + num_pad + 1].copy_(
             last_loc
             + torch.arange(
                 1,
@@ -827,22 +779,22 @@ class InputData:
         if self.use_mla:
             # Pad decode_seq_lens for the dummy sequences so that MLA decode
             # kernels see a valid (non-zero) sequence length for every row.
-            self.decode_seq_lens[len(self.seqs):len(self.seqs) + num_pad].fill_(1)
+            self.decode_seq_lens[rows:rows + num_pad].fill_(1)
 
         if self.use_recurrent_state:
             # Padded rows point at the dummy slot (slot 0), which no live
             # request owns, so whatever scratch they write is never read.
             self.recurrent_state_slot_per_seq[
-                len(self.seqs) : len(self.seqs) + num_pad
+                rows : rows + num_pad
             ].fill_(0)
 
         if self.use_ssm_cache:
             # Padded rows also report ``has_initial_state=False`` so the GDN
             # kernels treat them as a fresh prefill.
-            self.has_initial_state_per_seq[len(self.seqs):len(self.seqs) + num_pad].fill_(False)
+            self.has_initial_state_per_seq[rows:rows + num_pad].fill_(False)
             # Padded rows must never trigger a snapshot copy: -1 = skip.
             self.ssm_snapshot_write_slot_per_seq[
-                len(self.seqs) : len(self.seqs) + num_pad
+                rows : rows + num_pad
             ].fill_(-1)
 
         return num_real_tokens

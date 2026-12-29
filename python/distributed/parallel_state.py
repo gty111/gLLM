@@ -142,9 +142,11 @@ _WORLD_SIZE = 1
 # all experts (TP-sharding each expert's projections) and its MoE runs on its
 # own tokens only.
 #
-# Either way the replicas form a shared NCCL communicator -- the torch
-# *default* process group (see :func:`init_dp_ep`) -- for the per-step DP
-# metadata exchange. gLLM's own TP/PP/world bookkeeping is deliberately left
+# Only sharded experts tie the replicas together: they then exchange what each
+# of them runs and enter every forward together (:func:`init_dp_lockstep`).
+# Either way all ranks form a shared NCCL communicator, the torch *default*
+# process group (see :func:`init_dp_ep`). gLLM's own TP/PP/world
+# bookkeeping is deliberately left
 # in single-rank mode so each replica still behaves as a self-contained column
 # driver (own frontend sockets, no PP/TP followers); only ``_EP_*`` and the DP
 # collectives use the default group.
@@ -174,6 +176,8 @@ _DP_GROUP = None
 # outside DP+EP (the non-DP MoE path reduces over the TP group instead).
 _EP_GROUP = None
 _USE_EP = True
+# Whether the DP replicas run every forward together (``init_dp_lockstep``).
+_DP_LOCKSTEP = False
 
 
 def get_rank():
@@ -215,6 +219,31 @@ def get_ep_group():
 def is_dp_attn():
     """True when DP-attention (independent per-GPU replicas) is enabled."""
     return _DP_SIZE > 1
+
+
+def init_dp_lockstep(model) -> None:
+    """Decide whether the DP replicas have to run every forward together: only
+    if a layer of ``model`` runs experts sharded across them (``use_dp_ep``).
+    The stages of a pipeline agree, as one may hold only dense layers.
+    Otherwise each replica serves on its own.
+    """
+    global _DP_LOCKSTEP
+    _DP_LOCKSTEP = False
+    if not is_dp_attn():
+        return
+    lockstep = is_use_ep() and any(getattr(m, "use_dp_ep", False) for m in model.modules())
+    if is_use_ep() and get_pp_size() > 1:
+        flag = torch.tensor([int(lockstep)], device="cuda")
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=get_pp_group())
+        lockstep = bool(flag.item())
+    _DP_LOCKSTEP = lockstep
+    logger.info("DP replicas %s", "share experts and run every forward together"
+                if lockstep else "serve independently: no layer shares experts")
+
+
+def is_dp_lockstep() -> bool:
+    """Whether the DP replicas run every forward together."""
+    return _DP_LOCKSTEP
 
 
 def set_dp_info(dp_rank, dp_size, local_rank=None):

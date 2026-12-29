@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from staged_steps import recorded_layout, recorded_rows
+from staged_steps import recorded_layout, recorded_rows, stage_rows
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -67,7 +67,7 @@ def _reference(seqs):
 
 
 def _check(idata, seqs):
-    idata.stage_sequences(seqs, recorded_rows(seqs), layout=recorded_layout(idata, seqs))
+    stage_rows(idata, seqs, recorded_rows(seqs), recorded_layout(idata, seqs))
     idata.copy_to_input_buffer()
     torch.cuda.synchronize()
     pos, slots, seq_lens, bt = _reference(seqs)
@@ -153,7 +153,7 @@ def test_mla_metadata_of_a_mixed_step():
         seq.computed_token_num, seq.to_compute_token_num = c, q
         seq.grow_pages(pool)
         seqs.append(seq)
-    idata.stage_sequences(seqs, recorded_rows(seqs), layout=recorded_layout(idata, seqs),
+    stage_rows(idata, seqs, recorded_rows(seqs), recorded_layout(idata, seqs),
                           num_decodes=nd)
     idata.copy_to_input_buffer()
     torch.cuda.synchronize()
@@ -274,7 +274,8 @@ def test_mixed_step_samples_its_trailing_rows():
         seq.temperature, seq.top_p, seq.top_k = t, p, k
         seq.grow_pages(pool)
         seqs.append(seq)
-    idata.stage_and_set_input(seqs, recorded_rows(seqs), layout=recorded_layout(idata, seqs))
+    stage_rows(idata, seqs, recorded_rows(seqs), recorded_layout(idata, seqs))
+    idata.copy_to_input_buffer()
     idata.seqs = seqs[1:]
     idata.prepare_sample(first_row=1)
     torch.cuda.synchronize()
@@ -298,10 +299,8 @@ def test_leading_verify_rows_come_from_the_caller_not_the_sequence():
     prefill.grow_pages(pool)
     view = (decode.computed_token_num, decode.to_compute_token_num, decode.to_compute_tokens)
 
-    idata.stage_sequences(
-        [decode, prefill], ([39, 0], [[39, 7, 8, 9], list(range(100, 130))]),
-        num_mtp_verify_rows=1,
-        layout=recorded_layout(idata, [decode, prefill]))
+    stage_rows(idata, [decode, prefill], ([39, 0], [[39, 7, 8, 9], list(range(100, 130))]),
+               recorded_layout(idata, [decode, prefill]), num_mtp_verify_rows=1)
     idata.copy_to_input_buffer()
     torch.cuda.synchronize()
 

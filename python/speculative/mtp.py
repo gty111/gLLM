@@ -20,12 +20,11 @@ from gllm.distributed.parallel_state import (
     get_tp_group,
     get_tp_rank,
     get_tp_size,
-    is_dp_attn,
+    is_dp_lockstep,
     is_last_pp_rank,
 )
 from gllm.runtime.graph_capture import capture_sizes_progress
 from gllm.runtime.input_kernels import RowField
-from gllm._worker import Request
 from gllm.speculative.async_state import MtpAsyncBatchState, MtpAsyncCompletion
 from gllm.layers.sampling_kernels import (
     ProposalDist,
@@ -204,9 +203,9 @@ class MtpMixin:
             qlen > 1 and num_decodes * qlen <= self.max_num_batched_tokens
         )
         fits_perf_gate = self._mtp_max_batch <= 0 or num_decodes <= self._mtp_max_batch
-        # DP replicas draft on one graph: each of them has to fit the largest.
-        # Drafting ahead takes as many chains as the rows need.
-        drafts_together = (not is_dp_attn() or self.mtp_ahead
+        # DP replicas in lockstep draft on one graph: each of them has to fit the
+        # largest. Drafting ahead takes as many chains as the rows need.
+        drafts_together = (not is_dp_lockstep() or self.mtp_ahead
                            or self._drafter.has_graph(num_decodes, sampled=False))
         return fits_token_budget and fits_perf_gate and drafts_together
 
@@ -557,21 +556,6 @@ class MtpMixin:
             del probs, cutoff, mass, greedy_ids
         return accepted, tokens
 
-    def _create_dummy_verify_seqs(self, nd: int, qlen: int, ctx: int = 1):
-        """``(seqs, rows)`` of ``nd`` dummy MTP-verify rows (each: ``ctx``
-        cached + ``qlen`` new).
-
-        Host staging puts every dummy row on the page table's dummy row and
-        its state on the padding block 0, so all KV reads and writes land
-        there harmlessly; staged as verify rows they build the uniform 1+k
-        shape the captured graph expects.
-        """
-        seqs = [
-            Request(1_000_000 + i, [1] * (ctx + qlen), [], output_len=1)
-            for i in range(nd)
-        ]
-        return seqs, ([ctx] * nd, [[1] * qlen] * nd)
-
     def _verify_capture_sizes(self) -> List[int]:
         """Decode buckets that get a verify graph.
 
@@ -616,9 +600,9 @@ class MtpMixin:
                 self.forward()
                 self._capture_verify_head_kv(bucket, qlen)
 
-            self.input_data.stage_and_set_input(
-                *self._create_dummy_verify_seqs(bucket, qlen), num_mtp_verify_rows=bucket)
-            if is_dp_attn():
+            self.input_data.stage_padding(decodes=bucket, width=qlen)
+            self.input_data.copy_to_input_buffer()
+            if is_dp_lockstep():
                 self._set_dp_capture(bucket * qlen)
             for graphs, direct_prefix in graph_sets:
                 self.input_data.qsa_verify_direct_prefix = direct_prefix
