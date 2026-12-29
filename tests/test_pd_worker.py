@@ -82,7 +82,6 @@ def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_
     w.links, w.sent = Links(), []
     w.emit = lambda data: w.sent.append(decode_output(data))
     w._init_role_state()
-    runner.future_map = sim._LastTokens()
     w._build_loop()
     return w
 

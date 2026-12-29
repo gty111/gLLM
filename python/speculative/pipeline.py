@@ -196,7 +196,7 @@ class MtpPipelineMixin:
             lp_k = None
         else:
             self.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
-            self.future_map.set_rows_device(
+            self.last_tokens.set_rows(
                 plan.view("req").tolist(), step.slots, self.forward_stream)
             with torch.cuda.stream(self.forward_stream):
                 self.prepare_input()

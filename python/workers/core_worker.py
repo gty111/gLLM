@@ -55,7 +55,6 @@ from gllm.distributed.parallel_state import (
     is_last_pp_rank,
     is_output_rank,
 )
-from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.dp_step import ReplicaStep
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
@@ -206,10 +205,6 @@ class CoreWorker(Worker):
         self._page_tables = tables
         # Later stages follow the plans.
         self._pipelined = pp > 1
-        # Sampled tokens by request slot; replaces the runner's future map.
-        mr.future_map = LastTokens(
-            mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
-        )
         self._launched: deque = deque()
         # Pinned and device copies of the plans in flight.
         self._staging = PlanStaging(mr.forward_stream.device)
@@ -422,7 +417,7 @@ class CoreWorker(Worker):
             mr.mtp_begin_iter(None)
         step = self._upload(plan)
         mr.input_data.stage_plan(seqs, plan, step, num_decodes=num_decode)
-        mr.future_map.set_rows_device(plan.view("req").tolist(), step.slots, mr.forward_stream)
+        mr.last_tokens.set_rows(plan.view("req").tolist(), step.slots, mr.forward_stream)
         self._prepare_input()
         copy_done, buf_idx, lp_k = mr.run_batch_async(dp)
         return _Launched(
@@ -546,9 +541,6 @@ class CoreWorker(Worker):
     def _init_follower(self) -> None:
         mr = self.model_runner
         self._init_state(mr.memory_manager)
-        mr.future_map = LastTokens(
-            mr.max_running_seqs, mr.forward_stream.device, getattr(mr, "feedback_stream", None)
-        )
         # Rows of the device page table are the first stage's core's.
         self._page_tables = mr.input_data.page_tables
         self._staging = PlanStaging(mr.forward_stream.device)
@@ -574,7 +566,7 @@ class CoreWorker(Worker):
             copy_done, buf_idx, lp_k = mr.run_ahead(seqs, plan, step, dp)
         else:
             mr.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
-            mr.future_map.set_rows_device(
+            mr.last_tokens.set_rows(
                 plan.view("req").tolist(), step.slots, mr.forward_stream)
             self._prepare_input()
             copy_done, buf_idx, lp_k = mr.run_batch_async(dp)

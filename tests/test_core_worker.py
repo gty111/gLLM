@@ -187,10 +187,7 @@ class _LastTokens:
         self.last = {}
         self.rows = None
 
-    def set_rows(self, reqs, stream):
-        self.rows = list(reqs)
-
-    def set_rows_device(self, reqs, slots, stream):
+    def set_rows(self, reqs, slots, stream):
         assert slots.tolist() == [r + 1 for r in reqs]
         self.rows = list(reqs)
 
@@ -208,6 +205,7 @@ class _Runner:
 
     def __init__(self, pages, hybrid=False, spec_k=0):
         self.model = SimpleNamespace()
+        self.last_tokens = _LastTokens()
         self.kv = {}
         self.dummy = 0 if not hybrid else pages - 1
         # A state block spans three arena pages, as in the replay tests.
@@ -290,7 +288,7 @@ class _Runner:
 
     def mtp_publish_last_tokens(self):
         for req in self.live_reqs:
-            self.future_map.last[req] = self.dev_last[req]
+            self.last_tokens.last[req] = self.dev_last[req]
 
     def mtp_async_remap(self, nd):
         seq_ids = self._mtp_staged_step[0].view("seq")[:nd].tolist()
@@ -386,7 +384,7 @@ class _Runner:
         inputs = list(_ROWS[id(seq)][2])
         if inputs and inputs[0] < 0:
             assert inputs[0] == -(req + 1)
-            inputs[0] = self.future_map.last[req]
+            inputs[0] = self.last_tokens.last[req]
         return inputs
 
     def _run_row(self, seq, req, i=None, snapshots=None, scatter=True, inputs=None,
@@ -424,14 +422,14 @@ class _Runner:
             self.relay[seq.seq_id] = end
             self.dev_last[req] = tok
             if scatter:
-                self.future_map.last[req] = tok
+                self.last_tokens.last[req] = tok
         return tok
 
     def run_batch_async(self, dp=None):
         seqs = self.input_data.seqs
-        rows = self.future_map.rows
+        rows = self.last_tokens.rows
         assert rows is not None and len(rows) == len(seqs)
-        self.future_map.rows = None
+        self.last_tokens.rows = None
         self.forwards.append(dp)
         buf = self._buf
         self._buf = (buf + 1) % len(self.next_tokens_bufs)
@@ -475,7 +473,7 @@ class _Pipe:
         while self.feedback:
             rows, tokens = self.feedback.popleft()
             for req, tok in zip(rows, tokens):
-                lead.future_map.last[req] = tok
+                lead.last_tokens.last[req] = tok
             buf = lead.pending_bufs.popleft()
             lead.next_tokens_bufs[buf][: len(tokens)] = torch.tensor(tokens)
 
@@ -507,7 +505,7 @@ class _FirstStage(_Runner):
 
     def run_batch_async(self, dp=None):
         seqs = self.input_data.seqs
-        rows, self.future_map.rows = self.future_map.rows, None
+        rows, self.last_tokens.rows = self.last_tokens.rows, None
         assert rows is not None and len(rows) == len(seqs)
         # ``wait_for_inputs``: a device row's producer has fed back.
         self.pipe.pump()
@@ -534,7 +532,7 @@ class _LastStage(_Runner):
 
     def run_batch_async(self, dp=None):
         seqs = self.input_data.seqs
-        rows, self.future_map.rows = self.future_map.rows, None
+        rows, self.last_tokens.rows = self.last_tokens.rows, None
         assert rows is not None and len(rows) == len(seqs)
         acts = self.pipe.acts.popleft()
         assert len(acts) == len(seqs)
@@ -586,7 +584,6 @@ def _core_worker(runner, links, rank=0):
 
     w.memory = memory
     w._init_role_state()
-    w.model_runner.future_map = _LastTokens()
     w.loop = w._build_loop()
     return w
 

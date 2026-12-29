@@ -27,7 +27,7 @@ def test_resolved_tokens_update_pool_and_mask_without_host_sync():
     penalties = np.float32([1.05, 1.0, 0.8])
     mask = pool.gather(
         seqs, [s.seq_id for s in seqs], rows, penalties)
-    # The CPU view holds FutureMap placeholders; the real tokens live on GPU.
+    # The CPU view holds placeholders; the real tokens live on GPU.
     input_data = SimpleNamespace(
         repetition_penalty=mask,
         rep_rows=rows,

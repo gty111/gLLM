@@ -337,7 +337,7 @@ class MtpMixin:
         token (its relay token) into ``last_token[req]`` on the forward
         stream. A chained successor overwrites them in stream order."""
         state = self._mtp_async_state
-        self.future_map.scatter(list(state.reqs), state.relay_tokens, self.forward_stream)
+        self.last_tokens.scatter(list(state.reqs), state.relay_tokens, self.forward_stream)
 
     def mtp_async_remap(self, nd: int) -> bool:
         """Align persistent MTP state with the successor's ``nd`` verify
