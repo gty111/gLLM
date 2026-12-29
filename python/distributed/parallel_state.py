@@ -108,12 +108,14 @@ def warmup_pp_communicators():
     torch.cuda.synchronize()
 
 
-def send_obj_list(obj_list, dst):
-    dist.send_object_list(obj_list, dst=dst)
+def send_object(obj, dst):
+    dist.send_object_list([obj], dst=dst)
 
 
-def recv_obj_list(obj_list, src):
-    dist.recv_object_list(obj_list, src=src)
+def recv_object(src):
+    received = [None]
+    dist.recv_object_list(received, src=src)
+    return received[0]
 
 
 _RANK = 0

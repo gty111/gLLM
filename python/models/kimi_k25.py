@@ -115,7 +115,7 @@ class KimiK25ForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
     def forward(self, input_data, hidden_states=None, residual=None):
         return self.language_model(input_data, hidden_states, residual)
 
-    def load_weights(self, weights, mp_load_progress=None):
+    def load_weights(self, weights):
         # 1) Language model: the checkpoint namespaces the DeepSeek backbone
         # under ``language_model.``, but ``get_tensor_from_dict`` /
         # ``has_tensor_in_dict`` resolve that prefix on lookup, so the full
@@ -123,7 +123,7 @@ class KimiK25ForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
         # A language-only checkpoint (keys already un-prefixed) still matches
         # via the plain-key candidate.
         if self.language_model is not None:
-            self.language_model.load_weights(weights, mp_load_progress)
+            self.language_model.load_weights(weights)
 
         if not is_first_pp_rank():
             return

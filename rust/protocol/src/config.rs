@@ -306,6 +306,10 @@ impl EngineConfig {
             self.nnodes == 1 || (self.master_port.is_some() && !["0.0.0.0", ""].contains(&self.master_addr.as_str())),
             "multi-node needs --master-addr (node 0's address) and --master-port on every node",
         )?;
+        ensure(
+            (self.dp_size - 1) * self.tp_size < self.num_workers(),
+            "node 0 must hold the first rank of every DP replica: the front end reaches them over local sockets",
+        )?;
         ensure(self.gpu_memory_util.is_none_or(|u| u > 0.0 && u <= 1.0), "--gpu-memory-util must be in (0, 1]")?;
         ensure(self.max_piecewise_cuda_graph_tokens != Some(0), "--max-piecewise-cuda-graph-tokens must be positive")?;
         ensure(self.sleep_idle_timeout >= 0.0, "--sleep-idle-timeout must be >= 0 (0 disables idle sleep)")?;
@@ -417,9 +421,11 @@ mod tests {
     fn nodes_split_the_world_evenly() {
         let nodes = "--nnodes 2 --master-addr 10.0.0.1 --master-port 29500";
         assert_eq!(parse(&format!("--tp 8 --pp 2 {nodes}")).unwrap().num_workers(), 8);
+        assert_eq!(parse(&format!("--dp 2 --pp 2 {nodes}")).unwrap().num_workers(), 2);
         for (line, message) in [
             (format!("--tp 3 {nodes}"), "evenly"),
             (format!("--tp 2 {nodes} --node-rank 2"), "--node-rank"),
+            (format!("--dp 2 {nodes}"), "every DP replica"),
             ("--tp 8 --nnodes 2".into(), "--master-addr"),
             ("--tp 8 --nnodes 2 --master-port 1".into(), "--master-addr"),
         ] {

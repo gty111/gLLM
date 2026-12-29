@@ -20,7 +20,9 @@ use futures::stream::FuturesUnordered;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use gllm_disagg::discovery::resolve_advertise_host;
 use gllm_protocol::EngineConfig;
+use gllm_protocol::launch::WorkerLaunch;
 use tracing::{info, warn};
 
 use crate::backend::EngineReady;
@@ -118,7 +120,11 @@ impl Launcher {
         if let Some(rendezvous) = &rendezvous {
             config.master_port = Some(rendezvous.port);
         }
-        let engine_config = config.to_json();
+        // The interface that reaches node 0, unless one is named.
+        let node_addr = (config.nnodes > 1).then(|| {
+            let reference = format!("{}:{}", config.master_addr, config.master_port.unwrap_or_default());
+            resolve_advertise_host(config.node_addr.as_deref().unwrap_or_default(), &reference)
+        });
         // Dropped, and so stopped, once the workers are ready or failed.
         let _prefetch = crate::prefetch::start(&config);
         let cpus = Cpus::for_workers(num_workers as usize);
@@ -129,15 +135,21 @@ impl Launcher {
         let mut group = 0;
         for index in 0..num_workers {
             let mut command = Command::new(&self.python);
-            command.args(["-m", "gllm.entrypoints.worker", "--ipc-prefix", &self.ipc_prefix]);
-            if let Some(path) = &self.arena_path {
-                command.arg("--media-arena").arg(path);
-            }
-            command
-                .args(["--engine-config", &engine_config])
-                .args(["--local-rank", &index.to_string()])
-                .args(["--rank", &(config.node_rank * num_workers + index).to_string()]);
-            if let (0, Some(rendezvous)) = (index, &rendezvous) {
+            let rank = config.node_rank * num_workers + index;
+            let rendezvous = rendezvous.as_ref().filter(|_| index == 0);
+            let launch = WorkerLaunch {
+                engine: &config,
+                rank,
+                local_rank: index,
+                place: config.place(rank),
+                node_addr: node_addr.clone(),
+                ipc_prefix: &self.ipc_prefix,
+                media_arena: self.arena_path.clone(),
+                master_fd: rendezvous.map(Rendezvous::fd),
+            };
+            let launch = serde_json::to_string(&launch).context("describing a worker")?;
+            command.args(["-m", "gllm.entrypoints.worker", &launch]);
+            if let Some(rendezvous) = rendezvous {
                 rendezvous.hand_to(&mut command);
             }
             if let Some(checkpoint) = &checkpoint {
@@ -331,11 +343,14 @@ impl Rendezvous {
         Ok(Self { listener, port })
     }
 
+    fn fd(&self) -> i32 {
+        self.listener.as_raw_fd()
+    }
+
     /// Let the process `command` starts inherit the socket. `self` must
     /// outlive the spawn.
     fn hand_to(&self, command: &mut Command) {
-        let fd = self.listener.as_raw_fd();
-        command.args(["--master-fd", &fd.to_string()]);
+        let fd = self.fd();
         // SAFETY: only makes a system call, on the child's copy of the descriptor.
         unsafe {
             command.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {

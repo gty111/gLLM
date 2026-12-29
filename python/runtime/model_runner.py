@@ -65,19 +65,11 @@ class ModelRunner(
         self.max_running_seqs = config.maxd
 
         self.model_path = config.model_path
-        # Encoder-disaggregation role flags ride in on the config's
-        # ``DisaggConfig`` (None for the monolith).
-        disagg_config = config.disagg_config
-        skip_visual = disagg_config.skip_visual if disagg_config is not None else False
-        skip_language = (
-            disagg_config.skip_language if disagg_config is not None else False
-        )
         self.model_loader = ModelLoader(
             config.load_format,
             config.model_path,
             self.max_num_batched_tokens,
-            skip_visual=skip_visual,
-            skip_language=skip_language,
+            skip_visual=config.skip_visual,
         )
         self.enable_prefix_caching = config.enable_prefix_caching
         self.gpu_memory_util = config.gpu_memory_util
@@ -496,7 +488,7 @@ class ModelRunner(
         """Batch-size performance gate for MTP; 0 disables the gate."""
         return self._mtp_max_batch
 
-    def init(self, mp_load_progress=None):
+    def init(self):
         # verify_config rewrites attention_backend when it falls back.
         requested_backend = self.attention_backend
         self.verify_config()
@@ -511,7 +503,7 @@ class ModelRunner(
             )
         # ``gpu_memory_util`` is a share of the memory free before the weights.
         free_before_load = torch.cuda.mem_get_info()[0]
-        self._load_model(mp_load_progress)
+        self._load_model()
         self._init_drafter()
         self._init_caches(free_before_load)
         self._bind_attention()
@@ -521,7 +513,7 @@ class ModelRunner(
         self._warm_up()
         self._size_arena()
 
-    def _load_model(self, mp_load_progress) -> None:
+    def _load_model(self) -> None:
         sleep_mode = self.config.sleep_mode
         if sleep_mode:
             SleepAllocator.get()  # turns the releasable pools on
@@ -529,7 +521,7 @@ class ModelRunner(
         # weight layouts) lands in the releasable ``weights`` pool when sleep
         # mode is on; a no-op context otherwise.
         with sleep_memory_pool(WEIGHTS_TAG):
-            self.model = self.model_loader.load_model(mp_load_progress)
+            self.model = self.model_loader.load_model()
             check_vision_attention_backend(self.model, self.vision_attention_backend)
             if self.dspark_enabled:
                 self.dspark = load_dspark_draft(
@@ -689,7 +681,7 @@ class ModelRunner(
             "Forward profile: %.2f GiB transient peak, %.2f GiB allocator growth",
             transient_peak / (1 << 30), reserve_growth / (1 << 30),
         )
-        if self.use_mm and is_first_pp_rank() and self.config.disagg_config is None:
+        if self.use_mm and is_first_pp_rank() and not self.config.skip_visual:
             # A step encodes its media before its forward, so the larger of
             # the two peaks bounds it.
             rows = []

@@ -33,6 +33,15 @@ fn taken() -> PyErr {
 pub struct PyPull(Mutex<Option<Pull>>);
 
 impl PyPull {
+    pub(crate) fn bind(py: Python<'_>, endpoint: &str) -> PyResult<Self> {
+        let pull = py.detach(|| Pull::bind(endpoint)).map_err(link_error)?;
+        Ok(Self(Mutex::new(Some(pull))))
+    }
+
+    pub(crate) fn bound_port(&self) -> Option<u16> {
+        self.0.lock().expect("link").as_ref()?.port
+    }
+
     pub(crate) fn take(&self) -> PyResult<Pull> {
         self.0.lock().expect("link").take().ok_or_else(taken)
     }
@@ -43,13 +52,12 @@ impl PyPull {
     /// Bind `endpoint`; TCP port 0 picks a free one (see `port`).
     #[new]
     fn new(py: Python<'_>, endpoint: &str) -> PyResult<Self> {
-        let pull = py.detach(|| Pull::bind(endpoint)).map_err(link_error)?;
-        Ok(Self(Mutex::new(Some(pull))))
+        Self::bind(py, endpoint)
     }
 
     #[getter]
     fn port(&self) -> Option<u16> {
-        self.0.lock().expect("link").as_ref()?.port
+        self.bound_port()
     }
 
     /// The next message, its parts joined, waiting up to `timeout` seconds.
@@ -72,6 +80,10 @@ impl PyPull {
 pub struct PyPush(Mutex<Option<Push>>);
 
 impl PyPush {
+    pub(crate) fn connect(endpoint: &str) -> Self {
+        Self(Mutex::new(Some(Push::connect(endpoint))))
+    }
+
     pub(crate) fn take(&self) -> PyResult<Push> {
         self.0.lock().expect("link").take().ok_or_else(taken)
     }
@@ -82,7 +94,7 @@ impl PyPush {
     /// Connect to `endpoint`, once something binds it.
     #[new]
     fn new(endpoint: &str) -> Self {
-        Self(Mutex::new(Some(Push::connect(endpoint))))
+        Self::connect(endpoint)
     }
 
     fn send(&self, data: Vec<u8>) -> PyResult<()> {

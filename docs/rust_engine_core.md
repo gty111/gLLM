@@ -386,8 +386,9 @@ Each iteration of `FirstStage`:
 3. The driver answers the front end.
 
 An idle driver blocks on its socket, and its peers on the driver. Sleep and
-wake wait until nothing is in flight. Python sets up the sockets
-(`python/distributed/comm.py`) and hands them to the loop.
+wake wait until nothing is in flight. The front end hands
+each worker its place in the grid (`rust/protocol/src/launch.rs`), from which
+it opens its sockets (`rust/worker/src/links.rs`).
 
 - `launch(plan, released, admitted, rows, encodes, dp)` launches the step
   through the input builder and `run_batch_async`. The core keeps each

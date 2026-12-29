@@ -22,6 +22,7 @@ from typing import List, Optional
 import torch
 from logger import logger
 
+from gllm.multimodal.common import processor_config_hash
 from gllm.runtime.model_runner import ModelRunner
 from gllm.transfer.nixl_transfer import NixlEndpoint, RemoteRegion
 
@@ -147,13 +148,13 @@ def _ranks(rank_handshakes: List[dict]) -> dict:
 
 
 def start_control_plane(mr: ModelRunner, recv: DisaggReceiver, rank_handshakes: List[dict],
-                        lm_id: str, cfg):
+                        lm_id: str):
     """Publish this LM, whose TP ranks sent ``rank_handshakes``, and watch
     the encoders in the background: text requests serve at once, requests
     with media queue until an encoder connects."""
-    from gllm._worker import DisaggControl
+    from gllm._worker import DisaggControl, resolve_advertise_host
 
-    config = mr.model.config
+    engine, config = mr.config, mr.model.config
     # Models with one placeholder for every medium (Kimi-K2.5) name it
     # ``media_placeholder_token_id``.
     shared = getattr(config, "media_placeholder_token_id", None)
@@ -163,10 +164,10 @@ def start_control_plane(mr: ModelRunner, recv: DisaggReceiver, rank_handshakes: 
     ctl = DisaggControl(
         recv,
         lm_id=lm_id,
-        discovery_endpoint=cfg.discovery_endpoint,
-        advertise_host=cfg.advertise_host,
-        meta_bind=cfg.meta_bind,
-        processor_config_hash=cfg.processor_config_hash,
+        discovery_endpoint=engine.discovery_endpoint,
+        advertise_host=resolve_advertise_host(engine.nixl_advertise_host, engine.discovery_endpoint),
+        meta_bind=f"tcp://0.0.0.0:{engine.meta_port}",
+        processor_config_hash=processor_config_hash(engine.model_path),
         feat_dim=recv.feat_dim,
         image_token_id=int(getattr(config, "image_token_id", None) or shared),
         video_token_id=int(getattr(config, "video_token_id", None) or shared),
@@ -188,7 +189,7 @@ def start_control_plane(mr: ModelRunner, recv: DisaggReceiver, rank_handshakes: 
     logger.info(
         f"[lm-disagg {lm_id}] control plane up: meta intake at {ctl.meta_addr}; "
         f"{len(rank_handshakes)} TP rank arena(s), <= {max_mm_pages} embedding pages; "
-        f"watching encoders via {cfg.discovery_endpoint}"
+        f"watching encoders via {engine.discovery_endpoint}"
     )
     return ctl
 

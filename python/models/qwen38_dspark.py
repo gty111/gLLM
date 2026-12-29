@@ -716,14 +716,13 @@ class Qwen38DSpark(nn.Module, DSparkForwardProtocol):
         return self.norm(hidden)
 
     @torch.no_grad()
-    def load_weights(self, weights, mp_load_progress=None) -> None:
+    def load_weights(self, weights) -> None:
         """Load the standalone draft checkpoint through the shared mapping."""
         mapping = Qwen38DSparkMapping(self)
         run_weight_loader(
             self,
             weights,
             mapping.weight_rules(),
-            mp_load_progress,
             pp_idx_offset=1,
             start_layer=0,
             ctx=mapping.load_context(weights),

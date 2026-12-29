@@ -20,23 +20,18 @@ class EngineConfig:
         self.__dict__.update(json.loads(engine_config(str(model_path), json.dumps(options))))
 
     @classmethod
-    def from_json(cls, text: str) -> "EngineConfig":
-        """The configuration the front end hands a worker."""
+    def resolved(cls, options: dict) -> "EngineConfig":
+        """A configuration whose defaults and checks were already applied, as
+        the front end hands it to a worker."""
         config = cls.__new__(cls)
-        config.__dict__.update(json.loads(text))
+        config.__dict__.update(options)
         return config
 
-    # The LM side of encoder disaggregation (``gllm.disagg.config``), set by
-    # the worker entrypoint.
-    disagg_config = None
-
     @property
-    def launch_mode(self) -> str:
-        """``normal`` on one node, else ``master`` on node 0 and ``slave``
-        on the others (they reach node 0's ranks over TCP)."""
-        if self.nnodes == 1:
-            return "normal"
-        return "master" if self.node_rank == 0 else "slave"
+    def receives_embeddings(self) -> bool:
+        """The LM side of encoder disaggregation. Without a registry to find
+        encoders in, a model without its vision tower serves text only."""
+        return bool(self.skip_visual and self.discovery_endpoint)
 
     @property
     def supports_full_sleep(self) -> bool:

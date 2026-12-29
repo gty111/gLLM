@@ -191,9 +191,9 @@ class QwenVLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
     def forward(self, input_data, hidden_states=None, residual=None):
         return self.language_model(input_data, hidden_states, residual)
 
-    def load_weights(self, weights, mp_load_progress=None):
+    def load_weights(self, weights):
         if self.language_model is not None:
-            self.language_model.load_weights(weights, mp_load_progress)
+            self.language_model.load_weights(weights)
         if self.visual is not None:
             ctx = LoadContext(
                 weights=weights,

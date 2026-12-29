@@ -31,7 +31,7 @@ from engine_core_sim import (  # noqa: E402
 
 from frontend_wire import decode_output, encode_input  # noqa: E402
 from gllm._worker import ArenaGrid, Pull, Push, Request  # noqa: E402
-from gllm.distributed.comm import Links  # noqa: E402
+from gllm._worker import Links  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.runtime.dp_step import ReplicaStep  # noqa: E402
 from gllm.workers import core_worker, worker as worker_module  # noqa: E402

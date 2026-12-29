@@ -53,11 +53,11 @@ class VisionEncoderRunner:
         # Rows of embedding per temporal group = grid h * w / merge**2.
         self.spatial_merge_size = self.model_loader.config.vision_config.spatial_merge_size
 
-    def init(self, mp_load_progress=None) -> None:
+    def init(self) -> None:
         self.attention_backend = resolve_vision_attention_backend(
             self.model_loader.config, self.attention_backend, self.dtype
         )
-        self.model = self.model_loader.load_model(mp_load_progress)
+        self.model = self.model_loader.load_model()
         self.model.eval()
         assert getattr(self.model, "visual", None) is not None, (
             "encoder model has no vision tower"

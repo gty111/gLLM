@@ -120,7 +120,7 @@ class DeepseekMTP(nn.Module):
             rest = param_name
         return f"model.layers.{L}.{rest}"
 
-    def load_weights(self, weights, parent_lm, mp_load_progress=None):
+    def load_weights(self, weights, parent_lm):
         """Load the layer-L MTP head weights, reusing the base V3.2 rule table.
 
         ``parent_lm`` is the already-built ``DeepseekV32ForCausalLM`` — we borrow

@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use gllm_protocol::media::media_id;
 use gllm_protocol::mrope::{self, MropeSpec};
+use gllm_protocol::launch::Sockets;
 use gllm_protocol::{Control, Input, MediaItem, Output, PromptLogprob, Request, Structured, Tensor};
 
 use crate::arena::{MediaArena, Range};
@@ -65,9 +66,8 @@ struct Handle {
 async fn connect_replicas(ipc_prefix: &str, dp_size: usize) -> Result<Vec<zeromq::PushSocket>> {
     let mut pushes = Vec::with_capacity(dp_size);
     for rank in 0..dp_size {
-        let suffix = if dp_size > 1 { format!("_dp{rank}") } else { String::new() };
         let mut push = zeromq::PushSocket::new();
-        push.connect(&format!("ipc:///tmp/{ipc_prefix}_gllm_schedule{suffix}"))
+        push.connect(&Sockets(ipc_prefix).requests(rank as u32, dp_size as u32))
             .await
             .with_context(|| format!("connecting to DP replica {rank}"))?;
         pushes.push(push);
@@ -218,7 +218,7 @@ impl GllmLlm {
     /// Bind the output socket. Call before starting the Python engine.
     pub async fn bind_output(ipc_prefix: &str) -> Result<zeromq::PullSocket> {
         let mut pull = zeromq::PullSocket::new();
-        pull.bind(&format!("ipc:///tmp/{ipc_prefix}_gllm_output"))
+        pull.bind(&Sockets(ipc_prefix).output())
             .await
             .context("binding the worker output socket")?;
         Ok(pull)

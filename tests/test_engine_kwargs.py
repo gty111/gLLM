@@ -6,8 +6,8 @@ import json
 
 import pytest
 
-from gllm.entrypoints import worker
 from gllm.runtime.config import EngineConfig
+from gllm.workers.worker import Launch
 
 pytestmark = pytest.mark.core
 
@@ -16,41 +16,25 @@ def test_options_by_name_are_checked_like_the_command_line():
     config = EngineConfig("/tmp/x", tp_size=2, mtp_enabled=False, piecewise_cuda_graph=None)
     assert (config.model_path, config.tp_size, config.mtp_enabled) == ("/tmp/x", 2, False)
     assert config.piecewise_cuda_graph is None and config.maxp == 8192
-    copy = EngineConfig.from_json(json.dumps(vars(config)))
-    assert vars(copy) == vars(config) and copy.disagg_config is None
     with pytest.raises(TypeError, match="mtp_k"):
         EngineConfig("/tmp/x", mtp_k=3)
     with pytest.raises(ValueError, match="node-rank"):
         EngineConfig("/tmp/x", node_rank=2)
 
 
-def test_engine_layout_helpers_match_the_rank_grid():
-    from gllm.entrypoints.worker import ipc_paths, rank_layout
-
-    config = EngineConfig(model_path="/tmp/x", pp_size=2, tp_size=2, dp_size=2)
-    assert config.launch_mode == "normal"
-    # global_rank = pp * (dp * tp) + dp * tp + tp
-    assert rank_layout(5, config) == (1, 1, 0)
-    assert rank_layout(6, config) == (1, 0, 1)
-    plain = EngineConfig(model_path="/tmp/x", pp_size=2, tp_size=4)
-    assert [rank_layout(r, plain) for r in (0, 3, 4, 7)] == [(0, 0, 0), (0, 3, 0), (1, 0, 0), (1, 3, 0)]
-    nodes = dict(model_path="/tmp/x", tp_size=8, nnodes=2, master_addr="10.0.0.1", master_port=29500)
-    assert EngineConfig(**nodes).launch_mode == "master"
-    assert EngineConfig(**nodes, node_rank=1).launch_mode == "slave"
-    assert ipc_paths("p") == ("ipc:///tmp/p_gllm_schedule", "ipc:///tmp/p_gllm_output", "ipc:///tmp/p_gllm_token")
+def test_a_worker_reads_the_launch_of_its_front_end():
+    config = EngineConfig("/tmp/x", tp_size=2, dp_size=2)
+    launch = Launch.from_json(json.dumps(dict(
+        engine=vars(config), rank=3, local_rank=3, pp_rank=0, dp_rank=1, tp_rank=1, node_addr=None,
+        ipc_prefix="p", media_arena="/dev/shm/a", master_fd=None)))
+    assert vars(launch.engine) == vars(config)
+    assert (launch.rank, launch.dp_rank, launch.tp_rank, launch.ipc_prefix) == (3, 1, 1, "p")
 
 
-def test_only_an_lm_with_a_registry_receives_embeddings(monkeypatch):
-    import gllm.multimodal.common as common
-
-    monkeypatch.setattr(common, "processor_config_hash", lambda path: "hash")
-    assert worker.disagg_config_from(EngineConfig("/tmp/x")) is None
-    text_only = worker.disagg_config_from(EngineConfig("/tmp/x", skip_visual=True))
-    assert text_only.skip_visual and not text_only.is_lm
-    lm = worker.disagg_config_from(EngineConfig(
-        "/tmp/x", skip_visual=True, discovery_endpoint="127.0.0.1:9500", encoder_dp=2, meta_port=7000))
-    assert lm.is_lm and lm.encoder_dp == 2 and lm.discovery_endpoint == "127.0.0.1:9500"
-    assert lm.meta_bind == "tcp://0.0.0.0:7000" and lm.processor_config_hash == "hash"
+def test_only_an_lm_with_a_registry_receives_embeddings():
+    assert not EngineConfig("/tmp/x").receives_embeddings
+    assert not EngineConfig("/tmp/x", skip_visual=True).receives_embeddings
+    assert EngineConfig("/tmp/x", skip_visual=True, discovery_endpoint="127.0.0.1:9500").receives_embeddings
 
 
 def _dspark_engine_options():

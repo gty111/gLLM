@@ -14,11 +14,11 @@ from uuid import uuid4
 
 import torch
 
-from gllm._worker import Handoff, KvTransfer
-from gllm.distributed.comm import Links
+from gllm._worker import Handoff, KvTransfer, Links
 from gllm.distributed.parallel_state import get_world_size
 from gllm.transfer.nixl_transfer import NixlEndpoint
 from gllm.workers.core_worker import CoreWorker
+from gllm.workers.worker import Launch
 
 
 def compatibility_id(runner) -> str:
@@ -65,7 +65,7 @@ class PDWorker(CoreWorker):
     """A single-rank worker driven by its caller, one handoff at a time."""
 
     def __init__(self, config, model_runner, emit: Callable[[bytes], None]):
-        super().__init__(config, model_runner, 0, 0, 0, None, None, [0], None)
+        super().__init__(Launch(config), model_runner)
         self.emit = emit
 
     def _connect(self) -> Links:
@@ -145,7 +145,7 @@ def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
     if config.load_format != "auto":
         raise ValueError("offline PD requires checkpoint weights, not dummy loading")
     if (config.tp_size, config.pp_size, config.dp_size) != (1, 1, 1) or (
-        config.enable_prefix_caching or config.disagg_config is not None
+        config.enable_prefix_caching or config.skip_visual
         or config.mtp_enabled or config.speculative_backend != "none"
     ):
         raise ValueError("offline PD requires single rank, no prefix cache or speculation")

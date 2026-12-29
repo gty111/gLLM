@@ -14,7 +14,7 @@ import test_core_worker as sim
 from engine_core_sim import EOS, PAGE_SIZE, oracle
 from frontend_wire import decode_output
 from gllm._worker import Handoff, HandoffUnknown, Request
-from gllm.distributed.comm import Links
+from gllm._worker import Links
 from gllm.runtime.cache_segments import Segment
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.memory_manager import MemoryManager

@@ -36,7 +36,7 @@ from gllm.speculative.pipeline import MtpPipelineMixin
 class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
     """ModelRunner with overlap scheduling across TP and PP."""
 
-    def init(self, mp_load_progress=None):
+    def init(self):
         # Create the overlap CUDA streams BEFORE ``super().init()`` so that
         # ``capture_graph`` (invoked from inside ``super().init()``) can use
         # ``forward_stream`` as the capture stream. Capture stream must equal
@@ -47,7 +47,7 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         self.forward_stream = self.overlap_runtime.forward_stream
         self.copy_stream = self.overlap_runtime.copy_stream
         self.feedback_stream = self.overlap_runtime.feedback_stream
-        super().init(mp_load_progress)
+        super().init()
         # Route hybrid (GDN/Mamba) prefix-cache snapshot restores onto
         # ``forward_stream``. The snapshot WRITE runs inside the forward on
         # this stream; the restore is issued later from the scheduler on the

@@ -96,7 +96,7 @@ The server is the `gllm-frontend` binary (Rust, built and installed by
 engine arguments go after `--`:
 
 ```bash
-# Front-end flags: 'gllm-frontend -h'; engine flags: 'python -m gllm.entrypoints.worker -h'
+# Front-end flags: 'gllm-frontend -h'; engine flags: 'gllm-frontend --model-path M -- -h'
 gllm-frontend --model-path $MODEL_PATH --port 8000 -- --tp 2
 ```
 
@@ -137,7 +137,8 @@ python examples/batch_inference.py --model $MODEL \
 
 `--tp/--pp/--dp` give the global sizes; with `--nnodes N` every node runs an
 even, contiguous share of the ranks. Node 0 runs the front end, the other nodes
-run only workers:
+run only workers. Node 0 must hold the first rank of every DP replica, so DP
+spans nodes only together with `--pp`:
 
 ```bash
 # Node 0

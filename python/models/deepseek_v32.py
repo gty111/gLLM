@@ -594,14 +594,14 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
         base = len(self.model.layers)
         return base + 1 if self.mtp is not None else base
 
-    def load_weights(self, weights, mp_load_progress=None):
+    def load_weights(self, weights):
         # The base loader iterates ``self.named_parameters()`` and looks each up
         # in the checkpoint by its parameter path. The MTP head's params live
         # under ``mtp.*`` (no such checkpoint key -- they are ``model.layers.N.*``)
         # and are loaded separately below, so detach the head for the base pass.
         with detached_head(self, "mtp") as mtp:
-            super().load_weights(weights, mp_load_progress)
+            super().load_weights(weights)
         # Then the MTP head's layer-``num_hidden_layers`` weights, reusing this
         # model's own rule table + load context (see DeepseekMTP.load_weights).
         if mtp is not None:
-            mtp.load_weights(weights, self, mp_load_progress)
+            mtp.load_weights(weights, self)

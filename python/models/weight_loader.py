@@ -23,7 +23,6 @@ Key invariants preserved from the old loaders:
 * All checkpoint reads go through :func:`get_tensor_from_dict` (a superset of
   the old direct ``weights[k]`` access: it tries ``k`` first, then the
   ``language_model.`` / ``visual.`` fallbacks).
-* ``mp_load_progress`` / tqdm progress semantics and counts are unchanged.
 """
 
 from dataclasses import dataclass, field
@@ -116,7 +115,6 @@ def run_weight_loader(
     model: torch.nn.Module,
     weights: Dict[str, torch.Tensor],
     rules: Sequence[WeightRule],
-    mp_load_progress,
     *,
     pp_idx_offset: int,
     start_layer: int,
@@ -130,7 +128,6 @@ def run_weight_loader(
         model: the module whose ``named_parameters()`` to fill.
         weights: checkpoint CPU tensor dict.
         rules: ordered rule table; first matching rule per key wins.
-        mp_load_progress: shared progress array (multi-proc) or ``None`` (tqdm).
         pp_idx_offset: which dotted segment holds the layer index (2 for most,
             3 for ChatGLM) — passed to :func:`resolve_pp_layer_idx`.
         start_layer: this PP rank's first global layer index.
@@ -142,19 +139,11 @@ def run_weight_loader(
             ``embedding.word_embeddings`` to match its checkpoint names).
     """
     parameters = dict(model.named_parameters())
-    if mp_load_progress is not None:
-        rank = get_local_rank()
-        mp_load_progress[rank * 2] = len(parameters)
-        mp_load_progress[rank * 2 + 1] = 0
+    # One bar per node, for its first worker's shard.
+    pbar = get_model_load_pbar(len(parameters), show=get_local_rank() == 0)
 
-        def update() -> None:
-            mp_load_progress[rank * 2 + 1] += 1
-
-    else:
-        pbar = get_model_load_pbar(len(parameters))
-
-        def update() -> None:
-            pbar.update(1)
+    def update() -> None:
+        pbar.update(1)
 
     filled: Set[str] = set()
     for pre in pre_passes:
@@ -173,6 +162,7 @@ def run_weight_loader(
         else:
             v.data.copy_(get_tensor_from_dict(weights, rk))
         update()
+    pbar.close()
 
 
 # ---------------------------------------------------------------------------
@@ -501,7 +491,7 @@ def run_vision_loader(
 ) -> None:
     """Load a vision tower from a ``ctx.extra['prefix']``-namespaced checkpoint.
 
-    No PP layer remap, no ``mp_load_progress`` accounting (matches
+    No PP layer remap, no progress bar (matches
     the old VL loaders, which only counted the language model). First-match
     dispatch; unmatched keys fall back to :func:`hv_default`.
     """

@@ -1881,7 +1881,7 @@ class Qwen3_5MTP(nn.Module):
         # fc / pre_fc_norm_embedding / pre_fc_norm_hidden / norm: verbatim.
         return f"mtp.{param_name}"
 
-    def load_weights(self, weights, parent_lm, mp_load_progress=None):
+    def load_weights(self, weights, parent_lm):
         """Load the ``mtp.*`` head weights, reusing the base rule table.
 
         ``parent_lm`` is the built :class:`Qwen3_5ForCausalLM`; we borrow its
@@ -2081,7 +2081,7 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
             ),
         ]
 
-    def load_weights(self, weights, mp_load_progress=None):
+    def load_weights(self, weights):
         # The base loader iterates ``self.named_parameters()`` and looks each up
         # by its parameter path under ``model.*`` / ``lm_head``. The MTP head's
         # params live under ``mtp.*`` (no ``model.layers.N`` path), so detach it
@@ -2097,7 +2097,6 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
                 self,
                 weights,
                 rules,
-                mp_load_progress,
                 pp_idx_offset=2,
                 start_layer=self.start_layer,
                 ctx=ctx,
@@ -2106,7 +2105,7 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
         # Then the MTP head's ``mtp.*`` weights, reusing this model's rule table
         # + load context (see Qwen3_5MTP.load_weights).
         if mtp is not None:
-            mtp.load_weights(weights, self, mp_load_progress)
+            mtp.load_weights(weights, self)
 
 
 # ---------------------------------------------------------------------------

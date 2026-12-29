@@ -367,12 +367,11 @@ class Qwen2ForCausalLM(StandardCausalLMMixin, nn.Module):
             head_dim=attn.head_dim,
         )
 
-    def load_weights(self, weights, mp_load_progress=None):
+    def load_weights(self, weights):
         run_weight_loader(
             self,
             weights,
             self.weight_rules(),
-            mp_load_progress,
             pp_idx_offset=2,
             start_layer=self.model.start_layer,
             ctx=self._make_load_context(weights),

@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod input;
+pub mod launch;
 pub mod media;
 pub mod mrope;
 pub mod output;

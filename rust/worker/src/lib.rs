@@ -15,6 +15,7 @@ mod handoff;
 mod intake;
 mod later_stage;
 mod link;
+mod links;
 mod literals;
 mod media;
 mod nixl;
@@ -64,6 +65,8 @@ fn _worker(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HandoffUnknown", m.py().get_type::<handoff::HandoffUnknown>())?;
     m.add_class::<first_stage::FirstStage>()?;
     m.add_class::<later_stage::LaterStage>()?;
+    m.add_class::<links::Links>()?;
+    m.add_function(wrap_pyfunction!(links::connect, m)?)?;
     m.add_class::<ports::PyPull>()?;
     m.add_class::<ports::PyPush>()?;
     m.add_class::<arena::ArenaGrid>()?;
