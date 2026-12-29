@@ -64,7 +64,10 @@ config = EngineConfig(model_path=path, enable_prefix_caching=False,
 worker = build_pd_worker(config, emit, fixed_decode_cache=True)
 ```
 
-This can help when UCX cannot map the default VMM allocation over CUDA IPC.
+Use it only when UCX is slow at writing into the default VMM allocation, which
+it cannot always map over CUDA IPC. Where those writes are already fast, the
+fixed cache can be slower, so measure both on your machines.
+
 The worker reserves space for one full context plus the dummy page, or more
 if warmup needs it. The allocation stays fixed and must leave enough memory
 for the measured forward peak. KV pages are still allocated and released per
