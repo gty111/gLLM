@@ -58,7 +58,7 @@ def normalize_format(fmt):
         "type", "properties", "required", "additionalProperties", "items",
         "anyOf", "enum", "const", "$ref", "$defs", "definitions",
         "title", "description", "default", "$schema",
-        "minLength", "maxLength",
+        "minLength", "maxLength", "minItems", "maxItems",
     }
     annotations = {"title", "description", "default", "$schema", "$defs", "definitions"}
     literal_nodes = []
@@ -90,6 +90,11 @@ def normalize_format(fmt):
                 raise ValueError("String length constraints require an explicit string type (optionally nullable).")
             if node.get("minLength", 0) > node.get("maxLength", float("inf")):
                 raise ValueError("minLength must not exceed maxLength.")
+        if "minItems" in node or "maxItems" in node:
+            if "array" not in types:
+                raise ValueError("Array length constraints require an explicit array type (optionally nullable).")
+            if node.get("minItems", 0) > node.get("maxItems", float("inf")):
+                raise ValueError("minItems must not exceed maxItems.")
         if strict and ("object" in types or "properties" in node):
             if node.get("additionalProperties") is not False:
                 raise ValueError("strict objects require additionalProperties=false.")

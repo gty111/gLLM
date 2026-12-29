@@ -78,10 +78,28 @@ def test_format_normalization_and_pickle():
 @pytest.mark.parametrize("schema", [
     {"type": "bad"}, {"type": "string", "pattern": "a"},
     {"$ref": "https://example.com/schema"}, {"type": "object"},
+    {"type": "string", "minItems": 1}, {"type": "array", "minItems": 3, "maxItems": 2},
 ])
 def test_bad_or_unsupported_schemas_rejected(schema):
     with pytest.raises(ValueError):
         so.normalize_format(fmt(schema))
+
+
+def test_array_length_bounds_are_enforced(backend):
+    schema = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
+    a = seq(so.StructuredOutput(so.normalize_format(fmt(schema, strict=False))))
+    emit(backend, [a], [ord(c) for c in "["])
+
+    def allowed(char):
+        logits = torch.zeros(1, 131)
+        structured_mask(backend, logits, [a])
+        return logits[0, ord(char)] == 0
+
+    emit(backend, [a], [ord("1")])
+    assert allowed(",") and not allowed("]")
+    for char in ", 2":
+        emit(backend, [a], [ord(char)])
+    assert allowed("]") and not allowed(",")
 
 
 def test_batched_different_schemas_and_row_reorder(backend):
