@@ -199,7 +199,7 @@ class _LoadProgress:
 def main():
     from gllm.runtime.config import EngineConfig
     from gllm.runtime.model_loader import quiet_hub_logging
-    from gllm.runtime.model_runner import OverlapModelRunner
+    from gllm.runtime.overlap_runner import OverlapModelRunner
     from gllm.utils import init_logger
     from gllm.workers.worker import run_worker
 

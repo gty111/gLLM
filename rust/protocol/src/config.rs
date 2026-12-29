@@ -307,6 +307,7 @@ impl EngineConfig {
             "multi-node needs --master-addr (node 0's address) and --master-port on every node",
         )?;
         ensure(self.gpu_memory_util.is_none_or(|u| u > 0.0 && u <= 1.0), "--gpu-memory-util must be in (0, 1]")?;
+        ensure(self.max_piecewise_cuda_graph_tokens != Some(0), "--max-piecewise-cuda-graph-tokens must be positive")?;
         ensure(self.sleep_idle_timeout >= 0.0, "--sleep-idle-timeout must be >= 0 (0 disables idle sleep)")?;
         ensure(self.sleep_idle_timeout == 0.0 || self.sleep_mode, "--sleep-idle-timeout requires sleep mode")?;
         ensure(
@@ -432,6 +433,7 @@ mod tests {
             ("--gpu-memory-util 1.5", "--gpu-memory-util"),
             ("--sleep-idle-timeout 5 --no-sleep-mode", "sleep mode"),
             ("--sleep-idle-level 2 --skip-visual", "--sleep-idle-level"),
+            ("--max-piecewise-cuda-graph-tokens 0", "must be positive"),
             ("--speculative-backend none --mtp-enabled on", "conflicts"),
             ("--speculative-backend mtp --mtp-enabled off", "conflicts"),
             ("--mtp-enabled off --speculative-num-draft-tokens 3", "enabled speculative"),

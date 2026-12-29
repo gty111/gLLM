@@ -120,7 +120,7 @@ def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
     if torch.cuda.device_count() != 1:
         raise ValueError("expose exactly one CUDA device per offline PD worker")
 
-    from gllm.runtime.model_runner import OverlapModelRunner
+    from gllm.runtime.overlap_runner import OverlapModelRunner
 
     worker = PDWorker(config, OverlapModelRunner(config), emit)
     worker.init()

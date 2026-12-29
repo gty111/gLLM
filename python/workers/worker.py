@@ -13,7 +13,7 @@ import os
 import sys
 import time
 import traceback
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 import torch.distributed as dist
@@ -40,7 +40,7 @@ from gllm.runtime.profiler import TorchProfilerMixin
 from gllm.runtime import sleep_mode
 
 if TYPE_CHECKING:
-    from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
+    from gllm.runtime.overlap_runner import OverlapModelRunner
 
 
 class Worker(TorchProfilerMixin):
@@ -54,7 +54,7 @@ class Worker(TorchProfilerMixin):
     def __init__(
         self,
         config: EngineConfig,
-        model_runner: Union["ModelRunner", "OverlapModelRunner"],
+        model_runner: "OverlapModelRunner",
         local_rank,
         pp_rank,
         tp_rank,

@@ -441,7 +441,7 @@ class _Runner:
         snapshots = self.input_data.ssm_snapshot_write_slot_per_seq_cpu
         for i, (req, seq) in enumerate(zip(rows, seqs)):
             self.next_tokens_bufs[buf][i] = self._run_row(seq, req, i, snapshots)
-        return _Event(), len(seqs), [], buf, None
+        return _Event(), buf, None
 
 
 class _Pipe:
@@ -521,7 +521,7 @@ class _FirstStage(_Runner):
         buf = self._buf
         self._buf = (buf + 1) % len(self.next_tokens_bufs)
         self.pending_bufs.append(buf)
-        return _PipeEvent(self.pipe), len(seqs), [], buf, None
+        return _PipeEvent(self.pipe), buf, None
 
 
 class _LastStage(_Runner):
@@ -547,12 +547,12 @@ class _LastStage(_Runner):
         self.pipe.feedback.append((list(rows), tokens))
         self.steps += 1
         if not self.logprobs:
-            return _Event(), len(seqs), [], 0, None
+            return _Event(), 0, None
         sampled = torch.tensor(tokens, dtype=torch.float32)
         self.lp_sampled_bufs = [-sampled]
         self.lp_topid_bufs = [torch.stack([sampled, sampled + 1], 1).long()]
         self.lp_topval_bufs = [torch.stack([-sampled, -sampled - 1], 1)]
-        return _Event(), len(seqs), [], 0, 2
+        return _Event(), 0, 2
 
     def take_prompt_logprobs(self, req):
         return [None, (req, -0.5, [], [])]

@@ -200,7 +200,7 @@ class MtpPipelineMixin:
                 plan.view("req").tolist(), step.slots, self.forward_stream)
             with torch.cuda.stream(self.forward_stream):
                 self.prepare_input()
-            done, _, _, buf_idx, lp_k = self.run_batch_async(dp)
+            done, buf_idx, lp_k = self.run_batch_async(dp)
         self._mtp_staged_step = self._mtp_dp = None
         return done, buf_idx, lp_k
 

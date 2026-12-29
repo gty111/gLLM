@@ -471,14 +471,13 @@ class MtpHeadDrafter(Drafter):
         # Sampled-draft (rejection sampling) static buffers: per-seq sampling
         # params + the drawn q distribution the accept step reads. The sampled
         # draft is one k-step graph like greedy, so q gets one slot per step.
-        if r._mtp_can_sample:
-            V = r.memory_manager.vocab_size
-            S = r.speculative_num_draft_tokens
-            self._d_temp = torch.ones(B, dtype=torch.float32, device=dev)
-            self._d_topk = torch.full((B,), V, dtype=torch.int32, device=dev)
-            self._d_topp = torch.ones((B,), dtype=torch.float32, device=dev)
-            # The only large buffer: ``B * S`` vocabulary rows.
-            self._d_q = ProposalDist.zeros(B, S, V, dt, dev)
+        V = r.memory_manager.vocab_size
+        S = r.speculative_num_draft_tokens
+        self._d_temp = torch.ones(B, dtype=torch.float32, device=dev)
+        self._d_topk = torch.full((B,), V, dtype=torch.int32, device=dev)
+        self._d_topp = torch.ones((B,), dtype=torch.float32, device=dev)
+        # The only large buffer: ``B * S`` vocabulary rows.
+        self._d_q = ProposalDist.zeros(B, S, V, dt, dev)
         self.input = InputData(
             max_running_seqs=r.max_running_seqs,
             max_seq_length=r.model_max_length,
@@ -499,9 +498,7 @@ class MtpHeadDrafter(Drafter):
         if not r._mtp_draft_graph:
             return
         self._ensure_buffers()
-        steps = {False: self._step_forward}
-        if r._mtp_can_sample:
-            steps[True] = self._step_forward_sampled
+        steps = {False: self._step_forward, True: self._step_forward_sampled}
         for bucket in capture_sizes_progress("MTP draft", r.capture_sizes):
             seqs, rows = r.create_dummy_seqs(bucket)
             self._d_nd = bucket

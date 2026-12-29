@@ -105,8 +105,7 @@ class DSparkDrafter(Drafter):
                 gp.x1_gpu(bucket), gp.ctx_gpu(bucket), block_table[:bucket]))
 
         self._capture_proposals(propose, buckets, pool, sampled=False)
-        if r._mtp_can_sample:
-            self._capture_sampled_graphs(pool, buckets)
+        self._capture_sampled_graphs(pool, buckets)
 
     def _capture_proposals(self, propose, buckets, pool, *, sampled):
         graphs = self.graphs(sampled=sampled)

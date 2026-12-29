@@ -23,12 +23,14 @@ from gllm.distributed.parallel_state import (
     set_dp_forward_counts,
 )
 from gllm.layers.moe import FusedMoE
+from gllm.layers.ops.fla.layernorm_gated import set_piecewise_cuda_graph_enabled
 from gllm.layers.quantization.fp8 import fp8_backend_requires_bucket_warmup
 from gllm.runtime.graph_capture import (
     PausedGC,
     capture_sizes_progress,
     release_capture_scratch,
 )
+from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
 
 
 class CudaGraphMixin:
@@ -54,6 +56,84 @@ class CudaGraphMixin:
             sizes.append(max_bs)
         return list(reversed(sizes))
 
+    def _init_graphs(self) -> None:
+        """Which graphs this model and configuration get; ``capture_graph``
+        records them."""
+        # Models may opt out of monolithic decode graphs while individual
+        # components are still being made graph-safe.  Keep this capability on
+        # the model rather than architecture-switching in the runner: new model
+        # adapters get the common graph path by default, and an adapter can
+        # remove the opt-out once capture *and real-data replay* are verified.
+        # ``--disable-cuda-graph`` remains the user-facing global override.
+        self._full_cuda_graph_on = bool(
+            self.speculative_backend.capabilities.cuda_graph
+            and not self.disable_cuda_graph
+            and getattr(self.model, "supports_full_cuda_graph", True)
+        )
+        if not self.disable_cuda_graph and not self._full_cuda_graph_on:
+            logger.warning(
+                "%s does not yet support decode FULL CUDA graph replay; "
+                "FULL graphs are disabled (piecewise graphs remain available).",
+                type(self.model).__name__,
+            )
+        # Piecewise graphs split a dynamic forward at model-declared
+        # Attention/SSM boundaries. ``auto`` (None) preserves the historical
+        # behavior by enabling them only for MTP mixed forwards; explicit True
+        # promotes the same runner to ordinary prefill and mixed batches.
+        # Pipeline stages exchange activations outside the forward and see the
+        # same rows, so each runs its own graphs. DP replicas gather their MoE
+        # batches inside the forward, so they agree on a bucket first
+        # (``plan_dp_step``).
+        piecewise_requested = (
+            self.mtp_enabled
+            if self.config.piecewise_cuda_graph is None
+            else bool(self.config.piecewise_cuda_graph)
+        )
+        piecewise_model_supported = any(
+            getattr(module, "supports_piecewise_cuda_graph", False)
+            for module in self.model.modules()
+        ) and getattr(self.model, "supports_piecewise_cuda_graph", True)
+        self._piecewise_cuda_graph_on = (
+            piecewise_requested
+            and piecewise_model_supported
+            and not self.disable_cuda_graph
+        )
+        self._piecewise_generic_on = (
+            self._piecewise_cuda_graph_on and self.config.piecewise_cuda_graph is True
+        )
+        self._dp_padding = None
+        if (
+            piecewise_requested
+            and not self.disable_cuda_graph
+            and not piecewise_model_supported
+        ):
+            logger.warning(
+                "Piecewise CUDA graph requested, but model %s declares no "
+                "dynamic Attention/SSM boundaries; using eager prefill/mixed "
+                "forwards.",
+                type(self.model).__name__,
+            )
+        set_piecewise_cuda_graph_enabled(self._piecewise_cuda_graph_on)
+        self._piecewise_runner = None
+        if self._piecewise_cuda_graph_on:
+            piecewise_capture_limit = self.max_num_batched_tokens
+            if self.config.max_piecewise_cuda_graph_tokens is not None:
+                piecewise_capture_limit = min(
+                    piecewise_capture_limit, self.config.max_piecewise_cuda_graph_tokens)
+            piecewise_capture_sizes = PiecewiseGraphRunner.build_capture_sizes(
+                piecewise_capture_limit
+            )
+            self._piecewise_runner = PiecewiseGraphRunner(
+                self.model,
+                capture_sizes=piecewise_capture_sizes,
+            )
+            logger.info(
+                "Piecewise CUDA graph enabled (mode=%s, max_tokens=%d, "
+                "bucket_sizes=%s)",
+                ("auto-mtp" if self.config.piecewise_cuda_graph is None else "generic"),
+                piecewise_capture_limit,
+                piecewise_capture_sizes,
+            )
     @torch.inference_mode()
     def capture_graph(self, stream: Optional[torch.cuda.Stream] = None):
         """Capture every graph family of this runner on ``stream``.

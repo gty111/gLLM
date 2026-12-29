@@ -34,8 +34,15 @@ from gllm.layers.sampling_kernels import (
     draw_seeds,
     scaled_softmax,
 )
+from gllm.runtime.graph_capture import GraphBuckets
+from gllm.speculative.backend import select_speculative_backend
 from gllm.speculative.drafter import DraftRequest
+from gllm.speculative.dspark_drafter import DSparkDrafter
+from gllm.speculative.gpu_prep import MtpGpuPrep
+from gllm.speculative.mtp_head import MtpHeadDrafter
+from gllm.speculative.relay import DraftSeeds
 from gllm.speculative.repetition_penalty import SpeculativeRepetitionPenalty
+from gllm.speculative.staging import MtpStagingBuffers
 from gllm.utils import async_tensor_h2d
 
 
@@ -62,6 +69,129 @@ class MtpMixin:
     # The last of several pipeline stages drafts right after it samples
     # (``gllm.speculative.pipeline``) instead of when the next step starts.
     mtp_ahead = False
+
+    def _init_drafter(self) -> None:
+        """Settle on a drafter, now that the model is loaded."""
+        # An MTP head was built if the checkpoint has one and MTP was asked for.
+        has_head = getattr(self.model, "mtp", None) is not None
+        if self.mtp_ahead:
+            # The head is on the last stage, but every stage verifies.
+            heads = [None] * dist.get_world_size()
+            dist.all_gather_object(heads, has_head)
+            has_head = self.mtp_ahead = any(heads)
+        if not self.dspark_enabled and not has_head:
+            self.speculative_num_draft_tokens = 0
+        # From here on, whether steps can speculate.
+        self.mtp_enabled = has_head and self.speculative_num_draft_tokens > 0
+        # The drafter behind the shared speculative pipeline: DSpark, or the
+        # target's own MTP head.
+        self._drafter = None
+        if self.dspark_enabled:
+            # DSpark drives the shared MTP pipeline through a drafter: its K/V
+            # are extra layers of the target segment, fed from hidden taps that
+            # every target forward writes to a persistent sink.
+            self.mtp_enabled = True
+            text = getattr(self.model, "language_model", self.model)
+            layer_ids = tuple(self.dspark.config.target_layer_ids)
+            taps = torch.empty(
+                (self.max_num_batched_tokens, len(layer_ids) * text.config.hidden_size),
+                dtype=self.model_loader.dtype, device="cuda",
+            )
+            text.model.set_hidden_tap_sink(layer_ids, taps)
+            self._drafter = DSparkDrafter(
+                self.dspark,
+                kv_base_layer=getattr(self.model, "num_kv_layers", self.model.num_layers),
+                taps=taps,
+            )
+            self._drafter.attach(self)
+        elif self.mtp_enabled and is_last_pp_rank():
+            self._drafter = MtpHeadDrafter(self)
+        if self.config.speculative_backend == "mtp" and not self.mtp_enabled:
+            raise ValueError("mtp requires a loaded compatible MTP head")
+        if (
+            self.config.speculative_num_draft_tokens is not None
+            and not self.dspark_enabled and not self.mtp_enabled and is_last_pp_rank()
+        ):
+            raise ValueError("speculative_num_draft_tokens requires a loaded compatible MTP head")
+        self.speculative_backend = select_speculative_backend(
+            dspark_enabled=self.dspark_enabled, mtp_enabled=self.mtp_enabled,
+        )
+        count = self.speculative_num_draft_tokens
+        logger.info(
+            "Speculative backend=%s, requested_proposals=%s, proposals=%d, verify_width=%d",
+            self.speculative_backend.name,
+            self.config.speculative_num_draft_tokens, count, count + 1,
+        )
+
+    def _init_speculation(self) -> None:
+        """State of the speculative steps, by what the drafter needs."""
+        device = self.output_hidden_states.device
+        self._mtp_draft_graph = (
+            self.speculative_backend.capabilities.cuda_graph
+            and isinstance(self._drafter, MtpHeadDrafter)
+            and not self.disable_cuda_graph
+        )
+        self._mtp_penalties = None
+        # The verify forward, ``1 + k`` tokens per decode row, takes nearly all of
+        # a speculative step, most of it launch overhead when it runs eagerly.
+        self._mtp_verify_graph = (
+            self.speculative_backend.capabilities.cuda_graph
+            and self.mtp_enabled
+            and not self.disable_cuda_graph
+            and getattr(self.model, "supports_mtp_verify_cuda_graph", True)
+        )
+        self.verify_graphs = GraphBuckets()
+        self.verify_prefix_graphs = GraphBuckets()
+        self._verify_prefix_budget = 0
+        # Every target forward that samples a request's next token also keeps
+        # the hidden state that predicted it, which seeds the next draft, by
+        # engine-core request slot, with the context ``ctx`` whose single
+        # uncached token it predicts.
+        self._mtp_seeds = DraftSeeds(
+            self.max_running_seqs, device,
+            self.output_hidden_states.shape[-1] if self.mtp_enabled and not self.mtp_ahead else 0,
+            self.output_hidden_states.dtype,
+        )
+        # The device state of the speculative batch in flight.
+        self._mtp_async_state: Optional[MtpAsyncBatchState] = None
+        # One-shot warning for unsupported visual KV refresh (e.g. a last PP
+        # stage without the encoder's features). Qwen's local encoder supplies
+        # shifted visual rows, including prefill chunk-boundary lookahead.
+        self._mtp_kv_sync_mm_warned = False
+        # Speculating multiplies a step's target work by ``1 + k``, which pays
+        # only while the decode batch leaves the GPU under-utilized. Larger
+        # batches than this take plain steps; 0 sets no limit.
+        self._mtp_max_batch = int(self.config.mtp_max_batch or 0)
+        if self.mtp_enabled and self._mtp_max_batch > 0:
+            logger.info(
+                f"MTP batch gate: speculating only while the decode batch is "
+                f"<= {self._mtp_max_batch} seqs; larger batches take a plain "
+                f"decode step."
+            )
+        # Derives the draft and verify inputs on the device.
+        self._mtp_gpu_prep = None
+        if self.mtp_enabled:
+            self._mtp_gpu_prep = MtpGpuPrep(
+                max_bs=max(self.max_running_seqs, 1),
+                page_tables=self.input_data.page_tables,
+                bt_width=(1 + self.speculative_num_draft_tokens if self.memory_manager.use_ssm_cache else 0),
+                page_size=self.page_size,
+                uses_mrope=self.uses_mrope,
+                device=device,
+            )
+        # TP ranks draw from one seeded generator, or their caches would diverge.
+        self._mtp_rng = None  # lazily built on the compute device
+        self._mtp_step = 0
+        # Pinned and device buffers that spare each step allocations and pageable
+        # copies, which synchronize with the device.
+        self._mtp_staging = MtpStagingBuffers(
+            capacity=max(self.max_running_seqs, 1),
+            max_tokens=self.max_num_batched_tokens,
+            device=device,
+        )
+        # Bumped once per :meth:`step_once_mtp` so the GPU prep can memoize its
+        # per-step staging across the draft and verify phases.
+        self._mtp_prep_epoch = 0
 
     def _mtp_decide(self, num_decodes: int) -> bool:
         """Whether a step of ``num_decodes`` decode rows speculates: a pure
@@ -192,7 +322,7 @@ class MtpMixin:
         state = self._mtp_async_state
         top_ks = np.asarray(top_ks)
         n = len(top_ks)
-        sampled = self._mtp_can_sample and bool((top_ks != 1).any())
+        sampled = bool((top_ks != 1).any())
         return bool(
             n
             and state is not None
@@ -347,28 +477,25 @@ class MtpMixin:
                 torch.full((n,), 0.95, device=dev),
             )
 
-        q = None
-        if self._mtp_can_sample:
-            # Draft: the logits it samples from (DSpark's block forward yields
-            # all k positions at once) and one position's transform into q.
-            width = k if getattr(self, "dspark_enabled", False) else 1
-            graphed = self._drafter.has_graph(nd, sampled=True)
-            q = ProposalDist.zeros(1 if graphed else nd, k, vocab, dtype, dev)
-            logits = torch.zeros((nd, width, vocab), dtype=dtype, device=dev)
-            if graphed:
-                q = ProposalDist(q.probs.expand(k, nd, vocab), q.cutoff.expand(nd, k),
-                                 q.mass.expand(nd, k))
-            else:
-                q.draw(0, logits[:, 0], *params(nd))
-            del logits
+        # Draft: the logits it samples from (DSpark's block forward yields
+        # all k positions at once) and one position's transform into q.
+        width = k if getattr(self, "dspark_enabled", False) else 1
+        graphed = self._drafter.has_graph(nd, sampled=True)
+        q = ProposalDist.zeros(1 if graphed else nd, k, vocab, dtype, dev)
+        logits = torch.zeros((nd, width, vocab), dtype=dtype, device=dev)
+        if graphed:
+            q = ProposalDist(q.probs.expand(k, nd, vocab), q.cutoff.expand(nd, k),
+                             q.mass.expand(nd, k))
+        else:
+            q.draw(0, logits[:, 0], *params(nd))
+        del logits
         yield
         v_logits = torch.zeros((rows, vocab), dtype=dtype, device=dev)
-        if q is not None:
-            self._mtp_target_accept(
-                v_logits, *params(rows),
-                torch.zeros((nd, k), dtype=torch.int64, device=dev), q,
-                torch.zeros((nd, k), device=dev), has_greedy=False,
-            )
+        self._mtp_target_accept(
+            v_logits, *params(rows),
+            torch.zeros((nd, k), dtype=torch.int64, device=dev), q,
+            torch.zeros((nd, k), device=dev), has_greedy=False,
+        )
         torch.cuda.synchronize()
         del q, v_logits
 
@@ -766,7 +893,7 @@ class MtpMixin:
         # acceptance. Draft graphs use the default CUDA generator and broadcast
         # their tokens. A batch is greedy by ordinary sampling's predicate,
         # before temperature scaling, which can round distinct logits to a tie.
-        sampled = self._mtp_can_sample and self._mtp_any_sampled(nd)
+        sampled = self._mtp_any_sampled(nd)
         gen = self._mtp_rng_step(x1.device) if sampled else None
         dp = self._mtp_dp
         draft_graph = self._enter_dp_draft(dp, 0) if dp is not None and dp.drafts else None

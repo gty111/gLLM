@@ -424,9 +424,9 @@ class CoreWorker(Worker):
         mr.input_data.stage_plan(seqs, plan, step, num_decodes=num_decode)
         mr.future_map.set_rows_device(plan.view("req").tolist(), step.slots, mr.forward_stream)
         self._prepare_input()
-        copy_done, batch_size, _, buf_idx, lp_k = mr.run_batch_async(dp)
+        copy_done, buf_idx, lp_k = mr.run_batch_async(dp)
         return _Launched(
-            plan.step, copy_done, batch_size, buf_idx, lp_k, seqs,
+            plan.step, copy_done, len(seqs), buf_idx, lp_k, seqs,
             plan.view("samples").tolist(), *self._row_logprobs(plan),
         )
 
@@ -577,7 +577,7 @@ class CoreWorker(Worker):
             mr.future_map.set_rows_device(
                 plan.view("req").tolist(), step.slots, mr.forward_stream)
             self._prepare_input()
-            copy_done, _, _, buf_idx, lp_k = mr.run_batch_async(dp)
+            copy_done, buf_idx, lp_k = mr.run_batch_async(dp)
         self._in_flight.append(copy_done)
         report = None
         tops, prompt_tops = plan.view("logprobs"), plan.view("prompt_logprobs")

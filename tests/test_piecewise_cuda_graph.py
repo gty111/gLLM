@@ -9,7 +9,8 @@ import gllm.runtime.model_runner as model_runner_module
 from gllm.runtime.dp_step import DraftGraph, ReplicaStep, filler_step
 from gllm.runtime.graph_capture import GraphBuckets, GraphRecording, PausedGC
 from gllm.runtime.mixed_graph import MixedGraphLayout
-from gllm.runtime.model_runner import ModelRunner, OverlapModelRunner
+from gllm.runtime.model_runner import ModelRunner
+from gllm.runtime.overlap_runner import OverlapModelRunner
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner, piecewise_dynamic_tensor
 from gllm.speculative.drafter import Drafter
 

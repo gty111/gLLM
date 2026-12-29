@@ -97,7 +97,6 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     runner._mtp_staging = SimpleNamespace(row_idx=torch.arange(n, device="cuda"))
     runner.speculative_num_draft_tokens = k
     runner.max_running_seqs = n
-    runner._mtp_can_sample = True
     runner._mtp_async_state = None
     runner._mtp_prep_epoch = 0
     runner._mtp_seeds = DraftSeeds(n, "cuda", hidden, torch.float32)
@@ -159,7 +158,6 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     seqs = [SimpleNamespace(seq_id=1, temperature=temperature, top_k=top_k, top_p=1.0)]
     if sampled_peer:
         seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2, top_p=1.0))
-    runner._mtp_can_sample = True
     runner._mtp_async_state = SimpleNamespace(batch_size=len(seqs))
     runner._mtp_draft_graph = runner._mtp_verify_graph = True
     # Only greedy graphs are available. Sampled rows must not chain through them.
