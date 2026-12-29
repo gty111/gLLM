@@ -10,22 +10,7 @@ use gllm_disagg::paging::{Paged, copy_pieces};
 use gllm_disagg::wire::{Command, Event, Job, Key, notif};
 
 use super::items::{Items, Rows, Staged, reports_to};
-
-/// `(address, bytes, device)` of registered GPU memory.
-pub(super) type Piece = (u64, u64, u32);
-
-/// NIXL, as the sender uses it.
-pub(super) trait Transport {
-    type Write;
-    /// Add the remote agent `meta` describes; its name.
-    fn connect(&mut self, meta: &[u8]) -> Result<String, String>;
-    fn disconnect(&mut self, agent: &str);
-    /// Start writing the `local` pieces to the paired `remote` ones.
-    fn write(&mut self, local: &[Piece], remote: &[Piece], agent: &str) -> Result<Self::Write, String>;
-    fn landed(&mut self, write: &Self::Write) -> Result<bool, String>;
-    fn release(&mut self, write: Self::Write);
-    fn notify(&mut self, agent: &str, message: &[u8]) -> Result<(), String>;
-}
+use crate::nixl::{Piece, Transport};
 
 /// A write is posted this often, with a new handshake in between, before its
 /// item is given up: a hiccup of the transport should not lose items.

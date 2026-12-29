@@ -1,6 +1,7 @@
 """Process supervision for offline handoff tests only."""
 
 import multiprocessing as mp
+import socket
 from contextlib import contextmanager
 from multiprocessing.connection import wait
 from threading import Timer
@@ -26,8 +27,8 @@ def workers(*processes, close=()):
                 started.append(proc)
         finally:
             # Keep no peer copies in the parent: a dead writer must produce EOF.
-            for conn in close:
-                conn.close()
+            for end in close:
+                end.close()
         yield
     finally:
         for proc in started:
@@ -42,7 +43,6 @@ def workers(*processes, close=()):
 
 
 def wait_workers(processes, deadline):
-    """Wait for exits only. A readable pipe may still contain an incomplete frame."""
     pending = {proc.sentinel: proc for proc in processes}
     while pending:
         ready = wait(pending, timeout=max(0, deadline - monotonic()))
@@ -57,21 +57,20 @@ def wait_workers(processes, deadline):
 @contextmanager
 def decode_peer(target, *args):
     """CPU tests keep P in pytest to inspect tickets across several attempts."""
-    from gllm.disagg.pd_manager import PDManager
+    from gllm._worker import Handoff
 
-    source, dest = PDManager.pair()
+    source, dest = socket.socketpair()
     child = context().Process(target=target, args=(dest, *args))
     deadline = monotonic() + 60
-    with source.conn, workers(child, close=[dest.conn]):
-        # Close the sole peer even if P is stuck inside send() or recv().
+    with workers(child, close=[dest]):
+        # Close the sole peer even if P is stuck waiting for it.
         watchdog = Timer(max(0, deadline - monotonic()), child.kill)
         watchdog.start()
         try:
-            yield source
+            yield Handoff(source)
         finally:
             watchdog.cancel()
             watchdog.join(2)
-            source.conn.close()
             wait_workers([child], deadline)
 
 

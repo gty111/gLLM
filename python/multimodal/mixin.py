@@ -12,8 +12,8 @@ import numpy as np
 import torch
 
 from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
-from gllm.disagg.paging import PagedRows
 from gllm.multimodal.common import media_row_width, profile_images
+from gllm.multimodal.paged_rows import MM_EMBED, PagedRows, embed_layout, rows_per_page
 from gllm.runtime.core_plan import MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, MM_STRAY, MM_WAITING
 from gllm._worker import Request
 
@@ -77,8 +77,6 @@ class MmMixin:
         cache. Encoded media rows live there, in pages shared with the KV
         cache: the engine core claims each media item's slots and names them
         in its plans; the local encoder or a disaggregated one writes them."""
-        from gllm.disagg.paging import MM_EMBED, embed_layout, rows_per_page
-
         arena = self.memory_manager.cache_arena
         if self._mm_pool is not None:
             return arena.cache(MM_EMBED)

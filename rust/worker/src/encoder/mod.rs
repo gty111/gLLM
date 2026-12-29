@@ -11,16 +11,17 @@ use std::time::{Duration, Instant};
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyList};
+use pyo3::types::{PyByteArray, PyList};
 
 use gllm_disagg::wire::{Command, Event};
 use serde_bytes::ByteBuf;
 
 use crate::link::{Pull, Push};
+use crate::nixl::Nixl;
 use crate::ports::link_error;
 use crate::record;
 use items::{Items, Layout};
-use sender::{Piece, SendBuffer, Sender, Transport};
+use sender::{SendBuffer, Sender};
 
 fn failed(why: String) -> PyErr {
     PyRuntimeError::new_err(why)
@@ -30,47 +31,6 @@ fn failed(why: String) -> PyErr {
 /// and while nothing is.
 const BUSY_WAIT: Duration = Duration::from_millis(1);
 const IDLE_WAIT: Duration = Duration::from_millis(50);
-
-/// A `gllm.transfer.nixl_transfer.NixlEndpoint`.
-struct Nixl(Py<PyAny>);
-
-impl Nixl {
-    fn call<T>(&self, f: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>) -> Result<T, String> {
-        Python::attach(|py| f(self.0.bind(py)).map_err(|e| e.to_string()))
-    }
-}
-
-impl Transport for Nixl {
-    type Write = Py<PyAny>;
-
-    fn connect(&mut self, meta: &[u8]) -> Result<String, String> {
-        self.call(|n| n.call_method1("connect", (PyBytes::new(n.py(), meta),))?.extract())
-    }
-
-    fn disconnect(&mut self, agent: &str) {
-        if let Err(e) = self.call(|n| n.call_method1("disconnect", (agent,)).map(|_| ())) {
-            tracing::warn!("disconnecting {agent}: {e}");
-        }
-    }
-
-    fn write(&mut self, local: &[Piece], remote: &[Piece], agent: &str) -> Result<Self::Write, String> {
-        self.call(|n| Ok(n.call_method1("write_descs", (local.to_vec(), remote.to_vec(), agent))?.unbind()))
-    }
-
-    fn landed(&mut self, write: &Self::Write) -> Result<bool, String> {
-        self.call(|n| n.call_method1("is_done", (write,))?.extract())
-    }
-
-    fn release(&mut self, write: Self::Write) {
-        if let Err(e) = self.call(|n| n.call_method1("release", (write,)).map(|_| ())) {
-            tracing::warn!("releasing a write: {e}");
-        }
-    }
-
-    fn notify(&mut self, agent: &str, message: &[u8]) -> Result<(), String> {
-        self.call(|n| n.call_method1("notify", (agent, PyBytes::new(n.py(), message))).map(|_| ()))
-    }
-}
 
 struct Shared {
     items: Mutex<Items>,

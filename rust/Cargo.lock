@@ -1346,6 +1346,7 @@ name = "gllm-engine-core"
 version = "0.0.7"
 dependencies = [
  "gllm-protocol",
+ "serde",
 ]
 
 [[package]]

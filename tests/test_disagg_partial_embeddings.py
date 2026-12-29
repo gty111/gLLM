@@ -1,7 +1,7 @@
 """Encoder-disaggregation embeddings in cache-arena pages: in-place reads."""
 import torch
 
-from gllm.disagg.paging import PagedRows
+from gllm.multimodal.paged_rows import PagedRows
 
 
 def test_paged_rows_gathers_in_row_order():

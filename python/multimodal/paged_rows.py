@@ -1,16 +1,9 @@
-"""Paged visual-embedding rows for encoder disaggregation.
-
-Both ends of the embedding transfer keep rows in :class:`CacheArena` pages
-instead of fixed per-item slots:
-
-* the LM registers an ``mm_embed`` cache type in its model cache arena, so
-  embedding rows share (and compete for) the same pages as the KV cache and are
-  read by prefill in place;
-* the encoder stages ViT output in a small arena of its own over the registered
-  send buffer.
+"""Encoded media rows in cache-arena pages.
 
 An item of ``n`` rows occupies ``ceil(n / rows_per_page)`` pages in any order;
 row ``j`` lives at row ``j % rows_per_page`` of page ``pages[j // rows_per_page]``.
+The pages are those the KV cache uses too. The local vision tower or an encoder
+service writes them, and prefill reads the rows in place.
 """
 
 from __future__ import annotations
