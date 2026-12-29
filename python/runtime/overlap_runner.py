@@ -19,6 +19,7 @@ from gllm.distributed.parallel_state import (
     get_tp_rank,
     get_tp_size,
     is_dp_attn,
+    is_dp_lockstep,
     is_first_pp_rank,
     is_last_pp_rank,
     is_output_rank,
@@ -177,7 +178,7 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         # shared input buffers without cross-stream events.
         default_stream = torch.cuda.current_stream()
         with torch.cuda.stream(self.forward_stream):
-            if is_dp_attn():
+            if is_dp_lockstep():
                 # DP metadata collectives run on the worker's default stream
                 # and must precede the forward. Nothing else does.
                 self.forward_stream.wait_stream(default_stream)

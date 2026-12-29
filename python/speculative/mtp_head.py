@@ -13,7 +13,7 @@ from functools import cached_property
 import torch
 from logger import logger
 
-from gllm.distributed.parallel_state import is_dp_attn, is_first_pp_rank
+from gllm.distributed.parallel_state import is_dp_lockstep, is_first_pp_rank
 from gllm.layers.moe import FusedMoE
 from gllm.runtime.dp_step import DraftGraph
 from gllm.runtime.graph_capture import capture_sizes_progress
@@ -497,7 +497,7 @@ class MtpHeadDrafter(Drafter):
         steps = {False: self._step_forward, True: self._step_forward_sampled}
         for bucket in capture_sizes_progress("MTP draft", r.capture_sizes):
             self._d_nd = bucket
-            if is_dp_attn():
+            if is_dp_lockstep():
                 r._set_dp_capture(bucket)
             # Separate graphs leave neutral requests on the original fast path.
             # The penalized variants read fixed-address scratch masks, updated

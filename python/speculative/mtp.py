@@ -20,7 +20,7 @@ from gllm.distributed.parallel_state import (
     get_tp_group,
     get_tp_rank,
     get_tp_size,
-    is_dp_attn,
+    is_dp_lockstep,
     is_last_pp_rank,
 )
 from gllm.runtime.graph_capture import capture_sizes_progress
@@ -203,9 +203,9 @@ class MtpMixin:
             qlen > 1 and num_decodes * qlen <= self.max_num_batched_tokens
         )
         fits_perf_gate = self._mtp_max_batch <= 0 or num_decodes <= self._mtp_max_batch
-        # DP replicas draft on one graph: each of them has to fit the largest.
-        # Drafting ahead takes as many chains as the rows need.
-        drafts_together = (not is_dp_attn() or self.mtp_ahead
+        # DP replicas in lockstep draft on one graph: each of them has to fit the
+        # largest. Drafting ahead takes as many chains as the rows need.
+        drafts_together = (not is_dp_lockstep() or self.mtp_ahead
                            or self._drafter.has_graph(num_decodes, sampled=False))
         return fits_token_budget and fits_perf_gate and drafts_together
 
@@ -602,7 +602,7 @@ class MtpMixin:
 
             self.input_data.stage_padding(decodes=bucket, width=qlen)
             self.input_data.copy_to_input_buffer()
-            if is_dp_attn():
+            if is_dp_lockstep():
                 self._set_dp_capture(bucket * qlen)
             for graphs, direct_prefix in graph_sets:
                 self.input_data.qsa_verify_direct_prefix = direct_prefix

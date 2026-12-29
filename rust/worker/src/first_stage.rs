@@ -94,7 +94,7 @@ impl Pipeline {
 struct StageRunner<'a, 'py> {
     inner: PyRunner<'a, 'py>,
     pipeline: &'a mut Pipeline,
-    dp: bool,
+    lockstep: bool,
     /// The last pipeline stage drafts for the rows that sample, after the step.
     drafts_ahead: bool,
     verify_width: i64,
@@ -110,7 +110,7 @@ impl StageRunner<'_, '_> {
         let (released, admitted, rows, encodes) = resolve(py, self.inner.records, plan, self.inner.encode_budget)?;
         self.released.extend(released.iter().map(|&(seq_id, _)| seq_id));
         self.launched = true;
-        let dp = if self.dp {
+        let dp = if self.lockstep {
             join(obj, replica_step(plan, self.drafts_ahead), false, self.verify_width)?.0
         } else {
             None
@@ -285,9 +285,9 @@ fn command(runner: &Bound<'_, PyAny>, control: Control) -> PyResult<Option<Comma
 ///   run before its forward;
 /// * `profile(directory or None)`, `memory(name, tags)`: run a command;
 ///   `settle()` waits for every launched step first;
-/// * `dp_join(step, idle)`, `filler(dp)`: a DP replica's barrier, which
-///   returns every replica's step and whether all are idle, and its step
-///   when only others have work;
+/// * `dp_join(step, idle)`, `filler(dp)`: the barrier of a DP replica in
+///   lockstep, which returns every replica's step and whether all are idle,
+///   and its step when only others have work;
 /// * `media_bytes(records)`: media-arena bytes for peers on other nodes;
 /// * `log_stats()`.
 #[pyclass(module = "gllm._worker", unsendable)]
@@ -305,9 +305,10 @@ pub struct FirstStage {
     memory: Option<Command>,
     /// Peers sit on other nodes, which cannot map the media arena.
     cross_node: bool,
-    dp: bool,
-    /// Every DP replica was idle at the last barrier.
-    dp_idle: bool,
+    /// This is one of several DP replicas that run every forward together.
+    lockstep: bool,
+    /// Every such replica was idle at the last barrier.
+    all_idle: bool,
     /// Encoder disaggregation: whether media come from encoder services,
     /// the control plane (on the driver), and the requests it holds.
     disagg: bool,
@@ -347,16 +348,16 @@ impl FirstStage {
     }
 
     /// Block for input when nothing else can bring work. Only the driver
-    /// decides: its peers wait for its message meanwhile. DP replicas run
-    /// every forward together, so they block only once the last barrier
-    /// found all of them idle; the front end then wakes every replica.
+    /// decides: its peers wait for its message meanwhile. DP replicas
+    /// in lockstep block only once the last barrier found all of them idle;
+    /// the front end then wakes every replica.
     fn wait_for_work(&mut self, py: Python<'_>) -> PyResult<()> {
         if self.requests.is_none() || !self.no_steps(py) {
             return Ok(());
         }
-        let wait = match (self.waiting.is_empty(), self.dp) {
+        let wait = match (self.waiting.is_empty(), self.lockstep) {
             (true, false) => IDLE_WAIT,
-            (true, true) if self.dp_idle => IDLE_WAIT,
+            (true, true) if self.all_idle => IDLE_WAIT,
             (false, false) => COMPILE_WAIT,
             _ => return Ok(()),
         };
@@ -594,7 +595,7 @@ impl FirstStage {
         let mut rn = StageRunner {
             inner: PyRunner { obj: runner, records, encode_budget: *encode_budget, failure: None },
             pipeline: &mut self.pipeline,
-            dp: self.dp,
+            lockstep: self.lockstep,
             drafts_ahead,
             verify_width,
             released: Vec::new(),
@@ -650,7 +651,7 @@ impl FirstStage {
     /// The driver has `requests` and `output`; a TP peer has `driver`.
     #[new]
     #[pyo3(signature = (core, *, requests=None, output=None, peers=Vec::new(), driver=None, stages=Vec::new(),
-        logprobs=None, cross_node=false, dp=false, disagg=false, control_plane=None))]
+        logprobs=None, cross_node=false, lockstep=false, disagg=false, control_plane=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         core: Py<EngineCore>,
@@ -661,7 +662,7 @@ impl FirstStage {
         stages: Vec<PyRef<'_, PyPush>>,
         logprobs: Option<&PyPull>,
         cross_node: bool,
-        dp: bool,
+        lockstep: bool,
         disagg: bool,
         control_plane: Option<Py<DisaggControl>>,
     ) -> PyResult<Self> {
@@ -683,8 +684,8 @@ impl FirstStage {
             waiting: Waiting::default(),
             memory: None,
             cross_node,
-            dp,
-            dp_idle: false,
+            lockstep,
+            all_idle: false,
             disagg,
             lm: control_plane,
             pending: Pending::new(),
@@ -710,13 +711,13 @@ impl FirstStage {
                 lm.borrow_mut(py).lm.refetch(&wants);
             }
         }
-        if self.dp && !launched {
+        if self.lockstep && !launched {
             // The replicas' MoE layers run collectives together: join the
             // barrier, and a filler step if any other replica has work.
             let idle = self.waiting.is_empty() && self.no_steps(py);
             let width = self.core.borrow(py).core.config().verify_width() as i64;
             let (step, all_idle) = join(runner, ReplicaStep::default(), idle, width)?;
-            self.dp_idle = all_idle;
+            self.all_idle = all_idle;
             if let Some(step) = step {
                 self.pipeline.send(&StageMessage::Filler(step.clone()))?;
                 runner.call_method1("filler", (step,))?;

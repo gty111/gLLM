@@ -403,7 +403,8 @@ class Worker(TorchProfilerMixin):
         return ack
 
     def dp_join(self, step, idle: bool = False):
-        """Cross-DP lockstep barrier: agree on who runs.
+        """Cross-DP lockstep barrier: agree on who runs. Only for replicas that
+        share experts (``is_dp_lockstep``).
 
         Every replica schedules its *own* shard independently, so the batches
         (and even whether a replica has any work) differ per replica. But the

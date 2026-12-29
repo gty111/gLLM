@@ -17,7 +17,7 @@ from gllm.distributed import get_custom_allreduce
 from gllm.distributed.parallel_state import (
     DpPadding,
     get_dp_size,
-    is_dp_attn,
+    is_dp_lockstep,
     is_first_pp_rank,
     set_dp_forward_counts,
 )
@@ -166,7 +166,7 @@ class CudaGraphMixin:
         capture_ctx = car.capture() if car is not None else _nullcontext()
         pool = torch.cuda.graph_pool_handle()
         release_capture_scratch()
-        if is_dp_attn():
+        if is_dp_lockstep():
             self._dp_padding = self._make_dp_padding()
         try:
             with PausedGC(), capture_ctx, torch.cuda.stream(stream):
@@ -183,7 +183,7 @@ class CudaGraphMixin:
                 if self._piecewise_runner is not None:
                     self._capture_piecewise_graphs(pool)
         finally:
-            if is_dp_attn():
+            if is_dp_lockstep():
                 set_dp_forward_counts(None)
         stream.synchronize()
         # The graphs keep their blocks in the pool; the cached rest is one-time
@@ -220,7 +220,7 @@ class CudaGraphMixin:
             self.input_data.copy_to_input_buffer()
             if self.uses_mrope:
                 self.input_data.set_mrope_position(torch.zeros((3, size), device="cpu"))
-            if is_dp_attn():
+            if is_dp_lockstep():
                 self._set_dp_capture(size)
             if warmup:
                 self.forward()
@@ -248,7 +248,7 @@ class CudaGraphMixin:
             # and backend metadata construction for the synthetic row.
             self.input_data.stage_padding(prefills=[bucket])
             self.input_data.copy_to_input_buffer()
-            if is_dp_attn():
+            if is_dp_lockstep():
                 self._set_dp_capture(bucket)
             inputs = self._stage_inputs(bucket)
             for value in inputs:

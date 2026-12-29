@@ -9,6 +9,7 @@ from logger import logger
 from gllm.distributed.parallel_state import (
     get_tp_rank,
     get_tp_size,
+    init_dp_lockstep,
     is_first_pp_rank,
     is_last_pp_rank,
 )
@@ -195,9 +196,9 @@ class ModelRunner(
         # The process groups do not exist yet: only the config knows the stages.
         self.mtp_ahead = bool(resolved_mtp_enabled and config.pp_size > 1)
         if (resolved_mtp_enabled and config.disable_cuda_graph
-                and (config.pp_size > 1 or config.dp_size > 1)):
-            logger.info("MTP across pipeline stages or DP replicas needs CUDA graphs: "
-                        "decoding without it.")
+                and (config.pp_size > 1 or (config.dp_size > 1 and config.use_ep))):
+            logger.info("MTP across pipeline stages or DP replicas that share experts needs "
+                        "CUDA graphs: decoding without it.")
             self.mtp_ahead = False
             resolved_mtp_enabled, self.speculative_num_draft_tokens = False, 0
         self.model_loader.config.mtp_enabled = resolved_mtp_enabled
@@ -503,6 +504,7 @@ class ModelRunner(
         # ``gpu_memory_util`` is a share of the memory free before the weights.
         free_before_load = torch.cuda.mem_get_info()[0]
         self._load_model()
+        init_dp_lockstep(self.model)
         self._init_drafter()
         self._init_caches(free_before_load)
         self._bind_attention()

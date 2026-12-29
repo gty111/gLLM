@@ -865,7 +865,7 @@ def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path, spec_k
     """While another replica has work, each iteration joins the barrier once
     and runs a step: a filler one without requests of its own. All of them
     know what the others draft and verify."""
-    monkeypatch.setattr(core_worker, "is_dp_attn", lambda: True)
+    monkeypatch.setattr(core_worker, "is_dp_lockstep", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     w = _worker(tmp_path, 60, spec_k=spec_k)
     mr = w.model_runner
