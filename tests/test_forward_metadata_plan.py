@@ -63,17 +63,6 @@ def test_plan_rejects_nonuniform_attention_fast_prefix():
         raise AssertionError("nonuniform attention prefix was accepted")
 
 
-def test_deferred_mtp_plan_cannot_prepare_attention():
-    plan = ForwardMetadataPlan.deferred_mtp(2)
-    backend = SimpleNamespace(prepare_metadata=lambda *_: object())
-    try:
-        plan.prepare_attention(backend, SimpleNamespace())
-    except RuntimeError as exc:
-        assert "before deferred MTP input was materialized" in str(exc)
-    else:
-        raise AssertionError("deferred MTP metadata reached attention")
-
-
 def test_host_rows_encode_as_a_staged_plan():
     from types import SimpleNamespace
 
@@ -111,11 +100,6 @@ def test_host_rows_encode_as_a_staged_plan():
     # then the longest sequence and query and the page-table width.
     assert plan.lens.dtype == np.int32
     assert plan.lens.tolist() == [4, 0, 9, 1, 3, 2, 1, 1, 2, 5, 3, 11, 0, 1, 4, 6, 11, 3, 2]
-    # The eager MTP path gives verify rows their real context.
-    copy = Plan(None, words=plan.words.copy())
-    copy.set_row_ctx([20])
-    assert copy.meta[:, 0].tolist() == [20, 0, 9]
-    assert copy.lens.tolist() == [20, 0, 9, 1, 3, 2, 1, 1, 2, 21, 3, 11, 0, 1, 4, 6, 21, 3, 2]
 
 
 def test_host_rows_default_to_the_dummy_row():

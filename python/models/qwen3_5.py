@@ -488,7 +488,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         (both temporal state and conv window). The entries use the same arena
         view as rolling state -- no separate intermediate buffer. After
         sampling, the accept step copies the committed column (``na``) back to
-        column 0 (see ``model_runner._mtp_decode``), so the plain decode/snapshot
+        column 0 (see ``MtpAsyncBatchState.publish``), so the plain decode/snapshot
         paths keep reading column 0.
 
         Returns ``core_attn_out`` shaped ``[nseq*T, tp_num_v_heads, head_v_dim]``.

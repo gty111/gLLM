@@ -200,17 +200,6 @@ class Plan:
         return (checkpoints, w[at:at + copies], w[at + n:at + n + copies],
                 w[at + 2 * n:at + 2 * n + copies])
 
-    def set_row_ctx(self, ctx) -> None:
-        """Give the leading rows the context ``ctx``, in the row meta and
-        the lengths."""
-        k, n = len(ctx), self.num_rows
-        self.meta[:k, 0] = ctx  # the row meta's ctx column
-        lens = self.lens
-        lens[:k] = ctx
-        seq = lens[3 * n:4 * n]
-        seq[:k] = lens[:k] + lens[n:n + k]
-        lens[5 * n + 1] = seq.max()
-
     @property
     def sampling(self) -> np.ndarray:
         return self._dev(self.sampling_at).view(np.int32)[: 5 * self.num_rows]

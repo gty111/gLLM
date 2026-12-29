@@ -31,7 +31,6 @@ def _boundary_runner(limit=32):
     runner.mtp_enabled = True
     runner.speculative_num_draft_tokens = 3
     runner._mtp_max_batch = 0
-    runner._mtp_spec_decision = None
     runner.max_num_batched_tokens = 8192
     runner.model_max_length = limit
     runner._mtp_seeds = DraftSeeds(8, "cpu", 4)
@@ -54,8 +53,6 @@ def test_mtp_window_respects_context_but_not_output_budget(limit, length, output
     seq.token_ids = [10] * length
     runner._mtp_seeds.record([seq.slot], [length - 1], torch.zeros(1, 4))
     assert runner.mtp_begin_iter(1, seq_ids=[seq.seq_id], reqs=[seq.slot], ctx=[length - 1]) is expected
-    # Execution must agree with the iteration decision.
-    assert runner.mtp_speculate_batch(1) is expected
 
 
 def _relay_runner():
@@ -81,7 +78,7 @@ def test_stale_draft_seed_is_never_a_relay_hit():
     plan = SimpleNamespace(meta=rows, view=lambda name: np.array([seq.slot]))
     runner._mtp_staged = lambda nd: (plan, None)
     with pytest.raises(RuntimeError, match="draft seeds"):
-        runner._mtp_step_inputs([seq])
+        runner._mtp_begin_state(1)
 
 
 def test_verify_graph_reserves_the_full_qsa_prefix_window():

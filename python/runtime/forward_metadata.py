@@ -33,7 +33,6 @@ class ForwardMetadataPlan:
     query_lens: Tuple[int, ...]
     num_decodes: int
     num_mtp_verify_rows: int = 0
-    device_buffers_ready: bool = True
     attention_metadata: Any = field(default=None, repr=False, compare=False)
     sparse_attention_metadata: Any = field(default=None, repr=False, compare=False)
 
@@ -77,14 +76,6 @@ class ForwardMetadataPlan:
             num_mtp_verify_rows=int(num_rows) if is_mtp_verify else 0,
         )
 
-    @classmethod
-    def deferred_mtp(cls, num_rows: int) -> "ForwardMetadataPlan":
-        return cls(
-            query_lens=(1,) * int(num_rows),
-            num_decodes=int(num_rows),
-            device_buffers_ready=False,
-        )
-
     @property
     def batch_size(self) -> int:
         return len(self.query_lens)
@@ -120,10 +111,6 @@ class ForwardMetadataPlan:
         input_data: "InputData",
     ) -> Any:
         """Build and retain backend metadata for the current forward."""
-        if not self.device_buffers_ready:
-            raise RuntimeError(
-                "attention metadata requested before deferred MTP input was materialized"
-            )
         if backend is None:
             self.attention_metadata = None
         else:
@@ -136,10 +123,6 @@ class ForwardMetadataPlan:
         Sparse attention backends (indexer-selected attention) prepare their
         per-step state once here; every sparse layer of the forward reads it.
         """
-        if not self.device_buffers_ready:
-            raise RuntimeError(
-                "attention metadata requested before deferred MTP input was materialized"
-            )
         self.sparse_attention_metadata = (
             None if backend is None else backend.prepare_metadata(input_data, self)
         )

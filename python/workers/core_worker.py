@@ -443,7 +443,6 @@ class CoreWorker(Worker):
         """A verify step for the decode prefix, with any prefill rows fused."""
         mr = self.model_runner
         mr._mtp_dp = dp
-        decode, prefill = seqs[:num_decode], seqs[num_decode:]
         default_stream = torch.cuda.current_stream()
         forward_stream = mr.forward_stream
         with torch.cuda.stream(forward_stream):
@@ -451,17 +450,13 @@ class CoreWorker(Worker):
             mr._mtp_staged_step = (plan, self._upload(plan))
             if plan["chain"]:
                 mr.mtp_async_remap(num_decode)
-            if prefill:
-                completion = mr.step_once_mtp_mixed(decode, prefill)
-            else:
-                mr.prepare_input_mtp(decode)
-                completion = mr.step_once_mtp_async()
+            completion = mr.step_once_mtp(seqs, num_decode)
             # A plain step that follows reads each row's last committed token.
             mr.mtp_publish_last_tokens()
             mr._mtp_staged_step = mr._mtp_dp = None
         return _Launched(
             plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
-            *self._row_logprobs(plan), completion=completion, decode=decode,
+            *self._row_logprobs(plan), completion=completion, decode=seqs[:num_decode],
             seq_ids=tuple(plan.view("seq").tolist()),
         )
 

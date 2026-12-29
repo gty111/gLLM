@@ -297,14 +297,8 @@ class _Runner:
         assert self.live is not None and set(seq_ids) <= self.live
         self.chained += 1
 
-    def prepare_input_mtp(self, seqs):
-        self.mtp_decode = list(seqs)
-
-    def step_once_mtp_async(self):
-        return self._verify(self.mtp_decode, [])
-
-    def step_once_mtp_mixed(self, decode, prefill):
-        return self._verify(list(decode), list(prefill))
+    def step_once_mtp(self, seqs, nd):
+        return self._verify(list(seqs[:nd]), list(seqs[nd:]))
 
     def plan_dp_step(self, dp):
         return dp

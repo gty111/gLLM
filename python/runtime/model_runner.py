@@ -59,7 +59,7 @@ from gllm.speculative.dspark_drafter import DSparkDrafter
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.backend import select_speculative_backend
-from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
+from gllm.speculative.mtp import MtpMixin
 from gllm.speculative.pipeline import MtpPipelineMixin
 from gllm.speculative.staging import MtpStagingBuffers
 from gllm.speculative.relay import DraftSeeds
@@ -859,7 +859,6 @@ class ModelRunner(
         # ``0`` disables the performance gate (always speculate when capacity and
         # execution mode permit it).
         self._mtp_max_batch = int(getattr(self, "_mtp_max_batch_cfg", 0) or 0)
-        self._mtp_spec_decision = None
         if self.mtp_enabled and self._mtp_max_batch > 0:
             logger.info(
                 f"MTP batch gate: speculating only while the decode batch is "
@@ -905,11 +904,9 @@ class ModelRunner(
         self._mtp_staging = MtpStagingBuffers(
             capacity=mixed_cap,
             max_tokens=self.max_num_batched_tokens,
-            hidden_size=self.output_hidden_states.shape[-1],
-            hidden_dtype=self.output_hidden_states.dtype,
             device=mixed_device,
         )
-        # Bumped once per ``_mtp_decode`` so the GPU prep can memoize its
+        # Bumped once per :meth:`step_once_mtp` so the GPU prep can memoize its
         # per-step staging across the draft and verify phases.
         self._mtp_prep_epoch = 0
         # The arena reserves its whole address range but maps only the pages
@@ -1174,11 +1171,8 @@ class ModelRunner(
                 plan.prepare_attention(backend, input_data)
             if sparse_backend is not None and plan is not None:
                 # Sparse layers fall back to unshared per-layer work when a
-                # forward has no plan or its device inputs are still deferred.
-                if plan.device_buffers_ready:
-                    plan.prepare_sparse_attention(sparse_backend, input_data)
-                else:
-                    plan.sparse_attention_metadata = None
+                # forward has no plan.
+                plan.prepare_sparse_attention(sparse_backend, input_data)
 
     def check_decode_batch(self):
         return self.input_data.num_prefills == 0
