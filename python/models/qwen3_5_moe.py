@@ -6,10 +6,8 @@ This module reuses the GDN / full-attention layer classes from
 ``Qwen2MoeSparseMoeBlock`` (with the optional shared expert + shared-
 expert gate that the Qwen3.5-MoE checkpoint always ships).
 
-The VL wrapper (``Qwen3_5MoeForConditionalGeneration``) keeps the same
-shape as ``Qwen3_5ForConditionalGeneration``: a thin subclass of
-``Qwen3VLForConditionalGeneration`` that plugs in this language model and
-inherits the parent's vision-tower load unchanged. The checkpoint's
+The VL wrapper (``Qwen3_5MoeForConditionalGeneration``) is
+``Qwen3_5ForConditionalGeneration`` with this language model. The checkpoint's
 ``mtp.*`` MTP head is loaded when MTP is enabled (its block is a MoE
 decoder layer, like every other layer here -- the MoE/dense dispatch is
 inside ``Qwen3_5DecoderLayer``).
@@ -37,10 +35,10 @@ from gllm.distributed.parallel_state import (
 from gllm.layers.moe import determine_expert_map
 from gllm.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
+    Qwen3_5ForConditionalGeneration,
     Qwen3_5Model,
     _load_gdn_layer_weights,
 )
-from gllm.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from gllm.models.mtp_utils import load_remapped_weights
 from gllm.models.weight_loader import (
     WeightRule,
@@ -167,40 +165,13 @@ class Qwen3_5MoeLLMForCausalLM(Qwen3_5ForCausalLM):
 # ---------------------------------------------------------------------------
 
 
-class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
+class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     """Qwen3.5-MoE-VL: Qwen3-VL vision tower + Qwen3.5-MoE hybrid text LM.
 
-    The class only needs to forward the right ``language_model_type`` into
-    :class:`Qwen3VLForConditionalGeneration` and re-expose the SSM cache
-    bookkeeping so that ``ModelRunner.init`` finds it on ``self.model``
-    (it never inspects ``self.language_model``).
+    ``quantization_config``, which FP8 checkpoints carry at the top level only,
+    has been mirrored onto ``config.text_config`` by
+    :func:`gllm.runtime.model_loader.propagate_quantization_config`.
     """
 
     def __init__(self, config):
-        # NB: ``quantization_config`` is already mirrored from the top-level
-        # config onto ``config.text_config`` by
-        # ``ModelLoader.load_config`` (see
-        # :func:`gllm.runtime.model_loader.propagate_quantization_config`). That
-        # mirroring is essential for FP8 checkpoints like Qwen3.5-MoE-FP8,
-        # which only carry the quant config at the top level — without it
-        # the language sub-model would silently fall back to bf16.
         super().__init__(config, language_model_type=Qwen3_5MoeLLMForCausalLM)
-        # Encoder-disaggregation encoder process: no language model at all.
-        if getattr(self, "skip_language", False) or self.language_model is None:
-            self.ssm_cache_config = None
-            self.num_kv_layers = 0
-            self.num_ssm_layers = 0
-            return
-        self.ssm_cache_config = self.language_model.ssm_cache_config
-        self.num_kv_layers = self.language_model.num_kv_layers
-        self.num_ssm_layers = self.language_model.num_ssm_layers
-
-    @property
-    def mtp(self):
-        # ModelRunner reads ``self.model.mtp`` to detect / drive the MTP head.
-        # It lives on the language model; surface it at the wrapper level, the
-        # same way :class:`Qwen3_5ForConditionalGeneration` does. Without this
-        # the head loads but is never used -- the runner sees no head, so it
-        # captures no draft/verify graphs and never speculates.
-        lm = getattr(self, "language_model", None)
-        return getattr(lm, "mtp", None) if lm is not None else None

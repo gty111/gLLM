@@ -1122,8 +1122,9 @@ class Qwen3_5FullAttention(nn.Module):
                 f"divide or be divided by TP size ({tp_size})."
             )
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
-        self.head_dim = getattr(
-            config, "head_dim", self.hidden_size // self.total_num_heads
+        self.head_dim = (
+            getattr(config, "head_dim", None)
+            or self.hidden_size // self.total_num_heads
         )
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
@@ -1951,8 +1952,9 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
         # head's extra full-attn slot) so it is not assigned here.
         self.num_ssm_layers = self.model.num_ssm_layers
         self.num_kv_heads = config.num_key_value_heads
-        self.head_dim = getattr(
-            config, "head_dim", config.hidden_size // config.num_attention_heads
+        self.head_dim = (
+            getattr(config, "head_dim", None)
+            or config.hidden_size // config.num_attention_heads
         )
         self.ret_residual = True
         self.ssm_cache_config = self._build_ssm_cache_config(config)
@@ -2148,20 +2150,13 @@ from gllm.models.qwen3_vl import Qwen3VLForConditionalGeneration  # noqa: E402
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
     """Qwen3.5-VL: ``Qwen3-VL vision tower + Qwen3.5 hybrid text LM``."""
 
-    def __init__(self, config):
-        super().__init__(config, language_model_type=Qwen3_5ForCausalLM)
-        # Encoder-disaggregation encoder process: no language model at all.
-        if getattr(self, "skip_language", False) or self.language_model is None:
-            self.ssm_cache_config = None
-            self.num_kv_layers = 0
-            self.num_ssm_layers = 0
-            return
-        # Expose ssm_cache_config and num_kv_layers at top-level so that
-        # ``ModelRunner.init`` (which reads ``self.model``) finds them
-        # without having to peek into ``self.language_model``.
-        self.ssm_cache_config = self.language_model.ssm_cache_config
-        self.num_kv_layers = self.language_model.num_kv_layers
-        self.num_ssm_layers = self.language_model.num_ssm_layers
+    def __init__(self, config, language_model_type=Qwen3_5ForCausalLM):
+        super().__init__(config, language_model_type)
+        # What ``ModelRunner`` sizes the caches from; an encoder process has
+        # no text model.
+        self.ssm_cache_config = getattr(self.language_model, "ssm_cache_config", None)
+        self.num_kv_layers = getattr(self.language_model, "num_kv_layers", 0)
+        self.num_ssm_layers = getattr(self.language_model, "num_ssm_layers", 0)
 
     def forward_with_hidden_taps(
         self, input_data: InputData, hidden_states=None, residual=None,
@@ -2180,5 +2175,4 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         # It lives on the language model; surface it at the wrapper level.
         # (``compute_logits`` / ``logits_from_hidden`` are already delegated to
         # the language model by the Qwen3-VL parent.)
-        lm = getattr(self, "language_model", None)
-        return getattr(lm, "mtp", None) if lm is not None else None
+        return getattr(self.language_model, "mtp", None)

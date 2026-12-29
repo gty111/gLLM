@@ -60,20 +60,8 @@ class KimiK25ForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
             )
             self.mm_projector = KimiPatchMerger(self.vision_config)
 
-        self.skip_language = getattr(config, "skip_language", False)
-        if self.skip_language:
-            self.language_model = None
-            self.num_layers = 0
-            self.num_kv_heads = 0
-            self.head_dim = 0
-            self.ret_residual = False
-            return
-
-        self.language_model = DeepseekV2ForCausalLM(self.config)
-        self.num_layers = self.language_model.num_layers
-        self.num_kv_heads = self.language_model.num_kv_heads
-        self.head_dim = self.language_model.head_dim
-        self.ret_residual = self.language_model.ret_residual
+        skip = getattr(config, "skip_language", False)
+        self._set_language_model(None if skip else DeepseekV2ForCausalLM(self.config))
 
     # ------------------------------------------------------------------
     # Multimodal contract (mirrors the Qwen-VL wrappers)
@@ -108,30 +96,14 @@ class KimiK25ForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
         projected = self.mm_projector(merged)  # list[(N_i, text_hidden)]
         return tuple(projected)
 
-    def embed_multimodal_single(self, **mm_input) -> torch.Tensor:
-        out = self.embed_multimodal(**mm_input)
-        assert out is not None and len(out) == 1, (
-            f"embed_multimodal_single expected exactly one item, got "
-            f"{0 if out is None else len(out)}"
-        )
-        return out[0]
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
         multimodal_embeddings=None,
         is_multimodal: torch.Tensor = None,
     ) -> torch.Tensor:
-        # The placeholder id (e.g. 163605) lives outside the LM vocab table,
-        # so zero it out before the embedding lookup to avoid an OOB gather;
-        # those rows are overwritten by the vision embeddings below.
-        if is_multimodal is not None:
-            in_vocab_ids = input_ids.masked_fill(is_multimodal, 0)
-        else:
-            in_vocab_ids = input_ids
-        inputs_embeds = self.language_model.model.embed_tokens(in_vocab_ids)
-
-        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
+        inputs_embeds = self._embed_text(input_ids, is_multimodal)
+        if not multimodal_embeddings:
             return inputs_embeds
 
         return _merge_multimodal_embeddings(
@@ -150,7 +122,7 @@ class KimiK25ForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
         # (lazy) view is handed through as-is -- mirroring the Qwen-VL wrappers.
         # A language-only checkpoint (keys already un-prefixed) still matches
         # via the plain-key candidate.
-        if not self.skip_language and self.language_model is not None:
+        if self.language_model is not None:
             self.language_model.load_weights(weights, mp_load_progress)
 
         if not is_first_pp_rank():

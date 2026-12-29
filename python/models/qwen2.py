@@ -137,17 +137,19 @@ def run_attention(attn, input_data, hidden_states, residual):
 
 
 class Qwen2Attention(AttentionLayerBase):
+    """Self-attention with rotary positions. Models differ in the class
+    attributes, the rotary embedding and what ``_rope`` does to q and k."""
+
+    default_rope_theta = 10000.0
+
     def __init__(self, layer_id: int, config, qkv_bias=True):
         super().__init__(
-            config.num_attention_heads, config.num_key_value_heads, config.hidden_size
+            config.num_attention_heads,
+            config.num_key_value_heads,
+            config.hidden_size,
+            getattr(config, "head_dim", None),
         )
-
-        self.rope_theta, _rope_scaling_normalized = extract_rope_config(
-            config, default_theta=10000.0
-        )
-        self.max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
         quant_config = getattr(config, "quantization_config", None)
-
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
             self.head_dim,
@@ -156,35 +158,27 @@ class Qwen2Attention(AttentionLayerBase):
             bias=qkv_bias,
             quant_config=quant_config,
         )
-
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
         )
-        rope_scaling = _rope_scaling_normalized
-        if rope_scaling is None:
-            self.rotary_emb = RotaryEmbedding(
-                self.head_dim,
-                self.head_dim,
-                self.max_position_embeddings,
-                self.rope_theta,
-                True,
-            )
-        else:
-            assert "mrope_section" in rope_scaling
-            self.rotary_emb = MRotaryEmbedding(
-                self.head_dim,
-                self.head_dim,
-                self.max_position_embeddings,
-                self.rope_theta,
-                True,
-                rope_scaling["mrope_section"],
-            )
+        self.rope_theta, rope_scaling = extract_rope_config(
+            config, default_theta=self.default_rope_theta
+        )
+        self.rotary_emb = self._make_rotary_emb(config, rope_scaling)
         self.attn = QKVAttention(
             layer_id, self.scaling, self.num_heads, self.num_kv_heads, self.head_dim
         )
+
+    def _make_rotary_emb(self, config, rope_scaling):
+        limit = getattr(config, "max_position_embeddings", 8192)
+        common = (self.head_dim, self.head_dim, limit, self.rope_theta, True)
+        if rope_scaling is None:
+            return RotaryEmbedding(*common)
+        assert "mrope_section" in rope_scaling
+        return MRotaryEmbedding(*common, rope_scaling["mrope_section"])
 
     def forward(self, input_data: InputData, hidden_states: torch.Tensor):
         return self.o_proj(self._core(input_data, self.qkv_proj(hidden_states)))
@@ -318,8 +312,10 @@ class Qwen2ForCausalLM(StandardCausalLMMixin, nn.Module):
         self.config = config
         self.max_model_len = config.max_position_embeddings
         self.num_kv_heads = config.num_key_value_heads
-        self.head_dim = getattr(
-            config, "head_dim", config.hidden_size // config.num_attention_heads
+        # Mixtral-style configs carry ``head_dim: null``.
+        self.head_dim = (
+            getattr(config, "head_dim", None)
+            or config.hidden_size // config.num_attention_heads
         )
         self.model = model_type(config)
         self.num_layers = len(self.model.layers)
