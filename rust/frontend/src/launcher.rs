@@ -6,6 +6,7 @@
 //! for is reported on the `fatal` channel.
 
 use std::ffi::OsString;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -108,10 +109,11 @@ impl Launcher {
         let mut checkpoint = (cfg!(target_os = "linux") && topology.nnodes == 1 && topology.num_workers == 1)
             .then(Checkpoint::discover)
             .flatten();
-        // Every worker must agree on the rendezvous port, so pick it here.
-        let master_port = match topology.master_port.clone() {
-            Some(port) => port,
-            None => free_port(&topology.master_addr)?.to_string(),
+        // Every worker must agree on the rendezvous port, so pick it here. The
+        // socket stays open and goes to worker 0, so nobody can take the port.
+        let rendezvous = match topology.master_port {
+            Some(_) => None,
+            None => Some(Rendezvous::bind(&topology.master_addr)?),
         };
         // Dropped, and so stopped, once the workers are ready or failed.
         let _prefetch = crate::prefetch::start(&self.model_path, &self.engine_args);
@@ -131,8 +133,11 @@ impl Launcher {
                 .args(["--model-path", &self.model_path])
                 .args(&self.engine_args)
                 .args(["--worker-index", &index.to_string(), "--num-workers", &topology.num_workers.to_string()]);
-            if topology.master_port.is_none() {
-                command.args(["--master-port", &master_port]);
+            if let Some(rendezvous) = &rendezvous {
+                command.args(["--master-port", &rendezvous.port.to_string()]);
+                if index == 0 && topology.num_workers > 1 {
+                    rendezvous.hand_to(&mut command);
+                }
             }
             if let Some(checkpoint) = &checkpoint {
                 checkpoint.set_library_path(&mut command);
@@ -161,6 +166,8 @@ impl Launcher {
             children.push(child);
         }
         let pid = group;
+        // Worker 0 has its own copy; the port must close when that worker dies.
+        drop(rendezvous);
 
         // Echo every worker's stdout; hand over the ready lines.
         let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<(usize, String)>();
@@ -309,10 +316,33 @@ async fn kill_all(group: i32, children: Vec<Child>) {
     }
 }
 
-/// A free TCP port on `addr` for the workers' rendezvous.
-fn free_port(addr: &str) -> Result<u16> {
-    let listener = std::net::TcpListener::bind((addr, 0)).with_context(|| format!("finding a free port on {addr}"))?;
-    Ok(listener.local_addr()?.port())
+/// A free TCP port for the workers' rendezvous, held open. Workers that
+/// connect before worker 0 serves it wait in the socket's backlog.
+struct Rendezvous {
+    listener: std::net::TcpListener,
+    port: u16,
+}
+
+impl Rendezvous {
+    fn bind(addr: &str) -> Result<Self> {
+        let listener = std::net::TcpListener::bind((addr, 0)).with_context(|| format!("finding a free port on {addr}"))?;
+        let port = listener.local_addr()?.port();
+        Ok(Self { listener, port })
+    }
+
+    /// Let the process `command` starts inherit the socket. `self` must
+    /// outlive the spawn.
+    fn hand_to(&self, command: &mut Command) {
+        let fd = self.listener.as_raw_fd();
+        command.args(["--master-fd", &fd.to_string()]);
+        // SAFETY: only makes a system call, on the child's copy of the descriptor.
+        unsafe {
+            command.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            })
+        };
+    }
 }
 
 /// Whether these engine arguments run a node other than node 0: workers
@@ -431,6 +461,24 @@ mod tests {
         assert!(Topology::parse(&args(&["--tp", "2", "--nnodes", "2", "--node-rank", "2", "--master-port", "1"])).is_err());
         assert!(is_headless(&args(&["--tp", "2", "--nnodes", "2", "--node-rank", "1", "--master-port", "1"])));
         assert!(!is_headless(&args(&["--tp", "2", "--nnodes", "2", "--master-port", "1"])));
+    }
+
+    #[tokio::test]
+    async fn only_the_process_given_the_port_inherits_it() {
+        let rendezvous = Rendezvous::bind("127.0.0.1").unwrap();
+        let taken = || std::net::TcpListener::bind(("127.0.0.1", rendezvous.port)).is_err();
+        assert!(taken());
+        let shell = || {
+            let mut command = Command::new("sh");
+            // $0 is the descriptor; `hand_to` appends a flag ($1) and the same number ($2).
+            command.args(["-c", "test -e /proc/self/fd/${2:-$0}", &rendezvous.listener.as_raw_fd().to_string()]);
+            command
+        };
+        assert!(!shell().status().await.unwrap().success());
+        let mut command = shell();
+        rendezvous.hand_to(&mut command);
+        assert!(command.status().await.unwrap().success());
+        assert!(taken());
     }
 
     #[tokio::test]

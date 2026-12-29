@@ -14,6 +14,7 @@ A worker exits when its front end goes away.
 
 import argparse
 import json
+import os
 import signal
 
 from logger import logger
@@ -266,6 +267,8 @@ def main():
                         help="Local rank of this worker on its node.")
     parser.add_argument("--num-workers", type=int, required=True,
                         help="Workers the front end started on this node.")
+    parser.add_argument("--master-fd", type=int, default=None,
+                        help="Inherited listening socket on --master-port (rank 0 only).")
     args = parser.parse_args()
     _exit_with_parent()
     quiet_hub_logging()
@@ -295,6 +298,10 @@ def main():
         _LoadProgress(show=index == 0),
         args.media_arena,
     )
+    if args.master_fd is not None:
+        # Processes this worker starts must not keep the port open.
+        os.set_inheritable(args.master_fd, False)
+        worker.master_fd = args.master_fd
     logger.info(f"Starting worker {index} (rank {ranks[index]}) of {len(ranks)}")
     run_worker(worker)
 

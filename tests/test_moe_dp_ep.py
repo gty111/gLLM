@@ -157,11 +157,8 @@ def test_dp_ep_topology_and_tp_expert_loading(monkeypatch, ep, tp_rank):
         if name.startswith("_") and name.isupper():
             monkeypatch.setattr(ps, name, value)
     monkeypatch.setattr(ps, "_EP_GROUP", object())
-    monkeypatch.setattr(
-        ps,
-        "dist",
-        SimpleNamespace(init_process_group=lambda **kw: None, new_group=tuple),
-    )
+    monkeypatch.setattr(ps, "_init_process_group", lambda *args: None)
+    monkeypatch.setattr(ps, "dist", SimpleNamespace(new_group=tuple))
     ps.init_dp_ep(
         pp_size=2,
         dp_size=2,

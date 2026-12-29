@@ -73,6 +73,8 @@ class Worker(TorchProfilerMixin):
         self.use_ep = config.use_ep
         self.master_addr = config.master_addr
         self.master_port = config.master_port
+        # Rank 0's listening socket on master_port, if the launcher holds one.
+        self.master_fd = None
         self.socket_paths = socket_paths
         self.host_addr = host_addr
         self.mp_alive = mp_alive
@@ -137,6 +139,7 @@ class Worker(TorchProfilerMixin):
                 self.master_addr,
                 self.master_port,
                 self.assigned_layers,
+                self.master_fd,
             )
             self.init_logger()
         else:
@@ -156,6 +159,7 @@ class Worker(TorchProfilerMixin):
                     self.master_addr,
                     self.master_port,
                     self.assigned_layers,
+                    self.master_fd,
                 )
         self.rank = get_rank()
         torch.cuda.set_device(f"cuda:{self.local_rank}")
