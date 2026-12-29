@@ -27,8 +27,7 @@ def test_fp8_moe_dispatch_checks_routing_bounds(monkeypatch, top_k, experts, sup
         w13_weight=weight, w2_weight=weight,
         w13_weight_scale_inv=scale, w2_weight_scale_inv=scale,
         global_num_experts=experts, top_k=top_k,
-        params_dtype=torch.bfloat16, activation="silu",
-        apply_router_weight_on_input=False, scoring_func="softmax",
+        params_dtype=torch.bfloat16, scoring_func="softmax",
         renormalize=True, use_grouped_topk=False,
         e_score_correction_bias=None, intermediate_size_per_partition=128,
     )
@@ -77,8 +76,6 @@ def test_fp8_moe_matches_triton_and_replays(rows, experts, local, hidden, interm
         local_num_experts=local,
         top_k=min(10, experts - 1),
         ep_rank=1,
-        activation="silu",
-        apply_router_weight_on_input=False,
         scoring_func="softmax",
         renormalize=True,
         use_grouped_topk=False,
@@ -97,17 +94,10 @@ def test_fp8_moe_matches_triton_and_replays(rows, experts, local, hidden, interm
     expert_map[local : 2 * local] = torch.arange(
         local, device=device, dtype=torch.int32
     )
+    layer.expert_map = expert_map
 
     def apply():
-        return method.apply(
-            layer,
-            x,
-            logits,
-            layer.top_k,
-            True,
-            global_num_experts=experts,
-            expert_map=expert_map,
-        )
+        return method.apply(layer, x, logits)
 
     probabilities = logits.float().softmax(-1)
     weights, ids = probabilities.topk(layer.top_k, dim=-1)

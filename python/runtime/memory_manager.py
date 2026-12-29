@@ -258,10 +258,6 @@ class MemoryManager:
             )
         self.ssm_snapshot_stride = max(1, stride_tokens // self.page_size)
 
-        self.kv_cache_dtype = "auto"
-        self.k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
-        self.v_scale = self.k_scale
-
     def kv_bank_summary(self, layout: CacheLayout) -> str:
         """Each K/V-page bank's share of a token, so an allocated but unused
         bank shows in the startup log."""
@@ -644,7 +640,4 @@ class MemoryManager:
             self.segment.k_cache[layer_idx],
             self.segment.v_cache[layer_idx],
             slot_mapping_tensor,
-            self.kv_cache_dtype,
-            self.k_scale,
-            self.v_scale,
         )

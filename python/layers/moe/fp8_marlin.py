@@ -58,8 +58,6 @@ def supports_fp8_moe_layer(layer, block_shape, use_ue8m0):
     return (
         layer.tp_size == layer.ep_size == 1
         and layer.params_dtype == torch.bfloat16
-        and layer.activation == "silu"
-        and not layer.apply_router_weight_on_input
         and tuple(block_shape or ()) == (128, 128)
         and not use_ue8m0
         and all(dim % 128 == 0 for dim in layer.w2_weight.shape[1:])

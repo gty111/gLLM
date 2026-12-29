@@ -82,7 +82,7 @@ def test_stored_latents_read_back_from_their_layer(fp8):
     if fp8:
         ops.concat_and_cache_mla_fp8(latent, rope, caches[1], slots)
     else:
-        ops.concat_and_cache_mla(latent, rope, caches[1], slots, "auto", latent)
+        ops.concat_and_cache_mla(latent, rope, caches[1], slots)
     # A layer's neighbours in the page keep their bytes.
     assert torch.equal(caches[0].view(torch.uint8), before[0].view(torch.uint8))
     assert torch.equal(caches[2].view(torch.uint8), before[1].view(torch.uint8))
@@ -100,8 +100,7 @@ def test_stored_latents_read_back_from_their_layer(fp8):
         assert torch.equal(out, rows[:2])
         assert torch.equal(rows[:, LORA:], rope)
     else:
-        ops.gather_and_maybe_dequant_cache(
-            caches[1], out, table, bounds, 2, "auto", latent, starts)
+        ops.gather_mla_cache(caches[1], out, table, bounds, 2, starts)
         assert torch.equal(out, expected[:2])
 
 
@@ -134,8 +133,8 @@ def test_gather_reads_pages_past_int32_element_offsets(fp8):
         ops.gather_and_dequant_mla_fp8(cache, out, table, bounds, 1, LORA, ROPE, starts)
         assert torch.equal(out, ops.dequant_mla_fp8_slots(cache, slot, LORA, ROPE))
     else:
-        ops.concat_and_cache_mla(latent, rope, cache, slot, "auto", latent)
-        ops.gather_and_maybe_dequant_cache(cache, out, table, bounds, 1, "auto", latent, starts)
+        ops.concat_and_cache_mla(latent, rope, cache, slot)
+        ops.gather_mla_cache(cache, out, table, bounds, 1, starts)
     assert torch.equal(out[:, LORA:], rope)
     torch.testing.assert_close(out[:, :LORA], latent, atol=0.02, rtol=0.07)
 

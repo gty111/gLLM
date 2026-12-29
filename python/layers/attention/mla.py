@@ -83,14 +83,8 @@ class MLAAttention:
         self.v_head_dim = v_head_dim
         self.kv_b_proj = kv_b_proj
 
-        self._pad_v = True
-
-        self._k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
-
         self.W_UV = None
         self.W_UK_T = None
-
-        self.kv_cache_dtype = "auto"
 
         self.attention_backend = (attention_backend or "").lower()
         if self.attention_backend not in QKV_ATTENTION_BACKENDS:
@@ -218,7 +212,6 @@ class MLAAttention:
         q: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
     ):
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
@@ -235,7 +228,6 @@ class MLAAttention:
                 # DeepSeek Sparse Attention: the paged latent cache is stored in
                 # FlashMLA's 656-byte FP8-packed layout, so read it back through
                 # the dequantizing gather (per-tile fp8 -> bf16 + rope verbatim).
-                # The scales are embedded in the cache, so no external k_scale.
                 ops.gather_and_dequant_mla_fp8(
                     src_cache=kv_c_and_k_pe_cache,
                     dst=workspace,
@@ -247,14 +239,12 @@ class MLAAttention:
                     seq_starts=prefill_metadata.chunked_context.starts[i],
                 )
             else:
-                ops.gather_and_maybe_dequant_cache(
+                ops.gather_mla_cache(
                     src_cache=kv_c_and_k_pe_cache,
                     dst=workspace,
                     block_table=prefill_metadata.block_table,
                     cu_seq_lens=prefill_metadata.chunked_context.cu_seq_lens[i],
                     batch_size=attn_metadata.num_prefills,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    scale=k_scale,
                     seq_starts=prefill_metadata.chunked_context.starts[i],
                 )
 
@@ -349,7 +339,6 @@ class MLAAttention:
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
         topk_indices: torch.Tensor,
-        k_scale: torch.Tensor,
     ) -> torch.Tensor:
         """Sparse MLA prefill via ``flash_mla_sparse_fwd`` (DeepSeek-V3.2 DSA).
 
@@ -528,7 +517,6 @@ class MLAAttention:
         k_pe: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
         topk_indices: Optional[torch.Tensor] = None,
         input_data: Optional[InputData] = None,
     ) -> torch.Tensor:
@@ -549,7 +537,7 @@ class MLAAttention:
                     q, kv_c_and_k_pe_cache, attn_metadata, topk_indices, input_data
                 )
             return self._forward_prefill_sparse(
-                q, kv_c_and_k_pe_cache, attn_metadata, topk_indices, k_scale
+                q, kv_c_and_k_pe_cache, attn_metadata, topk_indices
             )
 
         has_context = attn_metadata.prefill.chunked_context is not None
@@ -571,7 +559,7 @@ class MLAAttention:
         if has_context:
             suffix_output, suffix_lse = output
             context_output, context_lse = self._compute_prefill_context(
-                q, kv_c_and_k_pe_cache, attn_metadata, k_scale
+                q, kv_c_and_k_pe_cache, attn_metadata
             )
 
             output = torch.empty_like(suffix_output)
@@ -583,8 +571,7 @@ class MLAAttention:
                 suffix_lse=suffix_lse,
             )
 
-        if self._pad_v:
-            output = output[..., : v.shape[-1]]
+        output = output[..., : v.shape[-1]]
 
         return output.flatten(start_dim=-2)
 
@@ -629,10 +616,6 @@ class MLAAttention:
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
 
-        if self.kv_cache_dtype.startswith("fp8"):
-            raise NotImplementedError(
-                "FP8 KV cache is not supported by the FA4 MLA decode backend."
-            )
         if type(q) is not tuple:
             raise ValueError("FA4 MLA decode expects absorbed (q_nope, q_pe) tuple.")
         if _fa4_varlen_func is None:
@@ -740,12 +723,6 @@ class MLAAttention:
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
 
-        if self.kv_cache_dtype.startswith("fp8"):
-            raise NotImplementedError(
-                "FP8 KV cache is not yet supported by the gLLM FlashMLA "
-                "decode backend."
-            )
-
         if type(q) is tuple:
             q = torch.cat(q, dim=-1)
         assert isinstance(q, torch.Tensor)
@@ -845,9 +822,6 @@ class MLAAttention:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
-
-        if self.kv_cache_dtype.startswith("fp8"):
-            raise NotImplementedError("FP8 Triton MLA not yet supported")
 
         if type(q) is tuple:
             q = torch.cat(q, dim=-1)
@@ -973,8 +947,6 @@ class MLAAttention:
                     k_pe.squeeze(1),
                     kv_cache,
                     attn_metadata.slot_mapping.flatten(),
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    scale=self._k_scale,
                 )
 
         if has_prefill:
@@ -984,7 +956,6 @@ class MLAAttention:
                 prefill_k_pe,
                 kv_cache,
                 attn_metadata,
-                self._k_scale,
                 topk_indices=prefill_topk_indices,
                 input_data=input_data,
             )

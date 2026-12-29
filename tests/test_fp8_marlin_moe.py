@@ -18,9 +18,8 @@ def test_marlin_moe_block_fp8_with_bf16_activations():
     layer = nn.Module()
     layer.tp_size = layer.ep_size = 1
     layer.params_dtype = torch.bfloat16
-    layer.activation = "silu"
-    layer.apply_router_weight_on_input = False
     experts, hidden, intermediate, top_k = 16, 2048, 512, 8
+    layer.top_k, layer.renormalize, layer.use_grouped_topk = top_k, True, False
     generator = torch.Generator(device="cuda").manual_seed(801)
 
     def projection(output_size, input_size):
@@ -53,7 +52,7 @@ def test_marlin_moe_block_fp8_with_bf16_activations():
         reference = (expert_out * weights.T.unsqueeze(-1)).sum(0)
 
         def execute():
-            return method.apply(layer, x, scores, top_k=top_k, renormalize=True)
+            return method.apply(layer, x, scores)
 
         actual = execute()
         diff = torch.linalg.vector_norm(actual.float() - reference)

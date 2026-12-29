@@ -96,7 +96,7 @@ un-aligned path. Confirmed against the reference `inference/kernel.py::act_quant
 (`python/layers/quantization/fp8.py`), enabled **from config**
 (`quantization_config.scale_fmt == "ue8m0"`) — threaded through the dense linear
 path (`fp8LinearMethod`, bypassing the sgl/flashinfer fast paths which don't
-round) **and** the MoE experts (`_fp8_quantize` via `Fp8MoEMethod`). DeepGEMM's
+round) **and** the MoE experts (`Fp8MoEMethod`). DeepGEMM's
 `fp8_gemm_nt` accepts plain fp32 scales and uses their values as-is (it only does
 TMA layout repacking, not value rounding), so feeding rounded scales works and
 measurably changes output.

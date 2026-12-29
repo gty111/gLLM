@@ -78,280 +78,77 @@ def deepseek_v4_topk(
     return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
 
 
-def topk_softmax(
-    topk_weights: torch.Tensor,
-    topk_indices: torch.Tensor,
-    gating_output: torch.Tensor,
-    renormalize: bool,
-) -> tuple[torch.Tensor, ...]:
-    """Compute top-k softmax (with optional renormalize) in one launch.
-
-    Renormalisation is forwarded to the kernel via the ``renormalize`` flag
-    on ``ops.topk_softmax`` so we don't append a follow-up
-    ``topk_weights / topk_weights.sum(...)`` (a reduce + elementwise) that
-    would silently fight with whatever the caller does after the fact.
-    Profile of Qwen3-VL-30B-A3B-Instruct TP=4 showed the pre-fix path
-    spending ~20 ms / 100 decode forwards on these two appended kernels.
-    """
-    ops.topk_softmax(topk_weights, topk_indices, gating_output, renormalize)
-    return topk_weights, topk_indices
-
-
-def fused_topk_sigmoid(
-    hidden_states: torch.Tensor,
-    gating_output: torch.Tensor,
-    topk: int,
-    renormalize: bool,
-    e_score_correction_bias: torch.Tensor,
-    routed_scaling_factor: float = 1.0,
+def _flat_topk(
+    kernel, router_logits: torch.Tensor, top_k: int, renormalize: bool, **kwargs
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Fused sigmoid + biased topk via sgl_kernel.topk_sigmoid.
-
-    Used when no group hierarchy is applied (num_expert_group == topk_group == 1).
-    The kernel internally:
-      1. computes sigmoid(gating_output)
-      2. adds correction_bias for ranking
-      3. picks topk based on biased values
-      4. returns the unbiased sigmoid value as the weight (DeepSeek-V3 noaux_tc semantics)
-    routed_scaling_factor is applied here since the kernel doesn't accept it.
-    """
-    assert hidden_states.size(0) == gating_output.size(0), "Number of tokens mismatch"
-
-    M = gating_output.size(0)
-    topk_weights = torch.empty(
-        M, topk, dtype=torch.float32, device=hidden_states.device
-    )
-    topk_ids = torch.empty(M, topk, dtype=torch.int32, device=hidden_states.device)
-
-    # sgl_kernel requires correction_bias to be float32.
-    bias = e_score_correction_bias
-    if bias.dtype != torch.float32:
-        bias = bias.to(torch.float32)
-
-    ops.topk_sigmoid(
-        topk_weights=topk_weights,
-        topk_ids=topk_ids,
-        gating_output=gating_output,
-        renormalize=renormalize,
-        correction_bias=bias,
-    )
-
-    if routed_scaling_factor != 1.0:
-        topk_weights = topk_weights * routed_scaling_factor
-
-    return topk_weights, topk_ids
-
-
-def fused_grouped_topk(
-    hidden_states: torch.Tensor,
-    gating_output: torch.Tensor,
-    topk: int,
-    renormalize: bool,
-    e_score_correction_bias: torch.Tensor,
-    num_expert_group: int = 0,
-    topk_group: int = 0,
-    scoring_func: str = "softmax",
-    routed_scaling_factor: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    assert hidden_states.size(0) == gating_output.size(0), "Number of tokens mismatch"
-
-    # ``ops.grouped_topk`` applies the sigmoid score
-    # function internally, so it must receive the RAW router logits and the RAW
-    # correction bias. Do NOT pre-sigmoid here -- doing so double-applies the
-    # nonlinearity and shifts expert selection off the reference.
-    if scoring_func != "sigmoid":
-        raise ValueError(
-            f"fused_grouped_topk only supports sigmoid scoring; got {scoring_func!r}."
-        )
-    topk_values, topk_indices = ops.grouped_topk(
-        gating_output,
-        e_score_correction_bias,
-        num_expert_group,
-        topk_group,
-        topk,
-        renormalize,
-        routed_scaling_factor,
-        scoring_func=scoring_func,
-    )
-    return topk_values.to(torch.float32), topk_indices.to(torch.int32)
+    """Score, select and renormalize in one launch, from bf16 logits as well."""
+    rows, device = router_logits.shape[0], router_logits.device
+    weights = torch.empty(rows, top_k, dtype=torch.float32, device=device)
+    ids = torch.empty(rows, top_k, dtype=torch.int32, device=device)
+    kernel(weights, ids, router_logits, renormalize, **kwargs)
+    return weights, ids
 
 
 def grouped_topk(
-    hidden_states: torch.Tensor,
-    gating_output: torch.Tensor,
-    topk: int,
-    renormalize: bool,
-    num_expert_group: int = 0,
-    topk_group: int = 0,
-    scoring_func: str = "softmax",
-    routed_scaling_factor: float = 1.0,
-    e_score_correction_bias: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # Fast path 1: FlashInfer for normalized grouped routing.
-    num_experts = gating_output.size(-1)
-    per_group_experts = (
-        num_experts // num_expert_group if num_expert_group > 0 else num_experts
-    )
-    flashinfer_supported = renormalize and topk <= 8 and (
-        (
-            num_expert_group == 1
-            and topk_group == 1
-            and topk == 1
-            and num_experts <= 384
-        )
-        or (
-            1 < num_expert_group <= 32
-            and num_experts % num_expert_group == 0
-            and topk_group <= num_expert_group
-            and topk_group * num_expert_group >= topk
-            and per_group_experts <= 32
-            and per_group_experts * topk_group <= 128
-        )
-    )
-    if e_score_correction_bias is not None and flashinfer_supported:
-        return fused_grouped_topk(
-            hidden_states=hidden_states,
-            gating_output=gating_output,
-            topk=topk,
-            renormalize=renormalize,
-            e_score_correction_bias=e_score_correction_bias,
-            num_expert_group=num_expert_group,
-            topk_group=topk_group,
-            scoring_func=scoring_func,
-            routed_scaling_factor=routed_scaling_factor,
-        )
-
-    # Fast path 2: sgl_kernel.topk_sigmoid for the no-grouping case (e.g.
-    # Moonlight configurations not covered by FlashInfer's grouped router).
-    # When num_expert_group == topk_group == 1, no group filtering happens, so a flat
-    # topk over (sigmoid + bias) is mathematically equivalent.
-    if (
-        num_expert_group == 1
-        and topk_group == 1
-        and scoring_func == "sigmoid"
-        and e_score_correction_bias is not None
-    ):
-        return fused_topk_sigmoid(
-            hidden_states=hidden_states,
-            gating_output=gating_output,
-            topk=topk,
-            renormalize=renormalize,
-            e_score_correction_bias=e_score_correction_bias,
-            routed_scaling_factor=routed_scaling_factor,
-        )
-
-    assert hidden_states.size(0) == gating_output.size(0), "Number of tokens mismatch"
-
-    if scoring_func == "softmax":
-        scores = torch.softmax(gating_output, dim=-1)
-    elif scoring_func == "sigmoid":
-        scores = gating_output.sigmoid()
-    else:
-        raise ValueError(f"Unsupported scoring function: {scoring_func}")
-
-    num_token = scores.size(0)
-    if e_score_correction_bias is not None:
-        # Store original scores before applying correction bias. We use biased
-        # scores for expert selection but original scores for routing weights
-        original_scores = scores
-        scores = scores + e_score_correction_bias.unsqueeze(0)
-        group_scores = (
-            scores.view(num_token, num_expert_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
-        )
-    else:
-        group_scores = (
-            scores.view(num_token, num_expert_group, -1).max(dim=-1).values
-        )  # [n, n_group]
-
-    use_sorted = False
-    group_idx = torch.topk(group_scores, k=topk_group, dim=-1, sorted=use_sorted)[
-        1
-    ]  # [n, top_k_group]
-    group_mask = torch.zeros_like(group_scores)  # [n, n_group]
-    group_mask.scatter_(1, group_idx, 1)  # [n, n_group]
-    score_mask = (
-        group_mask.unsqueeze(-1)
-        .expand(num_token, num_expert_group, scores.size(-1) // num_expert_group)
-        .reshape(num_token, -1)
-    )  # [n, e]
-    tmp_scores = scores.masked_fill(~score_mask.bool(), float("-inf"))  # [n, e]
-
-    if e_score_correction_bias is not None:
-        topk_ids = torch.topk(tmp_scores, k=topk, dim=-1, sorted=use_sorted)[1]
-        # Use original unbiased scores for the routing weights
-        topk_weights = original_scores.gather(1, topk_ids)
-    else:
-        topk_weights, topk_ids = torch.topk(
-            tmp_scores, k=topk, dim=-1, sorted=use_sorted
-        )
-
-    if renormalize:
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-
-    if routed_scaling_factor != 1.0:
-        topk_weights = topk_weights * routed_scaling_factor
-    return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
-
-
-def fused_topk(
-    hidden_states: torch.Tensor,
-    gating_output: torch.Tensor,
-    topk: int,
-    renormalize: bool,
-):
-    """Pure-bf16 / fp16 top-k softmax for ungrouped MoE routers (e.g. Qwen3-MoE).
-
-    One launch per MoE layer: the sgl-kernel topk_softmax consumes bf16/fp16
-    logits directly and renormalizes in-kernel (``renormalize=True``), so no
-    ``.float()`` cast or follow-up ``weights / weights.sum()`` is needed.
-    Measured on Qwen3-VL-30B-A3B-Instruct TP=4 (48 MoE layers) this saves
-    ~15k kernel launches and ~20 ms GPU time per 100 decode forwards.
-    """
-    assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
-
-    M, _ = hidden_states.shape
-
-    topk_weights = torch.empty(
-        M, topk, dtype=torch.float32, device=hidden_states.device
-    )
-    topk_ids = torch.empty(M, topk, dtype=torch.int32, device=hidden_states.device)
-
-    topk_softmax(topk_weights, topk_ids, gating_output, renormalize)
-
-    return topk_weights, topk_ids
-
-
-def select_experts(
-    hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
     top_k: int,
     renormalize: bool,
-    use_grouped_topk: bool,
-    topk_group: Optional[int] = None,
-    num_expert_group: Optional[int] = None,
+    num_expert_group: int,
+    topk_group: int,
     scoring_func: str = "softmax",
-    e_score_correction_bias: Optional[torch.Tensor] = None,
-):
-    if use_grouped_topk:
-        assert topk_group is not None
-        assert num_expert_group is not None
-        topk_weights, topk_ids = grouped_topk(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            topk=top_k,
-            renormalize=renormalize,
-            num_expert_group=num_expert_group,
-            topk_group=topk_group,
-            scoring_func=scoring_func,
-            e_score_correction_bias=e_score_correction_bias,
-        )
-    else:
-        topk_weights, topk_ids = fused_topk(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            topk=top_k,
-            renormalize=renormalize,
-        )
+    correction_bias: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """DeepSeek routing: the best ``topk_group`` groups, then the best ``top_k``
+    experts in them. A correction bias affects the selection but not the
+    returned weights; with one, a group ranks by its two best scores."""
+    rows, num_experts = router_logits.shape
+    if scoring_func == "sigmoid" and correction_bias is not None:
+        bias = correction_bias.float()
+        if renormalize and ops.supports_fused_grouped_topk(
+            num_experts, num_expert_group, topk_group, top_k
+        ):
+            return ops.fused_grouped_topk(
+                router_logits, bias, num_expert_group, topk_group, top_k
+            )
+        if num_expert_group == topk_group == 1:
+            # Without groups this is a flat top-k over sigmoid + bias.
+            return _flat_topk(
+                ops.topk_sigmoid, router_logits, top_k, renormalize, correction_bias=bias
+            )
 
-    return topk_weights, topk_ids
+    # In fp32 like the reference, so that close scores rank the same.
+    if scoring_func == "softmax":
+        scores = router_logits.float().softmax(dim=-1)
+    elif scoring_func == "sigmoid":
+        scores = router_logits.float().sigmoid()
+    else:
+        raise ValueError(f"Unsupported scoring function: {scoring_func}")
+    if correction_bias is None:
+        groups = scores.view(rows, num_expert_group, -1)
+        group_scores = groups.amax(dim=-1)
+    else:
+        groups = (scores + correction_bias.float()).view(rows, num_expert_group, -1)
+        group_scores = groups.topk(min(2, groups.shape[-1]), dim=-1).values.sum(dim=-1)
+    chosen = group_scores.topk(topk_group, dim=-1, sorted=False).indices
+    group_mask = torch.zeros_like(group_scores, dtype=torch.bool).scatter_(1, chosen, True)
+    candidates = groups.masked_fill(~group_mask.unsqueeze(-1), float("-inf")).view(rows, -1)
+    topk_ids = candidates.topk(top_k, dim=-1, sorted=False).indices
+    topk_weights = scores.gather(1, topk_ids)
+    if renormalize:
+        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+    return topk_weights, topk_ids.to(torch.int32)
+
+
+def select_experts(layer, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The ``(weights, ids)`` ``[tokens, top_k]`` of a ``FusedMoE`` layer."""
+    if not layer.use_grouped_topk:
+        return _flat_topk(ops.topk_softmax, router_logits, layer.top_k, layer.renormalize)
+    return grouped_topk(
+        router_logits,
+        layer.top_k,
+        layer.renormalize,
+        layer.num_expert_group,
+        layer.topk_group,
+        layer.scoring_func,
+        layer.e_score_correction_bias,
+    )

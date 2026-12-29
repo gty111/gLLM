@@ -34,8 +34,6 @@ def fp8_moe_support_reason(layer, block_shape, use_ue8m0=False):
         return "requires up to 512 experts, divisible by four"
     if not (0 < layer.top_k <= 32 and layer.top_k < layer.global_num_experts):
         return "unsupported routing top-k"
-    if layer.activation != "silu" or layer.apply_router_weight_on_input:
-        return "requires output-weighted SwiGLU"
     if layer.scoring_func != "softmax" or not layer.renormalize:
         return "requires renormalized softmax routing"
     if layer.use_grouped_topk or layer.e_score_correction_bias is not None:
@@ -131,10 +129,6 @@ def bf16_moe_support_reason(layer: torch.nn.Module) -> Optional[str]:
         return "TRT-LLM BF16 MoE requires bfloat16 expert weights"
     if layer.global_num_experts > 2048:
         return "TRT-LLM routing supports at most 2048 experts"
-    if layer.activation != "silu":
-        return f"TRT-LLM BF16 MoE does not support activation={layer.activation!r}"
-    if layer.apply_router_weight_on_input:
-        return "router weights on the GEMM1 input are unsupported"
     if layer.scoring_func != "softmax":
         return f"routing scoring_func={layer.scoring_func!r} is unsupported"
     if layer.use_grouped_topk or layer.e_score_correction_bias is not None:

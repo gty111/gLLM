@@ -659,9 +659,7 @@ class Qwen38DSpark(nn.Module, DSparkForwardProtocol):
             )
             key = key[0].transpose(0, 1).contiguous()
             value = value[0].transpose(0, 1).contiguous()
-            reshape_and_cache_flash(
-                key, value, k_cache, v_cache, slot_mapping, "auto", key, value,
-            )
+            reshape_and_cache_flash(key, value, k_cache, v_cache, slot_mapping)
 
     @torch.no_grad()
     def propose(self, anchors, context_lens, block_table, kv_views) -> torch.Tensor:

@@ -798,10 +798,6 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
             model.num_kv_heads, model.head_dim, config.vocab_size,
             ssm_cache_config=model.ssm_cache_config, speculative_num_draft_tokens=speculative_num_draft_tokens,
         )
-        # Match init_arena's unquantized KV writer metadata.
-        manager.kv_cache_dtype = "auto"
-        manager.k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
-        manager.v_scale = manager.k_scale
         layouts = manager._cache_layouts()
         arena, caches = arena_for(
             list(layouts.values()),
