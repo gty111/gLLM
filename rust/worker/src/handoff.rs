@@ -186,7 +186,22 @@ impl<H: Host> Kv<H> {
             pages, rows_per_page: page_size as u64, first_row: 0, base: 0, page_stride: l.page_stride,
         };
         let (mut local, mut remote) = (Vec::new(), Vec::new());
-        for (&(from, bytes), &(to, _)) in src.banks.iter().zip(&dst.banks) {
+        let mut banks = src.banks.iter().zip(&dst.banks)
+            .map(|(&(s, bytes), &(d, _))| (s, d, bytes))
+            .peekable();
+        while let Some((from, to, mut bytes)) = banks.next() {
+            // A full page can span adjacent layers. A partial page must skip
+            // the unused rows of each layer, so keep its banks separate.
+            if rows.is_multiple_of(page_size) {
+                while let Some(&(next_src, next_dst, width)) = banks.peek() {
+                    let span = bytes * page_size as u64;
+                    if next_src.checked_sub(from) != Some(span) || next_dst.checked_sub(to) != Some(span) {
+                        break;
+                    }
+                    bytes += width;
+                    banks.next();
+                }
+            }
             for (s, d, n) in copy_pieces(&side(&src_pages, src), &side(&dst_pages, dst), rows as u64, bytes)? {
                 if to + d + n > dst.length {
                     return Err("the destination lies outside its arena".into());
@@ -769,6 +784,26 @@ mod tests {
             assert_eq!(local.iter().map(|p| p.1).sum::<u64>(), 5 * rows as u64);
             assert_eq!(remote.iter().map(|p| p.1).sum::<u64>(), 5 * rows as u64);
         }
+    }
+
+    #[test]
+    fn full_pages_join_banks_only_when_contiguous_on_both_sides() {
+        let mut pair = Pair::new();
+        let mut target = Target { agent: ByteBuf::new(), layout: pair.dkv.layout.clone(), pages: vec![3, 1] };
+        let (local, remote) = pair.pkv.pieces(&[0, 2], &target, 8, PAGE).unwrap();
+        assert_eq!(local, [(1000, 20, 0), (1056, 20, 0)]);
+        assert_eq!(remote, [(5084, 20, 0), (5028, 20, 0)]);
+
+        // The last page has only three rows in each bank.
+        let (local, remote) = pair.pkv.pieces(&[0, 2], &target, 7, PAGE).unwrap();
+        assert_eq!(local, [(1000, 8, 0), (1056, 6, 0), (1008, 12, 0), (1064, 9, 0)]);
+        assert_eq!(remote, [(5084, 8, 0), (5028, 6, 0), (5092, 12, 0), (5036, 9, 0)]);
+
+        target.layout.banks[1].0 = 12;
+        assert_eq!(pair.pkv.pieces(&[0, 2], &target, 8, PAGE).unwrap().0.len(), 4);
+        target.layout.banks[1].0 = 8;
+        pair.pkv.layout.banks[1].0 = 12;
+        assert_eq!(pair.pkv.pieces(&[0, 2], &target, 8, PAGE).unwrap().0.len(), 4);
     }
 
     #[test]
