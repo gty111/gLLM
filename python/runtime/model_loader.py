@@ -496,6 +496,9 @@ class ModelLoader:
         else:
             assert hasattr(self.config, "text_config")
             self.dtype = self.config.text_config.dtype
+        if self.dtype == torch.float32:
+            # The attention and rotary kernels take half precision only.
+            self.dtype = torch.bfloat16
         self.architecture = self.config.architectures[0]
         self.vocab_size = get_attr_from_config(self.config, "vocab_size")
         self.hidden_size = get_attr_from_config(self.config, "hidden_size")
