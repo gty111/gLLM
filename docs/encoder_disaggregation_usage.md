@@ -300,8 +300,9 @@ one goes away, the LM watchdog re-dispatches its in-flight items to the others.
 Qwen3.5-family models have hybrid linear attention. KV pages, live recurrent
 state, MTP checkpoints and prefix-state snapshots all borrow physical bytes
 from one cache arena. There is no fixed SSM sub-pool or snapshot-count limit:
-the active workload determines the mix, and prefix snapshots are reclaimed in
-LRU order when KV or live recurrent state needs space.
+the active workload determines the mix. When space runs out, a conversation
+keeps its two newest prefix snapshots and its next one replaces the third; then
+snapshots are reclaimed in LRU order.
 
 - `--gpu-memory-util` bounds everything the engine allocates (weights, activations, graphs, cache arena) as a share of the memory free before the weights load.
 - `--maxd` remains the scheduling concurrency bound, but does not preallocate

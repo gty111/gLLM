@@ -18,7 +18,7 @@ from gllm.models.qwen38_dspark import (
     Qwen38DSparkMapping,
     _spread_target_layers,
 )
-from staged_steps import return_blocks, return_pages, take_blocks, take_pages
+from staged_steps import install_ssm, return_pages, return_state, take_pages, take_state
 
 
 # The published config, trimmed to the fields the adapter reads.
@@ -710,27 +710,10 @@ def test_target_taps_reject_invalid_input_before_forward(invalid):
     assert all(layer.calls == 0 for layer in model.layers)
 
 
-def _record_state(manager, seq):
-    """Give ``seq`` working state blocks, as the engine core would: ``1+k``
-    with speculative decoding, else one. Recorded on the sequence for
-    :class:`RecordedInputData`."""
-    k = manager.speculative_num_draft_tokens
-    if k:
-        seq.state_blocks = take_blocks(manager.ssm_segment, 1 + k)
-        seq.state_slot = seq.state_blocks[0]
-    else:
-        seq.state_slot, = take_blocks(manager.ssm_segment, 1)
-    return seq.state_slot is not None
-
-
 def _release(manager, seq):
-    """Return the pages and state blocks :func:`_record_state` and the test
-    gave ``seq``."""
+    """Return the pages and state slots the test gave ``seq``."""
     return_pages(manager, seq.page_table)
-    if getattr(seq, "state_blocks", None) is not None:
-        return_blocks(manager.ssm_segment, seq.state_blocks)
-    elif seq.state_slot is not None:
-        return_blocks(manager.ssm_segment, [seq.state_slot])
+    return_state(manager.ssm_segment, seq.state_slots)
 
 
 def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16):
@@ -742,7 +725,7 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
 
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
     from staged_steps import RecordedInputData as InputData, arena_for
-    from gllm.runtime.cache_segments import Segment, SSMSegment
+    from gllm.runtime.cache_segments import Segment
     from gllm.runtime.memory_manager import MemoryManager
     from gllm._worker import Request
 
@@ -804,19 +787,14 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
             arena_capacity * sum(layout.entry_bytes + 1024 for layout in layouts.values()),
             device="cuda",
         )
-        manager.cache_arena = arena
         manager.segment = Segment(
             model.num_kv_layers, 16, model.num_kv_heads, model.head_dim, False,
             caches["kv_cache"],
         )
-        manager.ssm_segment = SSMSegment(
-            model.ssm_cache_config,
-            state_cache=caches["ssm_state"],
-            snapshot_cache=caches["ssm_snapshot"],
-        )
+        install_ssm(manager, arena, caches)
         seq = Request(1, list(tokens), [], output_len=8, temperature=0)
         seq.page_table = take_pages(manager, (len(tokens) + 15) // 16)
-        assert _record_state(manager, seq)
+        seq.state_slots = take_state(manager.ssm_segment)
         seq.to_compute_token_num = len(tokens)
         data = InputData(manager, max_seq_length=64, max_running_seqs=1)
         data.stage_and_set_input([seq])
@@ -864,8 +842,8 @@ def test_target_taps_match_hf_hybrid_residual_stream():
             )
     for name in ("conv_state", "temporal_state"):
         torch.testing.assert_close(
-            getattr(collected_manager.ssm_segment, name)[:, collected_seq.state_slot],
-            getattr(ordinary_manager.ssm_segment, name)[:, ordinary_seq.state_slot],
+            getattr(collected_manager.ssm_segment, name)[:, collected_seq.state_slots[0]],
+            getattr(ordinary_manager.ssm_segment, name)[:, ordinary_seq.state_slots[0]],
             atol=0, rtol=0,
         )
     _release(collected_manager, collected_seq)
@@ -1053,7 +1031,7 @@ def test_target_taps_packed_batch_matches_independent_hybrid_states(batch):
     for index, tokens in enumerate(token_rows[1:], start=2):
         seq = Request(index, list(tokens), [], output_len=8, temperature=0)
         seq.page_table = take_pages(manager, 1)
-        assert _record_state(manager, seq)
+        seq.state_slots = take_state(manager.ssm_segment)
         seq.to_compute_token_num = len(tokens)
         seqs.append(seq)
 
@@ -1107,8 +1085,8 @@ def test_target_taps_packed_batch_matches_independent_hybrid_states(batch):
             torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-3)
         for name in ("conv_state", "temporal_state"):
             torch.testing.assert_close(
-                getattr(manager.ssm_segment, name)[:, seq.state_slot],
-                getattr(reference_manager.ssm_segment, name)[:, reference_seq.state_slot],
+                getattr(manager.ssm_segment, name)[:, seq.state_slots[0]],
+                getattr(reference_manager.ssm_segment, name)[:, reference_seq.state_slots[0]],
                 rtol=1e-2, atol=2e-3,
             )
         _release(reference_manager, reference_seq)

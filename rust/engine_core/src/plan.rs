@@ -44,12 +44,15 @@ pub struct BatchPlan {
     /// The verify rows' drafts, packed by row, when the host has them;
     /// else empty, and only the device does.
     pub drafts: Vec<i32>,
-    /// Recurrent-state blocks a row's request holds (with rows; 0 without
-    /// recurrent state), and each row's blocks, packed by row. The first
-    /// holds the request's committed state; a verify step writes its
-    /// token `t`'s state into block `t`.
+    /// Recurrent-state slots a row's request holds (with rows; 0 without
+    /// recurrent state), and each row's slots, packed by row: its state
+    /// block, then its speculative window when the runner speculates.
     pub state_width: usize,
     pub row_state: Vec<u32>,
+    /// Per row: the tokens a verify row keeps of the window its request's
+    /// last speculative step left, 0 when its state block is up to date. A
+    /// chained row's number is on the device, and 0 here.
+    pub accepted: Vec<u32>,
     /// Device page-table writes before the step: `table[row][col] = page`.
     pub table_row: Vec<u32>,
     pub table_col: Vec<u32>,
@@ -145,7 +148,7 @@ impl Collected {
 /// Words in the header of an encoded plan; see [`BatchPlan::encode`].
 pub const PLAN_HEADER: usize = 22;
 /// Layout version, the header's first word.
-pub const PLAN_VERSION: i64 = 18;
+pub const PLAN_VERSION: i64 = 19;
 
 /// A staged step's lengths as the runner's host reads them (`i32`, two to
 /// a word, the last word padded): each row's ctx, qlen, pages and sequence
@@ -250,13 +253,12 @@ impl BatchPlan {
     /// is: the table writes (`rows, cols, pages`), each row's
     /// `last_token` slot (`req + 1`), and for a staged step the row meta
     /// (`ctx, qlen, start, table row, pages, anchor, mrope delta, accepted`
-    /// per row; `accepted` is 1 on a verify row, which resumes from its
-    /// committed state, and 0 elsewhere), the input
+    /// per row), the input
     /// ids (`-(req + 1)` names `last_token[req]`), the query start
     /// offsets, and the sampling inputs (temperature and top-p as `f32`,
     /// top-k as `i32`, the repetition penalty as `f32` and its penalty-pool
     /// row, each a run of rows, packed two to a word), then
-    /// each row's `state width` recurrent-state blocks and, with recurrent
+    /// each row's `state width` recurrent-state slots and, with recurrent
     /// state, the device runs of [`ssm_words`]. Last, with media rows
     /// (see [`MmRows`]): with mrope, the `[3, tokens]` rotary positions of
     /// every row; then the placeholder mask of the prefill tokens, a byte
@@ -272,7 +274,7 @@ impl BatchPlan {
     ///
     /// Then the host section: req, row, ctx, qlen, device_input, samples, next,
     /// logprobs, prompt logprobs, prev row, seq, tokens, admitted `(req, seq_id)` pairs, state ops
-    /// `(src, dst)` (`src` -1 for a reset), snapshot, snapshot end, released,
+    /// (two words each, see [`StateOp::words`]), snapshot, snapshot end, released,
     /// media encodes (`req, item, n, n slots` each), media rows, media
     /// zeroes, and for a staged step the lengths (see [`lens_words`]) and,
     /// with recurrent state, the snapshot rows (see [`ssm_words`]).
@@ -342,7 +344,7 @@ impl BatchPlan {
                 w.extend_from_slice(&[
                     self.ctx[i] as i64, qlen, start, self.row[i] as i64,
                     self.row_pages[i] as i64, self.anchor[i] as i64, self.mrope_delta[i],
-                    (i < verify) as i64,
+                    self.accepted[i] as i64,
                 ]);
                 start += qlen;
             }
@@ -422,10 +424,8 @@ impl BatchPlan {
             w.extend_from_slice(&[req as i64, seq_id as i64]);
         }
         for op in &self.state_ops {
-            match *op {
-                StateOp::Reset(dst) => w.extend_from_slice(&[-1, dst as i64]),
-                StateOp::Restore { src, dst } => w.extend_from_slice(&[src as i64, dst as i64]),
-            }
+            let (a, b) = op.words();
+            w.extend_from_slice(&[a, b]);
         }
         w.extend(self.snapshot.iter().map(|&x| x as i64));
         debug_assert_eq!(self.snapshot_end.len(), self.snapshot.len());

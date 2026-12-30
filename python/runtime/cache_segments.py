@@ -11,7 +11,7 @@ from gllm.runtime.cache_config import (
     DeepseekV4StateCacheConfig,
     SSMCacheConfig,
 )
-from gllm.runtime.state_reset import slot_bytes, zero_slots
+from gllm.runtime.state_reset import zero_slots
 
 if TYPE_CHECKING:
     from gllm.layers.attention.deepseek_v4.compressor import CompressorState
@@ -211,6 +211,7 @@ class SSMSegment(RecurrentStateSegment):
         *,
         state_cache: RegisteredCache,
         snapshot_cache: RegisteredCache,
+        window_cache: Optional[RegisteredCache] = None,
     ):
         self.cfg = cfg
         if state_cache.arena is not snapshot_cache.arena:
@@ -221,9 +222,8 @@ class SSMSegment(RecurrentStateSegment):
         self.snapshot_cache = snapshot_cache
         # Each logical block holds ONE full per-layer
         # GDN recurrent state (conv window + temporal state). A running sequence
-        # borrows one block for its rolling state; an MTP verify step transiently
-        # borrows ``k`` extra blocks per seq for the per-token checkpoints; a
-        # prefix-cached prefix keeps its state in a reclaimable arena slot. The
+        # borrows one block for its rolling state; a prefix-cached prefix keeps
+        # its state in a reclaimable arena slot. The
         # cached state is copied into a fresh working slot on a hit, so GDN's
         # in-place updates never touch the cached copy.
         conv_shape = cfg.conv_state_shape_per_slot()
@@ -251,14 +251,21 @@ class SSMSegment(RecurrentStateSegment):
             *temp_shape,
         ):
             raise ValueError(self.temporal_state.shape)
-        # Slot-major views for resets: each block is one contiguous entry, so
-        # zeroing it is a plain fill rather than a per-layer strided walk.
-        self._slot_states = [
-            state_cache.tensor("conv_state"),
-            state_cache.tensor("temporal_state"),
-            *self.auxiliary_states.values(),
-        ]
-        self._slot_bytes = [slot_bytes(state) for state in self._slot_states]
+        self._entries = state_cache.entries
+
+        # Speculative windows, one slot per running request, layer-major as
+        # the states (see ``ops.fla.gdn_window``): the ring of rank-1 updates
+        # the temporal state lags by, and the conv window and auxiliary
+        # histories after each token of the last window.
+        self.window_cache = window_cache
+        if window_cache is not None:
+            self.delta, self.key, self.decay, self.conv_windows = (
+                window_cache.tensor(name).movedim(1, 0)
+                for name in ("delta", "key", "decay", "conv_state"))
+            self.cursor = window_cache.tensor("cursor")
+            self.auxiliary_windows = {
+                name: window_cache.tensor(name) for name in cfg.auxiliary_shapes
+            }
 
         self._reset_block(0)
 
@@ -275,26 +282,43 @@ class SSMSegment(RecurrentStateSegment):
         self.restore_stream: Optional["torch.cuda.Stream"] = None
 
     def _reset_block(self, block: int) -> None:
-        def _zero():
-            for state in self._slot_states:
-                state[block].zero_()
-
         if self.restore_stream is not None:
             with torch.cuda.stream(self.restore_stream):
-                _zero()
+                self._entries[block].zero_()
         else:
-            _zero()
+            self._entries[block].zero_()
 
     def reset_blocks(self, blocks: list) -> None:
         """Zero several blocks on the current stream.
 
-        A block is one contiguous entry per state tensor. One kernel per state
-        writes every listed entry at bandwidth; an indexed fill was several
-        times slower for multi-megabyte entries, and a fill per block costs a
-        launch per block and state.
+        A block is one contiguous entry. One kernel writes every listed entry
+        at bandwidth; an indexed fill was several times slower for
+        multi-megabyte entries, and a fill per block costs a launch each.
         """
-        if blocks:
-            zero_slots(self._slot_bytes, list(blocks))
+        zero_slots(self._entries, list(blocks))
+
+    def reset_windows(self, windows: list) -> None:
+        """Zero windows whose requests gave them up."""
+        zero_slots(self.window_cache.entries, list(windows))
+
+    @torch.inference_mode()
+    def commit_windows(self, rows: list) -> None:
+        """Bring the states of requests that leave speculation up to date:
+        ``rows`` are ``(state block, window, tokens kept of the last
+        window)``."""
+        from gllm.layers.ops.fla.gdn_window import fold_windows
+
+        table = torch.tensor(rows, dtype=torch.int32).T.contiguous()
+        device = self.temporal_state.device
+        if device.type == "cuda":
+            table = table.pin_memory()
+        states, windows, accepted = table.to(device, non_blocking=True).unbind(0)
+        fold_windows(states, windows, accepted, self.cursor,
+                     self.temporal_state, self.delta, self.key, self.decay)
+        states, windows, last = states.long(), windows.long(), accepted.long() - 1
+        self.conv_state[:, states] = self.conv_windows[:, windows, last]
+        for name, state in self.auxiliary_states.items():
+            state[states] = self.auxiliary_windows[name][windows, last]
 
     def copy_state(
         self,
@@ -346,18 +370,6 @@ class SSMSegment(RecurrentStateSegment):
         if kind in ("working", "snapshot"):
             return self.conv_state, self.temporal_state
         raise ValueError(f"unknown SSM state kind: {kind!r}")
-
-    # An MTP verify forward runs the GDN recurrent kernel over [x1, d1..dk] and
-    # checkpoints the state after each token into transient arena entries (one
-    # entry per verify step, per sequence).
-    # The verify forward does NOT write the sequence's rolling block (it passes
-    # ``disable_state_update``). After the accept step knows each seq committed
-    # ``1+na`` tokens, we copy the step-``na`` checkpoint block's contents into
-    # the sequence's rolling block -- the exact post-commit recurrent state,
-    # with no rollback and no recompute forward. The transient blocks are then
-    # returned to the arena. One rolling block remains the source of
-    # truth so ordinary one-token decode is unchanged; the selected checkpoint
-    # is committed there before the transient blocks are released.
 
 
 class Segment:

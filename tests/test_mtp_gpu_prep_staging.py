@@ -32,7 +32,7 @@ def _rows(prep, seqs, ctx_lens, anchors=None):
     meta[:, RowField.TABLE] = np.arange(len(seqs))
     meta[:, RowField.PAGES] = [len(s.page_table) for s in seqs]
     meta[:, RowField.X1] = anchors if anchors is not None else 0
-    meta[:, RowField.NUM_ACCEPTED] = 1
+    meta[:, RowField.NUM_ACCEPTED] = 2
     return {"row_meta": meta, "device_meta": torch.from_numpy(meta).cuda()}
 
 
@@ -45,7 +45,7 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
     seq.prompt_len = 239990
     prep = MtpGpuPrep(
         max_bs=1, page_tables=DevicePageTables(4, 15000, torch.device("cuda")),
-        bt_width=0, page_size=16, uses_mrope=False, device=torch.device("cuda"),
+        state_width=0, page_size=16, uses_mrope=False, device=torch.device("cuda"),
     )
     assert runner.mtp_context_compatible([len(seq) - 1])
     reserved_length = len(seq) + 1 + runner.speculative_num_draft_tokens
@@ -67,31 +67,31 @@ def test_staging_lays_out_core_rows_padding_and_chained_state():
     prep = MtpGpuPrep(
         max_bs=3,
         page_tables=DevicePageTables(4, 8, torch.device("cuda")),
-        bt_width=4,
+        state_width=2,
         page_size=16,
         uses_mrope=False,
         device=torch.device("cuda"),
     )
     seq = SimpleNamespace(seq_id=7, page_table=[2, 3])
-    state = torch.tensor([[1, 2, 3, 4]], device="cuda")
-    prep.push_meta([seq], 3, epoch=0, dummy_page=9, row_state=state,
+    state = torch.tensor([[1, 2]], device="cuda")
+    prep.push_meta([seq], 3, epoch=0, dummy_page=9, dummy_state=(0, 5), row_state=state,
                    **_rows(prep, [seq], [20], [123]))
     rows = prep._d_rows[:3].tolist()
     # The core's row, as staged: context, page-table row, pages, anchor.
     assert [rows[0][f] for f in (RowField.CTX, RowField.TABLE, RowField.PAGES,
-                                 RowField.X1, RowField.NUM_ACCEPTED)] == [20, 0, 2, 123, 1]
+                                 RowField.X1, RowField.NUM_ACCEPTED)] == [20, 0, 2, 123, 2]
     # Padding rows read the dummy page.
     pad = prep.pad_row().tolist()
     assert rows[1] == pad and rows[2] == pad
     assert prep.page_tables.table[pad[RowField.TABLE]].tolist() == [9] * 8
-    assert prep._d_bt[:3].tolist() == [[1, 2, 3, 4], [0] * 4, [0] * 4]
+    assert prep._d_state[:3].tolist() == [[1, 2], [0, 5], [0, 5]]
     # Same step and bucket: staged once.
-    prep.push_meta([seq], 3, epoch=0, dummy_page=9, row_state=state,
+    prep.push_meta([seq], 3, epoch=0, dummy_page=9, dummy_state=(0, 5), row_state=state,
                    **_rows(prep, [seq], [99], [5]))
     assert prep._d_rows[0, RowField.CTX].item() == 20
     # A chained step takes context, anchor and accepted count from the device.
     prep.push_meta(
-        [seq], 2, epoch=1, dummy_page=9, row_state=state,
+        [seq], 2, epoch=1, dummy_page=9, dummy_state=(0, 5), row_state=state,
         ctx_lens_gpu=torch.tensor([31], device="cuda"),
         x1_gpu=torch.tensor([456], device="cuda"),
         num_accepted_gpu=torch.tensor([3], device="cuda"),
@@ -181,7 +181,8 @@ def test_publish_matches_reference(greedy, k):
                                hidden_dtype=torch.bfloat16, device=dev)
     state.install(tuple(range(n)), tuple(range(n)), torch.arange(n, device=dev) + 100,
                   torch.zeros(n, dtype=torch.int64, device=dev),
-                  torch.zeros((n, hidden_size), dtype=torch.bfloat16, device=dev))
+                  torch.zeros((n, hidden_size), dtype=torch.bfloat16, device=dev),
+                  torch.zeros(n, dtype=torch.int64, device=dev))
     x1 = torch.randint(0, 50, (n,), device=dev, generator=gen)
     drafts = torch.randint(0, 4, (n, k), device=dev, generator=gen)
     verify_hidden = torch.randn((n * qlen, hidden_size), device=dev, generator=gen).bfloat16()
@@ -224,7 +225,8 @@ def test_remap_takes_the_rows_the_core_names():
                                hidden_dtype=torch.float32, device=dev)
     hidden = torch.arange(12, dtype=torch.float32, device=dev).view(3, 4)
     state.install((7, 8, 9), (0, 1, 2), torch.tensor([10, 11, 12], device=dev),
-                  torch.tensor([70, 80, 90], device=dev), hidden)
+                  torch.tensor([70, 80, 90], device=dev), hidden,
+                  torch.tensor([1, 0, 3], device=dev))
     def remap(rows, ids, reqs):
         return state.remap(*(np.array(a, np.int64) for a in (rows, ids, reqs)))
 
@@ -233,6 +235,7 @@ def test_remap_takes_the_rows_the_core_names():
     assert state.seq_ids == (9, 7) and state.reqs == (2, 0) and state.batch_size == 2
     assert state.relay_tokens[:2].tolist() == [90, 70]
     assert state.context_lens[:2].tolist() == [12, 10]
+    assert state.resume_num_accepted[:2].tolist() == [3, 1]
     torch.testing.assert_close(state.relay_hidden[:2], hidden[[2, 0]])
     # Out of range, repeated, empty, or naming other requests.
     for rows, ids in (([2], [9]), ([0, 0], [9, 9]), ([], []), ([1, 0], [9, 7])):

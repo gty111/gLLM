@@ -103,6 +103,9 @@ Key accessors in `parallel_state.py`: `is_dp_attn()` (`_DP_SIZE > 1`), `get_dp_s
 
 - **Frontend → replica (round-robin):** `LLM._send_ipc_package_dp` sends each new
   sequence to exactly one DP replica (`request_socket_dp{d}`), advancing `_dp_rr`.
+  A client can choose the replica with the `X-data-parallel-rank: d` header, e.g. to
+  send a conversation back to the one that caches its prefix; a rank that does not
+  exist is refused with a 400.
   That replica owns the seq's KV for its whole lifetime. Aborts are *broadcast* to
   all replicas (a replica that doesn't own the id ignores it).
 - **Driver → TP peers:** only each replica's `tp_rank == 0` polls the frontend

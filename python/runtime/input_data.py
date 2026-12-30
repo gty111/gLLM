@@ -175,22 +175,13 @@ class InputData:
             self.ssm_snapshot_dst_idx = torch.empty(
                 max_running_seqs, dtype=torch.long, device=device
             )
-            # MTP verify 2D block table: static GPU buffers let the verify
-            # forward run inside a CUDA graph (the values are
-            # refilled via ``copy_to_input_buffer`` before each replay; the
-            # buffer address stays fixed across capture/replay). Width is
-            # ``1 + speculative_num_draft_tokens`` (rolling col + k checkpoint cols); 0 when MTP off.
-            speculative_num_draft_tokens = getattr(memory_manager, "speculative_num_draft_tokens", 0) or 0
-            self._mtp_bt_width = 1 + speculative_num_draft_tokens
-            if speculative_num_draft_tokens > 0:
-                self.ssm_block_table_2d = torch.zeros(
-                    (max_running_seqs, self._mtp_bt_width),
-                    dtype=torch.int32,
-                    device=device,
-                )
-                self.ssm_num_accepted = torch.ones(
-                    max_running_seqs, dtype=torch.int32, device=device
-                )
+            # Speculative rows: the window slot of each, the tokens it keeps
+            # of its last window (0: none, its state block is up to date),
+            # and what ``begin_windows`` settles from them. Static buffers, as
+            # captured verify graphs read them.
+            if getattr(memory_manager, "speculative_num_draft_tokens", 0):
+                self.ssm_windows, self.ssm_accepted, self.ssm_ring_start, self.ssm_ring_live = (
+                    torch.zeros((4, max_running_seqs), dtype=torch.int32, device=device).unbind(0))
 
         if self.use_mla:
             self.workspace = torch.empty(
@@ -246,7 +237,7 @@ class InputData:
         whole prompt of each length in ``prefills``.
 
         Every row reads and writes the page table's dummy row, which maps the
-        reserved dummy page, and the padding state block 0. Any other page
+        reserved dummy page, and the padding state slots. Any other page
         belongs to a live request or, at start-up, to another cache."""
         mm = self.memory_manager
         tables = mm._device_page_tables
@@ -254,11 +245,11 @@ class InputData:
             tables.set_dummy_page(mm.dummy_page)
         self._stage_unplanned(padding_step(
             decodes, width, list(prefills), row=tables.dummy_row, page_size=mm.page_size,
-            max_pages=tables.table.shape[1], state_width=self.state_width()))
+            max_pages=tables.table.shape[1], state=list(mm.dummy_state)))
 
     def stage_draft_rows(self, ctx: List[int], plan):
         """Stage one token per context in ``ctx``, on the leading rows'
-        pages and state blocks of the engine core's ``plan``. The ids are
+        pages and state slots of the engine core's ``plan``. The ids are
         placeholders: the draft head takes its token directly."""
         n = len(ctx)
         meta, state = plan.meta[:n], plan.state
@@ -274,13 +265,6 @@ class InputData:
         verify = plan.num_decode if plan.decode_width > 1 else 0
         self.stage_plan((), plan, staging.upload(plan, torch.cuda.current_stream()),
                         num_decodes=plan.num_decode - verify, num_mtp_verify_rows=verify)
-
-    def state_width(self) -> int:
-        """Recurrent-state blocks per row: the committed block, plus one per
-        draft token with speculative decoding; 0 without recurrent state."""
-        if self.use_ssm_cache:
-            return 1 + (getattr(self.memory_manager, "speculative_num_draft_tokens", 0) or 0)
-        return 1 if self.use_recurrent_state else 0
 
     def stage_plan(
         self, seqs: List[Request], step, device, *, num_decodes: int,
@@ -399,19 +383,6 @@ class InputData:
         self._ssm_snapshot_valid_rows = tuple(rows.tolist())
         self._ssm_checkpoints_cpu = None if checkpoints is None else torch.from_numpy(checkpoints)
 
-        # Spec-decode 2D block table for hybrid MTP: each row's ``1+k`` state
-        # blocks, which the engine core keeps with the committed state first.
-        # The GDN verify kernel writes each verify token's post-state to its
-        # column and reads the resume state from column ``num_accepted-1``
-        # (1 for a staged row). Without speculation the scalar
-        # ``recurrent_state_slot_per_seq`` is all there is.
-        if state is not None and state.shape[1] > 1:
-            self.ssm_block_table_2d_cpu = torch.from_numpy(state.astype(np.int32))
-            self.ssm_num_accepted_cpu = torch.ones(step.num_rows, dtype=torch.int32)
-        else:
-            self.ssm_block_table_2d_cpu = None
-            self.ssm_num_accepted_cpu = None
-
     def copy_to_input_buffer(self):
         """Write the staged step into the device buffers, in the current
         stream's order."""
@@ -448,14 +419,9 @@ class InputData:
                 self.ssm_snapshot_dst_idx[:n_snapshot].copy_(
                     self.ssm_snapshot_dst_idx_cpu, non_blocking=True
                 )
-            # MTP verify 2D block table + accepted-count into the static GPU
-            # buffers (present only when MTP is on). Refilled every step so a
-            # captured verify graph replays against the same buffer address.
-            bt2d_cpu = getattr(self, "ssm_block_table_2d_cpu", None)
-            if bt2d_cpu is not None and hasattr(self, "ssm_block_table_2d"):
-                r, w = bt2d_cpu.shape
-                self.ssm_block_table_2d[:r, :w].copy_(staged.state)
-                self.ssm_num_accepted[:r].fill_(1)
+            if hasattr(self, "ssm_windows"):
+                self.ssm_windows[:n_seqs].copy_(staged.state[:, 1])
+                self.ssm_accepted[:n_seqs].copy_(staged.meta[:, RowField.NUM_ACCEPTED])
 
         if self.use_mla:
             self._set_mla_metadata()
@@ -547,11 +513,6 @@ class InputData:
                 shapes["ssm_snapshot_dst_idx_cpu"] = _e(
                     0, dtype=torch.long
                 )
-                if hasattr(self, "ssm_block_table_2d"):
-                    shapes["ssm_block_table_2d_cpu"] = _e(
-                        num_rows, self._mtp_bt_width, dtype=torch.int32
-                    )
-                    shapes["ssm_num_accepted_cpu"] = _e(num_rows, dtype=torch.int32)
             cache[key] = shapes
         for name, tensor in shapes.items():
             setattr(self, name, tensor)
@@ -648,26 +609,15 @@ class InputData:
     def get_has_initial_state_per_seq(self):
         return self.has_initial_state_per_seq[: self.has_initial_state_per_seq_cpu.shape[0]]
 
-    def get_ssm_block_table_2d(self):
-        """Per-seq ``[nseq, 1+k]`` SSM state block table (int32 GPU), or None
-        when the batch has no MTP block-table seqs. Returns a slice of the
-        STATIC GPU buffer (filled by ``copy_to_input_buffer``) so the verify
-        forward is CUDA-graph-capturable -- the address is fixed across replays.
-        """
-        cpu = getattr(self, "ssm_block_table_2d_cpu", None)
-        if cpu is None or not hasattr(self, "ssm_block_table_2d"):
-            return None
-        r, w = cpu.shape
-        return self.ssm_block_table_2d[:r, :w]
+    def get_window_rows(self, num_rows: int, row_count=None):
+        """The leading ``num_rows`` speculative rows' state and window slots,
+        a :class:`~gllm.layers.ops.fla.gdn_window.WindowRows`."""
+        from gllm.layers.ops.fla.gdn_window import WindowRows
 
-    def get_ssm_num_accepted(self):
-        """Per-seq accepted-token count (int32 GPU) selecting the resume column
-        (``num_accepted-1``), or None when no MTP block-table seqs. Slice of the
-        static GPU buffer (graph-capturable)."""
-        cpu = getattr(self, "ssm_num_accepted_cpu", None)
-        if cpu is None or not hasattr(self, "ssm_num_accepted"):
-            return None
-        return self.ssm_num_accepted[: cpu.shape[0]]
+        n = num_rows
+        return WindowRows(
+            self.recurrent_state_slot_per_seq[:n], self.ssm_windows[:n], self.ssm_accepted[:n],
+            self.ssm_ring_start[:n], self.ssm_ring_live[:n], row_count)
 
     def get_ssm_snapshot_write_slot_per_seq(self):
         """Per-seq snapshot arena slot to write at end of forward (-1=skip).

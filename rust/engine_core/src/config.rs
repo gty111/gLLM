@@ -38,6 +38,9 @@ pub struct StateConfig {
     pub kind: StateKind,
     /// Arena pages one state block spans.
     pub span: usize,
+    /// Arena pages a request's speculative window spans (0: the runner does
+    /// not speculate, or keeps none).
+    pub window_span: usize,
     /// Prefix snapshots are taken only at multiples of this many KV pages.
     /// Used only with a prefix cache.
     pub snapshot_stride: usize,

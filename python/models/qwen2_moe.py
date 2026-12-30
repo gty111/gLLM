@@ -12,6 +12,7 @@ from gllm.distributed.parallel_state import (
 )
 
 from gllm.layers.moe import FusedMoE, SharedExpertRunner, determine_expert_map
+from gllm.layers.ops.gated_add import sigmoid_gated_add
 
 from .qwen2 import (
     Qwen2Attention,
@@ -98,15 +99,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     hidden_states=hidden_states, router_logits=router_logits
                 )
 
-            final_hidden_states, (shared_output, shared_gate) = self.shared_expert_runner.run(
-                hidden_states, routed_forward, lambda: self._shared_branch(hidden_states)
+            final_hidden_states, shared_output = self.shared_expert_runner.run(
+                hidden_states, routed_forward, lambda: self.shared_expert(hidden_states)
             )
-            if shared_gate is None:
+            if self.shared_expert_gate is None:
                 final_hidden_states = final_hidden_states + shared_output
             else:
-                # One pass applies the gate and adds the shared branch.
-                final_hidden_states = torch.addcmul(
-                    final_hidden_states, shared_gate, shared_output
+                # One kernel computes the gate, applies it and adds the branch.
+                final_hidden_states = sigmoid_gated_add(
+                    final_hidden_states, shared_output, hidden_states,
+                    self.shared_expert_gate.weight,
                 )
         else:
             router_logits = self.gate(hidden_states)
@@ -142,18 +144,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         return self.shared_expert_runner.run(hidden_states, routed_forward, shared_forward)
 
-    def _shared_branch(self, hidden_states: torch.Tensor):
-        """Shared expert output and its per-token sigmoid gate (or ``None``)."""
-        shared_output = self.shared_expert(hidden_states)
-        if self.shared_expert_gate is None:
-            return shared_output, None
-        return shared_output, F.sigmoid(self.shared_expert_gate(hidden_states))
-
     def _shared_output(self, hidden_states: torch.Tensor):
+        """The gated shared expert output, or ``None`` without one."""
         if self.shared_expert is None:
             return None
-        shared_output, gate = self._shared_branch(hidden_states)
-        return shared_output if gate is None else gate * shared_output
+        shared_output = self.shared_expert(hidden_states)
+        if self.shared_expert_gate is None:
+            return shared_output
+        return F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
 
     def _forward_dp_ep(self, hidden_states: torch.Tensor, orig_shape):
         """DP-attention + Expert-Parallel MoE (``EP = DP x TP``).

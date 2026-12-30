@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from gllm.runtime.cache_arena import CacheArena, page_grid
+from gllm.runtime.cache_segments import SSMSegment
 from gllm.runtime.core_plan import HEADER, VERSION, DeviceStep, Plan, shared_host_plan_staging
 from gllm.runtime.input_data import InputData, sample_flags
 
@@ -37,7 +38,7 @@ def pack_sampling(seqs, vocab_size):
 
 class RowLayout(NamedTuple):
     """Where a step's rows live: each row's device page-table row and page
-    count, and its recurrent-state blocks (``[n, w]``, or ``None``)."""
+    count, and its recurrent-state slots (``[n, w]``, or ``None``)."""
 
     table: np.ndarray
     pages: np.ndarray
@@ -51,12 +52,13 @@ def _halves(x):
 
 
 def encode_rows(ctx, ids, layout, sampling, *, num_decode=0, decode_width=1, snapshots=None,
-                req=None, seq=None):
+                req=None, seq=None, accepted=None):
     """The words of a staged step (``BatchPlan::encode`` in
     ``rust/engine_core/src/plan.rs``) of rows that sample nothing: ``ids[i]``
     after ``ctx[i]`` cached tokens, the leading ``num_decode`` rows verify
     rows if ``decode_width`` is above 1. ``snapshots`` is ``(blocks, ends)``:
-    per row the snapshot block (-1 for none) and the position it is taken at."""
+    per row the snapshot block (-1 for none) and the position it is taken at;
+    ``accepted`` the tokens each row keeps of its window (0 by default)."""
     n = len(ctx)
     ctx = np.asarray(ctx, dtype=np.int64)
     qlen = np.asarray([len(row) for row in ids], dtype=np.int64)
@@ -70,12 +72,13 @@ def encode_rows(ctx, ids, layout, sampling, *, num_decode=0, decode_width=1, sna
     starts = np.concatenate([[0], np.cumsum(qlen)])
     blocks, ends = ([], []) if snapshots is None else snapshots
     zero, none = np.zeros(n, dtype=np.int64), np.full(n, -1, dtype=np.int64)
+    accepted = zero if accepted is None else np.asarray(accepted, dtype=np.int64)
 
     header = np.zeros(HEADER, dtype=np.int64)
     header[[0, 2, 3, 5, 6, 7, 8, 12, 14, 15]] = [
         VERSION, num_decode, decode_width, n, len(tokens), 1, len(flat), len(blocks), n, state.shape[1]]
     meta = np.stack([ctx, qlen, starts[:-1], np.asarray(layout.table, dtype=np.int64), pages,
-                     np.where(verify, flat[starts[:-1]], 0), zero, verify], axis=1)
+                     np.where(verify, flat[starts[:-1]], 0), zero, accepted], axis=1)
     lens = np.concatenate([ctx, qlen, pages, ctx + qlen, starts,
                            [(ctx + qlen).max(), qlen.max(), max(pages.max(), 1)]])
     device = [req + 1, meta, flat, starts, _halves(sampling), state]
@@ -111,26 +114,19 @@ def sample_rows(seqs, vocab_size=1 << 16, reqs=None):
     )
 
 
-def recorded_state(seqs, width):
-    """``[n, width]`` recurrent-state blocks that tests record on their
-    sequences (``state_blocks``, or the single ``state_slot``), as the
-    engine core's plan would name them; padding block 0 where none is
-    recorded. ``None`` when ``width`` is 0."""
-    if not width:
+def recorded_state(seqs, dummy_state):
+    """``[n, width]`` recurrent-state slots that tests record on their
+    sequences (``state_slots``, from :func:`take_state`), as the engine
+    core's plan would name them; the padding ones where none are recorded.
+    ``None`` without recurrent state."""
+    if not dummy_state:
         return None
-    state = np.zeros((len(seqs), width), dtype=np.int64)
-    for i, seq in enumerate(seqs):
-        blocks = getattr(seq, "state_blocks", None)
-        if blocks is not None and len(blocks) == width:
-            state[i] = blocks
-        else:
-            state[i, 0] = getattr(seq, "state_slot", None) or 0
-    return state
+    return np.asarray([getattr(s, "state_slots", None) or dummy_state for s in seqs], dtype=np.int64)
 
 
 def recorded_layout(data, seqs) -> RowLayout:
     """The rows of ``seqs`` as an engine core would lay them out, from the
-    pages (``page_table``) and state blocks tests record on their sequences:
+    pages (``page_table``) and state slots tests record on their sequences:
     row ``i`` of the device page table holds row ``i``'s pages."""
     tables = data.memory_manager._device_page_tables
     pages = np.asarray([len(s.page_table) for s in seqs], dtype=np.int64)
@@ -139,7 +135,7 @@ def recorded_layout(data, seqs) -> RowLayout:
             tables.table[i, :len(seq.page_table)] = torch.tensor(
                 seq.page_table, dtype=torch.int32)
     return RowLayout(np.arange(len(seqs), dtype=np.int64), pages,
-                     recorded_state(seqs, data.state_width()))
+                     recorded_state(seqs, data.memory_manager.dummy_state))
 
 
 def recorded_rows(seqs):
@@ -156,7 +152,8 @@ def recorded_rows(seqs):
     return ctx, ids
 
 
-def stage_rows(data, seqs, rows, layout, *, num_decodes=0, num_mtp_verify_rows=0, snapshots=None):
+def stage_rows(data, seqs, rows, layout, *, num_decodes=0, num_mtp_verify_rows=0, snapshots=None,
+               accepted=None):
     """Stage ``rows`` (``(ctx, ids)``) of ``seqs`` in ``data``, as if the
     engine core had planned them at ``layout``."""
     mm = data.memory_manager
@@ -164,13 +161,13 @@ def stage_rows(data, seqs, rows, layout, *, num_decodes=0, num_mtp_verify_rows=0
     width = len(rows[1][0]) if num_mtp_verify_rows else 1
     plan = staging.load(encode_rows(
         *rows, layout, pack_sampling(seqs, mm.vocab_size), num_decode=num_mtp_verify_rows or num_decodes,
-        decode_width=width, snapshots=snapshots).tobytes())
+        decode_width=width, snapshots=snapshots, accepted=accepted).tobytes())
     data.stage_plan(seqs, plan, staging.upload(plan, torch.cuda.current_stream()),
                     num_decodes=num_decodes, num_mtp_verify_rows=num_mtp_verify_rows)
 
 
 class RecordedInputData(InputData):
-    """Stages the spans, pages and state blocks the test recorded on each
+    """Stages the spans, pages and state slots the test recorded on each
     sequence, for tests that drive the runner without an engine core."""
 
     def stage_sequences(self, seqs, rows=None, *, layout=None, **kwargs):
@@ -191,7 +188,7 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
     request slots. Page-table rows are 0."""
     n = len(seqs)
     ctx = [len(s.token_ids) - 1 for s in seqs] if ctx is None else list(ctx)
-    blocks = [getattr(s, "state_blocks", None) for s in seqs]
+    blocks = [getattr(s, "state_slots", None) for s in seqs]
     state = (np.asarray(blocks, dtype=np.int64)
              if blocks and all(b is not None for b in blocks) else np.zeros((n, 0), dtype=np.int64))
     plan = Plan(None, encode_rows(
@@ -260,6 +257,30 @@ def return_blocks(segment, blocks, *, snapshot: bool = False) -> None:
     if blocks:
         segment.reset_blocks(blocks)
         _give_back(segment.snapshot_cache if snapshot else segment.cache, blocks)
+
+
+def install_ssm(manager, arena, caches) -> None:
+    """Give ``manager`` the recurrent state of ``arena``'s caches, as its
+    ``init`` does."""
+    manager.cache_arena = arena
+    manager.dummy_state = tuple(arena.grid.dummy_state)
+    manager.ssm_segment = SSMSegment(
+        manager.ssm_cache_config, state_cache=caches["ssm_state"],
+        snapshot_cache=caches["ssm_snapshot"], window_cache=caches.get("ssm_window"))
+
+
+def take_state(segment) -> list:
+    """Claim a request's recurrent-state slots: a block, reset, and a window
+    when the runner speculates."""
+    slots = take_blocks(segment, 1)
+    return slots if segment.window_cache is None else slots + _take(segment.window_cache, 1)
+
+
+def return_state(segment, slots) -> None:
+    return_blocks(segment, slots[:1])
+    if slots[1:]:
+        segment.reset_windows(slots[1:])
+        _give_back(segment.window_cache, slots[1:])
 
 
 def arena_for(layouts, size: int, *, device="cpu", fill=torch.zeros):

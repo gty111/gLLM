@@ -13,9 +13,11 @@ the accepted drafts plus a bonus token. Draft tokens are written into the
 KV cache like any input, so the scheduler must have reserved their pages.
 
 A hybrid model also folds every input token into a recurrent state held in
-the request's working block, and a row may copy its final state into a
-prefix snapshot. A verify row leaves a checkpoint per input in its blocks
-and keeps the accepted one. State blocks and KV pages share one arena, so
+the request's state block, and a row may copy its final state into a
+prefix snapshot. A verify row leaves its inputs in the request's window; the
+next one, or a commit, adds those that were accepted to the state, so the
+plan must name how many unless the device knows. State blocks, windows and KV
+pages share one arena, so
 writing either clobbers whatever else occupied those arena pages; every row
 checks that its state matches the context it reads back. Attention reads
 whole pages and masks the unwritten slots arithmetically, so a KV page
@@ -57,9 +59,13 @@ def collect_lag(pp):
     """Launches a step stays uncollected: the runner's ``overlap_depth``."""
     return 1 if pp == 1 else pp + 2
 
-# Arena pages per KV page, per recurrent-state block and per media slot.
+# Arena pages per KV page, per recurrent-state block, per speculative window
+# and per media slot.
 KV_SPAN = 1
 STATE_SPAN = 3
+WINDOW_SPAN = 2
+# Inputs a window holds beside the last step's before the state takes them.
+RING = 5
 MM_SPAN = 1
 S0 = 1
 # An unwritten KV slot over arena pages that last held a nonzero state.
@@ -204,16 +210,21 @@ class Gpu:
     state, then sample.
 
     ``rows`` are ``(key, ctx, qlen, inputs, page_table, samples, verify,
-    blocks, snapshot, snapshot_end)``. ``inputs`` is None when the first
-    input is the device's last token. ``blocks`` are the request's working
-    state blocks (empty without recurrent state); ``snapshot`` receives the
-    state at length ``snapshot_end`` unless it is -1. ``ops`` are ``(src, dst)`` restores, or resets
-    when ``src`` is -1. Returns the committed tokens of each row.
+    blocks, snapshot, snapshot_end, accepted)``. ``inputs`` is None when the
+    first input is the device's last token. ``blocks`` are the request's state
+    block and window (empty without recurrent state); ``snapshot`` receives the
+    state at length ``snapshot_end`` unless it is -1; ``accepted`` is how much
+    of its window a verify row keeps, None when only the device knows. ``ops``
+    are a plan's state ops. Returns the committed tokens of each row.
     """
 
     def __init__(self):
         self.kv: Dict[int, List[Optional[int]]] = {}
         self.state: Dict[int, int] = {}
+        # Window slot -> (inputs the state lags by, the last step's inputs).
+        self.windows: Dict[int, tuple] = {}
+        # Inputs each request's last step kept of its window.
+        self.kept: Dict[object, int] = {}
         self.pos: Dict[object, int] = {}
         self.last: Dict[object, int] = {}
         self.cohort: tuple = ()
@@ -230,6 +241,13 @@ class Gpu:
             dirty |= self.mm.pop(slot, None) is not None
         return dirty
 
+    def _clobber_windows(self, lo, hi) -> bool:
+        """As :meth:`_clobber_mm`, for windows."""
+        dirty = False
+        for slot in range(lo // WINDOW_SPAN, (hi - 1) // WINDOW_SPAN + 1):
+            dirty |= self.windows.pop(slot, None) is not None
+        return dirty
+
     def zero_mm(self, slots):
         """Zero media slots. Their pages held only media rows since the
         encoder wrote them, so nothing written since may lie under them:
@@ -241,6 +259,8 @@ class Gpu:
                 assert page not in self.kv, f"zeroing media slot {slot} wipes kv page {page}"
             for blk in range(lo // STATE_SPAN, (hi - 1) // STATE_SPAN + 1):
                 assert blk not in self.state, f"zeroing media slot {slot} wipes state block {blk}"
+            for w in range(lo // WINDOW_SPAN, (hi - 1) // WINDOW_SPAN + 1):
+                assert w not in self.windows, f"zeroing media slot {slot} wipes window {w}"
 
     def write_mm(self, slots, rows, per_slot):
         for k, slot in enumerate(slots):
@@ -249,6 +269,7 @@ class Gpu:
                 self.kv.pop(page, None)
             for blk in range(lo // STATE_SPAN, (hi - 1) // STATE_SPAN + 1):
                 self.state.pop(blk, None)
+            self._clobber_windows(lo, hi)
             self.mm[slot] = rows[k * per_slot:(k + 1) * per_slot]
 
     def read_mm(self, slots, j, per_slot):
@@ -268,7 +289,7 @@ class Gpu:
         if page not in self.kv:
             # The page's arena pages may have held a state block.
             lo, hi = page * KV_SPAN, (page + 1) * KV_SPAN
-            dirty = self._clobber_mm(lo, hi)
+            dirty = self._clobber_mm(lo, hi) | self._clobber_windows(lo, hi)
             for blk in range(lo // STATE_SPAN, (hi - 1) // STATE_SPAN + 1):
                 dirty |= self.state.pop(blk, 0) != 0
             self.kv[page] = [POISON if dirty else None] * PAGE_SIZE
@@ -279,7 +300,28 @@ class Gpu:
         for page in range(lo // KV_SPAN, (hi - 1) // KV_SPAN + 1):
             self.kv.pop(page, None)
         self._clobber_mm(lo, hi)
+        self._clobber_windows(lo, hi)
         self.state[blk] = value
+
+    def _set_window(self, slot, value):
+        """``value`` None zeroes the slot."""
+        lo, hi = slot * WINDOW_SPAN, (slot + 1) * WINDOW_SPAN
+        for page in range(lo // KV_SPAN, (hi - 1) // KV_SPAN + 1):
+            self.kv.pop(page, None)
+        for blk in range(lo // STATE_SPAN, (hi - 1) // STATE_SPAN + 1):
+            self.state.pop(blk, None)
+        self._clobber_mm(lo, hi)
+        self.windows.pop(slot, None)
+        if value is not None:
+            self.windows[slot] = value
+
+    def _live(self, window, accepted) -> tuple:
+        """The inputs a window holds that count."""
+        if not accepted:
+            return ()
+        ring, last = self.windows[window]
+        assert accepted <= len(last), "more inputs kept than the window has"
+        return ring + last[:accepted]
 
     def _check_state(self, key, blk, table, n):
         got = self.state.get(blk)
@@ -299,15 +341,24 @@ class Gpu:
 
     def apply_ops(self, ops):
         for src, dst in ops:
-            if src < 0:
+            if src == -1:
                 self._set_state(dst, 0)
+            elif src == -2:
+                self._set_window(dst, None)
+            elif src < 0:
+                block, window = dst & 0xFFFFFFFF, dst >> 32
+                s = self.state[block]
+                for tok in self._live(window, -2 - src):
+                    s = fold(s, tok)
+                self._set_state(block, s)
             else:
                 assert src in self.state, f"restore from unwritten snapshot {src}"
                 self._set_state(dst, self.state[src])
 
     def _run(self, rows) -> List[List[int]]:
         staged = []
-        for key, ctx, qlen, inputs, table, samples, verify, blocks, snapshot, snapshot_end in rows:
+        for (key, ctx, qlen, inputs, table, samples, verify, blocks, snapshot, snapshot_end,
+             accepted) in rows:
             if verify:
                 # The plan's context is an upper bound; the device knows
                 # how much the previous step accepted.
@@ -327,17 +378,25 @@ class Gpu:
                 self._write(table, ctx + i, tok)
             posts = []
             if blocks:
-                # Several blocks hold one checkpoint per verify input; a
-                # single block keeps only the accepted state.
-                checkpoints = len(blocks) > 1
-                assert not (verify and checkpoints) or qlen <= len(blocks), \
-                    "verify window has no state block"
-                s = S0 if ctx == 0 else self._check_state(key, blocks[0], table, ctx)
-                for i, tok in enumerate(inputs):
+                if verify and len(blocks) > 1:
+                    if accepted is None:
+                        accepted = self.kept[key]
+                    ring, s = self._live(blocks[1], accepted), self.state[blocks[0]]
+                    base = s
+                    for tok in ring:
+                        s = fold(s, tok)
+                    assert s == fold_all(self._read(table, ctx)), \
+                        f"request {key}: stale state in block {blocks[0]} and window {blocks[1]}"
+                    if len(ring) > RING:
+                        base, ring = s, ()
+                        self._set_state(blocks[0], s)
+                    self._set_window(blocks[1], (ring, tuple(inputs)))
+                    assert self.state[blocks[0]] == base
+                else:
+                    s = S0 if ctx == 0 else self._check_state(key, blocks[0], table, ctx)
+                for tok in inputs:
                     s = fold(s, tok)
                     posts.append(s)
-                    if verify and checkpoints:
-                        self._set_state(blocks[i], s)
                 if not verify:
                     self._set_state(blocks[0], s)
                 if snapshot >= 0:
@@ -357,12 +416,10 @@ class Gpu:
                     committed.append(model(self._attend(table, n + i)))
             self.pos[key] = n - 1 + len(committed)
             self.last[key] = committed[-1]
-            if verify and blocks:
-                # Keep the state after the last accepted input.
-                na = len(committed) - 1
-                if len(blocks) > 1:
-                    assert self.state[blocks[na]] == posts[na]
-                self._set_state(blocks[0], posts[na])
+            self.kept[key] = len(committed) if verify else 0
+            if verify and len(blocks) == 1:
+                # A runner without windows keeps the accepted state.
+                self._set_state(blocks[0], posts[len(committed) - 1])
             out.append(committed)
         verified = tuple(r[0] for r in rows if r[6])
         if verified:
@@ -611,7 +668,8 @@ class RustDriver:
         hybrid = {}
         if state is not None:
             hybrid = dict(kv_span=KV_SPAN, state_span=STATE_SPAN, snapshot_stride=state,
-                          state_kind=state_kind)
+                          state_kind=state_kind,
+                          window_span=WINDOW_SPAN if spec_k and state_kind == "ssm" else 0)
         self.embed = Embedder()
         self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
                                schedule_method=method, spec_k=spec_k,
@@ -728,7 +786,7 @@ class RustDriver:
             assert meta[i][:5] == [plan["ctx"][i], qlen, start, rows[i], len(self.tables[r])]
             # Anchor token and accepted count only on verify rows (a chained
             # row's anchor is 0: only the device holds it); no mrope delta.
-            assert meta[i][6] == 0 and meta[i][7] == int(i < verify)
+            assert meta[i][6] == 0 and (meta[i][7] == 0 or i < verify and not plan["chain"])
             assert meta[i][5] >= 0 and (i < verify or meta[i][5] == 0)
             start += qlen
             if i < verify and self.ahead:
@@ -804,8 +862,10 @@ class RustDriver:
         verify = plan["num_decode"] if plan["decode_width"] > 1 else 0
         self.spec_steps += verify > 0
         ids = np.frombuffer(plan["staged"][1], dtype=np.int64).tolist()
-        # Each row's working state blocks, as the plan names them.
+        # Each row's state block and window, as the plan names them, and what
+        # it keeps of the window.
         state = None if plan.state is None else plan.state.tolist()
+        accepted = plan.meta[:, 7].tolist()
         rows, at = [], 0
         for i, r in enumerate(plan["req"]):
             ctx, qlen = plan["ctx"][i], plan["qlen"][i]
@@ -822,7 +882,8 @@ class RustDriver:
             snapshot_end = plan["snapshot_end"][i] if plan["snapshot"] else 0
             rows.append((self.seq_of[r], ctx, qlen, inputs, list(self.tables[r]),
                          plan["samples"][i], i < verify,
-                         () if state is None else tuple(state[i]), snapshot, snapshot_end))
+                         () if state is None else tuple(state[i]), snapshot, snapshot_end,
+                         None if plan["chain"] else accepted[i]))
         self.trace.plans.append(_plan_record(rows, ops))
         assert plan["step"] not in self.results
         self.results[plan["step"]] = out = self.gpu._run(rows)

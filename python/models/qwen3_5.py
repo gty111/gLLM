@@ -75,15 +75,16 @@ from gllm.layers.linear import (
 )
 from gllm.layers.ops.fla import (
     RMSNormGated,
+    begin_windows,
     chunk_gated_delta_rule,
     fused_gdn_gating,
     fused_recurrent_gated_delta_rule_packed_decode,
-    fused_recurrent_gdn_spec,
+    gdn_window,
 )
 from gllm.layers.ops.mamba import (
     causal_conv1d_fn,
     causal_conv1d_update,
-    causal_conv1d_update_paged,
+    causal_conv1d_update_window,
 )
 from gllm.layers.ops.mtp_embed_norm import (
     fused_mtp_embed_hidden_gemma_norm,
@@ -434,118 +435,47 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         """All-decode batches have exactly one query token per row."""
         return getattr(input_data, "max_query_len", 1) == 1
 
-    def _verify_conv(
-        self,
-        input_data: InputData,
-        mixed_qkv: torch.Tensor,
-        conv_state: torch.Tensor,
-        conv_weights: torch.Tensor,
-        block_table_2d: torch.Tensor,
-        num_accepted: torch.Tensor,
-        nseq: int,
-        qlen: int,
-    ) -> torch.Tensor:
-        """Causal conv over the verify row and checkpoint it in one kernel.
-
-        The kernel consumes the same 2D block table as the recurrent GDN
-        update: it resumes from column ``num_accepted - 1`` and writes token
-        ``t``'s post-window directly to column ``t``.  Keeping gLLM's narrow
-        per-block window avoids changing the allocator/commit protocol while
-        eliminating the previous gather, wide scratch, intermediate window,
-        and scatter launches.
-        """
-        c_in = mixed_qkv.shape[1]
-        out = causal_conv1d_update_paged(
-            mixed_qkv.view(nseq, qlen, c_in).transpose(1, 2),   # [nseq, dim, T]
-            conv_state,
-            conv_weights,
-            block_table_2d[:, :qlen],
-            num_accepted,
-        )                                                       # [nseq, dim, T]
-        return out.transpose(1, 2)                              # [nseq, T, dim]
-
-    def _forward_mtp_verify(
+    def _forward_verify_rows(
         self,
         input_data: InputData,
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
-        conv_state: torch.Tensor,
-        ssm_state: torch.Tensor,
-        conv_weights: torch.Tensor,
-        cache_indices: torch.Tensor,
+        num_rows: int,
+        *,
+        out: Optional[torch.Tensor] = None,
+        row_count: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """MTP verify GDN forward with 2D block-table checkpointing.
+        """GDN core of ``num_rows`` speculative rows of ``1 + k`` tokens each,
+        ``[tokens, tp_num_v_heads, head_v_dim]``.
 
-        The verify batch is ``nseq`` sequences, each a uniform ``T = 1+k`` query
-        ``[x1, d1..dk]`` over its cached context. Each seq holds a ``[1+k]`` SSM
-        state block table; column 0 holds its committed (pre-x1) rolling state.
-        We run the recurrent GDN kernel token-by-token starting from column 0 and
-        write each token ``t``'s post-state into column ``t`` of the block table
-        (both temporal state and conv window). The entries use the same arena
-        view as rolling state -- no separate intermediate buffer. After
-        sampling, the accept step copies the committed column (``na``) back to
-        column 0 (see ``MtpAsyncBatchState.publish``), so the plain decode/snapshot
-        paths keep reading column 0.
-
-        Returns ``core_attn_out`` shaped ``[nseq*T, tp_num_v_heads, head_v_dim]``.
+        How many of the tokens a row keeps is known only after sampling, so
+        nothing here moves its state past them: the next verify, or the
+        engine core's commit when the request leaves speculation, takes the
+        accepted ones from its window (see ``ops.fla.gdn_window``).
         """
-        block_table_2d = input_data.get_ssm_block_table_2d()  # [nseq, 1+k] int32
-        num_accepted = input_data.get_ssm_num_accepted()       # [nseq] int32
-        assert block_table_2d is not None, "MTP verify needs an SSM block table"
-
-        # Pure verify graphs cover every row. A mixed target forward keeps its
-        # MTP rows as a contiguous prefix and passes only that token prefix into
-        # this helper; slice the persistent block/accept buffers to the same
-        # request partition.
-        nseq = int(
-            getattr(input_data, "num_mtp_verify_rows", 0)
-            or block_table_2d.shape[0]
+        tokens, channels = mixed_qkv.shape
+        width = tokens // num_rows
+        if tokens != num_rows * width:
+            raise RuntimeError(f"{tokens} tokens do not make {num_rows} uniform verify rows")
+        segment, layer = input_data.memory_manager.ssm_segment, self.ssm_layer_id
+        rows = input_data.get_window_rows(num_rows, row_count)
+        if layer == 0:
+            # Every layer's ring holds the same tokens.
+            begin_windows(rows, segment.cursor, width, segment.delta.shape[3])
+        qkv = causal_conv1d_update_window(
+            mixed_qkv.view(num_rows, width, channels).transpose(1, 2),
+            segment.conv_state[layer],
+            segment.conv_windows[layer],
+            self.conv1d.weight.view(channels, -1),
+            rows,
         )
-        block_table_2d = block_table_2d[:nseq]
-        num_accepted = num_accepted[:nseq]
-        total = mixed_qkv.shape[0]
-        assert total % nseq == 0, (
-            f"MTP verify batch not uniform: {total} tokens / {nseq} seqs"
+        return gdn_window(
+            rows, qkv.transpose(1, 2).reshape(tokens, channels), a, b,
+            self.A_log, self.dt_bias, self._scale,
+            segment.temporal_state[layer], segment.delta[layer], segment.key[layer],
+            segment.decay[layer], out=out,
         )
-        qlen = total // nseq  # == 1 + k
-        c_in = mixed_qkv.shape[1]
-        conv_out = self._verify_conv(
-            input_data, mixed_qkv, conv_state, conv_weights,
-            block_table_2d, num_accepted, nseq, qlen,
-        ).reshape(total, c_in)
-        kd = self.key_dim // get_tp_size()
-        vd = self.value_dim // get_tp_size()
-        qd_, kd_, vd_ = torch.split(conv_out, [kd, kd, vd], dim=-1)
-        # The recurrent kernel accepts token-major strided views, avoiding
-        # three full materializations of the fused QKV projection per layer.
-        # Verify is uniform by construction. Preserve the request dimension so
-        # the recurrent kernel can use its fixed-length path directly instead
-        # of loading two cu-seqlen entries in every program. These remain
-        # strided views of ``conv_out``; no Q/K/V materialization is introduced.
-        q = qd_.reshape(nseq, qlen, self.tp_num_k_heads, self.head_k_dim)
-        k = kd_.reshape(nseq, qlen, self.tp_num_k_heads, self.head_k_dim)
-        v = vd_.reshape(nseq, qlen, self.tp_num_v_heads, self.head_v_dim)
-
-        # Temporal state: recurrent kernel reads column ``num_accepted-1`` and
-        # writes each verify token t's post-state into column t (in the shared
-        # ``ssm_state`` arena view, addressed by the 2D block table).
-        core_attn_out = fused_recurrent_gdn_spec(
-            A_log=self.A_log,
-            a=a,
-            b=b,
-            dt_bias=self.dt_bias,
-            q=q,
-            k=k,
-            v=v,
-            scale=self._scale,
-            state_source=ssm_state,
-            ssm_state_indices=block_table_2d,
-            num_accepted_tokens=num_accepted,
-            cu_seqlens=None,
-            use_qk_l2norm_in_kernel=True,
-        )
-        return core_attn_out.reshape(total, self.tp_num_v_heads, self.head_v_dim)
 
     def _forward_prefill_rows(
         self,
@@ -834,34 +764,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 row_count=metadata.verify_count,
             )
         elif rows:
-            width = metadata.width
-            tokens = rows * width
-            block_table = input_data.ssm_block_table_2d[:rows, :width]
-            num_accepted = input_data.ssm_num_accepted[:rows]
-            verify_out = causal_conv1d_update_paged(
-                mixed_qkv[:tokens].view(rows, width, c_in).transpose(1, 2),
-                conv_state,
-                conv_weights,
-                block_table,
-                num_accepted,
-                row_count=metadata.verify_count,
-            ).transpose(1, 2).reshape(tokens, c_in)
-            q, k, v = torch.split(verify_out, [kd, kd, vd], dim=-1)
-            fused_recurrent_gdn_spec(
-                A_log=self.A_log,
-                a=a[:tokens],
-                b=b[:tokens],
-                dt_bias=self.dt_bias,
-                q=q.reshape(rows, width, self.tp_num_k_heads, self.head_k_dim),
-                k=k.reshape(rows, width, self.tp_num_k_heads, self.head_k_dim),
-                v=v.reshape(rows, width, self.tp_num_v_heads, self.head_v_dim),
-                scale=self._scale,
-                state_source=ssm_state,
-                ssm_state_indices=block_table,
-                num_accepted_tokens=num_accepted,
-                use_qk_l2norm_in_kernel=True,
-                out=out[:tokens],
-                row_count=metadata.verify_count,
+            tokens = rows * metadata.width
+            self._forward_verify_rows(
+                input_data, mixed_qkv[:tokens], a[:tokens], b[:tokens], rows,
+                out=out[:tokens], row_count=metadata.verify_count,
             )
         return out
 
@@ -892,7 +798,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # graph that prefix is the whole batch; in a mixed target forward
             # it is followed by ordinary ragged prefill rows. Attention handles
             # both as cached-context prefill, while GDN partitions them here so
-            # only the speculative rows write checkpoint columns.
+            # only the speculative rows write their windows.
             if getattr(input_data, "is_mtp_verify", False):
                 num_mtp_tokens = seq_len
             else:
@@ -905,15 +811,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     f"invalid mixed MTP token prefix {num_mtp_tokens}/{seq_len}"
                 )
 
-            core_mtp = self._forward_mtp_verify(
-                input_data,
-                mixed_qkv[:num_mtp_tokens],
-                a[:num_mtp_tokens],
-                b[:num_mtp_tokens],
-                conv_state,
-                ssm_state,
-                conv_weights,
-                cache_indices[:num_mtp_rows],
+            core_mtp = self._forward_verify_rows(
+                input_data, mixed_qkv[:num_mtp_tokens],
+                a[:num_mtp_tokens], b[:num_mtp_tokens], num_mtp_rows,
             )
             if out is not None:
                 out[:num_mtp_tokens].copy_(core_mtp)
@@ -1148,6 +1048,23 @@ class Qwen3_5FullAttention(nn.Module):
             attn_out = _apply_strided_attention_output_gate(attn_out, gate)
         return self.o_proj(attn_out)
 
+    def write_kv(self, input_data: InputData, hidden_states: torch.Tensor) -> None:
+        """:meth:`forward` for its cache writes alone: no attention is run."""
+        runtime = PiecewiseRuntime.current()
+        if runtime is None:
+            positions, slots = input_data.get_position(), input_data.get_slot_mapping()
+        else:
+            layout = getattr(runtime, "mixed_graph", None)
+            if layout is None or not layout.attention:
+                # The core runs between graph segments, which carry its output.
+                self.forward_piecewise(input_data, hidden_states)
+                return
+            rows = hidden_states.shape[0]
+            positions, slots = layout.positions(input_data, rows), input_data.slot_mapping[:rows]
+        q, k, v, _ = self._project(hidden_states)
+        _, k = self.rotary_emb(positions, q, k)
+        self.attn.store(k, v, input_data, slots)
+
     def _project(self, hidden_states):
         """Graph-safe part before the attention core: qkv, q/k norm, gate."""
         qkv = self.qkv_proj(hidden_states)
@@ -1286,8 +1203,8 @@ class Qwen3_5DecoderLayer(nn.Module):
         *,
         cache_only: bool = False,
     ):
-        """``cache_only`` stops after the attention, which writes the layer's
-        only state, for a caller that does not read the output."""
+        """``cache_only`` stops once the layer's state is written, for a
+        caller that does not read the output."""
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -1296,6 +1213,9 @@ class Qwen3_5DecoderLayer(nn.Module):
                 hidden_states, residual, self.input_layernorm, self._fuse_input
             )
 
+        if cache_only and self.self_attn is not None:
+            self.self_attn.write_kv(input_data, hidden_states)
+            return None
         if PiecewiseRuntime.current() is not None:
             # Only the dynamic core runs between graph segments; projections,
             # norms and gates stay inside the captured regions.
@@ -2003,6 +1923,7 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
             num_layers=self.num_ssm_layers,
             conv_dim=conv_dim_per_partition,
             conv_kernel=config.linear_conv_kernel_dim,
+            num_k_heads=config.linear_num_key_heads // tp_size,
             num_v_heads=config.linear_num_value_heads // tp_size,
             head_v_dim=config.linear_value_head_dim,
             head_k_dim=config.linear_key_head_dim,

@@ -10,8 +10,10 @@ pytestmark = pytest.mark.core
 
 
 def manager(*, pages=40, state=None, speculative_num_draft_tokens=0):
-    # A state block takes three pages, padding included.
+    # A state block takes three pages, padding included, and a window two.
     caches = [("kv_cache", 1024)] + ([("state", 2100)] if state else [])
+    if state == "ssm" and speculative_num_draft_tokens:
+        caches.append(("ssm_window", 1500))
     grid = ArenaGrid([caches], 0, 16)
     grid.pages = pages
     mm = MemoryManager.__new__(MemoryManager)
@@ -25,7 +27,8 @@ def manager(*, pages=40, state=None, speculative_num_draft_tokens=0):
 
 @pytest.mark.parametrize("state,speculative_num_draft_tokens,lookahead,expected", [
     (None, 0, 0, 39 * 16),
-    ("ssm", 3, 3, (40 - 3 - 12 - 1) * 16 - 3),
+    ("ssm", 3, 3, (40 - 2 * (3 + 2) - 1) * 16 - 3),
+    ("ssm", 0, 0, (40 - 2 * 3 - 1) * 16),
     ("dsv4", 0, 3, (40 - 3 - 3 - 1) * 16 - 3),
 ])
 def test_capacity_includes_aligned_states_dummy_slots_and_lookahead(
@@ -38,9 +41,9 @@ def test_capacity_includes_aligned_states_dummy_slots_and_lookahead(
 
 
 def test_recurrent_only_viability_does_not_guarantee_max_context():
-    # Four working states fit; the naive KV-only budget also fits 128 tokens.
+    # The request's state fits; the naive KV-only budget also fits 128 tokens.
     mm = manager(pages=18, state="ssm", speculative_num_draft_tokens=3)
-    with pytest.raises(RuntimeError, match="Reduce --model-max-length to <= 29"):
+    with pytest.raises(RuntimeError, match="Reduce --model-max-length to <= 109"):
         mm.validate_model_max_length(128, mtp_lookahead=3)
 
 

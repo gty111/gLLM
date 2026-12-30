@@ -3,10 +3,10 @@
 from gllm.layers.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
     causal_conv1d_update,
-    causal_conv1d_update_paged,
+    causal_conv1d_update_window,
 )
 __all__ = [
     "causal_conv1d_fn",
     "causal_conv1d_update",
-    "causal_conv1d_update_paged",
+    "causal_conv1d_update_window",
 ]

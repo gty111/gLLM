@@ -5,17 +5,38 @@ use std::collections::HashMap;
 use crate::config::{Config, StateKind};
 use crate::request::{MediaUse, Request};
 use crate::{bail, Result};
-use crate::arena::{ArenaCore, PrefixCore};
+use crate::arena::{dummy_window, ArenaCore, PrefixCore, SnapshotRef};
 use crate::media_slots::{MediaItem, MediaSlots, Settled};
 
 /// A recurrent-state command the runner applies, in order, before the
 /// forward of the plan that carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateOp {
-    /// Zero a freshly allocated working block.
+    /// Zero a state block.
     Reset(u32),
+    /// Zero a speculative window whose request gave it up.
+    ResetWindow(u32),
+    /// Apply the first `accepted` tokens of the request's last speculative
+    /// window, and what the window held before it, to its state.
+    Commit { state: u32, window: u32, accepted: u32 },
     /// Copy a prefix snapshot into a request's working block.
     Restore { src: u32, dst: u32 },
+}
+
+impl StateOp {
+    /// Two words: `(source, target)` of a restore, `(-1, block)` and
+    /// `(-2, window)` of the resets, and `(-2 - accepted, state | window <<
+    /// 32)` of a commit.
+    pub fn words(self) -> (i64, i64) {
+        match self {
+            StateOp::Restore { src, dst } => (src as i64, dst as i64),
+            StateOp::Reset(block) => (-1, block as i64),
+            StateOp::ResetWindow(window) => (-2, window as i64),
+            StateOp::Commit { state, window, accepted } => {
+                (-2 - accepted as i64, state as i64 | (window as i64) << 32)
+            }
+        }
+    }
 }
 
 /// Recurrent-state groups. Working blocks and prefix snapshots use the same
@@ -27,9 +48,14 @@ struct StateGroups {
     span: usize,
     /// Snapshot grid, in tokens.
     stride_tokens: usize,
-    /// Working blocks per request: one, or `1 + k` verify checkpoints.
-    blocks: usize,
+    /// Speculative windows, one per request, of a runner that speculates:
+    /// their group and the padding slot.
+    window: Option<(usize, usize)>,
 }
+
+/// Redundant snapshots a full cache keeps for the next ones to take their
+/// slots. The rest, such as one per chunk of a long prompt, make room for KV.
+const MAX_SUPERSEDED: usize = 8;
 
 /// Working block 0 is the padding target of graph-captured rows.
 const DUMMY_BLOCK: u32 = 0;
@@ -58,7 +84,7 @@ pub type RowMedia = (Vec<(u32, Vec<u32>)>, Vec<Vec<u32>>);
 /// What a media claim found: whether the item was cached (nothing to
 /// write), its slots, and the zeroes and state commands to run before an
 /// encoder may write.
-pub type MediaClaim = (bool, Vec<u32>, Vec<u32>, Vec<(i64, u32)>);
+pub type MediaClaim = (bool, Vec<u32>, Vec<u32>, Vec<(i64, i64)>);
 
 pub struct KvCache {
     arena: ArenaCore,
@@ -95,12 +121,21 @@ impl KvCache {
                 if arena.allocate(working, 1, Some(DUMMY_BLOCK as usize))?.is_none() {
                     bail!("cannot reserve the padding state block");
                 }
+                let window = if s.window_span > 0 {
+                    let (group, dummy) = (arena.register(s.window_span, true)?, dummy_window(s.span, s.window_span));
+                    if arena.allocate(group, 1, Some(dummy))?.is_none() {
+                        bail!("cannot reserve the padding window");
+                    }
+                    Some((group, dummy))
+                } else {
+                    None
+                };
                 Some(StateGroups {
                     working,
                     snapshot,
                     span: s.span,
                     stride_tokens: s.snapshot_stride.max(1) * cfg.page_size,
-                    blocks: if ssm { 1 + cfg.spec_k } else { 1 },
+                    window,
                 })
             }
             None => None,
@@ -134,9 +169,10 @@ impl KvCache {
         self.state.is_some()
     }
 
-    /// Working state blocks per request: 0 without recurrent state.
-    pub fn state_blocks(&self) -> usize {
-        self.state.as_ref().map_or(0, |s| s.blocks)
+    /// Slots of a request's recurrent state: its block and, when the runner
+    /// speculates, its window. 0 without recurrent state.
+    pub fn state_width(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| 1 + s.window.is_some() as usize)
     }
 
     /// Snapshot grid in tokens when prefill chunks should end on it.
@@ -414,10 +450,7 @@ impl KvCache {
                 let zero = std::mem::take(&mut self.mm_zero);
                 let ops = std::mem::take(&mut self.ops)
                     .into_iter()
-                    .map(|op| match op {
-                        StateOp::Reset(block) => (-1, block),
-                        StateOp::Restore { src, dst } => (src as i64, dst),
-                    })
+                    .map(StateOp::words)
                     .collect();
                 let id = self.new_item(MediaItem {
                     key,
@@ -542,12 +575,12 @@ impl KvCache {
         Ok(media + retained.len())
     }
 
-    /// Free the least recently used unpinned snapshot.
+    /// Free a redundant snapshot, or else the least recently used unpinned one.
     fn reclaim_snapshot(&mut self) -> Result<bool> {
         if self.state.as_ref().and_then(|s| s.snapshot).is_none() {
             return Ok(false);
         }
-        let Some(page) = self.prefix.as_ref().and_then(|p| p.oldest_snapshot()) else {
+        let Some(page) = self.prefix.as_mut().and_then(|p| p.take_superseded().or(p.oldest_snapshot())) else {
             return Ok(false);
         };
         self.release_snapshot(page)?;
@@ -617,40 +650,44 @@ impl KvCache {
             None => self.arena.free(self.group, pages)?,
         }
         if let Some(state) = &self.state {
-            let blocks: Vec<usize> = req
-                .state_alloc
-                .drain(..)
-                .filter(|&b| b != DUMMY_BLOCK)
-                .map(|b| b as usize)
-                .collect();
-            if !blocks.is_empty() {
-                // As for snapshots: freed state is zeroed before reuse.
-                self.ops.extend(blocks.iter().map(|&b| StateOp::Reset(b as u32)));
-                self.arena.free(state.working, blocks)?;
+            // As for snapshots: freed state is zeroed before reuse.
+            if let Some(&block) = req.state.first() {
+                self.ops.push(StateOp::Reset(block));
+                self.arena.free(state.working, vec![block as usize])?;
+            }
+            if let (Some((group, _)), Some(&window)) = (state.window, req.state.get(1)) {
+                self.ops.push(StateOp::ResetWindow(window));
+                self.arena.free(group, vec![window as usize])?;
             }
         }
         req.state.clear();
-        req.state_alloc.clear();
+        req.window_tokens = 0;
         Ok(())
     }
 
-    /// Claim the request's working state blocks, zeroed before the next
-    /// step. False when the arena cannot hold them.
+    /// Claim the request's state block, zeroed before the next step, and its
+    /// speculative window. False when the arena cannot hold them.
     pub fn alloc_state(&mut self, req: &mut Request) -> Result<bool> {
-        let Some((working, blocks)) = self.state.as_ref().map(|s| (s.working, s.blocks)) else {
+        let Some((working, window)) = self.state.as_ref().map(|s| (s.working, s.window)) else {
             return Ok(true);
         };
         if !req.state.is_empty() {
             return Ok(true);
         }
-        let Some(slots) = self.alloc(working, blocks)? else {
+        let Some(mut slots) = self.alloc(working, 1)? else {
             return Ok(false);
         };
-        for &b in &slots {
-            self.ops.push(StateOp::Reset(b as u32));
+        if let Some((group, _)) = window {
+            match self.alloc(group, 1)? {
+                Some(got) => slots.extend(got),
+                None => {
+                    self.arena.free(working, slots)?;
+                    return Ok(false);
+                }
+            }
         }
+        self.ops.push(StateOp::Reset(slots[0] as u32));
         req.state = slots.into_iter().map(|b| b as u32).collect();
-        req.state_alloc = req.state.clone();
         Ok(true)
     }
 
@@ -717,6 +754,7 @@ impl KvCache {
         if req.computed == 0 {
             return Ok(found);
         }
+        let stride = self.snapshot_stride();
         match self.state.as_ref().map(|s| s.snapshot.is_some()) {
             None => {
                 if req.computed >= req.len() {
@@ -743,12 +781,19 @@ impl KvCache {
         // Remember the branch point even if we must replay all these pages.
         // A later sibling can then restore the state recorded during replay.
         req.shared_prefix_end = req.computed;
+        // The snapshot it would best resume from, taken or not. Once per
+        // request: one that is put back looks the prefix up again.
+        let boundary = stride.map_or(0, |stride| req.computed / stride * stride);
+        if boundary > 0 && !std::mem::replace(&mut req.branched, true) {
+            prefix.note_branch(req.page_table[boundary / self.page_size - 1] as usize)?;
+        }
         while req.computed > 0 {
             let page = req.page_table[req.computed / self.page_size - 1] as usize;
             if let Some(src) = prefix.valid_snapshot(page)? {
                 let Some(&dst) = req.state.first() else {
                     bail!("snapshot restore without a working block");
                 };
+                req.last_snapshot = Some(prefix.resume_snapshot(page));
                 self.ops.push(StateOp::Restore { src: src as u32, dst });
                 return Ok(found);
             }
@@ -787,8 +832,14 @@ impl KvCache {
     /// by `page` (the page those tokens end), or `None` when that boundary is
     /// off the snapshot grid, the page is not indexed, or the arena has no
     /// room. Called for a step about to launch; the snapshot becomes valid
-    /// with [`KvCache::publish_snapshot`] once that step is enqueued.
-    pub fn reserve_snapshot(&mut self, page: u32, n_tokens: usize) -> Result<Option<u32>> {
+    /// with [`KvCache::publish_snapshot`] once that step is enqueued. `last` is
+    /// the request's previous snapshot, replaced by this one.
+    pub fn reserve_snapshot(
+        &mut self,
+        page: u32,
+        n_tokens: usize,
+        last: &mut Option<SnapshotRef>,
+    ) -> Result<Option<u32>> {
         let Some((snapshot, stride)) =
             self.state.as_ref().and_then(|s| Some((s.snapshot?, s.stride_tokens)))
         else {
@@ -801,23 +852,58 @@ impl KvCache {
         if n_tokens == 0 || !n_tokens.is_multiple_of(stride) || !prefix.cacheable(page)? {
             return Ok(None);
         }
-        if let Some(slot) = prefix.prepare_snapshot(page)? {
-            return Ok(Some(slot as u32));
-        }
-        let mut slot = self.alloc(snapshot, 1)?;
-        while slot.is_none() && self.reclaim_snapshot()? {
-            slot = self.alloc(snapshot, 1)?;
-        }
-        let Some(slot) = slot.map(|s| s[0]) else {
-            return Ok(None);
+        let slot = match prefix.prepare_snapshot(page)? {
+            Some(slot) => slot,
+            None => {
+                let Some(slot) = self.snapshot_slot(snapshot)? else {
+                    return Ok(None);
+                };
+                self.prefix.as_mut().unwrap().set_snapshot(page, Some(slot))?;
+                slot
+            }
         };
-        self.prefix.as_mut().unwrap().set_snapshot(page, Some(slot))?;
+        *last = Some(self.prefix.as_mut().unwrap().chain_snapshot(page, *last));
         Ok(Some(slot as u32))
     }
 
+    /// A slot for a new snapshot: an empty one, else that of a redundant
+    /// snapshot. If that were freed instead, scattered KV pages would soon fill
+    /// it, and the next snapshot, which spans many pages, would evict parts of
+    /// other chains.
+    fn snapshot_slot(&mut self, group: usize) -> Result<Option<usize>> {
+        let prefix = self.prefix.as_mut().expect("snapshots need a prefix index");
+        if !self.arena.has_empty_slot(group)?
+            && let Some(old) = prefix.take_superseded()
+        {
+            let slot = prefix.snapshot(old)?;
+            prefix.set_snapshot(old, None)?;
+            return Ok(slot);
+        }
+        loop {
+            if let Some(slots) = self.alloc(group, 1)? {
+                return Ok(Some(slots[0]));
+            }
+            if !self.reclaim_snapshot()? {
+                return Ok(None);
+            }
+        }
+    }
+
     pub fn publish_snapshot(&mut self, page: u32, slot: u32) -> Result<()> {
-        if let Some(prefix) = self.prefix.as_mut() {
-            prefix.publish(page as usize, slot as usize)?;
+        let Some(prefix) = self.prefix.as_mut() else {
+            return Ok(());
+        };
+        prefix.publish(page as usize, slot as usize)?;
+        prefix.supersede_snapshots(page as usize);
+        let Some(group) = self.state.as_ref().and_then(|s| s.snapshot) else {
+            return Ok(());
+        };
+        while let Some(prefix) = self.prefix.as_mut()
+            && prefix.num_superseded() > MAX_SUPERSEDED
+            && !self.arena.has_empty_slot(group)?
+            && let Some(old) = prefix.take_superseded()
+        {
+            self.release_snapshot(old)?;
         }
         Ok(())
     }
@@ -877,8 +963,8 @@ impl KvCache {
 
     /// Check page and state-block ownership against the requests that hold
     /// them: `tables` are the page tables of every request that still owns
-    /// pages, `states` their working blocks in allocation order. Returns the
-    /// first broken invariant.
+    /// pages, `states` their state blocks and windows. Returns the first
+    /// broken invariant.
     pub fn check(&self, tables: &[&[u32]], states: &[&[u32]], media: &[&[MediaUse]], reserved: &[u32]) -> Result<()> {
         self.check_media(media)?;
         let mut holders = vec![0usize; self.num_pages];
@@ -920,21 +1006,154 @@ impl KvCache {
             }
             return Ok(());
         };
-        let mut owned = std::collections::BTreeSet::from([DUMMY_BLOCK as usize]);
-        for blocks in states {
-            for &b in *blocks {
-                if b == DUMMY_BLOCK || !owned.insert(b as usize) {
-                    bail!("state block {b} is held twice");
+        let groups = [Some((state.working, DUMMY_BLOCK as usize)), state.window];
+        for (column, (group, dummy)) in groups.into_iter().flatten().enumerate() {
+            let mut owned = std::collections::BTreeSet::from([dummy]);
+            for slots in states.iter().filter(|s| !s.is_empty()) {
+                let Some(&slot) = slots.get(column) else {
+                    bail!("a request holds no state slot {column}");
+                };
+                if !owned.insert(slot as usize) {
+                    bail!("state slot {column} {slot} is held twice");
                 }
             }
-        }
-        let live: std::collections::BTreeSet<usize> =
-            self.arena.live_slots(state.working)?.into_iter().collect();
-        if live != owned {
-            let leaked: Vec<_> = live.difference(&owned).collect();
-            let unowned: Vec<_> = owned.difference(&live).collect();
-            bail!("state blocks: leaked {leaked:?}, held but free {unowned:?}");
+            let live: std::collections::BTreeSet<usize> = self.arena.live_slots(group)?.into_iter().collect();
+            if live != owned {
+                let leaked: Vec<_> = live.difference(&owned).collect();
+                let unowned: Vec<_> = owned.difference(&live).collect();
+                bail!("state slots {column}: leaked {leaked:?}, held but free {unowned:?}");
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ScheduleMethod, StateConfig};
+    use crate::request::Extras;
+
+    const PAGE: usize = 4;
+    /// Tokens between snapshots, and arena pages of one.
+    const STRIDE: usize = 2 * PAGE;
+    const SPAN: usize = 6;
+
+    fn cache(num_pages: usize) -> KvCache {
+        KvCache::new(&Config {
+            page_size: PAGE, num_pages, kv_span: 1,
+            state: Some(StateConfig { kind: StateKind::Ssm, span: SPAN, snapshot_stride: 2, snapshot_alignment: PAGE, window_span: 0 }),
+            reserved_pages: Vec::new(), prefix_cache: true, maxd: 8, maxp: 64, max_num_batched_tokens: 64, minp: 1,
+            iterp: 1, init_new_token_ratio: 0.1, min_new_token_ratio: 0.1, method: ScheduleMethod::ChunkedPrefill,
+            pp_size: 1, world_size: 1, spec_k: 0, spec_max_batch: 0, max_len: 0, collect_lag: 1, table_rows: 8,
+        })
+        .unwrap()
+    }
+
+    /// Prefill `prompt` in one step and finish: the tokens taken from the
+    /// cache, and the slot of the new snapshot.
+    fn run(kv: &mut KvCache, prompt: &[i32]) -> (usize, Option<u32>) {
+        let mut req = Request::new(0, prompt.to_vec(), Vec::new(), 1, true, Extras::default());
+        assert!(kv.alloc_state(&mut req).unwrap());
+        kv.retain_prefix(&mut req).unwrap();
+        let hit = req.computed;
+        kv.grow(&mut req, prompt.len(), true).unwrap();
+        let end = prompt.len() / STRIDE * STRIDE;
+        let mut slot = None;
+        if end > hit {
+            let page = req.page_table[end / PAGE - 1];
+            slot = kv.reserve_snapshot(page, end, &mut req.last_snapshot).unwrap();
+            kv.publish_snapshot(page, slot.unwrap()).unwrap();
+        }
+        kv.free(&mut req).unwrap();
+        (hit, slot)
+    }
+
+    fn tokens(seed: i32, n: usize) -> Vec<i32> {
+        (0..n as i32).map(|i| seed * 1000 + i).collect()
+    }
+
+    /// A cache whose pages all hold finished prompts, too short for a snapshot.
+    fn full_cache(num_pages: usize) -> KvCache {
+        let mut kv = cache(num_pages);
+        for seed in 0..num_pages as i32 {
+            assert_eq!(run(&mut kv, &tokens(100 + seed, PAGE + 1)), (0, None));
+        }
+        kv
+    }
+
+    #[test]
+    fn snapshots_stay_while_memory_is_empty() {
+        let mut kv = cache(400);
+        let chat = tokens(1, 10 * STRIDE + 1);
+        for turn in 1..=10 {
+            run(&mut kv, &chat[..turn * STRIDE + 1]);
+        }
+        assert_eq!(kv.prefix.as_ref().unwrap().snapshots().iter().flatten().count(), 10);
+        assert_eq!(run(&mut kv, &[&chat[..STRIDE], &tokens(2, STRIDE)].concat()).0, STRIDE);
+    }
+
+    #[test]
+    fn a_conversation_reuses_the_slots_of_its_old_snapshots() {
+        let mut kv = full_cache(400);
+        let chat = tokens(1, 10 * STRIDE + 1);
+        let mut slots = std::collections::BTreeSet::new();
+        for turn in 1..=10 {
+            let (hit, slot) = run(&mut kv, &chat[..turn * STRIDE + 1]);
+            assert_eq!(hit, (turn - 1) * STRIDE);
+            slots.insert(slot.unwrap());
+        }
+        // The two newest, and the one the next snapshot replaces.
+        assert_eq!(slots.len(), 3);
+        // A turn whose prompt ends differently falls back to the one before.
+        let mut other = chat[..10 * STRIDE].to_vec();
+        *other.last_mut().unwrap() = -1;
+        assert_eq!(run(&mut kv, &other).0, 9 * STRIDE);
+    }
+
+    #[test]
+    fn a_prefix_two_requests_branch_from_keeps_its_snapshot() {
+        let mut kv = full_cache(800);
+        let system = tokens(1, STRIDE);
+        let first_hits: Vec<_> = (2..6)
+            .map(|user| {
+                let chat = [system.clone(), tokens(user, 6 * STRIDE + 1)].concat();
+                for turn in 1..=7 {
+                    run(&mut kv, &chat[..turn * STRIDE + 1]);
+                }
+                let next = [system.clone(), tokens(-user, 1)].concat();
+                run(&mut kv, &next).0
+            })
+            .collect();
+        // The first conversation replaced it; the request after it computed
+        // the prefix again, and no later conversation replaces it.
+        assert_eq!(first_hits, [0, STRIDE, STRIDE, STRIDE]);
+    }
+
+    #[test]
+    fn another_request_does_not_lose_a_snapshot_it_resumed_from() {
+        let mut kv = full_cache(400);
+        let chat = tokens(1, 6 * STRIDE + 1);
+        for turn in 1..=3 {
+            run(&mut kv, &chat[..turn * STRIDE + 1]);
+        }
+        // The first is redundant until this request resumes from it.
+        let fork = [&chat[..STRIDE], &tokens(2, STRIDE + 1)].concat();
+        assert_eq!(run(&mut kv, &fork).0, STRIDE);
+        run(&mut kv, &chat[..4 * STRIDE + 1]);
+        assert_eq!(run(&mut kv, &[&chat[..STRIDE], &tokens(3, STRIDE + 1)].concat()).0, STRIDE);
+    }
+
+    #[test]
+    fn redundant_snapshots_go_first_when_the_cache_is_full() {
+        let mut kv = cache(40 + 4 * SPAN);
+        run(&mut kv, &tokens(9, STRIDE + 1));
+        let chat = tokens(1, 3 * STRIDE + 1);
+        for turn in 1..=3 {
+            run(&mut kv, &chat[..turn * STRIDE + 1]);
+        }
+        assert!(kv.reclaim_snapshot().unwrap());
+        // The other conversation's is older, but still of use.
+        assert_eq!(run(&mut kv, &tokens(9, 2 * STRIDE)).0, STRIDE);
     }
 }

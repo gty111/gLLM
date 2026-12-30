@@ -366,14 +366,6 @@ def test_core_counts_draft_acceptance():
     assert driver.core.take_spec_accept() == (0, 0, [])
 
 
-def _blocks_as_sets(plan):
-    """A recorded plan with each row's state blocks as a set: the core
-    moves a verify's committed block first, which the recorded scheduler
-    did not."""
-    rows, *rest = plan
-    return [[row[:5] + [sorted(row[5])] + row[6:] for row in rows], *rest]
-
-
 def _recorded_single_writer_plan(plan):
     """Keep the first writer when a historical plan repeats a snapshot target."""
     rows, ops = plan
@@ -392,8 +384,7 @@ def _assert_identical(ref, rs, specs):
     """The core took the recorded steps and emitted the recorded outputs."""
     got = normal(rs)
     for tick, (a, b) in enumerate(zip(ref["plans"], got["plans"])):
-        expected = _blocks_as_sets(_recorded_single_writer_plan(a))
-        assert expected == _blocks_as_sets(b), f"tick {tick}"
+        assert _recorded_single_writer_plan(a) == b, f"tick {tick}"
     assert len(ref["plans"]) == len(got["plans"])
     assert ref["events"] == got["events"]
     _check_oracle(rs, specs)

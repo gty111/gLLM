@@ -14,6 +14,7 @@ use vllm_text::{DecodedTextEvent, Prompt, TextRequest};
 
 use super::chat::{finish_error, finish_reason_str, prompt_logprobs, submit_error, token_logprobs};
 use super::types::{CompletionPrompt, CompletionRequest, TokenLogprobOut, Usage};
+use super::replica::Replica;
 use super::{ApiError, AppState, convert, unix_now};
 
 /// OpenAI completion logprobs; `top_logprobs` always includes the sampled token.
@@ -68,15 +69,16 @@ fn prepare(state: &AppState, body: CompletionRequest) -> Result<(TextRequest, bo
     Ok((request, body.stream, include_usage))
 }
 
-pub async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn completions(State(state): State<Arc<AppState>>, Replica(rank): Replica, body: Bytes) -> Response {
     let body: CompletionRequest = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => return ApiError::invalid(e.to_string(), None, "invalid_request").into_response(),
     };
-    let (request, stream, include_usage) = match prepare(&state, body) {
+    let (mut request, stream, include_usage) = match prepare(&state, body) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
+    request.data_parallel_rank = rank;
     let id = request.request_id.clone();
     let events = match state.chat.text().generate(request).await {
         Ok(s) => Box::pin(s),

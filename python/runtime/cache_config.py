@@ -91,6 +91,10 @@ class SSMCacheConfig:
     * ``conv_state``  : ``(num_slots, conv_dim, conv_kernel - 1)``
     * ``temporal_state``: ``(num_slots, num_v_heads, head_v_dim, head_k_dim)``
 
+    A running request that speculates also holds a window slot (see
+    :mod:`gllm.layers.ops.fla.gdn_window`): the updates its temporal state
+    lags by, and the other histories after each token of its last window.
+
     Slot 0 in the working-state arena view is reserved as the CUDA-graph dummy
     (mirrors how :class:`MemoryManager` reserves a dummy KV page) so a padded
     decode row can write into it without polluting any real request's state.
@@ -99,6 +103,7 @@ class SSMCacheConfig:
     num_layers: int
     conv_dim: int
     conv_kernel: int
+    num_k_heads: int
     num_v_heads: int
     head_v_dim: int
     head_k_dim: int
@@ -126,6 +131,24 @@ class SSMCacheConfig:
 
     def temporal_state_shape_per_slot(self):
         return (self.num_v_heads, self.head_v_dim, self.head_k_dim)
+
+    def window_tensors(self, window: int):
+        """The tensors of a slot for windows of ``window`` tokens, as
+        ``{name: (dtype, shape)}``; the auxiliary ones are named as their
+        states."""
+        from gllm.layers.ops.fla.gdn_window import ring_size
+
+        layers, ring = self.num_layers, ring_size(window)
+        return {
+            "delta": (torch.float32, (layers, self.num_v_heads, ring, self.head_v_dim)),
+            "key": (self.conv_state_dtype, (layers, self.num_k_heads, ring, self.head_k_dim)),
+            "decay": (torch.float32, (layers, self.num_v_heads, ring)),
+            "cursor": (torch.int32, (2,)),
+            "conv_state": (self.conv_state_dtype,
+                           (layers, window, *self.conv_state_shape_per_slot())),
+            **{name: (self.auxiliary_dtypes.get(name, self.conv_state_dtype), (window, *shape))
+               for name, shape in self.auxiliary_shapes.items()},
+        }
 
 
 @dataclass
