@@ -332,7 +332,7 @@ impl EngineCore {
         min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
         spec_max_batch=0, max_len=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1,
         state_kind="ssm", reserved_pages=Vec::new(), table_rows=0, snapshot_alignment=0,
-        vocab_size=0, drain_spec_tail=false))]
+        vocab_size=0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         page_size: usize,
@@ -360,7 +360,6 @@ impl EngineCore {
         table_rows: usize,
         snapshot_alignment: usize,
         vocab_size: i32,
-        drain_spec_tail: bool,
     ) -> PyResult<Self> {
         let kind = match state_kind {
             "ssm" => StateKind::Ssm,
@@ -390,7 +389,6 @@ impl EngineCore {
             pp_size,
             world_size,
             spec_k,
-            drain_spec_tail,
             spec_max_batch,
             max_len,
             collect_lag,

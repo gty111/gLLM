@@ -905,16 +905,16 @@ def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path, spec_k
     _check(w, specs, aborts)
 
 
-@pytest.mark.parametrize("dspark,k,chained", [(True, 7, 0), (False, 7, 1), (True, 3, 1)])
-def test_only_dspark_k7_drains_single_verify_tail(monkeypatch, tmp_path, dspark, k, chained):
+@pytest.mark.parametrize("k", [1, 3, 7])
+def test_single_verify_tail_drains(monkeypatch, tmp_path, k):
     from engine_core_sim import Spec
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
-    monkeypatch.setattr(_Runner, "dspark_enabled", dspark, raising=False)
     monkeypatch.setattr(f"{__name__}.draft", model)
     w = _worker(tmp_path, 60, spec_k=k)
     w.model_runner.forward_stream.wait_stream = lambda stream: None
-    specs = [Spec(1, [7] * 32, k + 1, 0)]
+    specs = [Spec(1, [7] * 32, k + 2, 0)]
     aborts = _run(w, specs)
-    assert w.model_runner.chained == chained
+    assert w.model_runner.spec_steps > 0
+    assert w.model_runner.chained == 0
     _check(w, specs, aborts)

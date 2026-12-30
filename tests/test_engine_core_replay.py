@@ -893,32 +893,43 @@ def test_host_buffers_collect_like_lists(spec_k):
     assert sent, "no sampled-token logprobs reached the front end"
 
 
-@pytest.mark.parametrize("budget,enabled,count,scenario,expected", [
-    (2, True, 1, "accept", [False]),
-    (8, False, 1, "accept", [False, True]),
-    (8, True, 1, "accept", [False]),
-    (9, True, 1, "accept", [False]),
-    (10, True, 1, "accept", [False, True]),
-    (8, True, 2, "accept", [False, True]),
-    (8, True, 1, "partial", [False, False]),
-    (8, True, 1, "sample", [False, True]),
+@pytest.mark.parametrize("k,budget,count,scenario,expected", [
+    (1, 3, 1, "accept", [False]),
+    (3, 5, 1, "accept", [False]),
+    (3, 6, 1, "accept", [False, True]),
+    (7, 2, 1, "accept", [False]),
+    (7, 8, 1, "accept", [False]),
+    (7, 9, 1, "accept", [False]),
+    (7, 10, 1, "accept", [False, True]),
+    (7, 8, 2, "accept", [False, True]),
+    (7, 8, 1, "partial", [False, False]),
+    (3, 5, 1, "reject", [False] * 4),
+    (3, 5, 1, "sample", [False]),
+    (3, 6, 1, "sample", [False, True]),
+    (3, 6, 1, "miss", [False, False]),
 ])
-def test_verify_tail_chain(monkeypatch, budget, enabled, count, scenario, expected):
+def test_verify_tail_chain(monkeypatch, k, budget, count, scenario, expected):
+    """Prefill emits one token. Drain when the remaining budget fits one verify."""
     import engine_core_sim as sim
     from gllm._worker import Request
     from gllm.runtime.core_plan import Plan
 
     def propose(ctx):
         # Reject the third proposal once, forcing a non-chained continuation.
-        if scenario == "partial" and len(ctx) == 35:
+        if scenario == "reject" or (scenario == "partial" and len(ctx) == 35):
             return sim.model(ctx) + 1
         return sim.model(ctx)
 
     monkeypatch.setattr(sim, "draft", propose)
-    driver = RustDriver(pages=256, prefix=False, method="chunked_prefill", spec_k=7,
-                        state=2, drain_spec_tail=enabled, maxp=128)
+    driver = RustDriver(pages=256, prefix=False, method="chunked_prefill", spec_k=k,
+                        state=2, maxp=128)
     driver.policy.speculate = lambda ids: True
-    driver.policy.can_chain = lambda ids, cohort: True
+
+    def can_chain(ids, top_ks):
+        assert list(top_ks) == [10 if scenario == "sample" else 1] * len(ids)
+        return scenario != "miss"
+
+    driver.can_chain = can_chain
     chains = []
     launch = driver.launch
 

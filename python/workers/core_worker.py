@@ -195,7 +195,6 @@ class CoreWorker(Worker):
             world_size=get_world_size(),
             collect_lag=mr.overlap_depth,
             spec_k=spec_k,
-            drain_spec_tail=spec_k == 7 and pp == 1 and getattr(mr, "dspark_enabled", False),
             spec_max_batch=max(int(getattr(mr, "_mtp_max_batch", 0)), 0),
             table_rows=tables.capacity,
             # Bounds the pages reserved for a pipeline's drafts.

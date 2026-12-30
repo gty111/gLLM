@@ -112,7 +112,7 @@ impl Core {
     // Only a single live request can avoid the entire successor here. A mixed
     // step still has useful work even if its verify row finishes.
     fn drain_tail(&self, verify: usize) -> bool {
-        if !self.cfg.drain_spec_tail || verify != 1 || self.num_live_requests() != 1 {
+        if verify != 1 || self.num_live_requests() != 1 {
             return false;
         }
         let [row] = self.running.front().unwrap().rows.as_slice() else { return false };
@@ -123,13 +123,13 @@ impl Core {
         }
         let req = self.rq(row.req);
         // len() includes pending slots. Only the tokens before d.pos are committed.
-        req.extras.sampling.2 == 1 && (req.raw_prompt_len + req.output_len).saturating_sub(d.pos) <= d.width
+        (req.raw_prompt_len + req.output_len).saturating_sub(d.pos) <= d.width
     }
 
     /// Launch the current speculative step, then collect the previous one
     /// while it runs.
     fn launch_spec(&mut self, ids: &[u64], rn: &mut dyn Runner) -> Result<()> {
-        let width = 1 + self.cfg.spec_k;
+        let width = self.cfg.verify_width();
         let mut verify = self.verify_rows(ids);
         let decode_ids: Vec<u64> =
             self.running.front().unwrap().rows[..verify].iter().map(|r| r.seq_id).collect();
