@@ -223,20 +223,18 @@ def w8a8_block_fp8_matmul_flashinfer_groupwise(
     The quantizer writes the scales in the kernel's MN-major ``(K/128, M)``
     layout. (Its K-major mode would take row-major scales, but in FlashInfer
     0.7.6 it is wrong by up to 20% for 17 to 32 rows.) Their row stride must
-    be 16-byte aligned, so M is padded to a multiple of 4; rows are
-    independent and the padding is sliced off.
+    be 16-byte aligned, so the quantized rows leave room up to a multiple of
+    4. Rows are independent: what the spare ones hold only reaches output rows
+    that are sliced off.
     """
     from flashinfer.gemm import gemm_fp8_nt_groupwise
 
     M = x.shape[0]
-    pad = -M % 4
-    if pad:
-        x = torch.cat((x, x.new_zeros(pad, x.shape[1])))
-    A, As = per_token_group_quant_fp8(x, 128, column_major_scales=True)
+    A, As = per_token_group_quant_fp8(x, 128, column_major_scales=True, row_multiple=4)
     out = gemm_fp8_nt_groupwise(
         A, B, As.t(), Bs_mn, scale_major_mode="MN", out_dtype=torch.bfloat16,
     )
-    return out[:M] if pad else out
+    return out[:M]
 
 
 def fp8_backend_requires_bucket_warmup(quant_config) -> bool:
@@ -907,13 +905,15 @@ def per_token_group_quant_fp8(
     *,
     column_major_scales: bool = False,
     round_scale: bool = False,
+    row_multiple: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize every ``group_size`` values of each row of ``x`` to E4M3.
 
     Returns the quantized tensor and the FP32 scales ``[rows, groups]``, which
     ``column_major_scales`` stores as the transpose of a compact tensor.
     ``round_scale`` rounds each scale up to the next power of two (UE8M0), as
-    ``scale_fmt="ue8m0"`` checkpoints (e.g. DeepSeek-V3.2) expect.
+    ``scale_fmt="ue8m0"`` checkpoints (e.g. DeepSeek-V3.2) expect. Both results
+    have ``rows`` rounded up to ``row_multiple``; the spare rows are not written.
     """
     assert x.ndim == 2 and x.stride(-1) == 1, "`x` must have contiguous rows"
     rows, width = x.shape
@@ -922,13 +922,15 @@ def per_token_group_quant_fp8(
         f"by `group_size` {group_size}"
     )
     groups = width // group_size
-    x_q = torch.empty((rows, width), device=x.device, dtype=torch.float8_e4m3fn)
+    room = -(-rows // row_multiple) * row_multiple
+    padded_q = torch.empty((room, width), device=x.device, dtype=torch.float8_e4m3fn)
     if column_major_scales:
-        x_s = torch.empty(groups, rows, device=x.device, dtype=torch.float32).t()
+        padded_s = torch.empty(groups, room, device=x.device, dtype=torch.float32).t()
     else:
-        x_s = torch.empty(rows, groups, device=x.device, dtype=torch.float32)
+        padded_s = torch.empty(room, groups, device=x.device, dtype=torch.float32)
     if rows == 0:
-        return x_q, x_s
+        return padded_q, padded_s
+    x_q, x_s = padded_q[:rows], padded_s[:rows]
 
     # The compiled kernels launch much faster, but do not round the scales.
     sgl_quant = None if round_scale else _sgl_group_quant_fp8()
@@ -943,7 +945,7 @@ def per_token_group_quant_fp8(
             x, x_q, x_s, group_size, _GROUP_EPS, -_FP8_MAX, _FP8_MAX,
             enable_v2=column_major_scales,
         )
-        return x_q, x_s
+        return padded_q, padded_s
 
     block = triton.next_power_of_2(group_size)
     _per_token_group_quant_fp8[(rows * groups,)](
@@ -962,4 +964,4 @@ def per_token_group_quant_fp8(
         num_warps=min(max(block // 256, 1), 8),
         num_stages=1,
     )
-    return x_q, x_s
+    return padded_q, padded_s
