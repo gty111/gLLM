@@ -17,7 +17,8 @@ def _quant_weight(w):
     not torch.cuda.is_available() or not fp8.flashinfer_groupwise_available(),
     reason="needs FlashInfer's SM100 groupwise FP8 GEMM",
 )
-@pytest.mark.parametrize("m", [1, 33, 2048])
+# 17 to 32 rows: another kernel mode is wrong there.
+@pytest.mark.parametrize("m", [1, 6, 20, 32, 33, 2048])
 def test_groupwise_matches_triton_block_fp8(m):
     torch.manual_seed(m)
     n, k = 1024, 2048
@@ -26,7 +27,7 @@ def test_groupwise_matches_triton_block_fp8(m):
     xq, xs = fp8.per_token_group_quant_fp8(x, 128)
     ref = fp8.w8a8_block_fp8_matmul(xq, wq, xs, ws, [128, 128], torch.bfloat16)
     out = fp8.w8a8_block_fp8_matmul_flashinfer_groupwise(
-        xq, xs, wq, fp8._groupwise_weight_scale(ws)
+        x, wq, fp8._groupwise_weight_scale(ws)
     )
     torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=2e-2 * ref.abs().max().item())
 
