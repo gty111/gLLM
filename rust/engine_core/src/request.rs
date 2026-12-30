@@ -127,12 +127,13 @@ pub struct Request {
     /// A committed token that closes a page but is not in the KV cache yet;
     /// the page is indexed once a launched step writes it.
     pub pending_boundary: Option<usize>,
-    /// Working recurrent-state blocks: the running state, then the verify
-    /// checkpoints of a speculative step. Empty without recurrent state.
+    /// The request's recurrent-state slots: its state block, then its
+    /// speculative window when the runner speculates. Empty without
+    /// recurrent state.
     pub state: Vec<u32>,
-    /// The same blocks in allocation order, which freeing follows: a
-    /// verify reorders `state`.
-    pub state_alloc: Vec<u32>,
+    /// Tokens kept of the last speculative step, which the window holds and
+    /// the state block does not; 0 when the block is up to date.
+    pub window_tokens: u32,
     pub extras: Extras,
     /// Row of the runner's repetition-penalty pool the request holds from
     /// its first launch until it retires (0: none, or no penalty).
@@ -257,7 +258,7 @@ impl Request {
             launches: 0,
             pending_boundary: None,
             state: Vec::new(),
-            state_alloc: Vec::new(),
+            window_tokens: 0,
             extras,
             penalty_row: 0,
             prompt_logprobs_sent: false,

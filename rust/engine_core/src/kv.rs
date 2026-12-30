@@ -5,17 +5,38 @@ use std::collections::HashMap;
 use crate::config::{Config, StateKind};
 use crate::request::{MediaUse, Request};
 use crate::{bail, Result};
-use crate::arena::{ArenaCore, PrefixCore};
+use crate::arena::{dummy_window, ArenaCore, PrefixCore};
 use crate::media_slots::{MediaItem, MediaSlots, Settled};
 
 /// A recurrent-state command the runner applies, in order, before the
 /// forward of the plan that carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateOp {
-    /// Zero a freshly allocated working block.
+    /// Zero a state block.
     Reset(u32),
+    /// Zero a speculative window whose request gave it up.
+    ResetWindow(u32),
+    /// Apply the first `accepted` tokens of the request's last speculative
+    /// window, and what the window held before it, to its state.
+    Commit { state: u32, window: u32, accepted: u32 },
     /// Copy a prefix snapshot into a request's working block.
     Restore { src: u32, dst: u32 },
+}
+
+impl StateOp {
+    /// Two words: `(source, target)` of a restore, `(-1, block)` and
+    /// `(-2, window)` of the resets, and `(-2 - accepted, state | window <<
+    /// 32)` of a commit.
+    pub fn words(self) -> (i64, i64) {
+        match self {
+            StateOp::Restore { src, dst } => (src as i64, dst as i64),
+            StateOp::Reset(block) => (-1, block as i64),
+            StateOp::ResetWindow(window) => (-2, window as i64),
+            StateOp::Commit { state, window, accepted } => {
+                (-2 - accepted as i64, state as i64 | (window as i64) << 32)
+            }
+        }
+    }
 }
 
 /// Recurrent-state groups. Working blocks and prefix snapshots use the same
@@ -27,8 +48,9 @@ struct StateGroups {
     span: usize,
     /// Snapshot grid, in tokens.
     stride_tokens: usize,
-    /// Working blocks per request: one, or `1 + k` verify checkpoints.
-    blocks: usize,
+    /// Speculative windows, one per request, of a runner that speculates:
+    /// their group and the padding slot.
+    window: Option<(usize, usize)>,
 }
 
 /// Working block 0 is the padding target of graph-captured rows.
@@ -58,7 +80,7 @@ pub type RowMedia = (Vec<(u32, Vec<u32>)>, Vec<Vec<u32>>);
 /// What a media claim found: whether the item was cached (nothing to
 /// write), its slots, and the zeroes and state commands to run before an
 /// encoder may write.
-pub type MediaClaim = (bool, Vec<u32>, Vec<u32>, Vec<(i64, u32)>);
+pub type MediaClaim = (bool, Vec<u32>, Vec<u32>, Vec<(i64, i64)>);
 
 pub struct KvCache {
     arena: ArenaCore,
@@ -95,12 +117,21 @@ impl KvCache {
                 if arena.allocate(working, 1, Some(DUMMY_BLOCK as usize))?.is_none() {
                     bail!("cannot reserve the padding state block");
                 }
+                let window = if s.window_span > 0 {
+                    let (group, dummy) = (arena.register(s.window_span, true)?, dummy_window(s.span, s.window_span));
+                    if arena.allocate(group, 1, Some(dummy))?.is_none() {
+                        bail!("cannot reserve the padding window");
+                    }
+                    Some((group, dummy))
+                } else {
+                    None
+                };
                 Some(StateGroups {
                     working,
                     snapshot,
                     span: s.span,
                     stride_tokens: s.snapshot_stride.max(1) * cfg.page_size,
-                    blocks: if ssm { 1 + cfg.spec_k } else { 1 },
+                    window,
                 })
             }
             None => None,
@@ -134,9 +165,10 @@ impl KvCache {
         self.state.is_some()
     }
 
-    /// Working state blocks per request: 0 without recurrent state.
-    pub fn state_blocks(&self) -> usize {
-        self.state.as_ref().map_or(0, |s| s.blocks)
+    /// Slots of a request's recurrent state: its block and, when the runner
+    /// speculates, its window. 0 without recurrent state.
+    pub fn state_width(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| 1 + s.window.is_some() as usize)
     }
 
     /// Snapshot grid in tokens when prefill chunks should end on it.
@@ -414,10 +446,7 @@ impl KvCache {
                 let zero = std::mem::take(&mut self.mm_zero);
                 let ops = std::mem::take(&mut self.ops)
                     .into_iter()
-                    .map(|op| match op {
-                        StateOp::Reset(block) => (-1, block),
-                        StateOp::Restore { src, dst } => (src as i64, dst),
-                    })
+                    .map(StateOp::words)
                     .collect();
                 let id = self.new_item(MediaItem {
                     key,
@@ -617,40 +646,44 @@ impl KvCache {
             None => self.arena.free(self.group, pages)?,
         }
         if let Some(state) = &self.state {
-            let blocks: Vec<usize> = req
-                .state_alloc
-                .drain(..)
-                .filter(|&b| b != DUMMY_BLOCK)
-                .map(|b| b as usize)
-                .collect();
-            if !blocks.is_empty() {
-                // As for snapshots: freed state is zeroed before reuse.
-                self.ops.extend(blocks.iter().map(|&b| StateOp::Reset(b as u32)));
-                self.arena.free(state.working, blocks)?;
+            // As for snapshots: freed state is zeroed before reuse.
+            if let Some(&block) = req.state.first() {
+                self.ops.push(StateOp::Reset(block));
+                self.arena.free(state.working, vec![block as usize])?;
+            }
+            if let (Some((group, _)), Some(&window)) = (state.window, req.state.get(1)) {
+                self.ops.push(StateOp::ResetWindow(window));
+                self.arena.free(group, vec![window as usize])?;
             }
         }
         req.state.clear();
-        req.state_alloc.clear();
+        req.window_tokens = 0;
         Ok(())
     }
 
-    /// Claim the request's working state blocks, zeroed before the next
-    /// step. False when the arena cannot hold them.
+    /// Claim the request's state block, zeroed before the next step, and its
+    /// speculative window. False when the arena cannot hold them.
     pub fn alloc_state(&mut self, req: &mut Request) -> Result<bool> {
-        let Some((working, blocks)) = self.state.as_ref().map(|s| (s.working, s.blocks)) else {
+        let Some((working, window)) = self.state.as_ref().map(|s| (s.working, s.window)) else {
             return Ok(true);
         };
         if !req.state.is_empty() {
             return Ok(true);
         }
-        let Some(slots) = self.alloc(working, blocks)? else {
+        let Some(mut slots) = self.alloc(working, 1)? else {
             return Ok(false);
         };
-        for &b in &slots {
-            self.ops.push(StateOp::Reset(b as u32));
+        if let Some((group, _)) = window {
+            match self.alloc(group, 1)? {
+                Some(got) => slots.extend(got),
+                None => {
+                    self.arena.free(working, slots)?;
+                    return Ok(false);
+                }
+            }
         }
+        self.ops.push(StateOp::Reset(slots[0] as u32));
         req.state = slots.into_iter().map(|b| b as u32).collect();
-        req.state_alloc = req.state.clone();
         Ok(true)
     }
 
@@ -877,8 +910,8 @@ impl KvCache {
 
     /// Check page and state-block ownership against the requests that hold
     /// them: `tables` are the page tables of every request that still owns
-    /// pages, `states` their working blocks in allocation order. Returns the
-    /// first broken invariant.
+    /// pages, `states` their state blocks and windows. Returns the first
+    /// broken invariant.
     pub fn check(&self, tables: &[&[u32]], states: &[&[u32]], media: &[&[MediaUse]], reserved: &[u32]) -> Result<()> {
         self.check_media(media)?;
         let mut holders = vec![0usize; self.num_pages];
@@ -920,20 +953,23 @@ impl KvCache {
             }
             return Ok(());
         };
-        let mut owned = std::collections::BTreeSet::from([DUMMY_BLOCK as usize]);
-        for blocks in states {
-            for &b in *blocks {
-                if b == DUMMY_BLOCK || !owned.insert(b as usize) {
-                    bail!("state block {b} is held twice");
+        let groups = [Some((state.working, DUMMY_BLOCK as usize)), state.window];
+        for (column, (group, dummy)) in groups.into_iter().flatten().enumerate() {
+            let mut owned = std::collections::BTreeSet::from([dummy]);
+            for slots in states.iter().filter(|s| !s.is_empty()) {
+                let Some(&slot) = slots.get(column) else {
+                    bail!("a request holds no state slot {column}");
+                };
+                if !owned.insert(slot as usize) {
+                    bail!("state slot {column} {slot} is held twice");
                 }
             }
-        }
-        let live: std::collections::BTreeSet<usize> =
-            self.arena.live_slots(state.working)?.into_iter().collect();
-        if live != owned {
-            let leaked: Vec<_> = live.difference(&owned).collect();
-            let unowned: Vec<_> = owned.difference(&live).collect();
-            bail!("state blocks: leaked {leaked:?}, held but free {unowned:?}");
+            let live: std::collections::BTreeSet<usize> = self.arena.live_slots(group)?.into_iter().collect();
+            if live != owned {
+                let leaked: Vec<_> = live.difference(&owned).collect();
+                let unowned: Vec<_> = owned.difference(&live).collect();
+                bail!("state slots {column}: leaked {leaked:?}, held but free {unowned:?}");
+            }
         }
         Ok(())
     }

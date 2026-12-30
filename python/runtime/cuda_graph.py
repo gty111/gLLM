@@ -281,7 +281,7 @@ class CudaGraphMixin:
             bool(gdn_layers)
             and all(m.supports_gdn_graph for m in gdn_layers)
             and getattr(data, "recurrent_state_slot_per_seq", None) is not None
-            and (not self.mtp_enabled or getattr(data, "ssm_block_table_2d", None) is not None)
+            and (not self.mtp_enabled or getattr(data, "ssm_windows", None) is not None)
         )
         attention_layers = find_qkv_attention_layers(self.model)
         attention = bool(attention_layers) and all(

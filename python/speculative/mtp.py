@@ -173,7 +173,7 @@ class MtpMixin:
             self._mtp_gpu_prep = MtpGpuPrep(
                 max_bs=max(self.max_running_seqs, 1),
                 page_tables=self.input_data.page_tables,
-                bt_width=(1 + self.speculative_num_draft_tokens if self.memory_manager.use_ssm_cache else 0),
+                state_width=2 if self.memory_manager.use_ssm_cache else 0,
                 page_size=self.page_size,
                 uses_mrope=self.uses_mrope,
                 device=device,
@@ -283,7 +283,8 @@ class MtpMixin:
                 device=hidden.device,
             )
         rows = device.meta[:nd]
-        state.install(seq_ids, reqs, rows[:, RowField.CTX], rows[:, RowField.X1], hidden)
+        state.install(seq_ids, reqs, rows[:, RowField.CTX], rows[:, RowField.X1], hidden,
+                      rows[:, RowField.NUM_ACCEPTED])
         return state
 
     def _mtp_record_relay(self, input_data, hidden) -> None:
@@ -675,6 +676,7 @@ class MtpMixin:
             device_meta=device.meta[:nd],
             row_state=device.state,
             dummy_page=self.memory_manager.dummy_page,
+            dummy_state=self.memory_manager.dummy_state,
             ctx_lens_gpu=async_state and async_state.context_lens,
             x1_gpu=async_state and async_state.relay_tokens,
             num_accepted_gpu=async_state and async_state.resume_num_accepted,
@@ -838,7 +840,8 @@ class MtpMixin:
     def _stage_padding_verify(self, bucket: int) -> None:
         """Fill the device inputs of a verify graph without a real row."""
         prep, data, k = self._mtp_gpu_prep, self.input_data, self.speculative_num_draft_tokens
-        prep.push_padding(bucket, self.memory_manager.dummy_page)
+        prep.push_padding(
+            bucket, self.memory_manager.dummy_page, self.memory_manager.dummy_state)
         prep.prepare_verify(data, [], 1 + k, data.tokens.new_zeros((0, k)))
 
     @torch.inference_mode()

@@ -140,10 +140,11 @@ partitions into separate slices. The FLA fallback and MTP verify copy their
 results into the corresponding slices. Input/residual bridges and padding
 clears preserve graph-pool lifetime safety.
 
-Admission zeroes a request's GDN/PLE state blocks (all `1 + k` of them with
-MTP). Each block is one contiguous arena entry, so the reset fills it through
-the slot-major view, one launch per block and state tensor. The earlier
-indexed fill over the layer-major view ran at a fraction of write bandwidth
+Admission zeroes a request's GDN/PLE state block. A block is one contiguous
+arena entry, so one launch fills every block a step resets. With MTP a request
+also holds a window: the PLE histories after each token of its last verify,
+beside the GDN updates described in `python/layers/ops/fla/gdn_window.py`. The
+earlier indexed fill over the layer-major view ran at a fraction of write bandwidth
 and cost about 1 ms per prefill step with MTP.
 
 Producers may also write a boundary's inputs and passthrough values straight

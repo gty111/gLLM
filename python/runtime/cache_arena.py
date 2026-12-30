@@ -138,6 +138,12 @@ class RegisteredCache:
         )
 
     @property
+    def entries(self) -> torch.Tensor:
+        """Every slot's bytes, ``[capacity_slots, entry_bytes]``."""
+        return self.arena.backing.as_strided(
+            (self.capacity_slots, self.layout.entry_bytes), (self.slot_bytes, 1))
+
+    @property
     def num_slots(self) -> int:
         """Slots backed by memory."""
         return self.arena.grid.slots(self.name)

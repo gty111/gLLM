@@ -10,7 +10,7 @@ names. It has no allocator.
 
 What the two sides share is the slot grid (`arena::ArenaGrid`, in Python
 `gllm._worker.ArenaGrid`): the physical page size, the pages a slot of each
-cache spans, the page and state block that back padding rows, and how much one
+cache spans, the page and recurrent-state slots that back padding rows, and how much one
 request can use.
 
 Before any prefix is retained, an ordered bitset selects free slots. The first

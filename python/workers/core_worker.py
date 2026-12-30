@@ -38,6 +38,7 @@ and scatter them by request.
 import logging
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import groupby
 from math import lcm
 from typing import Optional
 
@@ -59,6 +60,14 @@ from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.dp_step import ReplicaStep
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
 from gllm.workers.worker import Worker
+
+
+def _op_kind(op) -> str:
+    """What a plan's state op does, from its first word (see the engine
+    core's ``StateOp::words``)."""
+    if op[0] >= 0:
+        return "restore"
+    return "reset" if op[0] >= -2 else "commit"
 
 
 @dataclass
@@ -151,9 +160,11 @@ class CoreWorker(Worker):
             alignment = lcm(*alignments) if all(alignments) else 0
         if ssm or mm.dsv4_state_segment is not None:
             self._state_segment = mm.ssm_segment if ssm else mm.dsv4_state_segment
+            grid = mm.cache_arena.grid
             hybrid = dict(
                 state_kind="ssm" if ssm else "compressor",
-                state_span=mm.cache_arena.grid.span("ssm_state" if ssm else "dsv4_state"),
+                state_span=grid.span("ssm_state" if ssm else "dsv4_state"),
+                window_span=grid.span("ssm_window") if "ssm_window" in grid else 0,
                 snapshot_stride=mm.ssm_snapshot_stride,
                 snapshot_alignment=alignment,
             )
@@ -358,18 +369,21 @@ class CoreWorker(Worker):
         mr = self.model_runner
         seg = self._state_segment
         with torch.cuda.stream(mr.forward_stream):
-            resets = []
-            for src, dst in ops:
-                if src < 0:
-                    resets.append(dst)
-                    continue
-                # A restore may land on a block reset earlier in this step.
-                if resets:
-                    seg.reset_blocks(resets)
-                    resets = []
-                seg.copy_state("snapshot", src, "working", dst)
-            if resets:
-                seg.reset_blocks(resets)
+            # Runs of one kind go together; the kinds stay in order, as a
+            # restore may land on memory reset earlier in this step.
+            for kind, run in groupby(ops, key=_op_kind):
+                if kind == "reset":
+                    run = list(run)
+                    seg.reset_blocks([slot for op, slot in run if op == -1])
+                    windows = [slot for op, slot in run if op == -2]
+                    if windows:
+                        seg.reset_windows(windows)
+                elif kind == "restore":
+                    for src, dst in run:
+                        seg.copy_state("snapshot", src, "working", dst)
+                else:
+                    seg.commit_windows(
+                        [(slots & 0xFFFFFFFF, slots >> 32, -2 - op) for op, slots in run])
 
     def launch(self, data, released, admitted, seqs, encodes, dp=None) -> None:
         """Run a plan: ``released`` requests as ``(seq_id, slot)``,

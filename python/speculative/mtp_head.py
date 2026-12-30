@@ -315,7 +315,8 @@ class MtpHeadDrafter(Drafter):
         gp = r._mtp_gpu_prep
 
         def prepare(bucket):
-            gp.push_padding(bucket, r.memory_manager.dummy_page)
+            gp.push_padding(
+                bucket, r.memory_manager.dummy_page, r.memory_manager.dummy_state)
             return gp
 
         r._mtp_penalties = None

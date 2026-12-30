@@ -174,10 +174,9 @@ class MtpAsyncBatchState:
             (max_batch_size, hidden_size), dtype=hidden_dtype, device=device
         )
         # Number of tokens consumed by the latest verify step (x1 plus the
-        # accepted draft prefix).  During a stable async cohort the CPU block
-        # table deliberately stays unchanged; the next GDN verify reads this
-        # tensor and resumes directly from column ``valid_count - 1``.
-        self.resume_num_accepted = torch.ones(
+        # accepted draft prefix), which the next GDN verify keeps of the
+        # request's window; 0 for a row whose state block is up to date.
+        self.resume_num_accepted = torch.zeros(
             max_batch_size, dtype=torch.int64, device=device
         )
         # Accepted draft counts of the latest greedy publish.
@@ -250,6 +249,7 @@ class MtpAsyncBatchState:
         context_lens: torch.Tensor,
         relay_tokens: torch.Tensor,
         relay_hidden: torch.Tensor,
+        num_accepted: torch.Tensor,
     ) -> None:
         """Install a synchronized CPU/GPU boundary as the async batch base."""
         n = len(seq_ids)
@@ -265,7 +265,7 @@ class MtpAsyncBatchState:
         self.context_lens[:n].copy_(context_lens[:n], non_blocking=True)
         self.relay_tokens[:n].copy_(relay_tokens[:n])
         self.relay_hidden[:n].copy_(relay_hidden[:n])
-        self.resume_num_accepted[:n].fill_(1)
+        self.resume_num_accepted[:n].copy_(num_accepted[:n])
 
     @torch.inference_mode()
     def remap(self, rows: np.ndarray, seq_ids: np.ndarray, reqs: np.ndarray) -> bool:
@@ -444,7 +444,7 @@ class MtpAsyncBatchState:
             self.context_lens[sl].copy_(new_state_context_lens[:nn])
             self.relay_tokens[sl].copy_(new_state_tokens[:nn])
             self.relay_hidden[sl].copy_(new_state_hidden[:nn])
-            self.resume_num_accepted[sl].fill_(1)
+            self.resume_num_accepted[sl].zero_()
             self.seq_ids = self.seq_ids + new_ids
             self.reqs = self.reqs + tuple(int(x) for x in new_state_reqs)
             if len(self.reqs) != n + nn:

@@ -201,43 +201,55 @@ def _sequence_layout():
     return layout if layout is not None and layout.sequences else None
 
 
-def _ple_source_slots(input_data):
-    slots = input_data.get_recurrent_state_slot_per_seq().long().clone()
+def _ple_verify_rows(input_data):
+    """The step's speculative rows' slots, or ``None`` without any."""
     count = int(getattr(input_data, "num_mtp_verify_rows", 0))
-    if count:
-        table = input_data.get_ssm_block_table_2d()[:count]
-        columns = input_data.get_ssm_num_accepted()[:count].long() - 1
-        slots[:count] = table.gather(1, columns[:, None]).squeeze(1).long()
-    return slots
+    return input_data.get_window_rows(count) if count else None
+
+
+def _ple_history(input_data, states, windows):
+    """Each row's history before the step, zeros included: from its state
+    slot, or from its window after the last token kept of it."""
+    history = states[input_data.get_recurrent_state_slot_per_seq().long()]
+    rows = _ple_verify_rows(input_data)
+    if rows is not None:
+        accepted = rows.accepted.long()
+        held = windows[rows.window.long(), (accepted - 1).clamp_min(0)]
+        kept = (accepted > 0).view(-1, *[1] * (held.ndim - 1))
+        history[: rows.num_rows] = torch.where(kept, held, history[: rows.num_rows])
+    return history
 
 
 def _ple_context(input_data, config):
-    slots = _ple_source_slots(input_data)
-    length = config.ngram_size - 1
-    context = input_data.get_tokens().new_full(
-        (slots.shape[0], length), config.eos_token_id
-    )
     segment = input_data.memory_manager.ssm_segment
-    if segment is not None:
-        context = torch.where(
-            input_data.get_has_initial_state_per_seq()[:, None],
-            segment.auxiliary_states["ple_tokens"][slots],
-            context,
-        )
-    return slots, context
+    has_state = input_data.get_has_initial_state_per_seq()
+    if segment is None:
+        return input_data.get_tokens().new_full(
+            (has_state.shape[0], config.ngram_size - 1), config.eos_token_id)
+    return torch.where(
+        has_state[:, None],
+        _ple_history(input_data, segment.auxiliary_states["ple_tokens"],
+                     _ple_windows(segment, "ple_tokens")),
+        config.eos_token_id,
+    )
 
 
-def _ple_verify_checkpoints(input_data, state, inputs, history):
-    count = int(getattr(input_data, "num_mtp_verify_rows", 0))
-    if count:
-        table = input_data.get_ssm_block_table_2d()[:count]
-        tokens = count * table.shape[1]
+def _ple_windows(segment, name):
+    return None if segment.window_cache is None else segment.auxiliary_windows[name]
+
+
+def _ple_store_windows(input_data, windows, inputs, history):
+    """Leave every speculative row the history after each of its tokens."""
+    rows = _ple_verify_rows(input_data)
+    if rows is not None:
+        width = windows.shape[1]
+        tokens = rows.num_rows * width
         # Limit snapshots to the verify token budget. Keep the packed row
         # metadata because padded graph slots may index into prefill rows.
-        checkpoints = packed_token_histories(
+        after = packed_token_histories(
             inputs[:tokens], input_data.get_query_start_loc(), history
         )
-        state.index_copy_(0, table.flatten().long(), checkpoints)
+        windows.index_copy_(0, rows.window.long(), after.unflatten(0, (rows.num_rows, width)))
 
 
 class QSAIndexer(nn.Module):
@@ -501,7 +513,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
     def _ple_block(self, input_data, streams):
         if self.ple is not None:
-            _, ngram_context = _ple_context(input_data, self.ple.ple_embedding)
+            ngram_context = _ple_context(input_data, self.ple.ple_embedding)
             if self.ple_lookup is None:
                 raise RuntimeError("PLE checkpoint rows have not been loaded")
             ids = self.ple.ple_embedding.forward_packed(
@@ -514,7 +526,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             states = (
                 None if segment is None else segment.auxiliary_states["ple_history"]
             )
-            slots = _ple_source_slots(input_data)
+            slots = input_data.get_recurrent_state_slot_per_seq().long()
             if states is None:
                 history = streams.new_zeros(
                     slots.shape[0],
@@ -522,7 +534,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     streams.shape[-1],
                 )
             else:
-                history = states[slots, self.ple_dense_id]
+                states = states[:, self.ple_dense_id]
+                windows = _ple_windows(segment, "ple_history")
+                if windows is not None:
+                    windows = windows[:, :, self.ple_dense_id]
+                history = _ple_history(input_data, states, windows)
                 history = (
                     history * input_data.get_has_initial_state_per_seq()[:, None, None]
                 )
@@ -535,19 +551,14 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 return_normalized=True,
             )
             if states is not None:
-                states[:, self.ple_dense_id].index_copy_(0, slots, history)
+                states.index_copy_(0, slots, history)
                 checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
                 if checkpoints is not None:
                     copy_prefill_history_checkpoints(
-                        normalized, states[:, self.ple_dense_id],
+                        normalized, states,
                         input_data.get_query_start_loc(), checkpoints,
                     )
-                _ple_verify_checkpoints(
-                    input_data,
-                    states[:, self.ple_dense_id],
-                    normalized,
-                    initial_history,
-                )
+                _ple_store_windows(input_data, windows, normalized, initial_history)
         return streams
 
     def forward(self, input_data, streams):
@@ -666,7 +677,8 @@ class Qwen4ExpModel(nn.Module):
         if not self.parsed.ple_layer_ids:
             return streams
         segment = input_data.memory_manager.ssm_segment
-        slots, context = _ple_context(input_data, self.parsed)
+        slots = input_data.get_recurrent_state_slot_per_seq().long()
+        context = _ple_context(input_data, self.parsed)
         # Snapshot all PLE histories alongside the GDN states. Their slot is
         # shared, so prefix restore/free/preemption need no separate allocator.
         if segment is not None:
@@ -679,12 +691,8 @@ class Qwen4ExpModel(nn.Module):
                     input_data.get_tokens(), segment.auxiliary_states["ple_tokens"],
                     input_data.get_query_start_loc(), checkpoints,
                 )
-            _ple_verify_checkpoints(
-                input_data,
-                segment.auxiliary_states["ple_tokens"],
-                input_data.get_tokens(),
-                context,
-            )
+            _ple_store_windows(
+                input_data, _ple_windows(segment, "ple_tokens"), input_data.get_tokens(), context)
         indices = input_data.get_ssm_snapshot_copy_indices()
         if segment is not None and input_data.max_query_len == 1:
             targets = input_data.get_ssm_snapshot_write_slot_per_seq()

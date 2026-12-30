@@ -800,6 +800,9 @@ Profiler configuration is process-local:
   eager launches **215 → 178**.
 * **The verify conv loop was over half of all GPU ops in the step** — see §10.15.
 
+(The recurrent-state checkpoints below are gone since: a verify keeps one state
+and a ring of rank-1 updates, see `python/layers/ops/fla/gdn_window.py`.)
+
 Still open, in profile order: `fused_recurrent_gdn_spec_fwd_kernel` (the
 `1+k` full recurrent-state checkpoints, ~17% of GPU time and the reason MTP
 trails plain decode on a 0.8B model — the bytes per checkpoint are now halved by

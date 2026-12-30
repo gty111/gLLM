@@ -5,11 +5,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from gllm.layers.ops.fla.fused_recurrent import fused_recurrent_gdn_spec
 from gllm.layers.ops.mamba.causal_conv1d_triton import (
     CONV_BLOCK_M,
     causal_conv1d_fn,
-    causal_conv1d_update_paged,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -58,67 +56,6 @@ def test_conv_program_table_matches_host_grid_at_absolute_offsets():
     ).T
     torch.testing.assert_close(actual[prefix:end], expected, atol=0, rtol=0)
     torch.testing.assert_close(states, expected_states, atol=0, rtol=0)
-
-
-def _verify_inputs(rows, width, dim, pool):
-    x = torch.randn(rows, width, dim, device="cuda", dtype=torch.bfloat16)
-    table = torch.randperm(pool - 1, device="cuda")[: rows * width].view(rows, width) + 1
-    accepted = torch.randint(1, width + 1, (rows,), device="cuda", dtype=torch.int32)
-    return x, table.to(torch.int32), accepted
-
-
-@torch.inference_mode()
-def test_paged_conv_row_count_stops_at_the_device_count():
-    torch.manual_seed(4)
-    rows, live, width, dim = 6, 4, 4, 512
-    weight = torch.randn(dim, 4, device="cuda", dtype=torch.bfloat16)
-    x, table, accepted = _verify_inputs(rows, width, dim, 64)
-    state = torch.randn(64, dim, 3, device="cuda", dtype=torch.bfloat16)
-
-    expected_state = state.clone()
-    expected = causal_conv1d_update_paged(
-        x[:live].transpose(1, 2), expected_state, weight, table[:live], accepted[:live],
-    )
-    count = torch.tensor([live], device="cuda", dtype=torch.int32)
-    actual = causal_conv1d_update_paged(
-        x.transpose(1, 2), state, weight, table, accepted, row_count=count,
-    )
-    torch.testing.assert_close(actual[:live], expected, atol=0, rtol=0)
-    torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
-
-
-@torch.inference_mode()
-def test_spec_row_count_writes_only_live_rows_into_out():
-    torch.manual_seed(5)
-    rows, live, width, hk, hv, d, pool = 6, 2, 4, 2, 4, 128, 64
-    tokens = rows * width
-    q = torch.randn(rows, width, hk, d, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn_like(q)
-    v = torch.randn(rows, width, hv, d, device="cuda", dtype=torch.bfloat16)
-    a = torch.randn(tokens, hv, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(tokens, hv, device="cuda", dtype=torch.bfloat16)
-    a_log = torch.randn(hv, device="cuda")
-    dt_bias = torch.randn(hv, device="cuda")
-    _, table, accepted = _verify_inputs(rows, width, 1, pool)
-    state = torch.randn(pool, hv, d, d, device="cuda") * 0.01
-
-    def run(n, st, **kw):
-        return fused_recurrent_gdn_spec(
-            A_log=a_log, a=a[: n * width], b=b[: n * width], dt_bias=dt_bias,
-            q=q[:n], k=k[:n], v=v[:n], scale=d ** -0.5, state_source=st,
-            ssm_state_indices=table[:n], num_accepted_tokens=accepted[:n],
-            use_qk_l2norm_in_kernel=True, **kw,
-        )
-
-    expected_state = state.clone()
-    expected = run(live, expected_state).reshape(live * width, hv, d)
-    out = torch.full((tokens, hv, d), 7.0, device="cuda", dtype=torch.bfloat16)
-    count = torch.tensor([live], device="cuda", dtype=torch.int32)
-    returned = run(rows, state, out=out, row_count=count)
-    assert returned.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(out[: live * width], expected, atol=0, rtol=0)
-    assert bool((out[live * width:] == 7.0).all())
-    torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
 
 
 @torch.inference_mode()

@@ -468,6 +468,7 @@ class MtpPipelineMixin:
                     chosen, bucket, epoch=self._mtp_prep_epoch, row_meta=plan.meta[part],
                     device_meta=take(step.meta), row_state=take(step.state),
                     dummy_page=self.memory_manager.dummy_page,
+                    dummy_state=self.memory_manager.dummy_state,
                     ctx_lens_gpu=take(ctx), x1_gpu=newest,
                 )
                 return self._mtp_gpu_prep

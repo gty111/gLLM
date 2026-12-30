@@ -11,13 +11,14 @@ const TOKEN: i32 = 1;
 
 /// Rows on the page table's reserved row, whose pages and recurrent state
 /// belong to no request.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Padding {
     pub row: u32,
     pub page_size: u32,
     /// Columns of the page table.
     pub max_pages: u32,
-    pub state_width: usize,
+    /// The padding recurrent-state slots, one of each kind a row has.
+    pub state: Vec<u32>,
 }
 
 impl Padding {
@@ -33,13 +34,12 @@ impl Padding {
             .map(|(&c, &q)| (c + q).div_ceil(self.page_size).clamp(1, self.max_pages))
             .collect();
         let n = ctx.len();
-        // Block 0 pads.
-        rows(decodes, width as usize, ctx, qlen, vec![self.row; n], pages, vec![0; n * self.state_width])
+        rows(decodes, width as usize, ctx, qlen, vec![self.row; n], pages, self.state.repeat(n))
     }
 }
 
 /// One token per row after `ctx` cached ones, over the page-table rows
-/// (`row`, `pages`) and the recurrent-state blocks (`state`, packed by row)
+/// (`row`, `pages`) and the recurrent-state slots (`state`, packed by row)
 /// that a planned step gave the same requests.
 pub fn draft_step(ctx: Vec<u32>, row: Vec<u32>, pages: Vec<u32>, state: Vec<u32>) -> Result<BatchPlan, String> {
     let n = ctx.len();
@@ -77,6 +77,7 @@ fn rows(
         logprobs: vec![-1; n],
         prompt_logprobs: vec![-1; n],
         prev_row: vec![-1; n],
+        accepted: vec![0; n],
         tokens: vec![TOKEN; suffix as usize],
         ctx, qlen, row, row_pages, row_state,
         ..Default::default()
@@ -87,21 +88,23 @@ fn rows(
 mod tests {
     use super::*;
 
-    const PADDING: Padding = Padding { row: 9, page_size: 16, max_pages: 3, state_width: 2 };
+    fn padding() -> Padding {
+        Padding { row: 9, page_size: 16, max_pages: 3, state: vec![0, 3] }
+    }
 
     #[test]
     fn padding_covers_the_shape_it_is_asked_for() {
-        let step = PADDING.step(2, 4, &[33, 100]);
+        let step = padding().step(2, 4, &[33, 100]);
         assert_eq!((step.num_decode, step.decode_width), (2, 4));
         assert_eq!((&step.ctx[..], &step.qlen[..]), (&[1, 1, 0, 0][..], &[4, 4, 33, 100][..]));
         // Every row reads the reserved one, at most as wide as the table.
         assert_eq!((&step.row[..], &step.row_pages[..]), (&[9; 4][..], &[1, 1, 3, 3][..]));
-        assert_eq!(step.row_state, [0; 8]);
+        assert_eq!(step.row_state, [0, 3, 0, 3, 0, 3, 0, 3]);
         // A verify row's ids are its anchor and drafts, the others' tokens.
         assert_eq!((step.anchor.len(), step.drafts.len(), step.tokens.len()), (4, 6, 133));
         assert!(!step.samples.contains(&true));
         step.encode();
-        let decode = PADDING.step(3, 1, &[]);
+        let decode = padding().step(3, 1, &[]);
         assert_eq!((decode.drafts.len(), decode.tokens.len()), (0, 3));
         decode.encode();
     }

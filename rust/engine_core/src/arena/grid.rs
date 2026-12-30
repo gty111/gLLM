@@ -15,6 +15,9 @@ struct Cache {
     span: usize,
 }
 
+/// The cache of speculative windows, for a runner that keeps them.
+const WINDOW_CACHE: &str = "ssm_window";
+
 /// The first cache is the KV cache. The one after it, when a model has any
 /// at construction, holds the working recurrent state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,38 +155,60 @@ impl ArenaGrid {
         self.has_state.then(|| self.caches[1].span)
     }
 
-    /// The KV page backing rows no request owns (warmup, graph capture,
-    /// padding): the first one clear of state block 0, their state.
+    fn window_span(&self) -> Option<usize> {
+        self.caches.iter().find(|c| c.name == WINDOW_CACHE).map(|c| c.span)
+    }
+
+    /// The recurrent-state slots backing rows no request owns (warmup, graph
+    /// capture, padding): state block 0 and a window clear of it.
+    pub fn dummy_state(&self) -> Vec<usize> {
+        let state = self.state_span();
+        let window = state.zip(self.window_span()).map(|(s, w)| dummy_window(s, w));
+        state.map(|_| 0).into_iter().chain(window).collect()
+    }
+
+    /// The KV page backing the same rows: the first one clear of their state.
     pub fn dummy_page(&self) -> usize {
-        self.state_span().map_or(0, |span| span.div_ceil(self.kv_span()))
+        let end = match (self.state_span(), self.window_span()) {
+            (Some(s), Some(w)) => (dummy_window(s, w) + 1) * w,
+            (state, _) => state.unwrap_or(0),
+        };
+        end.div_ceil(self.kv_span())
     }
 
-    /// KV slots worth of memory that hold `kv_pages`, state block 0 and one
-    /// request's `state_blocks`.
-    pub fn warmup_slots(&self, kv_pages: usize, state_blocks: usize) -> usize {
-        // Slot alignment can leave a partial KV slot between the caches.
-        kv_pages
-            + self.state_span().map_or(0, |span| {
-                1 + ((1 + state_blocks) * span).div_ceil(self.kv_span())
-            })
+    /// KV slots worth of memory that hold `kv_pages`, the padding slots and
+    /// one request's recurrent state.
+    pub fn warmup_slots(&self, kv_pages: usize) -> usize {
+        // A padding slot and a request's, and what aligning them can skip.
+        let window = self.window_span().map_or(0, |span| 4 * span);
+        kv_pages + self.state_span().map_or(0, |span| 1 + (2 * span + window).div_ceil(self.kv_span()))
     }
 
-    /// KV pages left for a request that runs alone with `state_blocks`
-    /// working states; `None` when the states do not fit.
-    pub fn request_kv_pages(&self, state_blocks: usize) -> Result<Option<usize>> {
+    /// KV pages left for a request that runs alone; `None` when its
+    /// recurrent state does not fit.
+    pub fn request_kv_pages(&self) -> Result<Option<usize>> {
         let mut arena = ArenaCore::new(self.pages)?;
         let kv = arena.register(self.kv_span(), false)?;
-        let state = self.state_span().map(|span| arena.register(span, true)).transpose()?;
+        let spans = [self.state_span(), self.window_span()];
+        let mut groups = Vec::new();
+        for (span, slot) in spans.into_iter().flatten().zip(self.dummy_state()) {
+            groups.push((arena.register(span, true)?, slot));
+        }
         let mut fits = true;
-        if let Some(state) = state {
-            fits &= arena.allocate(state, 1, Some(0))?.is_some();
+        for &(group, slot) in &groups {
+            fits &= arena.allocate(group, 1, Some(slot))?.is_some();
         }
         fits &= arena.allocate(kv, 1, Some(self.dummy_page()))?.is_some();
-        if let Some(state) = state {
-            fits &= arena.allocate(state, state_blocks, None)?.is_some();
+        for &(group, _) in &groups {
+            fits &= arena.allocate(group, 1, None)?.is_some();
         }
         Ok(if fits { Some(arena.counts(kv)?.0) } else { None })
     }
+}
+
+/// The first window slot clear of state block 0.
+pub fn dummy_window(state_span: usize, window_span: usize) -> usize {
+    state_span.div_ceil(window_span)
 }
 
 #[cfg(test)]
@@ -239,7 +264,7 @@ mod tests {
         assert!(g.span("other").is_err());
         // It is not the recurrent state: nothing is set aside for it.
         assert_eq!(g.dummy_page(), 0);
-        assert_eq!(g.request_kv_pages(0), Ok(Some(11)));
+        assert_eq!(g.request_kv_pages(), Ok(Some(11)));
     }
 
     #[test]
@@ -276,28 +301,35 @@ mod tests {
 
     #[test]
     fn a_request_shares_the_arena_with_its_states_and_the_padding_slots() {
-        assert_eq!(grid(&[("kv", 1024)], 40).request_kv_pages(0), Ok(Some(39)));
+        assert_eq!(grid(&[("kv", 1024)], 40).request_kv_pages(), Ok(Some(39)));
         // A state block spans three pages.
         let hybrid = |pages| grid(&[("kv", 1024), ("state", 3000)], pages);
-        assert_eq!(hybrid(40).dummy_page(), 3);
-        assert_eq!(hybrid(40).request_kv_pages(4), Ok(Some(40 - 3 - 12 - 1)));
-        assert_eq!(hybrid(40).request_kv_pages(1), Ok(Some(40 - 3 - 3 - 1)));
-        assert_eq!(hybrid(18).request_kv_pages(4), Ok(Some(2)));
-        assert_eq!(hybrid(9).request_kv_pages(4), Ok(None));
-        assert_eq!(hybrid(2).request_kv_pages(1), Err(ArenaError::Index("arena slot out of range")));
+        assert_eq!((hybrid(40).dummy_state(), hybrid(40).dummy_page()), (vec![0], 3));
+        assert_eq!(hybrid(40).request_kv_pages(), Ok(Some(40 - 3 - 3 - 1)));
+        assert_eq!(hybrid(6).request_kv_pages(), Ok(None));
+        assert_eq!(hybrid(2).request_kv_pages(), Err(ArenaError::Index("arena slot out of range")));
+        // With windows of two pages: the padding one is pages 4 and 5.
+        let windows = |pages| grid(&[("kv", 1024), ("state", 3000), (WINDOW_CACHE, 2048)], pages);
+        assert_eq!((windows(40).dummy_state(), windows(40).dummy_page()), (vec![0, 2], 6));
+        assert_eq!(windows(40).request_kv_pages(), Ok(Some(40 - 2 * 3 - 2 * 2 - 1)));
+        assert_eq!(windows(9).request_kv_pages(), Ok(None));
         // KV pages wider than a state block: the padding ones do not overlap.
         assert_eq!(grid(&[("kv", 4096), ("state", 1024)], 40).dummy_page(), 1);
     }
 
     #[test]
     fn warmup_memory_holds_what_warmup_uses() {
-        assert_eq!(grid(&[("kv", 1024)], 0).warmup_slots(5, 0), 5);
+        assert_eq!(grid(&[("kv", 1024)], 0).warmup_slots(5), 5);
         for (kv, state) in [(1024, 3072), (4096, 1024), (3072, 5120), (2048, 7168)] {
-            for blocks in 1..5 {
-                let mut g = grid(&[("kv", kv), ("state", state)], 0);
-                g.set_pages(g.warmup_slots(4, blocks) * g.span("kv").unwrap());
-                let left = g.request_kv_pages(blocks).unwrap().unwrap();
-                assert!(left + 1 >= 4, "kv {kv} state {state} blocks {blocks}: {left}");
+            for window in [0, 1024, 3072, 9216] {
+                let mut entries = vec![("kv", kv), ("state", state)];
+                if window > 0 {
+                    entries.push((WINDOW_CACHE, window));
+                }
+                let mut g = grid(&entries, 0);
+                g.set_pages(g.warmup_slots(4) * g.span("kv").unwrap());
+                let left = g.request_kv_pages().unwrap().unwrap();
+                assert!(left + 1 >= 4, "kv {kv} state {state} window {window}: {left}");
             }
         }
     }
