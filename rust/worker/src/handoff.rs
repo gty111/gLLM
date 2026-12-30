@@ -182,32 +182,40 @@ impl<H: Host> Kv<H> {
         }
         let wide = |pages: &[u32]| pages.iter().map(|&p| u64::from(p)).collect::<Vec<_>>();
         let (src_pages, dst_pages) = (wide(pages), wide(&target.pages));
-        let side = |pages, l: &Layout| Paged {
-            pages, rows_per_page: page_size as u64, first_row: 0, base: 0, page_stride: l.page_stride,
+        let side = |pages, l: &Layout, first_row| Paged {
+            pages, rows_per_page: page_size as u64, first_row, base: 0, page_stride: l.page_stride,
         };
         let (mut local, mut remote) = (Vec::new(), Vec::new());
-        let mut banks = src.banks.iter().zip(&dst.banks)
-            .map(|(&(s, bytes), &(d, _))| (s, d, bytes))
-            .peekable();
-        while let Some((from, to, mut bytes)) = banks.next() {
-            // A full page can span adjacent layers. A partial page must skip
-            // the unused rows of each layer, so keep its banks separate.
-            if rows.is_multiple_of(page_size) {
-                while let Some(&(next_src, next_dst, width)) = banks.peek() {
-                    let span = bytes * page_size as u64;
-                    if next_src.checked_sub(from) != Some(span) || next_dst.checked_sub(to) != Some(span) {
-                        break;
-                    }
-                    bytes += width;
-                    banks.next();
-                }
+        // Merge banks across the full prefix. The tail skips unused rows in each bank.
+        let tail = rows % page_size;
+        let full = rows - tail;
+        for (first, count) in [(0, full), (full, tail)] {
+            if count == 0 {
+                continue;
             }
-            for (s, d, n) in copy_pieces(&side(&src_pages, src), &side(&dst_pages, dst), rows as u64, bytes)? {
-                if to + d + n > dst.length {
-                    return Err("the destination lies outside its arena".into());
+            let source = side(&src_pages, src, first as u64);
+            let destination = side(&dst_pages, dst, first as u64);
+            let mut banks = src.banks.iter().zip(&dst.banks)
+                .map(|(&(s, bytes), &(d, _))| (s, d, bytes))
+                .peekable();
+            while let Some((from, to, mut bytes)) = banks.next() {
+                if count >= page_size {
+                    while let Some(&(next_src, next_dst, width)) = banks.peek() {
+                        let span = bytes * page_size as u64;
+                        if next_src.checked_sub(from) != Some(span) || next_dst.checked_sub(to) != Some(span) {
+                            break;
+                        }
+                        bytes += width;
+                        banks.next();
+                    }
                 }
-                local.push((src.base + from + s, n, src.device));
-                remote.push((dst.base + to + d, n, dst.device));
+                for (s, d, n) in copy_pieces(&source, &destination, count as u64, bytes)? {
+                    if to + d + n > dst.length {
+                        return Err("the destination lies outside its arena".into());
+                    }
+                    local.push((src.base + from + s, n, src.device));
+                    remote.push((dst.base + to + d, n, dst.device));
+                }
             }
         }
         Ok((local, remote))
@@ -796,14 +804,30 @@ mod tests {
 
         // The last page has only three rows in each bank.
         let (local, remote) = pair.pkv.pieces(&[0, 2], &target, 7, PAGE).unwrap();
-        assert_eq!(local, [(1000, 8, 0), (1056, 6, 0), (1008, 12, 0), (1064, 9, 0)]);
-        assert_eq!(remote, [(5084, 8, 0), (5028, 6, 0), (5092, 12, 0), (5036, 9, 0)]);
+        assert_eq!(local, [(1000, 20, 0), (1056, 6, 0), (1064, 9, 0)]);
+        assert_eq!(remote, [(5084, 20, 0), (5028, 6, 0), (5036, 9, 0)]);
 
         target.layout.banks[1].0 = 12;
         assert_eq!(pair.pkv.pieces(&[0, 2], &target, 8, PAGE).unwrap().0.len(), 4);
         target.layout.banks[1].0 = 8;
         pair.pkv.layout.banks[1].0 = 12;
         assert_eq!(pair.pkv.pieces(&[0, 2], &target, 8, PAGE).unwrap().0.len(), 4);
+    }
+
+    #[test]
+    fn contiguous_pages_join_before_a_partial_tail() {
+        let mut pair = Pair::new();
+        pair.pkv.layout.page_stride = 20;
+        let mut target = Target { agent: ByteBuf::new(), layout: pair.dkv.layout.clone(), pages: vec![1, 2] };
+        target.layout.page_stride = 20;
+        let (local, remote) = pair.pkv.pieces(&[0, 1], &target, 8, PAGE).unwrap();
+        assert_eq!(local, [(1000, 40, 0)]);
+        assert_eq!(remote, [(5020, 40, 0)]);
+
+        target.pages.push(0);
+        let (local, remote) = pair.pkv.pieces(&[0, 1, 3], &target, 9, PAGE).unwrap();
+        assert_eq!(local, [(1000, 40, 0), (1060, 2, 0), (1068, 3, 0)]);
+        assert_eq!(remote, [(5020, 40, 0), (5000, 2, 0), (5008, 3, 0)]);
     }
 
     #[test]
