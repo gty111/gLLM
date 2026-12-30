@@ -166,7 +166,8 @@ impl Core {
                 if captured_pages.contains(&page) {
                     continue;
                 }
-                if let Some(block) = self.kv.reserve_snapshot(page, end)? {
+                let req = self.reqs[rows[i].req as usize].as_mut().unwrap();
+                if let Some(block) = self.kv.reserve_snapshot(page, end, &mut req.last_snapshot)? {
                     captured_pages.insert(page);
                     plan.snapshot[i] = block as i32;
                     plan.snapshot_end[i] = end as u32;

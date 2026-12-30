@@ -1,5 +1,6 @@
 //! One request's progress. Only the core mutates it.
 
+use crate::arena::SnapshotRef;
 use crate::mm_rows::MediaLayout;
 
 /// Tokens compared on a prefix-cache hit, guarding against hash collisions.
@@ -107,6 +108,11 @@ pub struct Request {
     /// End of matched KV pages before falling back to a recurrent snapshot.
     /// Only a prefill split hint, never a count of computed tokens.
     pub shared_prefix_end: usize,
+    /// Whether the prefix index counted where the request leaves the chain
+    /// it found.
+    pub branched: bool,
+    /// The newest snapshot of the request's chain.
+    pub last_snapshot: Option<SnapshotRef>,
     pub page_table: Vec<u32>,
     /// Bumped whenever the page table restarts.
     pub epoch: u64,
@@ -247,6 +253,8 @@ impl Request {
             computed: 0,
             to_compute: 0,
             shared_prefix_end: 0,
+            branched: false,
+            last_snapshot: None,
             page_table: Vec::new(),
             epoch: 0,
             hashes: Vec::new(),
@@ -355,6 +363,7 @@ impl Request {
         self.prompt_len = self.len();
         self.page_table.clear();
         self.shared_prefix_end = 0;
+        self.last_snapshot = None;
         self.spec_pending = false;
         self.pending_boundary = None;
         self.drafts.clear();

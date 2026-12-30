@@ -93,3 +93,13 @@ one native operation, hit pages are pinned before any recurrent state or
 snapshot is allocated, and a page enters the index only once a launched step
 wrote its last slot. Python holds no prefix metadata. Hash keys follow the
 multimodal content-derived ids in `Request.hash_token_ids`.
+
+A hybrid model resumes a prefix only from a snapshot of its recurrent state,
+which can be as large as the KV of thousands of tokens. Each snapshot refers to
+the one before it in its chain. Once a chain has two newer ones, a snapshot is
+redundant, unless two requests have already branched off there (a shared system
+prompt, for example). While the arena has empty memory, redundant snapshots
+stay usable. After that a new snapshot takes over the slot of a redundant one:
+freed instead, the slot would fill with scattered KV pages, and the next
+snapshot, which needs that many adjacent pages, would evict parts of other
+chains.

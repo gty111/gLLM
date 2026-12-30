@@ -1,7 +1,15 @@
 //! Prefix metadata only. Tensor writes and arena ownership remain with their owners.
 use super::alloc::ArenaCore;
 use super::{ArenaError, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+/// A recurrent-state snapshot as its chain refers to it: the page holding it,
+/// and which of the snapshots that page has held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotRef {
+    page: usize,
+    id: u64,
+}
 
 #[derive(Default)]
 struct Page {
@@ -11,6 +19,14 @@ struct Page {
     snapshot: Option<usize>,
     valid: bool,
     pins: usize,
+    /// Names the snapshot in a [`SnapshotRef`]; 0 without one.
+    snapshot_id: u64,
+    /// The snapshot before this one in the same chain.
+    previous: Option<SnapshotRef>,
+    /// Queued in `PrefixCore::superseded`.
+    superseded: bool,
+    /// Requests that found the chain up to this page and went their own way.
+    branches: u32,
     older: Option<usize>,
     newer: Option<usize>,
     queued: bool,
@@ -21,6 +37,10 @@ pub struct PrefixCore {
     oldest: Option<usize>,
     newest: Option<usize>,
     reclaimable_count: usize,
+    next_snapshot_id: u64,
+    /// Pages whose snapshot newer ones of its chain made redundant, oldest
+    /// first. An entry counts only while its page is still marked.
+    superseded: VecDeque<usize>,
 }
 impl PrefixCore {
     fn page(&self, p: usize) -> Result<&Page> {
@@ -70,6 +90,8 @@ impl PrefixCore {
             oldest: None,
             newest: None,
             reclaimable_count: 0,
+            next_snapshot_id: 1,
+            superseded: VecDeque::new(),
         }
     }
     pub fn lookup(&self, hash: isize, canary: &[i64]) -> Option<usize> {
@@ -245,9 +267,70 @@ impl PrefixCore {
             return Err(ArenaError::Runtime("cannot replace pinned SSM snapshot"));
         }
         self.untouch(p);
-        self.pages[p].snapshot = slot;
-        self.pages[p].valid = false;
+        let page = &mut self.pages[p];
+        page.snapshot = slot;
+        page.valid = false;
+        page.snapshot_id = 0;
+        page.previous = None;
+        page.superseded = false;
         Ok(())
+    }
+    /// Name the snapshot about to be written to `p`, which follows
+    /// `previous` in its chain.
+    pub fn chain_snapshot(&mut self, p: usize, previous: Option<SnapshotRef>) -> SnapshotRef {
+        let id = self.next_snapshot_id;
+        self.next_snapshot_id += 1;
+        let page = &mut self.pages[p];
+        // Written again, it keeps its place in the chain.
+        if previous.is_none_or(|s| s.page != p) {
+            page.previous = previous;
+        }
+        page.snapshot_id = id;
+        page.superseded = false;
+        SnapshotRef { page: p, id }
+    }
+    /// The snapshot of `p`, which a request resumes from: it is in use again.
+    pub fn resume_snapshot(&mut self, p: usize) -> SnapshotRef {
+        let page = &mut self.pages[p];
+        page.superseded = false;
+        SnapshotRef { page: p, id: page.snapshot_id }
+    }
+    /// The snapshot before that of `p` in its chain, if it still exists.
+    fn previous_snapshot(&self, p: usize) -> Option<usize> {
+        self.pages[p].previous.filter(|s| self.pages[s.page].snapshot_id == s.id).map(|s| s.page)
+    }
+    /// A request found the chain up to page `p` and continues on its own.
+    pub fn note_branch(&mut self, p: usize) -> Result<()> {
+        self.page(p)?;
+        self.pages[p].branches += 1;
+        Ok(())
+    }
+    /// The next turn of a conversation resumes from its newest snapshot, or
+    /// from the one before if its prompt ends differently. With a new one at
+    /// `p` the third is redundant, unless chains share it: the second request
+    /// to branch off at a page shows that more may come.
+    pub fn supersede_snapshots(&mut self, p: usize) {
+        let Some(third) = self.previous_snapshot(p).and_then(|second| self.previous_snapshot(second)) else {
+            return;
+        };
+        let page = &mut self.pages[third];
+        if page.valid && page.branches < 2 && !page.superseded {
+            page.superseded = true;
+            self.superseded.push_back(third);
+        }
+    }
+    /// A page whose snapshot is redundant, the oldest first.
+    pub fn take_superseded(&mut self) -> Option<usize> {
+        while let Some(p) = self.superseded.pop_front() {
+            let page = &mut self.pages[p];
+            if std::mem::take(&mut page.superseded) && page.valid && page.pins == 0 && page.branches < 2 {
+                return Some(p);
+            }
+        }
+        None
+    }
+    pub fn num_superseded(&self) -> usize {
+        self.superseded.len()
     }
     pub fn prepare_snapshot(&mut self, p: usize) -> Result<Option<usize>> {
         self.page(p)?;
