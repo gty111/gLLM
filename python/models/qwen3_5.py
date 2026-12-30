@@ -1148,6 +1148,23 @@ class Qwen3_5FullAttention(nn.Module):
             attn_out = _apply_strided_attention_output_gate(attn_out, gate)
         return self.o_proj(attn_out)
 
+    def write_kv(self, input_data: InputData, hidden_states: torch.Tensor) -> None:
+        """:meth:`forward` for its cache writes alone: no attention is run."""
+        runtime = PiecewiseRuntime.current()
+        if runtime is None:
+            positions, slots = input_data.get_position(), input_data.get_slot_mapping()
+        else:
+            layout = getattr(runtime, "mixed_graph", None)
+            if layout is None or not layout.attention:
+                # The core runs between graph segments, which carry its output.
+                self.forward_piecewise(input_data, hidden_states)
+                return
+            rows = hidden_states.shape[0]
+            positions, slots = layout.positions(input_data, rows), input_data.slot_mapping[:rows]
+        q, k, v, _ = self._project(hidden_states)
+        _, k = self.rotary_emb(positions, q, k)
+        self.attn.store(k, v, input_data, slots)
+
     def _project(self, hidden_states):
         """Graph-safe part before the attention core: qkv, q/k norm, gate."""
         qkv = self.qkv_proj(hidden_states)
@@ -1286,8 +1303,8 @@ class Qwen3_5DecoderLayer(nn.Module):
         *,
         cache_only: bool = False,
     ):
-        """``cache_only`` stops after the attention, which writes the layer's
-        only state, for a caller that does not read the output."""
+        """``cache_only`` stops once the layer's state is written, for a
+        caller that does not read the output."""
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -1296,6 +1313,9 @@ class Qwen3_5DecoderLayer(nn.Module):
                 hidden_states, residual, self.input_layernorm, self._fuse_input
             )
 
+        if cache_only and self.self_attn is not None:
+            self.self_attn.write_kv(input_data, hidden_states)
+            return None
         if PiecewiseRuntime.current() is not None:
             # Only the dynamic core runs between graph segments; projections,
             # norms and gates stay inside the captured regions.
