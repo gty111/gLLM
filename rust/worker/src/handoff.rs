@@ -606,7 +606,7 @@ mod tests {
             page_size: PAGE, num_pages: PAGES, kv_span: 1, state: None, reserved_pages: reserved.to_vec(),
             prefix_cache: false, maxd: 1, maxp: 64, max_num_batched_tokens: 64, minp: 1, iterp: 1,
             init_new_token_ratio: 0.1, min_new_token_ratio: 0.1, method: ScheduleMethod::ChunkedPrefill,
-            pp_size: 1, world_size: 1, spec_k: 0, spec_max_batch: 0, max_len: 0, collect_lag: 0, table_rows: 2,
+            pp_size: 1, world_size: 1, spec_k: 0, drain_spec_tail: false, spec_max_batch: 0, max_len: 0, collect_lag: 0, table_rows: 2,
         })
         .unwrap()
     }

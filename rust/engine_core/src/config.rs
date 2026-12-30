@@ -79,6 +79,8 @@ pub struct Config {
     pub world_size: usize,
     /// Draft tokens per speculative step; 0 disables speculation.
     pub spec_k: usize,
+    /// Collect a lone greedy verify before chaining if it could exhaust the budget.
+    pub drain_spec_tail: bool,
     /// Largest decode batch that speculates; 0 means no limit.
     pub spec_max_batch: usize,
     /// Longest sequence a request's pages may cover; 0 for no limit.

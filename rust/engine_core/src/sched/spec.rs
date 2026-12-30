@@ -109,6 +109,23 @@ impl Core {
         self.launch_spec(ids, rn)
     }
 
+    // Only a single live request can avoid the entire successor here. A mixed
+    // step still has useful work even if its verify row finishes.
+    fn drain_tail(&self, verify: usize) -> bool {
+        if !self.cfg.drain_spec_tail || verify != 1 || self.num_live_requests() != 1 {
+            return false;
+        }
+        let [row] = self.running.front().unwrap().rows.as_slice() else { return false };
+        let Some(prev) = self.spec_flight.front() else { return false };
+        let [d] = prev.deferred.as_slice() else { return false };
+        if prev.rows.len() != 1 || d.width == 1 || d.req != row.req || d.seq_id != row.seq_id {
+            return false;
+        }
+        let req = self.rq(row.req);
+        // len() includes pending slots. Only the tokens before d.pos are committed.
+        req.extras.sampling.2 == 1 && (req.raw_prompt_len + req.output_len).saturating_sub(d.pos) <= d.width
+    }
+
     /// Launch the current speculative step, then collect the previous one
     /// while it runs.
     fn launch_spec(&mut self, ids: &[u64], rn: &mut dyn Runner) -> Result<()> {
@@ -122,7 +139,8 @@ impl Core {
             self.running.front().unwrap().rows[..verify].iter().all(|r| prev.cohort.contains(&r.req))
         });
         let has_prev = !self.spec_flight.is_empty();
-        let chain = has_prev && rn.can_chain(&decode_ids, &self.top_ks(verify))? && members;
+        let chain = has_prev && rn.can_chain(&decode_ids, &self.top_ks(verify))? && members
+            && !self.drain_tail(verify);
         if has_prev && !chain {
             self.drain_spec(rn)?;
             self.refresh_prefetched();

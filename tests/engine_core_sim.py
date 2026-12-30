@@ -605,7 +605,8 @@ class RustDriver:
 
     def __init__(self, *, pages, prefix, method, spec_k=0, spec_max_batch=0, state=None,
                  state_kind="ssm", pp=1, snapshot_alignment=0, maxp=64, maxd=8,
-                 logprobs=(), mm_rows_per_slot=None, remote_media=False, host_buffers=None):
+                 logprobs=(), mm_rows_per_slot=None, remote_media=False, host_buffers=None,
+                 drain_spec_tail=False):
         from gllm._worker import EngineCore
 
         hybrid = {}
@@ -614,7 +615,7 @@ class RustDriver:
                           state_kind=state_kind)
         self.embed = Embedder()
         self.core = EngineCore(page_size=PAGE_SIZE, num_pages=pages, prefix_cache=prefix,
-                               schedule_method=method, spec_k=spec_k,
+                               schedule_method=method, spec_k=spec_k, drain_spec_tail=drain_spec_tail,
                                spec_max_batch=spec_max_batch, collect_lag=collect_lag(pp),
                                pp_size=pp, table_rows=2 * maxd,
                                snapshot_alignment=snapshot_alignment,

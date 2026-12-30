@@ -891,3 +891,56 @@ def test_host_buffers_collect_like_lists(spec_k):
 
     sent = [lp for data in traces[1].packages for lp in (decode_output(data).logprobs or []) if lp]
     assert sent, "no sampled-token logprobs reached the front end"
+
+
+@pytest.mark.parametrize("budget,enabled,count,scenario,expected", [
+    (2, True, 1, "accept", [False]),
+    (8, False, 1, "accept", [False, True]),
+    (8, True, 1, "accept", [False]),
+    (9, True, 1, "accept", [False]),
+    (10, True, 1, "accept", [False, True]),
+    (8, True, 2, "accept", [False, True]),
+    (8, True, 1, "partial", [False, False]),
+    (8, True, 1, "sample", [False, True]),
+])
+def test_verify_tail_chain(monkeypatch, budget, enabled, count, scenario, expected):
+    import engine_core_sim as sim
+    from gllm._worker import Request
+    from gllm.runtime.core_plan import Plan
+
+    def propose(ctx):
+        # Reject the third proposal once, forcing a non-chained continuation.
+        if scenario == "partial" and len(ctx) == 35:
+            return sim.model(ctx) + 1
+        return sim.model(ctx)
+
+    monkeypatch.setattr(sim, "draft", propose)
+    driver = RustDriver(pages=256, prefix=False, method="chunked_prefill", spec_k=7,
+                        state=2, drain_spec_tail=enabled, maxp=128)
+    driver.policy.speculate = lambda ids: True
+    driver.policy.can_chain = lambda ids, cohort: True
+    chains = []
+    launch = driver.launch
+
+    def record(data, *args):
+        plan = Plan(data)
+        if plan["num_decode"]:
+            chains.append(plan["chain"])
+        launch(data, *args)
+
+    driver.launch = record
+    free = driver.num_free_pages()
+    specs = [Spec(i + 1, [7] * 32, budget, 0) for i in range(count)]
+    driver.embed.admit(specs, [])
+    for s in specs:
+        driver.added.add(s.seq_id)
+        driver.core.add_request(Request(s.seq_id, s.prompt, [], budget, ignore_eos=True,
+                                        temperature=0.6 if scenario == "sample" else 0, top_k=10))
+    for _ in range(20):
+        driver.tick([], [])
+        if driver.idle():
+            break
+    assert driver.idle() and driver.num_free_pages() == free
+    assert chains == expected
+    for s in specs:
+        assert driver.trace.outputs[s.seq_id] == oracle(s.prompt, budget)
