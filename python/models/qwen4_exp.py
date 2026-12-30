@@ -310,26 +310,6 @@ class Qwen4ExpAttention(nn.Module):
             _build_rope(self.head_dim, self.max_context, config)
             if rotary_emb is None else rotary_emb
         )
-        rotary = self.rotary_emb
-        if getattr(rotary, "mrope_interleaved", False):
-            axes = rotary.interleaved_axis[: rotary.rotary_dim // 2]
-        elif getattr(rotary, "mrope_section", None):
-            axes = torch.tensor(
-                [
-                    axis
-                    for axis, size in enumerate(rotary.mrope_section)
-                    for _ in range(size)
-                ],
-                dtype=torch.int32,
-                device=rotary.cos_sin_cache.device,
-            )
-        else:
-            axes = torch.zeros(
-                rotary.rotary_dim // 2,
-                dtype=torch.int32,
-                device=rotary.cos_sin_cache.device,
-            )
-        self.register_buffer("_rotary_axes", axes, persistent=False)
 
     def forward(self, input_data, hidden):
         output = self._forward_core(
@@ -374,7 +354,7 @@ class Qwen4ExpAttention(nn.Module):
             self.k_norm.weight,
             self.indexer.q_layernorm.weight,
             positions,
-            self._rotary_axes,
+            self.rotary_emb.pair_axes,
             input_data.get_slot_mapping(),
             input_data.get_query_start_loc(),
             key_cache,
