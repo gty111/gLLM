@@ -130,3 +130,18 @@ def test_mrope_rotates_in_place_with_one_kernel(rows, dim, rotary_dim, section, 
         assert torch.equal(actual[..., rotary_dim:], heads[..., rotary_dim:])
         assert (actual == expected).float().mean() > 0.999
         torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-6)
+
+
+@pytest.mark.parametrize("scaling, interleaved", [
+    ({"mrope_section": [24, 20, 20], "mrope_interleaved": True}, True),  # Qwen3-VL
+    ({"mrope_section": [16, 24, 24]}, False),  # Qwen2.5-VL
+])
+def test_attention_takes_the_mrope_layout_from_the_config(scaling, interleaved):
+    from types import SimpleNamespace
+
+    from gllm.models.qwen2 import Qwen2Attention
+
+    layer = SimpleNamespace(head_dim=128, rope_theta=10_000)
+    rope = Qwen2Attention._make_rotary_emb(
+        layer, SimpleNamespace(max_position_embeddings=512), scaling)
+    assert rope.pair_axes.tolist() == _axes(scaling["mrope_section"], interleaved)

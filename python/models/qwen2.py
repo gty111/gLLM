@@ -180,7 +180,9 @@ class Qwen2Attention(AttentionLayerBase):
         if rope_scaling is None:
             return RotaryEmbedding(*common)
         assert "mrope_section" in rope_scaling
-        return MRotaryEmbedding(*common, rope_scaling["mrope_section"])
+        return MRotaryEmbedding(
+            *common, rope_scaling["mrope_section"], rope_scaling.get("mrope_interleaved", False)
+        )
 
     def forward(self, input_data: InputData, hidden_states: torch.Tensor):
         return self.o_proj(self._core(input_data, self.qkv_proj(hidden_states)))
