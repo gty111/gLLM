@@ -18,6 +18,7 @@ use vllm_chat::{
 use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs, Prompt};
 
 use super::types::{ChatCompletionRequest, PromptLogprobEntry, PromptTopLogprob, TokenLogprobOut, TopLogprob, Usage};
+use super::replica::Replica;
 use super::{ApiError, AppState, convert, unix_now};
 
 pub fn token_logprobs(lp: &DecodedLogprobs) -> Vec<TokenLogprobOut> {
@@ -304,15 +305,16 @@ pub(super) fn prepare(state: &AppState, mut body: ChatCompletionRequest) -> Resu
     })
 }
 
-pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn chat_completions(State(state): State<Arc<AppState>>, Replica(rank): Replica, body: Bytes) -> Response {
     let body: ChatCompletionRequest = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => return ApiError::invalid(e.to_string(), None, "invalid_request").into_response(),
     };
-    let prepared = match prepare(&state, body) {
+    let mut prepared = match prepare(&state, body) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
+    prepared.request.data_parallel_rank = rank;
     let id = prepared.request.request_id.clone();
     let events = match state.chat.chat(prepared.request).await {
         Ok(s) => s,
