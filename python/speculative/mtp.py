@@ -175,7 +175,7 @@ class MtpMixin:
                 page_tables=self.input_data.page_tables,
                 state_width=2 if self.memory_manager.use_ssm_cache else 0,
                 page_size=self.page_size,
-                uses_mrope=self.uses_mrope,
+                uses_mrope=self.input_data.uses_mrope,
                 device=device,
             )
         # TP ranks draw from one seeded generator, or their caches would diverge.

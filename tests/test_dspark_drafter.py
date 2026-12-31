@@ -213,7 +213,7 @@ def test_graph_replays_refresh_tap_sink_and_draft_kv():
     slots = torch.zeros(rows, dtype=torch.long, device="cuda")
     data = SimpleNamespace(
         seqs=[SimpleNamespace(mm_contents=None)], get_tokens=lambda: tokens,
-        get_position=lambda: positions, get_slot_mapping=lambda: slots,
+        positions=positions, get_slot_mapping=lambda: slots,
     )
 
     def step():

@@ -46,12 +46,10 @@ class DSparkDrafter(Drafter):
 
     def kv_sync(self, input_data, num_tokens: int) -> None:
         """Write draft K/V for the last target forward's first ``num_tokens`` rows."""
-        positions = input_data.get_position()
-        if positions.ndim == 2:  # MRoPE: text positions are identical per axis
-            positions = positions[0]
         self.draft.write_context_kv(
             self.taps[:num_tokens],
-            positions[:num_tokens],
+            # The draft counts tokens, also through an image.
+            input_data.positions[:num_tokens],
             input_data.get_slot_mapping()[:num_tokens],
             self.kv_views,
         )

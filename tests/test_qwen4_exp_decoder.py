@@ -179,7 +179,7 @@ def make_inputs(model, speculative_num_draft_tokens=0):
     manager.dsv4_kv_cache_config = manager.dsv4_state_cache_config = None
     manager.ssm_cache_config = model.ssm_cache_config
     manager.speculative_num_draft_tokens = speculative_num_draft_tokens
-    manager.requires_mrope_buffer = model.requires_mrope_buffer
+    manager.uses_mrope = model.requires_mrope_buffer
     kv_layout = manager._kv_cache_layout()
     arena, caches = arena_for(
         list(manager._cache_layouts().values()),

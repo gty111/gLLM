@@ -89,7 +89,10 @@ class InputData:
         self.use_recurrent_state = memory_manager.use_recurrent_state
         self.use_ssm_cache = memory_manager.use_ssm_cache
         self.memory_manager: MemoryManager = memory_manager
-        self.requires_mrope_buffer = getattr(memory_manager, "requires_mrope_buffer", False)
+        # Whether layers rotate by ``mrope_positions``. Every path that fills
+        # ``positions`` then fills it too, and every forward and captured
+        # graph reads it: the two differ after an image.
+        self.uses_mrope = getattr(memory_manager, "uses_mrope", False)
         # One canonical description of the current forward's batch geometry,
         # which attention backends read instead of inferring the
         # decode/verify/prefill split from the buffers.
@@ -255,7 +258,8 @@ class InputData:
         meta, state = plan.meta[:n], plan.state
         self._stage_unplanned(draft_step(
             ctx, meta[:, RowField.TABLE].tolist(), meta[:, RowField.PAGES].tolist(),
-            [] if state is None else state[:n].reshape(-1).tolist()))
+            [] if state is None else state[:n].reshape(-1).tolist(),
+            meta[:, RowField.DELTA].tolist()))
 
     def _stage_unplanned(self, encoded: bytes):
         """Upload an encoded step on the current stream, which must order it
@@ -297,7 +301,6 @@ class InputData:
         self.row_meta_cpu = meta
         self.sample_first_row = 0
         self.tokens_cpu = torch.from_numpy(step.ids)
-        self.mrope_positions_cpu = None
         # The core's lengths, views of the pinned plan.
         lens = step.lens
         ctx, qlen = lens[:n], lens[n:2 * n]
@@ -392,11 +395,7 @@ class InputData:
         self.tokens[: staged.ids.shape[0]].copy_(staged.ids)
         self._derive_device_metadata()
         num_tokens = self.tokens_cpu.shape[0]
-        if self.mrope_positions_cpu is not None:
-            self.mrope_positions[:, : self.mrope_positions_cpu.shape[1]].copy_(
-                self.mrope_positions_cpu, non_blocking=True
-            )
-        elif self.requires_mrope_buffer:
+        if self.uses_mrope:
             self.mrope_positions[:, :num_tokens].copy_(
                 self.positions[:num_tokens].expand(3, -1)
             )
@@ -522,10 +521,6 @@ class InputData:
         self.ssm_chunk_checkpoints = None
         self._set_partition(seqs, ForwardMetadataPlan.uniform_gpu(
             num_rows=num_rows, qlen=qlen, is_mtp_verify=verify))
-        # mrope buffer is filled by the prep, but the captured graphs read the
-        # 1-D ``positions`` buffer (``mrope_positions_cpu`` was ``None`` at
-        # capture time), so keep ``get_position`` on the same branch.
-        self.mrope_positions_cpu = None
 
     def _set_partition(self, seqs: List[Request], plan: ForwardMetadataPlan) -> None:
         """Install the sole description of the current buffers."""
@@ -543,10 +538,8 @@ class InputData:
         return self.tokens[: self.tokens_cpu.shape[0]]
 
     def get_position(self):
-        if self.mrope_positions_cpu is not None:
-            return self.mrope_positions[:, : self.mrope_positions_cpu.shape[1]]
-        else:
-            return self.positions[: self.tokens_cpu.shape[0]]
+        n = self.tokens_cpu.shape[0]
+        return self.mrope_positions[:, :n] if self.uses_mrope else self.positions[:n]
 
     def set_mrope_position(self, mrope_positions: Optional[torch.Tensor]):
         """Install the step's ``[3, n]`` mrope positions; ``None`` derives
@@ -554,25 +547,20 @@ class InputData:
         if mrope_positions is None:
             self.derive_text_mrope_positions()
             return
-        self.mrope_positions_cpu = mrope_positions
         self.mrope_positions[:, : mrope_positions.shape[1]].copy_(
             mrope_positions, non_blocking=True
         )
 
     def derive_text_mrope_positions(self) -> None:
-        """mrope positions of a step whose rows carry no media, written on
-        the device: each token's position plus its row's rotary offset (the
-        plan's ``DELTA``, non-zero only for a media request's later rows) on
-        all three axes."""
-        n = int(self.tokens_cpu.shape[0])
-        positions = self.mrope_positions[:, :n]
-        positions.copy_(self.positions[:n].expand(3, -1))
+        """mrope positions of a step whose rows carry no media, on the device:
+        each token's position, which :meth:`copy_to_input_buffer` wrote, plus
+        its row's rotary offset (the plan's ``DELTA``, non-zero only for a
+        media request's later rows) on all three axes."""
         delta = self.row_meta_cpu[:, RowField.DELTA]
         if delta.any():
             per_token = np.repeat(delta, self.row_qlen_cpu.astype(np.int64))
+            positions = self.mrope_positions[:, :per_token.shape[0]]
             positions += torch.from_numpy(per_token).to(positions.device)
-        # ``get_position`` reads the buffer through this shape.
-        self.mrope_positions_cpu = torch.empty((3, n), device="meta")
 
     def get_seq_lens(self):
         return self.seq_lens[: self.seq_lens_cpu.shape[0]]

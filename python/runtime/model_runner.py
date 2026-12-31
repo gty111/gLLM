@@ -598,7 +598,9 @@ class ModelRunner(
                 else 0
             ),
         )
-        self.memory_manager.requires_mrope_buffer = getattr(self.model, "requires_mrope_buffer", False)
+        # A model without media may still read its rotary positions there.
+        self.memory_manager.uses_mrope = (
+            self.uses_mrope or getattr(self.model, "requires_mrope_buffer", False))
         if self.gpu_memory_util is not None:
             # Default (None): no share is set aside; the measured runtime
             # headroom alone bounds the cache.
@@ -804,10 +806,6 @@ class ModelRunner(
         self.input_data.stage_padding(prefills=self._peak_prefills())
         self.input_data.copy_to_input_buffer()
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
-        if self.uses_mrope:
-            self.input_data.set_mrope_position(
-                torch.zeros((3, num_cal_tokens), device="cpu")
-            )
         stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullcontext()
         # The startup profile also covers a speculative step's own tensors.
         step_ctx = self.mtp_profile_step() if stream is None else _nullcontext()

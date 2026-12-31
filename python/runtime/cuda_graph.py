@@ -218,8 +218,6 @@ class CudaGraphMixin:
         for size in capture_sizes_progress("decode", self.capture_sizes):
             self.input_data.stage_padding(decodes=size)
             self.input_data.copy_to_input_buffer()
-            if self.uses_mrope:
-                self.input_data.set_mrope_position(torch.zeros((3, size), device="cpu"))
             if is_dp_lockstep():
                 self._set_dp_capture(size)
             if warmup:
@@ -314,7 +312,7 @@ class CudaGraphMixin:
             attention=attention,
             page_size=data.page_size,
             block_table=data.block_table,
-            mrope=bool(getattr(self, "uses_mrope", False)),
+            mrope=data.uses_mrope,
             sequences=sequences,
         )
         captured = [

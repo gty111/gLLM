@@ -30,9 +30,9 @@ pub fn padding_step<'py>(
 /// recurrent-state slots of a planned step (see [`unplanned::draft_step`]).
 #[pyfunction]
 pub fn draft_step(
-    py: Python<'_>, ctx: Vec<u32>, rows: Vec<u32>, pages: Vec<u32>, state: Vec<u32>,
+    py: Python<'_>, ctx: Vec<u32>, rows: Vec<u32>, pages: Vec<u32>, state: Vec<u32>, mrope_delta: Vec<i64>,
 ) -> PyResult<Bound<'_, PyBytes>> {
-    let step = unplanned::draft_step(ctx, rows, pages, state).map_err(PyValueError::new_err)?;
+    let step = unplanned::draft_step(ctx, rows, pages, state, mrope_delta).map_err(PyValueError::new_err)?;
     Ok(PyBytes::new(py, &step.encode()))
 }
 

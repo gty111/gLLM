@@ -110,13 +110,13 @@ def test_text_mrope_positions_add_each_rows_delta():
     meta[:, RowField.DELTA] = delta
     positions = torch.cat([torch.arange(c, c + n) for c, n in zip(ctx, qlen)])
     data = SimpleNamespace(
-        tokens_cpu=torch.zeros(8), positions=positions,
-        mrope_positions=torch.full((3, 16), -1, dtype=torch.long),
+        tokens_cpu=torch.zeros(8), positions=positions, uses_mrope=True,
+        mrope_positions=torch.nn.functional.pad(positions.expand(3, -1), (0, 8), value=-1).clone(),
         row_meta_cpu=meta, row_qlen_cpu=np.array(qlen, dtype=np.int32))
     InputData.derive_text_mrope_positions(data)
     want = positions + torch.tensor(np.repeat(delta, qlen))
     assert torch.equal(data.mrope_positions[:, :8], want.expand(3, -1))
-    assert data.mrope_positions_cpu.shape == (3, 8)
+    assert (data.mrope_positions[:, 8:] == -1).all()
     assert InputData.get_position(data).data_ptr() == data.mrope_positions.data_ptr()
 
 

@@ -405,6 +405,7 @@ class MtpHeadDrafter(Drafter):
         inp = self.input
         base_pos = self._d_base_pos[:bucket]
         base_pos.copy_(inp.positions[:bucket])
+        base_mrope = inp.mrope_positions[:, :bucket].clone() if inp.uses_mrope else None
         block_table = inp.block_table[:bucket]
         row_idx = self._d_row_idx[:bucket]
         for j in range(k):
@@ -413,6 +414,8 @@ class MtpHeadDrafter(Drafter):
                 self._d_hidden[:bucket].copy_(self._d_out_hidden[:bucket])
                 pos = base_pos + j
                 inp.positions[:bucket].copy_(pos)
+                if base_mrope is not None:
+                    inp.mrope_positions[:, :bucket].copy_(base_mrope + j)
                 blk = block_table[row_idx, pos // page_sz]
                 inp.slot_mapping[:bucket].copy_(
                     blk.to(torch.int64) * page_sz + pos % page_sz
