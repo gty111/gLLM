@@ -575,6 +575,7 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
     )
 
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
+    from gllm.models.settings import ModelSettings
     from staged_steps import RecordedInputData as InputData, arena_for
     from gllm.runtime.cache_segments import Segment
     from gllm.runtime.memory_manager import MemoryManager
@@ -593,13 +594,11 @@ def _hybrid_target_fixture(*, speculative_num_draft_tokens=0, arena_capacity=16)
     )
     config._attn_implementation = "eager"
     config.attn_output_gate = True
-    config.mtp_enabled = False
-    config.mamba_ssm_cache_dtype = "float32"
     reference = ReferenceCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
     previous_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        model = Qwen3_5ForCausalLM(config).eval()
+        model = Qwen3_5ForCausalLM(config, ModelSettings(mamba_ssm_cache_dtype="float32")).eval()
         model.load_weights(reference.state_dict())
     finally:
         torch.set_default_dtype(previous_dtype)

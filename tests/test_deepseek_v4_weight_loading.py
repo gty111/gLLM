@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from gllm.layers.quantization.fp8 import block_fp8_scale_to_float32
+from gllm.models.settings import ModelSettings
 from gllm.models.deepseek_v4 import DeepseekV4ForCausalLM, _v4_src_key
 
 
@@ -44,7 +45,6 @@ def _config():
         rope_theta=10000.0,
         original_seq_len=16,
         max_position_embeddings=64,
-        model_max_length=64,
         rope_scaling={"factor": 4.0, "beta_fast": 32, "beta_slow": 1},
         index_n_heads=8,
         index_head_dim=128,
@@ -63,7 +63,6 @@ def _config():
         moe_intermediate_size=256,
         num_hash_layers=1,
         mlp_layer_types=None,
-        mtp_enabled=False,
         dspark_block_size=0,
     )
 
@@ -79,7 +78,7 @@ def _match(rules, key):
 def test_no_parameter_falls_through_to_an_unintended_rule():
     """Every parameter must be claimed, and none by the bare catch-all unless
     it is a norm/router weight -- those are the only genuinely 'plain' ones."""
-    model = DeepseekV4ForCausalLM(_config())
+    model = DeepseekV4ForCausalLM(_config(), ModelSettings())
     rules = model.weight_rules()
 
     default_ok = ("norm.weight", "gate.weight")
@@ -187,7 +186,7 @@ def _build_checkpoint(model, config):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_load_weights_places_every_tensor_it_was_given(monkeypatch):
     config = _config()
-    model = DeepseekV4ForCausalLM(config)
+    model = DeepseekV4ForCausalLM(config, ModelSettings())
     weights = _build_checkpoint(model, config)
 
     # ``load_weights`` finishes by repacking the routed-expert tensors into the

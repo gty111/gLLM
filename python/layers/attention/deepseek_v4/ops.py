@@ -10,23 +10,6 @@ import torch
 from gllm.layers.quantization.fp8 import per_token_group_fp8_fake_quant_inplace
 
 
-def serving_max_length(config) -> int:
-    """Longest sequence this process can actually serve.
-
-    DeepSeek-V4 checkpoints advertise ``max_position_embeddings=1048576`` while
-    a server is normally launched with a far smaller ``--model-max-length``.
-    Sizing RoPE tables and CUDA-graph-safe candidate bounds from the checkpoint
-    value instead of the runtime one costs hundreds of MB of static tables and
-    makes decode-graph capture allocate a worst case that can never occur (a
-    32 GB indexer gather at ``max_cuda_graph_bs=512``).  The runner publishes
-    the resolved limit as ``config.model_max_length``.
-    """
-    resolved = getattr(config, "model_max_length", None)
-    if resolved:
-        return min(int(resolved), int(config.max_position_embeddings))
-    return int(config.max_position_embeddings)
-
-
 @lru_cache(maxsize=8)
 def precompute_rope_frequencies(
     dim: int,
@@ -235,6 +218,5 @@ __all__ = [
     "apply_rope_inplace",
     "fp8_fake_quantize_inplace",
     "precompute_rope_frequencies",
-    "serving_max_length",
     "sparse_attention_fused",
 ]

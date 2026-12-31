@@ -59,6 +59,13 @@ def _stage_rows(seqs, plan, first=0):
         _SAMPLES[seq.seq_id] = bool(samples[i])
 
 
+def worker_config(**options):
+    """The engine options a worker hands its core."""
+    return SimpleNamespace(**dict(
+        dict(schedule_method="chunked_prefill", enable_prefix_caching=True, maxd=8, maxp=64,
+             minp=1, iterp=1, init_new_token_ratio=0.1, min_new_token_ratio=0.1), **options))
+
+
 class _InputData:
     """The runner's one input: a step is staged into it, then written to
     the device buffers."""
@@ -234,10 +241,7 @@ class _Runner:
         self.live = None
         self.mtp_decode = None
         self.spec_steps = self.chained = self.begin_calls = 0
-        self.enable_prefix_caching = True
-        self.maxd, self.maxp, self.max_num_batched_tokens = 8, 64, 64
-        self.minp, self.iterp = 1, 1
-        self.init_new_token_ratio = self.min_new_token_ratio = 0.1
+        self.max_num_batched_tokens = 64
         self.overlap_depth = 1
         self.max_running_seqs = 8
         self.model_max_length = 4096
@@ -562,7 +566,7 @@ def _core_worker(runner, links, rank=0):
     """A worker as ``init`` leaves it, its links' other ends the test's."""
     w = Worker.__new__(Worker)
     w.model_runner = runner
-    w.config = SimpleNamespace(nnodes=1, schedule_method="chunked_prefill")
+    w.config = worker_config(nnodes=1)
     w.rank = rank
     w.links = links
     w.profiles, w.memories = [], []

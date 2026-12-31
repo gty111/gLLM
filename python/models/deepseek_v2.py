@@ -2,7 +2,6 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
-from logger import logger
 
 from gllm.distributed.parallel_state import (
     get_cache_id,
@@ -202,7 +201,7 @@ class DeepseekV2MOE(nn.Module):
 
 
 class DeepseekV2MLAAttention(AttentionLayerBase):
-    def __init__(self, layer_id: int, config):
+    def __init__(self, layer_id: int, config, settings):
         quant_config = getattr(config, "quantization_config", None)
         self.hidden_size = config.hidden_size
         self.qk_nope_head_dim = config.qk_nope_head_dim
@@ -318,15 +317,6 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
             **extra_kwargs
         )
 
-        mla_decode_backend = getattr(config, "mla_decode_backend", None)
-        if mla_decode_backend is None:
-            logger.warning(
-                "mla_decode_backend not set on language config; defaulting MLA "
-                "decode to 'fa4'. For multimodal models ensure "
-                "propagate_serving_config() ran before load_model."
-            )
-            mla_decode_backend = "fa4"
-
         self.mla_attn = MLAAttention(
             cache_id=self.cache_id,
             scale=self.scaling,
@@ -340,9 +330,9 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
             qk_head_dim=self.qk_head_dim,
             v_head_dim=self.v_head_dim,
             kv_b_proj=self.kv_b_proj,
-            attention_backend=getattr(config, "attention_backend", "flashinfer"),
-            decode_backend=mla_decode_backend,
-            page_size=getattr(config, "page_size", None),
+            attention_backend=settings.attention_backend,
+            decode_backend=settings.mla_decode_backend,
+            page_size=settings.page_size,
         )
 
     def derive_weights(self):
@@ -394,10 +384,10 @@ class DeepseekV2MLAAttention(AttentionLayerBase):
 class DeepseekV2DecoderLayer(nn.Module):
     supports_piecewise_cuda_graph = True
 
-    def __init__(self, layer_id: int, config):
+    def __init__(self, layer_id: int, config, settings):
         super().__init__()
         quant_config = getattr(config, "quantization_config", None)
-        self.self_attn = DeepseekV2MLAAttention(layer_id, config)
+        self.self_attn = DeepseekV2MLAAttention(layer_id, config, settings)
 
         if (
             config.n_routed_experts is not None
@@ -458,13 +448,13 @@ class DeepseekV2DecoderLayer(nn.Module):
 
 
 class DeepseekV2Model(Qwen2Model):
-    def __init__(self, config, decoder_layer_type=DeepseekV2DecoderLayer):
-        super().__init__(config, decoder_layer_type)
+    def __init__(self, config, settings, decoder_layer_type=DeepseekV2DecoderLayer):
+        super().__init__(config, settings, decoder_layer_type)
 
 
 class DeepseekV2ForCausalLM(Qwen2MoeForCausalLM):
-    def __init__(self, config, model_type=DeepseekV2Model):
-        super().__init__(config, model_type=model_type)
+    def __init__(self, config, settings, model_type=DeepseekV2Model):
+        super().__init__(config, settings, model_type=model_type)
         attn = self.model.layers[0].self_attn
         self.head_dim = attn.kv_lora_rank + attn.qk_rope_head_dim
 

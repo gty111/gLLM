@@ -11,6 +11,7 @@ from transformers import AutoConfig, GenerationConfig
 
 from gllm.distributed.parallel_state import is_last_pp_rank
 from gllm.models import MODEL_ARCH_REGISTRY
+from gllm.models.settings import ModelSettings
 from gllm.runtime.checkpoint import LazySafetensors, open_checkpoint
 from gllm.utils import get_lock
 
@@ -299,97 +300,6 @@ def propagate_quantization_config(
             sub.quantization_config = resolved
 
 
-# Runtime serving flags written by :class:`ModelLoader.load_config` and
-# :class:`ModelRunner` onto the top-level HF config. VL wrappers construct
-# their language backbone from ``text_config``, so each field here must be
-# propagated explicitly (see :func:`propagate_serving_config`).
-SERVING_CONFIG_FIELDS: Tuple[str, ...] = (
-    "attention_backend",
-    "mla_decode_backend",
-    "page_size",
-    "use_mla",
-    "use_hybrid_state",
-    "max_num_batched_tokens",
-    # Recurrent-state cache precision for hybrid linear-attention models; the
-    # nested text config is what builds the SSMCacheConfig.
-    "mamba_ssm_cache_dtype",
-    # Where n-gram embedding (PLE) tables live; read when loading weights.
-    "ple_cpu_offload",
-    # Attention K/V cache precision; models build their kernels for it.
-    "kv_cache_dtype",
-)
-
-
-def resolve_vision_attention_backend(config, requested: str, dtype) -> str:
-    """The vision tower's attention kernel for ``requested``, validated on the
-    current GPU for the tower's head shape, stamped on ``config`` as
-    ``vision_attention_backend``. Vision attention has no KV cache, so the
-    choice is independent of the language model's ``attention_backend``."""
-    from gllm.layers.ops.flash_attn_compat import resolve_varlen_backend
-
-    vc = config.vision_config
-    hidden = getattr(vc, "hidden_size", None) or getattr(vc, "vt_hidden_size")
-    heads = getattr(vc, "num_heads", None) or getattr(vc, "vt_num_attention_heads")
-    resolved, skipped = resolve_varlen_backend(
-        requested, heads, hidden // heads, dtype,
-        torch.device("cuda", torch.cuda.current_device()),
-    )
-    for name, why in skipped.items():
-        logger.warning(f"Vision attention backend {name} skipped: {why}")
-    logger.info(f"Vision attention backend: {resolved} (requested {requested})")
-    config.vision_attention_backend = resolved
-    return resolved
-
-
-def check_vision_attention_backend(model, backend: str) -> None:
-    """Fail when a vision tower's attention layers were not built with the
-    resolved ``backend`` (a constructor that drops the argument silently
-    falls back to its default kernel)."""
-    visual = getattr(model, "visual", None)
-    if visual is None:
-        return
-    built = {
-        m.attention_backend for m in visual.modules()
-        if isinstance(getattr(m, "attention_backend", None), str)
-    }
-    if built and built != {backend}:
-        raise RuntimeError(
-            f"vision tower built with attention backends {sorted(built)}, "
-            f"resolved {backend!r}"
-        )
-
-
-def propagate_serving_config(
-    config,
-    propagate_to: Tuple[str, ...] = ("text_config",),
-    fields: Tuple[str, ...] = SERVING_CONFIG_FIELDS,
-) -> None:
-    """Mirror gLLM runtime serving flags from the top-level config to nested
-    sub-configs (default: ``text_config``).
-
-    Multimodal wrappers (``KimiK25ForConditionalGeneration``, Qwen-VL, …)
-    build their language sub-model from ``config.text_config``. Serving
-    decisions such as ``mla_decode_backend``, ``page_size``, and
-    ``max_num_batched_tokens`` are stamped on the top-level config by
-    :class:`ModelRunner` / :meth:`ModelLoader.load_config`; without this
-    helper the LM silently keeps HF defaults (e.g. MLA decode falls back to
-    Triton).
-
-    Top-level wins: every listed field that exists on the top-level config
-    overwrites the corresponding sub-config attribute.
-
-    Mutates ``config`` in place. Safe to call repeatedly. No-op when a listed
-    sub-config is absent.
-    """
-    for name in propagate_to:
-        sub = getattr(config, name, None)
-        if sub is None:
-            continue
-        for field in fields:
-            if hasattr(config, field):
-                setattr(sub, field, getattr(config, field))
-
-
 def _fill_dummy_weights(model: torch.nn.Module) -> None:
     """Small random values, the same in every run. Memory as it was allocated
     holds anything, and the packed FP8 kernels fault on a scale that is not a
@@ -427,16 +337,8 @@ class ModelLoader:
         self,
         load_format,
         model_path,
-        max_num_batched_tokens,
-        skip_visual: bool = False,
-        skip_language: bool = False,
     ):
         self.model_path = model_path
-        self.max_num_batched_tokens = max_num_batched_tokens
-        # Encoder-disaggregation role flags. Set before ``load_config`` stamps
-        # them onto ``self.config``.
-        self.skip_visual = skip_visual
-        self.skip_language = skip_language
         self.load_config()
         self.load_format = load_format
 
@@ -458,9 +360,6 @@ class ModelLoader:
         if weights is None:
             return False
         self.weights = weights
-        if os.path.isfile(os.path.join(path, "model.safetensors.index.json")):
-            if hasattr(self, "config"):
-                self.config.checkpoint_path = path
         return True
 
     def load_bin(self, path):
@@ -553,17 +452,6 @@ class ModelLoader:
         if _arch_capabilities(self.architecture).get("normalize_kimi_quant", False):
             self._normalize_kimi_quant_config()
         self.quantization_config = getattr(self.config, "quantization_config", None)
-        self.config.use_mla = self.use_mla
-        self.config.use_hybrid_state = self.use_hybrid_state
-        self.config.max_num_batched_tokens = self.max_num_batched_tokens
-        # Encoder-disaggregation role flags. The LM node passes
-        # ``skip_visual=True`` so the VL wrapper does not construct / load the
-        # vision tower; the visual embeddings instead arrive over NIXL from the
-        # encoder process. The encoder passes ``skip_language=True`` to build
-        # ONLY the vision tower (no language model, KV cache, scheduler, or
-        # sampler). Both default to False so the monolith path is unaffected.
-        self.config.skip_visual = self.skip_visual
-        self.config.skip_language = self.skip_language
 
     @property
     def use_mla(self):
@@ -580,11 +468,14 @@ class ModelLoader:
         return _arch_capabilities(self.architecture).get("remote_processor", False)
 
     @property
-    def use_hybrid_state(self):
-        """Whether the model has linear-attention (Mamba/GDN) layers that need
-        a recurrent-state cache *in addition to* the regular KV cache.
-        """
-        return _arch_capabilities(self.architecture).get("hybrid", False)
+    def has_mtp_head(self) -> bool:
+        """Whether the checkpoint ships an MTP head that its model class
+        builds: declared as ``num_nextn_predict_layers`` (DeepSeek) or, by the
+        text model of a multimodal one, ``mtp_num_hidden_layers`` (Qwen)."""
+        text = getattr(self.config, "text_config", None) or self.config
+        layers = (getattr(self.config, "num_nextn_predict_layers", 0)
+                  or getattr(text, "mtp_num_hidden_layers", 0))
+        return bool(layers) and _arch_capabilities(self.architecture).get("mtp", False)
 
     def get_model_type(self):
         entry = MODEL_ARCH_REGISTRY.get(self.architecture)
@@ -647,7 +538,8 @@ class ModelLoader:
             "dense/shared bf16"
         )
 
-    def load_model(self):
+    def load_model(self, settings: ModelSettings):
+        """Build the model for ``settings`` and load its weights."""
         model_type = self.get_model_type()
 
         torch.set_default_dtype(self.dtype)
@@ -656,7 +548,7 @@ class ModelLoader:
             self.load_weights()
 
         free_gpu_memory_before, _ = torch.cuda.mem_get_info()
-        model = model_type(self.config)
+        model = model_type(self.config, settings)
         non_cuda_parameters = [
             name
             for name, parameter in model.named_parameters()

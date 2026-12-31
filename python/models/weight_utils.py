@@ -412,10 +412,8 @@ class ShardedEmbeddingLookup:
     Handles are local to this object: do not share it across threads.
     """
 
-    def __init__(self, path, tensor_keys):
-        import json
-        from pathlib import Path
-
+    def __init__(self, files, tensor_keys):
+        """``files``: the safetensors file of each checkpoint tensor."""
         from safetensors import safe_open
 
         tensor_keys = list(tensor_keys)
@@ -424,13 +422,9 @@ class ShardedEmbeddingLookup:
         self._handles = {}
         self._slices = []
         self._ends = []
-        path = Path(path)
-        index = json.loads((path / "model.safetensors.index.json").read_text())[
-            "weight_map"
-        ]
         end = 0
         for key in tensor_keys:
-            filename = str(path / index[key])
+            filename = files[key]
             if filename not in self._handles:
                 self._handles[filename] = safe_open(
                     filename, framework="pt", device="cpu"
@@ -453,9 +447,9 @@ class ShardedEmbeddingLookup:
         self.scale = None
         if self.source_dtype == torch.float8_e4m3fn:
             scale_key = tensor_keys[0].rsplit(".shard_", 1)[0] + ".weight_scale"
-            if scale_key not in index:
+            if scale_key not in files:
                 raise ValueError("FP8 embedding checkpoint is missing its global scale")
-            with safe_open(str(path / index[scale_key]), framework="pt", device="cpu") as handle:
+            with safe_open(files[scale_key], framework="pt", device="cpu") as handle:
                 self.scale = handle.get_tensor(scale_key)
             if self.scale.numel() != 1 or not torch.isfinite(self.scale).all() or (self.scale <= 0).any():
                 raise ValueError("Invalid FP8 embedding global scale")

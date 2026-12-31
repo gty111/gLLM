@@ -42,7 +42,7 @@ class DeepseekMTP(nn.Module):
 
     write_kv_is_forward = True
 
-    def __init__(self, config, layer_id: int):
+    def __init__(self, config, settings, layer_id: int):
         super().__init__()
         self.config = config
         self.layer_id = layer_id
@@ -60,7 +60,7 @@ class DeepseekMTP(nn.Module):
 
         # One full V3.2 decoder layer (MLA + DSA indexer + MoE): ``layer_id`` is
         # past first_k_dense_replace, which selects the MoE branch.
-        self.mtp_block = DeepseekV32DecoderLayer(layer_id, config)
+        self.mtp_block = DeepseekV32DecoderLayer(layer_id, config, settings)
 
         # Self-contained head: RMSNorm + LM head (separate from base lm_head).
         self.shared_head_norm = RMSNorm(hidden, eps=eps)

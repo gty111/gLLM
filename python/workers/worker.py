@@ -252,7 +252,7 @@ class Worker(TorchProfilerMixin):
             logger.info(
                 "Rust engine core: %d pages of %d tokens, prefix cache %s",
                 self._num_kv_pages, self.model_runner.memory_manager.page_size,
-                "on" if self.model_runner.enable_prefix_caching else "off",
+                "on" if self.config.enable_prefix_caching else "off",
             )
 
     def _connect(self) -> Links:
@@ -304,11 +304,11 @@ class Worker(TorchProfilerMixin):
         mr = self.model_runner
         alignment = (
             getattr(mr.model, "ssm_prefill_checkpoint_alignment", 0)
-            if ssm and mr.enable_prefix_caching else 0
+            if ssm and self.config.enable_prefix_caching else 0
         )
         # A PP/TP plan is shared by all shards. All must be able to export
         # at the same boundary before the scheduler can merge prefill rows.
-        if (mr.enable_prefix_caching and get_world_size() > 1
+        if (self.config.enable_prefix_caching and get_world_size() > 1
                 and torch.distributed.is_initialized()):
             alignments = [None] * torch.distributed.get_world_size()
             torch.distributed.all_gather_object(alignments, alignment)
@@ -341,26 +341,25 @@ class Worker(TorchProfilerMixin):
         pp = get_pp_size()
         # The core names each running request's device page-table row.
         tables = mr.input_data.page_tables
-        spec_k = mr.speculative_num_draft_tokens if mr.mtp_enabled else 0
         self.core = EngineCore(
             vocab_size=mm.vocab_size,
             page_size=mm.page_size,
             num_pages=grid.pages,
             kv_span=grid.span("kv_cache"),
             reserved_pages=reserved,
-            prefix_cache=bool(mr.enable_prefix_caching),
-            maxd=mr.maxd,
-            maxp=mr.maxp,
+            prefix_cache=self.config.enable_prefix_caching,
+            maxd=self.config.maxd,
+            maxp=self.config.maxp,
             max_num_batched_tokens=mr.max_num_batched_tokens,
-            minp=mr.minp,
-            iterp=mr.iterp,
-            init_new_token_ratio=mr.init_new_token_ratio,
-            min_new_token_ratio=mr.min_new_token_ratio,
+            minp=self.config.minp,
+            iterp=self.config.iterp,
+            init_new_token_ratio=self.config.init_new_token_ratio,
+            min_new_token_ratio=self.config.min_new_token_ratio,
             schedule_method=self.config.schedule_method,
             pp_size=pp,
             world_size=get_world_size(),
             collect_lag=mr.overlap_depth,
-            spec_k=spec_k,
+            spec_k=mr.speculative_num_draft_tokens,
             spec_max_batch=max(int(getattr(mr, "_mtp_max_batch", 0)), 0),
             table_rows=tables.capacity,
             # Bounds the pages reserved for a pipeline's drafts.
@@ -482,7 +481,7 @@ class Worker(TorchProfilerMixin):
         line = "#live: %4d memory_util: %5.2f %% #preempted: %d" % (
             core.num_live_requests(), 100.0 * used / max(total, 1), core.num_preempted(),
         )
-        if self.model_runner.enable_prefix_caching:
+        if self.config.enable_prefix_caching:
             line += " cache_hit_rate: %5.2f %%" % (100.0 * hit / max(looked_up, 1))
         if self.model_runner.mtp_enabled:
             launched, leaves, waited = core.spec_stats

@@ -68,7 +68,6 @@ def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_
     runner = sim._Runner(pages)
     if max_len is not None:
         runner.model_max_length = max_len
-    runner.enable_prefix_caching = False
     runner.model_path = model_path
     runner.model_loader = SimpleNamespace(load_format=load_format)
     runner.dummy = dummy
@@ -79,7 +78,7 @@ def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_
     runner.kv = _TensorKV(mm.segment)
     w = PDWorker.__new__(PDWorker)
     w.model_runner = runner
-    w.config = SimpleNamespace(schedule_method="chunked_prefill")
+    w.config = sim.worker_config(enable_prefix_caching=False)
     w.links, w.sent = Links(), []
     w.emit = lambda data: w.sent.append(decode_output(data))
     w._init_role_state()

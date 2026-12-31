@@ -28,5 +28,5 @@ class Qwen3MoeLLMForCausalLM(Qwen3MoeForCausalLM):
 
 
 class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
-    def __init__(self, config):
-        super().__init__(config, language_model_type=Qwen3MoeLLMForCausalLM)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, language_model_type=Qwen3MoeLLMForCausalLM)

@@ -418,7 +418,7 @@ class MtpHeadDrafter(Drafter):
                 # ``decode_seq_lens`` is MLA-only metadata (set in
                 # ``_cal_mla_metadata``); non-MLA models advance only
                 # ``seq_lens``, which the GDN/full-attn decode kernels read.
-                if r.use_mla:
+                if inp.use_mla:
                     inp.decode_seq_lens[:bucket].add_(1)
                 inp.seq_lens[:bucket].add_(1)
             step(j)

@@ -498,10 +498,9 @@ MTP is a constructor concern, not an env var. `LLM(...)` (→ `ModelRunner`) tak
 | `mtp_enabled` | `None` | `None` = **auto-detect**: enable iff the checkpoint has `num_nextn_predict_layers >= 1`. `True`/`False` force on/off. |
 | `speculative_num_draft_tokens` | `None` | Startup proposal count; omitted values resolve centrally to MTP=3 or DSpark=7. |
 
-`mtp_enabled` is stamped onto `config.mtp_enabled` and read by `deepseek_v32.py`
-(`want_mtp = config.mtp_enabled and num_nextn >= 1`) to decide whether to build
-`self.mtp = DeepseekMTP(...)`. `ModelRunner.init()` sets
-`speculative_num_draft_tokens = 0 when no speculative backend is active`.
+`EngineConfig.speculation` resolves these once the checkpoint is known to have an
+MTP head, and the model builds `self.mtp = DeepseekMTP(...)` when its
+`ModelSettings.mtp` says so. Without speculation, no tokens are drafted.
 
 Usage:
 ```python

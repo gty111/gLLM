@@ -160,8 +160,8 @@ class Qwen3VLForConditionalGeneration(QwenVLForConditionalGeneration):
     # each group takes its own rotary positions (see the front end's ``mrope.rs``).
     mrope_per_frame_video = True
 
-    def __init__(self, config, language_model_type=Qwen3ForCausalLM):
-        super().__init__(config, Qwen3_VisionTransformer, language_model_type)
+    def __init__(self, config, settings, language_model_type=Qwen3ForCausalLM):
+        super().__init__(config, settings, Qwen3_VisionTransformer, language_model_type)
         self.use_deepstack = hasattr(config.vision_config, "deepstack_visual_indexes")
         self.deepstack_num_level = len(getattr(config.vision_config, "deepstack_visual_indexes", ()))
         self.visual_dim = config.vision_config.out_hidden_size
@@ -174,7 +174,7 @@ class Qwen3VLForConditionalGeneration(QwenVLForConditionalGeneration):
         # One fixed buffer per level, read in place by the forward (and
         # the graphs that capture it); rows without media stay zero.
         self.deepstack_input_embeds = [
-            torch.zeros(config.max_num_batched_tokens, config.text_config.hidden_size, device="cuda")
+            torch.zeros(settings.max_num_batched_tokens, config.text_config.hidden_size, device="cuda")
             for _ in range(self.deepstack_num_level)
         ]
 

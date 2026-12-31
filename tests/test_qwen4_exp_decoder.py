@@ -19,7 +19,8 @@ from gllm.models.qwen4_exp import (
 )
 from gllm.runtime.cache_segments import Segment
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.runtime.model_loader import LazySafetensors
+from gllm.models.settings import ModelSettings
+from gllm.runtime.checkpoint import LazySafetensors
 from gllm._worker import Request
 from staged_steps import (
     arena_for, commit, install_ssm, return_state, take_blocks, take_pages, take_state,
@@ -144,12 +145,10 @@ def tiny_model(tmp_path, request):
     raw["text_config"].update(getattr(request, "param", {}))
     weights = write_checkpoint(tmp_path, raw)
     config = AutoConfig.from_pretrained(str(tmp_path))
-    config.checkpoint_path = str(tmp_path)
-    config.mtp_enabled = False
     original_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        model = Qwen4ExpForCausalLM(config)
+        model = Qwen4ExpForCausalLM(config, ModelSettings())
         index = {key: (str(tmp_path / "weights.safetensors"), key) for key in weights}
         lazy = LazySafetensors(index)
         with torch.no_grad():
@@ -489,12 +488,10 @@ def mtp_model(tmp_path):
         json.dumps({"weight_map": dict.fromkeys(weights, "weights.safetensors")})
     )
     config = AutoConfig.from_pretrained(tmp_path)
-    config.checkpoint_path = str(tmp_path)
-    config.mtp_enabled = True
     original_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        model = Qwen4ExpForCausalLM(config).eval()
+        model = Qwen4ExpForCausalLM(config, ModelSettings(mtp=True)).eval()
         lazy = LazySafetensors(
             {key: (str(tmp_path / "weights.safetensors"), key) for key in weights}
         )
@@ -760,10 +757,6 @@ def test_native_vision_outputs(tmp_path, grid):
     }
     weights = write_checkpoint(tmp_path, raw)
     config = AutoConfig.from_pretrained(tmp_path)
-    config.checkpoint_path = str(tmp_path)
-    config.max_num_batched_tokens = 128
-    config.mtp_enabled = False
-    config.attention_backend = "flashinfer"
     config.vision_config._attn_implementation = "eager"
     torch.manual_seed(319)
     reference = (
@@ -784,7 +777,8 @@ def test_native_vision_outputs(tmp_path, grid):
     original_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        model = Qwen4ExpForConditionalGeneration(config).eval()
+        model = Qwen4ExpForConditionalGeneration(
+            config, ModelSettings(max_num_batched_tokens=128)).eval()
         lazy = LazySafetensors(
             {key: (str(tmp_path / "weights.safetensors"), key) for key in weights}
         )

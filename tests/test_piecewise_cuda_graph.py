@@ -1,15 +1,15 @@
 import gc
+import sys
 from itertools import product
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-import gllm.runtime.model_runner as model_runner_module
+import gllm.runtime.attention_backends as backends_module
 from gllm.runtime.dp_step import DraftGraph, ReplicaStep
 from gllm.runtime.graph_capture import GraphBuckets, GraphRecording, PausedGC
 from gllm.runtime.mixed_graph import MixedGraphLayout
-from gllm.runtime.model_runner import ModelRunner
 from gllm.runtime.overlap_runner import OverlapModelRunner
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner, piecewise_dynamic_tensor
 from gllm.speculative.drafter import Drafter
@@ -314,16 +314,8 @@ def test_dp_replicas_speculate_on_graphs_they_all_hold():
     assert plan(verify(3), verify(1)) == (none, ("verify", 4, 16))
 
 
-def _backend_validation_runner(requested):
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.attention_backend = requested
-    runner.model_max_length = 128
-    runner.max_running_seqs = 8
-    runner.page_size = 16
-    runner.use_mla = False
-    runner.use_mm = False
-    runner.model_loader = SimpleNamespace(config=SimpleNamespace())
-    return runner
+def _select(requested):
+    return backends_module.select_qkv_backend(requested, 128, 8, 16)
 
 
 def test_flashinfer_kernel_probe_failure_falls_back_to_fa4(monkeypatch):
@@ -341,41 +333,18 @@ def test_flashinfer_kernel_probe_failure_falls_back_to_fa4(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(
-        model_runner_module,
-        "create_qkv_attention_backend",
-        lambda name, *_: _Backend(name),
-    )
-    monkeypatch.setattr(
-        model_runner_module, "propagate_serving_config", lambda config: None
-    )
-
-    runner = _backend_validation_runner("flashinfer")
-    runner.verify_config()
-    assert runner.attention_backend == "fa4"
-    assert runner._validated_qkv_attention_backend.name == "fa4"
+        backends_module, "create_qkv_attention_backend", lambda name, *_: _Backend(name))
+    assert _select("flashinfer").name == "fa4"
     assert attempts == [("flashinfer", 16)]
 
 
 def test_auto_backend_keeps_fa4_without_allocating_flashinfer(monkeypatch):
     created = []
-
-    class _Backend:
-        def __init__(self, name):
-            self.name = name
-
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     monkeypatch.setattr(
-        model_runner_module,
-        "create_qkv_attention_backend",
-        lambda name, *_: created.append(name) or _Backend(name),
-    )
-    monkeypatch.setattr(
-        model_runner_module, "propagate_serving_config", lambda config: None
-    )
-
-    runner = _backend_validation_runner("auto")
-    runner.verify_config()
-    assert runner.attention_backend == "fa4"
+        backends_module, "create_qkv_attention_backend",
+        lambda name, *_: created.append(name) or SimpleNamespace(name=name))
+    assert _select("auto").name == "fa4"
     assert created == ["fa4"]
 
 
@@ -384,21 +353,13 @@ def test_sm8x_selects_and_probes_fa3(monkeypatch, capability, requested):
     attempts = []
     backend = SimpleNamespace(name="fa3", smoke_test=lambda page: attempts.append(page))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
-    monkeypatch.setattr(model_runner_module, "propagate_serving_config", lambda _: None)
 
     def create(name, *_):
         assert name == "fa3"
         return backend
 
-    monkeypatch.setattr(model_runner_module, "create_qkv_attention_backend", create)
-    runner = _backend_validation_runner(requested)
-    runner.verify_config()
-    assert (
-        runner.attention_backend
-        == runner.model_loader.config.attention_backend
-        == "fa3"
-    )
-    assert runner._validated_qkv_attention_backend is backend
+    monkeypatch.setattr(backends_module, "create_qkv_attention_backend", create)
+    assert _select(requested) is backend
     assert attempts == [16]
 
 
@@ -409,13 +370,21 @@ def test_sm8x_failed_fa3_probe_reports_all_backends(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(
-        model_runner_module,
-        "create_qkv_attention_backend",
-        lambda *_: SimpleNamespace(smoke_test=fail),
-    )
-    runner = _backend_validation_runner("auto")
+        backends_module, "create_qkv_attention_backend",
+        lambda *_: SimpleNamespace(smoke_test=fail))
     with pytest.raises(RuntimeError, match="No runnable paged-QKV") as exc:
-        runner.verify_config()
+        _select("auto")
     assert "wheel missing SM80 kernel" in str(exc.value)
     assert "fa4:" in str(exc.value)
-    assert "flashinfer:" in str(exc.value)
+
+
+def test_mla_decode_backend_and_its_page_size(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    assert backends_module.select_mla_decode_backend("fa4", 16) == ("triton", 16)
+    monkeypatch.setitem(sys.modules, "sgl_kernel.flash_mla", None)
+    assert backends_module.select_mla_decode_backend("flashmla", 16) == ("triton", 16)
+    monkeypatch.setitem(sys.modules, "sgl_kernel.flash_mla", SimpleNamespace(
+        flash_mla_with_kvcache=None, get_mla_metadata=None))
+    assert backends_module.select_mla_decode_backend("flashmla", 16) == ("flashmla", 64)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    assert backends_module.select_mla_decode_backend("flashmla", 16) == ("triton", 16)

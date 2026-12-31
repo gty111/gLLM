@@ -18,6 +18,7 @@ from gllm.layers.position_learning import (
     ngram_multipliers,
     ngram_vocab_layout,
 )
+from gllm.runtime.checkpoint import open_checkpoint
 from gllm.models.qwen4_exp import _ple_store_windows, parse_text_config, validate_tp_config
 from gllm.models.weight_utils import ShardedEmbeddingLookup
 
@@ -89,7 +90,7 @@ def test_qwen4_moe_config_shares_the_flash_next_geometry(raw_config):
         assert getattr(released, name) == getattr(exp, name), name
     model, capabilities = MODEL_ARCH_REGISTRY["Qwen4MoeForConditionalGeneration"]
     assert model is MODEL_ARCH_REGISTRY["Qwen4ExpForConditionalGeneration"][0]
-    assert capabilities["remote_processor"] and capabilities["hybrid"] and capabilities["mm"]
+    assert capabilities["remote_processor"] and capabilities["mtp"] and capabilities["mm"]
 
 
 def test_config_rejects_other_text_models(raw_config):
@@ -428,7 +429,7 @@ def checkpoint(tmp_path, raw_config, config):
 
 def test_ple_row_lookup_crosses_shards_and_preserves_repeated_ids(checkpoint, config):
     table = ShardedEmbeddingLookup(
-        checkpoint,
+        open_checkpoint(str(checkpoint)).files,
         [
             f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight"
             for i in range(config.split_ngram_parts)
@@ -462,7 +463,7 @@ def test_parallel_table_partition(tmp_path, monkeypatch, fp8, rank):
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(tensors, "parts.safetensors")})
     )
-    source = ShardedEmbeddingLookup(tmp_path, keys)
+    source = ShardedEmbeddingLookup(open_checkpoint(str(tmp_path)).files, keys)
     resident = source.load_parallel(device="cpu")
     ids = torch.tensor([[6, 0, 3], [4, 2, 6]])
     expected = source(ids)

@@ -3,6 +3,7 @@ defaults and checks as the command line (tested in rust/protocol), and the
 choices only a checkpoint decides."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,80 +38,59 @@ def test_only_an_lm_with_a_registry_receives_embeddings():
     assert EngineConfig("/tmp/x", skip_visual=True, discovery_endpoint="127.0.0.1:9500").receives_embeddings
 
 
-def _dspark_engine_options():
-    return dict(
-        model_path="/tmp/target", speculative_backend="dspark",
-        dspark_model_path="/tmp/draft", maxd=1, maxp=16,
-        enable_prefix_caching=False,
-        disable_cuda_graph=True, piecewise_cuda_graph=False,
-        attention_backend="fa3",
-    )
-
-
-@pytest.mark.parametrize("enabled,layers,architecture,expected", [
-    (None, 0, "Qwen3_5ForConditionalGeneration", False),
-    (None, 1, "Qwen3_5ForConditionalGeneration", True),
-    (None, 3, "DeepseekV4ForCausalLM", False),
+@pytest.mark.parametrize("architecture,config,expected", [
+    ("Qwen3_5ForConditionalGeneration", dict(text_config=SimpleNamespace(mtp_num_hidden_layers=1)), True),
+    ("Qwen3_5ForConditionalGeneration", dict(text_config=SimpleNamespace(mtp_num_hidden_layers=0)), False),
+    ("DeepseekV32ForCausalLM", dict(num_nextn_predict_layers=1), True),
+    # Heads that no model class builds.
+    ("DeepseekV3ForCausalLM", dict(num_nextn_predict_layers=1), False),
+    ("DeepseekV4ForCausalLM", dict(num_nextn_predict_layers=3), False),
 ])
-def test_legacy_mtp_selection_is_unchanged(enabled, layers, architecture, expected):
-    config = EngineConfig(model_path="/tmp/target", mtp_enabled=enabled)
-    assert config.resolve_mtp_enabled(architecture, layers) is expected
+def test_an_mtp_head_needs_layers_and_a_model_that_builds_it(architecture, config, expected):
+    from gllm.runtime.model_loader import ModelLoader
+
+    loader = ModelLoader.__new__(ModelLoader)
+    loader.architecture, loader.config = architecture, SimpleNamespace(**config)
+    assert loader.has_mtp_head is expected
 
 
-@pytest.mark.parametrize("backend,enabled,layers,expected", [
-    ("none", None, 1, False), ("mtp", None, 1, True), ("dspark", None, 1, False),
+@pytest.mark.parametrize("options,head,expected", [
+    ({}, True, ("mtp", 3, False)),
+    ({}, False, ("none", 0, False)),
+    ({"mtp_enabled": False}, True, ("none", 0, False)),
+    ({"mtp_enabled": True}, False, ("none", 0, False)),
+    ({"speculative_backend": "none"}, True, ("none", 0, False)),
+    ({"speculative_backend": "mtp", "speculative_num_draft_tokens": 5}, True, ("mtp", 5, False)),
+    ({"pp_size": 2}, True, ("mtp", 3, True)),
+    # Several stages, or replicas that share experts, speculate in graphs only.
+    ({"pp_size": 2, "disable_cuda_graph": True}, True, ("none", 0, False)),
+    ({"dp_size": 2, "use_ep": True, "disable_cuda_graph": True}, True, ("none", 0, False)),
+    ({"dp_size": 2, "disable_cuda_graph": True}, True, ("mtp", 3, False)),
 ])
-def test_explicit_backend_resolves_head_construction(backend, enabled, layers, expected):
-    values = _dspark_engine_options() if backend == "dspark" else dict(model_path="/tmp/x")
-    values.update(speculative_backend=backend, mtp_enabled=enabled)
-    config = EngineConfig(**values)
-    assert config.resolve_mtp_enabled("Qwen3_5ForConditionalGeneration", layers) is expected
-    if backend != "dspark":
-        assert config.resolve_num_draft_tokens(backend) == {"none": 0, "mtp": 3}[backend]
+def test_how_steps_speculate(options, head, expected):
+    assert EngineConfig("/tmp/target", **options).speculation(head) == expected
+
+
+@pytest.mark.parametrize("options", [
+    {"speculative_backend": "mtp"}, {"speculative_num_draft_tokens": 3}])
+def test_asking_for_mtp_requires_a_head(options):
+    with pytest.raises(ValueError, match="compatible MTP head"):
+        EngineConfig("/tmp/target", **options).speculation(False)
 
 
 def test_a_dspark_checkpoint_bounds_the_draft_tokens(tmp_path):
-    import json
     from test_dspark_model import SPECULATORS_CONFIG
 
     (tmp_path / "config.json").write_text(json.dumps(SPECULATORS_CONFIG))
-    for count, drafts in ((None, 8), (3, 3)):
-        config = EngineConfig("/tmp/target", speculative_backend="dspark", dspark_model_path=str(tmp_path),
-                              speculative_num_draft_tokens=count)
-        assert config.resolve_num_draft_tokens("dspark") == drafts
-    config = EngineConfig("/tmp/target", speculative_backend="dspark", dspark_model_path=str(tmp_path),
-                              speculative_num_draft_tokens=9)
+
+    def speculation(count):
+        return EngineConfig("/tmp/target", speculative_backend="dspark", dspark_model_path=str(tmp_path),
+                            speculative_num_draft_tokens=count).speculation(True)
+
+    assert speculation(None) == ("dspark", 8, False)
+    assert speculation(3) == ("dspark", 3, False)
     with pytest.raises(ValueError, match="at most 8"):
-        config.resolve_num_draft_tokens("dspark")
-
-
-@pytest.mark.parametrize("architecture,layers,k", [
-    ("Qwen3_5ForConditionalGeneration", 0, 3),
-    ("DeepseekV4ForCausalLM", 3, 3),
-])
-def test_explicit_mtp_requires_compatible_head(architecture, layers, k):
-    config = EngineConfig(model_path="/tmp/x", speculative_backend="mtp", speculative_num_draft_tokens=k)
-    with pytest.raises(ValueError, match="compatible MTP"):
-        config.resolve_mtp_enabled(architecture, layers)
-
-
-def test_runtime_width_config_resolves_explicit_count():
-    count = 3
-    config = EngineConfig(model_path="/tmp/target", speculative_backend="mtp",
-                          speculative_num_draft_tokens=count)
-    assert config.resolve_num_draft_tokens("mtp") == count
-    assert config.resolve_mtp_enabled("Qwen3_5ForConditionalGeneration", 1)
-
-
-@pytest.mark.parametrize("backend,architecture,layers", [
-    (None, "Qwen3_5ForConditionalGeneration", 0),
-    ("mtp", "DeepseekV4ForCausalLM", 3),
-])
-def test_runtime_width_explicit_mtp_count_requires_compatible_checkpoint(backend, architecture, layers):
-    config = EngineConfig(model_path="/tmp/target", speculative_backend=backend,
-                          speculative_num_draft_tokens=3)
-    with pytest.raises(ValueError):
-        config.resolve_mtp_enabled(architecture, layers)
+        speculation(9)
 
 
 @pytest.mark.parametrize("drafts", [3, 7])

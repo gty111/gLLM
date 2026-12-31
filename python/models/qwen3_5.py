@@ -1257,7 +1257,7 @@ class Qwen3_5Model(nn.Module):
     # ``set_hidden_tap_sink``). Used by a DSpark drafter.
     _tap_sink = None
 
-    def __init__(self, config, decoder_layer_type=None):
+    def __init__(self, config, settings, decoder_layer_type=None):
         super().__init__()
         self.config = config
         if decoder_layer_type is None:
@@ -1271,8 +1271,8 @@ class Qwen3_5Model(nn.Module):
         # ``model.embed_tokens.weight`` to be loaded here; the cost is one
         # extra copy of the table on that rank.
         needs_embed_for_head = is_last_pp_rank() and (
-            getattr(config, "tie_word_embeddings", False) or _use_mtp(config)
-            or getattr(config, "draft_embeds", False)  # a separate draft model
+            getattr(config, "tie_word_embeddings", False) or settings.mtp
+            or settings.draft_embeds
         )
         if is_first_pp_rank() or needs_embed_for_head:
             self.embed_tokens = VocabParallelEmbedding(
@@ -1561,17 +1561,6 @@ def _load_gdn_layer_weights(layer: Qwen3_5GatedDeltaNet, prefix: str, weights):
         )
 
 
-def _use_mtp(config) -> bool:
-    """Whether an MTP head will be built for this config.
-
-    Needed in two places that must agree: the head itself (last PP rank) and
-    the token embedding it reads, which the base model otherwise builds only
-    on the first PP rank.
-    """
-    num_mtp = getattr(config, "mtp_num_hidden_layers", 0) or 0
-    return bool(getattr(config, "mtp_enabled", False)) and num_mtp >= 1
-
-
 # Qwen3_5MTP (Multi-Token Prediction head for speculative decoding)
 # ---------------------------------------------------------------------------
 
@@ -1764,10 +1753,10 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
         # A checkpoint has to cover every local GDN layer.
         return lcm(*alignments) if alignments and all(alignments) else 0
 
-    def __init__(self, config, model_type=Qwen3_5Model):
+    def __init__(self, config, settings, model_type=Qwen3_5Model):
         super().__init__()
         self.config = config
-        self.model = model_type(config)
+        self.model = model_type(config, settings)
         self.max_model_len = config.max_position_embeddings
         self.num_layers = len(self.model.layers)
         self.start_layer = self.model.start_layer
@@ -1782,7 +1771,7 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
             or config.hidden_size // config.num_attention_heads
         )
         self.ret_residual = True
-        self.ssm_cache_config = self._build_ssm_cache_config(config)
+        self.ssm_cache_config = self._build_ssm_cache_config(config, settings)
 
         if is_last_pp_rank():
             self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
@@ -1790,14 +1779,11 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
                 self.lm_head.tie_weights(self.model.embed_tokens)
 
         # Optional MTP (Multi-Token Prediction) head for speculative decoding.
-        # Built only when the checkpoint ships an ``mtp.*`` block
-        # (``mtp_num_hidden_layers >= 1``) AND MTP is enabled by the runner
-        # (``config.mtp_enabled``, resolved from the ``mtp_enabled`` CLI/arg with
-        # auto-detect). Only on the last PP rank, where the base ``lm_head`` /
+        # Only on the last PP rank, where the base ``lm_head`` /
         # final hidden live. The head's full-attention block uses the KV slot
         # just past the base full-attention layers (``num_kv_layers``).
         self.mtp = None
-        if _use_mtp(config) and is_last_pp_rank():
+        if settings.mtp and is_last_pp_rank():
             self.mtp = Qwen3_5MTP(
                 config,
                 kv_layer_id=self.model.num_kv_layers,
@@ -1815,7 +1801,7 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
         base = self.model.num_kv_layers
         return base + 1 if self.mtp is not None else base
 
-    def _build_ssm_cache_config(self, config) -> SSMCacheConfig:
+    def _build_ssm_cache_config(self, config, settings) -> SSMCacheConfig:
         """Compose the per-rank :class:`SSMCacheConfig`.
 
         ``num_layers`` is the count of GDN layers on this PP rank;
@@ -1824,7 +1810,7 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
         ``head_v_dim`` etc. are unchanged by TP.
 
         The recurrent-state dtype comes from the engine's
-        ``mamba_ssm_cache_dtype`` (see ``ModelRunner``). At ``auto`` (the
+        ``mamba_ssm_cache_dtype`` (see ``ModelSettings``). At ``auto`` (the
         default), honour the checkpoint's ``mamba_ssm_dtype`` recommendation.
         This matters for speculative decoding: a multi-token verify keeps the
         recurrence in fp32 between
@@ -1843,7 +1829,7 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
         conv_state_dtype = torch.get_default_dtype()
         dtype_map = {"float32": torch.float32, "bfloat16": torch.bfloat16,
                      "float16": torch.float16}
-        req = str(getattr(config, "mamba_ssm_cache_dtype", "auto")).lower()
+        req = settings.mamba_ssm_cache_dtype
         if req == "auto":
             req = str(getattr(config, "mamba_ssm_dtype", "auto")).lower()
         ssm_dtype = dtype_map.get(req, conv_state_dtype)
@@ -1966,8 +1952,8 @@ from gllm.models.qwen3_vl import Qwen3VLForConditionalGeneration  # noqa: E402
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
     """Qwen3.5-VL: ``Qwen3-VL vision tower + Qwen3.5 hybrid text LM``."""
 
-    def __init__(self, config, language_model_type=Qwen3_5ForCausalLM):
-        super().__init__(config, language_model_type)
+    def __init__(self, config, settings, language_model_type=Qwen3_5ForCausalLM):
+        super().__init__(config, settings, language_model_type)
         # What ``ModelRunner`` sizes the caches from; an encoder process has
         # no text model.
         self.ssm_cache_config = getattr(self.language_model, "ssm_cache_config", None)

@@ -134,29 +134,27 @@ class VisionTransformerBase(nn.Module):
 
 
 class QwenVLForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
-    """A vision tower and a text model. ``config.skip_visual`` leaves out the
+    """A vision tower and a text model. ``settings.skip_visual`` leaves out the
     tower, whose rows a separate encoder process then supplies, and
-    ``config.skip_language`` the text model, for that process."""
+    ``settings.skip_language`` the text model, for that process."""
 
-    def __init__(self, config, visual_type, language_model_type):
+    def __init__(self, config, settings, visual_type, language_model_type):
         super().__init__()
         self.config = config
         self.visual = None
         # Only the first stage embeds the prompt.
-        if is_first_pp_rank() and not getattr(config, "skip_visual", False):
+        if is_first_pp_rank() and not settings.skip_visual:
             self.visual = visual_type(
                 config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 # The tower's own setting only: a quantized checkpoint names its
                 # scheme at the top level while its tower stays bf16.
                 quant_config=getattr(config.vision_config, "quantization_config", None),
-                attention_backend=getattr(config, "vision_attention_backend", "flashinfer"),
+                attention_backend=settings.vision_attention_backend,
             )
-        text_config = getattr(config, "text_config", config)
-        if not hasattr(text_config, "tie_word_embeddings") and hasattr(config, "tie_word_embeddings"):
-            text_config.tie_word_embeddings = config.tie_word_embeddings
-        skip = getattr(config, "skip_language", False)
-        self._set_language_model(None if skip else language_model_type(text_config))
+        self._set_language_model(
+            None if settings.skip_language
+            else language_model_type(getattr(config, "text_config", config), settings))
 
     def get_mm_placeholder_token_ids(self):
         return [self.config.image_token_id, self.config.video_token_id]

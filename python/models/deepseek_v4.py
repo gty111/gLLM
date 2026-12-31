@@ -9,7 +9,6 @@ from torch import nn
 
 from gllm.distributed.parallel_state import get_tp_rank
 from gllm.layers.attention.deepseek_v4.layer import DeepseekV4Attention
-from gllm.layers.attention.deepseek_v4.ops import serving_max_length
 from gllm.layers.attention.sparse.deepseek import DEEPSEEK_V4_BACKEND
 from gllm.layers.deepseek_v4_mhc import mhc_head, mhc_post, mhc_pre
 from gllm.layers.layernorm import RMSNorm
@@ -19,6 +18,7 @@ from gllm.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from gllm.models.settings import ModelSettings
 from gllm.models.weight_loader import (
     LoadContext,
     WeightRule,
@@ -46,6 +46,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self,
         layer_id: int,
         config: Any,
+        settings: ModelSettings,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -55,7 +56,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_eps = config.hc_eps
         self.norm_eps = config.rms_norm_eps
 
-        self.attn = DeepseekV4Attention(layer_id, config)
+        self.attn = DeepseekV4Attention(
+            layer_id, config, settings.seq_len_within(config.max_position_embeddings))
         self.ffn = DeepseekV4MoE(layer_id, config)
         self.attn_norm = RMSNorm(
             self.hidden_size, self.norm_eps, params_dtype=torch.bfloat16
@@ -158,7 +160,7 @@ class DeepseekV4DecoderLayer(nn.Module):
 class DeepseekV4Model(nn.Module):
     """Embedding, decoder stack, mHC head fold and the packed serving forward."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, settings: ModelSettings) -> None:
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
@@ -172,7 +174,7 @@ class DeepseekV4Model(nn.Module):
         )
         self.layers = nn.ModuleList(
             [
-                DeepseekV4DecoderLayer(layer_id, config)
+                DeepseekV4DecoderLayer(layer_id, config, settings)
                 for layer_id in range(config.num_hidden_layers)
             ]
         )
@@ -379,7 +381,7 @@ class DeepseekV4ForCausalLM(nn.Module):
     # The runner prepares the attention layers' per-forward index memo.
     sparse_attention_backend = DEEPSEEK_V4_BACKEND
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, settings: ModelSettings) -> None:
         super().__init__()
         from gllm.distributed.parallel_state import get_pp_size, is_dp_attn
 
@@ -392,10 +394,10 @@ class DeepseekV4ForCausalLM(nn.Module):
                 "DeepSeek-V4 initial support does not yet implement DP-attention/EP routing"
             )
         self.config = config
-        self.max_model_len = serving_max_length(config)
+        self.max_model_len = settings.seq_len_within(config.max_position_embeddings)
         self.num_kv_heads = 1
         self.head_dim = config.head_dim
-        self.model = DeepseekV4Model(config)
+        self.model = DeepseekV4Model(config, settings)
         self.lm_head = self.model.head
         self.num_layers = len(self.model.layers)
         self.start_layer = 0

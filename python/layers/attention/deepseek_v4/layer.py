@@ -21,7 +21,6 @@ from gllm.layers.ops.deepseek_v4 import scatter_rows_where
 from gllm.layers.attention.sparse.deepseek import DEEPSEEK_V4_BACKEND
 from gllm.layers.attention.deepseek_v4.ops import (
     precompute_rope_frequencies,
-    serving_max_length,
     sparse_attention_fused,
 )
 from gllm.layers.attention.deepseek_v4.projection import (
@@ -49,7 +48,9 @@ _DEFAULT_COMPRESSED_POOL = 512
 class DeepseekV4Attention(torch.nn.Module):
     """V4 sparse attention over the paged KV / compressor-state arenas."""
 
-    def __init__(self, layer_id: int, config) -> None:
+    def __init__(self, layer_id: int, config, max_sequence_length: int) -> None:
+        """``max_sequence_length`` sizes the rotary tables and the
+        graph-safe bounds on candidates: the longest sequence served."""
         super().__init__()
         self.layer_id = layer_id
         self.window_size = getattr(
@@ -66,7 +67,7 @@ class DeepseekV4Attention(torch.nn.Module):
         self.head_dim = config.head_dim
         self.rope_dim = config.qk_rope_head_dim
         self.softmax_scale = self.head_dim**-0.5
-        self.max_sequence_length = serving_max_length(config)
+        self.max_sequence_length = max_sequence_length
         self.projections = DeepseekV4AttentionProjections(config)
 
         tp_size = get_tp_size()

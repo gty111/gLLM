@@ -110,7 +110,7 @@ def test_auto_vision_backend_is_batch_invariant_when_fa4(head_dim):
 def test_vision_tower_must_be_built_with_the_resolved_backend():
     from types import SimpleNamespace
 
-    from gllm.runtime.model_loader import check_vision_attention_backend
+    from gllm.runtime.attention_backends import check_vision_backend
 
     class Attn(torch.nn.Module):
         def __init__(self, backend):
@@ -120,7 +120,7 @@ def test_vision_tower_must_be_built_with_the_resolved_backend():
     def model(*backends):
         return SimpleNamespace(visual=torch.nn.Sequential(*(Attn(b) for b in backends)))
 
-    check_vision_attention_backend(model("fa4", "fa4"), "fa4")
-    check_vision_attention_backend(SimpleNamespace(visual=None), "fa4")
+    check_vision_backend(model("fa4", "fa4"), "fa4")
+    check_vision_backend(SimpleNamespace(visual=None), "fa4")
     with pytest.raises(RuntimeError, match="flashinfer"):
-        check_vision_attention_backend(model("fa4", "flashinfer"), "fa4")
+        check_vision_backend(model("fa4", "flashinfer"), "fa4")

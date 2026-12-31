@@ -63,18 +63,7 @@ class MtpMixin:
     mtp_ahead = False
 
     def _init_drafter(self) -> None:
-        """Settle on a drafter, now that the model is loaded."""
-        # An MTP head was built if the checkpoint has one and MTP was asked for.
-        has_draft = self.dspark_enabled or getattr(self.model, "mtp", None) is not None
-        if self.mtp_ahead:
-            # The draft is on the last stage, but every stage verifies.
-            drafts = [None] * dist.get_world_size()
-            dist.all_gather_object(drafts, has_draft)
-            has_draft = self.mtp_ahead = any(drafts)
-        if not has_draft:
-            self.speculative_num_draft_tokens = 0
-        # From here on, whether steps can speculate.
-        self.mtp_enabled = has_draft and self.speculative_num_draft_tokens > 0
+        """Set up the drafter, now that the model is loaded."""
         # The drafter behind the shared speculative pipeline: DSpark, or the
         # target's own MTP head.
         self._drafter = None
@@ -84,13 +73,6 @@ class MtpMixin:
             self._init_dspark()
         elif self.mtp_enabled and is_last_pp_rank():
             self._drafter = MtpHeadDrafter(self)
-        if self.config.speculative_backend == "mtp" and not self.mtp_enabled:
-            raise ValueError("mtp requires a loaded compatible MTP head")
-        if (
-            self.config.speculative_num_draft_tokens is not None
-            and not self.dspark_enabled and not self.mtp_enabled and is_last_pp_rank()
-        ):
-            raise ValueError("speculative_num_draft_tokens requires a loaded compatible MTP head")
         count = self.speculative_num_draft_tokens
         logger.info(
             "Speculative backend=%s, requested_proposals=%s, proposals=%d, verify_width=%d",
