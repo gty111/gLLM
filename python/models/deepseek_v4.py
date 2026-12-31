@@ -25,7 +25,6 @@ from gllm.models.weight_loader import (
     contains,
     run_weight_loader,
 )
-from gllm.models.mtp_utils import detached_head
 from gllm.models.weight_utils import (
     copy_single_proj_dim0,
     copy_single_proj_dim1,
@@ -47,8 +46,6 @@ class DeepseekV4DecoderLayer(nn.Module):
         self,
         layer_id: int,
         config: Any,
-        *,
-        attention_cls=DeepseekV4Attention,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -58,7 +55,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_eps = config.hc_eps
         self.norm_eps = config.rms_norm_eps
 
-        self.attn = attention_cls(layer_id, config)
+        self.attn = DeepseekV4Attention(layer_id, config)
         self.ffn = DeepseekV4MoE(layer_id, config)
         self.attn_norm = RMSNorm(
             self.hidden_size, self.norm_eps, params_dtype=torch.bfloat16
@@ -405,18 +402,6 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.end_layer = self.num_layers
         self.ret_residual = False
         self.mtp = None
-        self.dspark = None
-        if (
-            getattr(config, "mtp_enabled", False)
-            and getattr(config, "dspark_block_size", 0) > 0
-        ):
-            from gllm.models.deepseek_v4_dspark import DeepseekV4DSpark
-
-            self.dspark = DeepseekV4DSpark(
-                config,
-                embed=self.model.embed,
-                lm_head=self.lm_head,
-            )
         self.dsv4_kv_cache_config = DeepseekV4KVCacheConfig.from_model_config(
             config
         )
@@ -504,25 +489,18 @@ class DeepseekV4ForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights) -> None:
-        # DSpark's parameters live under ``mtp.*`` in the checkpoint, a
-        # namespace the rule table above knows nothing about. Detach the head
-        # for the base pass and load it separately, as DeepSeek-V3.2 does.
-        with detached_head(self, "dspark") as dspark:
-            run_weight_loader(
-                self,
-                weights,
-                self.weight_rules(),
-                pp_idx_offset=2,
-                start_layer=self.start_layer,
-                ctx=self._make_load_context(weights),
-                src_key_fn=_v4_src_key,
-            )
+        run_weight_loader(
+            self,
+            weights,
+            self.weight_rules(),
+            pp_idx_offset=2,
+            start_layer=self.start_layer,
+            ctx=self._make_load_context(weights),
+            src_key_fn=_v4_src_key,
+        )
 
         for layer in self.model.layers:
             layer.ffn.experts.process_weights_after_loading()
-        if dspark is not None:
-            dspark.load_weights(weights, self)
-            dspark.process_weights_after_loading()
 
 
 __all__ = [

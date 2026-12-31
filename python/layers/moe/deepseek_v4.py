@@ -102,13 +102,9 @@ class DeepseekV4MoE(nn.Module):
         self.routed_scaling_factor = config.routed_scaling_factor
         self.swiglu_limit = getattr(config, "swiglu_limit", 10.0)
         mlp_layer_types = getattr(config, "mlp_layer_types", None)
-        # ``mlp_layer_types`` only describes the 43 target-model layers.  The
-        # three DSpark stages live under ``mtp.*`` and use ordinary score
-        # routing, so their synthetic layer ids deliberately fall past this
-        # list.
         self.hash_routing = (
             mlp_layer_types[layer_id] == "hash_moe"
-            if mlp_layer_types is not None and layer_id < len(mlp_layer_types)
+            if mlp_layer_types is not None
             else layer_id < getattr(config, "num_hash_layers", 0)
         )
 

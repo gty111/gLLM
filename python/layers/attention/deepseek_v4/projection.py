@@ -123,25 +123,6 @@ class DeepseekV4AttentionProjections(nn.Module):
         fp8_fake_quantize_inplace(kv[..., : -self.rope_dim], group_size=64)
         return qr, q, kv
 
-    def prepare_kv(
-        self,
-        hidden_states: torch.Tensor,
-        frequencies: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return only the QAT-rounded shared KV projection.
-
-        DSpark prefill consumes hidden states from the target model solely to
-        populate its sliding-window KV cache.  Keeping that path separate
-        avoids executing the unused query projections and mirrors the official
-        reference implementation.
-        """
-        if hidden_states.ndim != 3:
-            raise ValueError("V4 KV projection expects [B,S,H] input")
-        kv = self.kv_norm(self.wkv(hidden_states))
-        apply_rope_inplace(kv[..., -self.rope_dim :], frequencies)
-        fp8_fake_quantize_inplace(kv[..., : -self.rope_dim], group_size=64)
-        return kv
-
     def _grouped_wo_a(self, grouped_input: torch.Tensor) -> torch.Tensor:
         if tuple(grouped_input.shape[-2:]) != (
             self.local_num_groups,

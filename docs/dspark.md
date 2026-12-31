@@ -90,5 +90,4 @@ speedup flattens at `k = 5` and its concurrency-16 throughput drops at
 
 * TP = PP = 1.
 * Only the Qwen3.8 DSpark checkpoint layout is supported
-  (`models/qwen38_dspark.py`). `models/deepseek_v4_dspark.py` is modeled but
-  not wired to the runtime.
+  (`models/qwen38_dspark.py`).
