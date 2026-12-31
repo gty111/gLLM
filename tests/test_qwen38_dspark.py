@@ -157,7 +157,8 @@ EXPECTED_RULES = [
     ("markov_head.markov_w1.weight", "markov"),
     ("markov_head.markov_w2.weight", "markov"),
     # Everything else is small enough to sit on every rank in full.
-    ("fc.weight", "replicated"),
+    # Only the columns of the stage's taps.
+    ("fc.weight", "fc"),
     ("hidden_norm.weight", "replicated"),
     ("layers.0.input_layernorm.weight", "replicated"),
     ("layers.0.post_attention_layernorm.weight", "replicated"),
@@ -495,15 +496,25 @@ def test_target_taps_reject_invalid_layers_before_forward(layer_ids):
     assert all(layer.calls == 0 for layer in model.layers)
 
 
-@pytest.mark.parametrize("dimension", ["tp"])
-def test_target_taps_reject_unsupported_parallelism_before_forward(monkeypatch, dimension):
+@torch.no_grad()
+def test_target_taps_of_the_tp_ranks_sum_to_the_whole(monkeypatch):
+    """A layer whose reduce is deferred leaves each rank a part of its output."""
+    from types import SimpleNamespace
+
     from gllm.models import qwen3_5
 
-    wrapper, model, data = _target_tap_fixture()
-    monkeypatch.setattr(qwen3_5, f"get_{dimension}_size", lambda: 2)
-    with pytest.raises(ValueError, match="TP=PP=1"):
-        _forward_with_taps(wrapper, data, (5,))
-    assert all(layer.calls == 0 for layer in model.layers)
+    _, model, data = _target_tap_fixture()
+    _, whole = _forward_with_taps(SimpleNamespace(model=model), data, (5, 19))
+    for deferred in (False, True):
+        for layer in model.layers:
+            layer._fuse_mlp = deferred
+        total = 0
+        for rank in range(2):
+            monkeypatch.setattr(qwen3_5, "get_tp_rank", lambda: rank)
+            total = total + _forward_with_taps(SimpleNamespace(model=model), data, (5, 19))[1]
+        # The stub's ranks each hold the whole output, not half of it.
+        extra = torch.cat([torch.full((3, 4), (i + 1) / 32) for i in (5, 19)], dim=1)
+        torch.testing.assert_close(total, whole + extra * deferred, rtol=0, atol=0)
 
 
 def _release(manager, seq):
@@ -651,7 +662,8 @@ def _dspark_loader_target(config, *, embed=None, head=None):
 
     target = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
     torch.nn.Module.__init__(target)
-    target.config = SimpleNamespace(hidden_size=config.hidden_size, vocab_size=config.vocab_size)
+    target.config = SimpleNamespace(
+        hidden_size=config.hidden_size, vocab_size=config.vocab_size, num_hidden_layers=3)
     target.max_model_len = config.max_position_embeddings
     target.model = SimpleNamespace(
         start_layer=0, end_layer=3,

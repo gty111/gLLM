@@ -87,7 +87,7 @@ def test_paged_drafter_matches_dense_reference():
     positions.append(torch.tensor([0]))
     slots.append(torch.tensor([-1]))
     draft.write_context_kv(
-        torch.cat(rows), torch.cat(positions).cuda(), torch.cat(slots).cuda(), views
+        draft.fc(torch.cat(rows)), torch.cat(positions).cuda(), torch.cat(slots).cuda(), views
     )
 
     anchors = torch.tensor([5, 9], device="cuda")
@@ -111,7 +111,7 @@ def test_padding_slot_writes_nothing():
     views = draft.kv_layer_views(segment, base_layer=3)
     before = [k.clone() for k, _ in views]
     draft.write_context_kv(
-        torch.randn(2, config.target_hidden_size, device="cuda", dtype=torch.bfloat16),
+        torch.randn(2, config.hidden_size, device="cuda", dtype=torch.bfloat16),
         torch.tensor([0, 1], device="cuda"), torch.tensor([-1, -1], device="cuda"), views,
     )
     assert all(torch.equal(a, k) for a, (k, _) in zip(before, views))
@@ -151,7 +151,9 @@ def test_sampled_pick_records_the_distribution_it_draws_from():
     top_ks = torch.full((rows,), 8, dtype=torch.int32, device="cuda")
     top_ps = torch.full((rows,), 0.9, device="cuda")
     q = ProposalDist.zeros(rows, 2, vocab, torch.bfloat16, "cuda")
-    pick = DSparkDrafter._sampled_pick(q, temps, top_ks, top_ps)
+    drafter = DSparkDrafter(None, kv_base_layer=0, taps=None)
+    drafter.attach(SimpleNamespace(_mtp_bcast_tp=lambda tokens: tokens))
+    pick = drafter._sampled_pick(q, temps, top_ks, top_ps)
     tokens = torch.stack([pick(row.expand(rows, vocab)) for row in logits], dim=1)
     assert (q.at(tokens) > 0).all()
     for j in range(2):
@@ -198,14 +200,14 @@ def test_graph_replays_refresh_tap_sink_and_draft_kv():
     graph; every replay with new tokens, positions and slots must leave
     exactly what an eager run on those inputs leaves.
     """
-    from gllm.speculative.dspark_drafter import DSparkDrafter
+    from gllm.speculative.dspark_drafter import DSparkDrafter, TargetTaps
 
     rows, page_size = 6, 16
     config, draft, segment, tables = _setup([3 * page_size], page_size)
     target = _tap_target(config.hidden_size)
     taps = torch.zeros(16, config.target_hidden_size, device="cuda", dtype=torch.bfloat16)
     target.set_hidden_tap_sink(config.target_layer_ids, taps)
-    drafter = DSparkDrafter(draft, kv_base_layer=3, taps=taps)
+    drafter = DSparkDrafter(draft, kv_base_layer=3, taps=TargetTaps(draft.fc, taps, None))
     drafter.bind_kv(segment)
 
     tokens = torch.zeros(rows, dtype=torch.long, device="cuda")
@@ -274,3 +276,25 @@ def test_graph_replays_refresh_tap_sink_and_draft_kv():
         written = slots // page_size, slots % page_size
         assert all(k[written].abs().sum() > 0 for k, _ in drafter.kv_views)
         previous = replayed
+
+
+@torch.no_grad()
+@requires_cuda
+def test_pipeline_stages_sum_to_the_projected_taps():
+    """Each stage projects its own taps, in any split, and adds the ones
+    before it."""
+    from gllm.models.qwen38_dspark import Qwen38DSparkTapProjection
+    from gllm.speculative.dspark_drafter import TargetTaps
+
+    config = _tensor_config()
+    hidden, whole = config.hidden_size, torch.randn(64, 128, device="cuda")
+    taps = torch.randn(7, 128, device="cuda")
+    for split in ([(0, 1)], [(0,), (1,)], [(), (0, 1)], [(1,), (), (0,)]):
+        received = None
+        for layer_ids in split:
+            fc = Qwen38DSparkTapProjection(config, layer_ids)
+            fc.load_columns(whole)
+            sink = torch.cat([taps[:, i * hidden:(i + 1) * hidden] for i in layer_ids]
+                             or [taps[:, :0]], dim=1)
+            received = TargetTaps(fc, sink, received).context(7)
+        torch.testing.assert_close(received, taps @ whole.T, rtol=1e-4, atol=1e-4)

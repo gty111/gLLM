@@ -21,6 +21,7 @@ from gllm.distributed.parallel_state import (
     get_tp_rank,
     get_tp_size,
     is_dp_lockstep,
+    is_first_pp_rank,
     is_last_pp_rank,
 )
 from gllm.runtime.graph_capture import capture_sizes_progress
@@ -36,7 +37,7 @@ from gllm.layers.sampling_kernels import (
 from gllm.runtime.graph_capture import GraphBuckets
 from gllm.speculative.backend import select_speculative_backend
 from gllm.speculative.drafter import DraftRequest
-from gllm.speculative.dspark_drafter import DSparkDrafter
+from gllm.speculative.dspark_drafter import DSparkDrafter, TargetTaps
 from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.relay import DraftSeeds
@@ -72,37 +73,23 @@ class MtpMixin:
     def _init_drafter(self) -> None:
         """Settle on a drafter, now that the model is loaded."""
         # An MTP head was built if the checkpoint has one and MTP was asked for.
-        has_head = getattr(self.model, "mtp", None) is not None
+        has_draft = self.dspark_enabled or getattr(self.model, "mtp", None) is not None
         if self.mtp_ahead:
-            # The head is on the last stage, but every stage verifies.
-            heads = [None] * dist.get_world_size()
-            dist.all_gather_object(heads, has_head)
-            has_head = self.mtp_ahead = any(heads)
-        if not self.dspark_enabled and not has_head:
+            # The draft is on the last stage, but every stage verifies.
+            drafts = [None] * dist.get_world_size()
+            dist.all_gather_object(drafts, has_draft)
+            has_draft = self.mtp_ahead = any(drafts)
+        if not has_draft:
             self.speculative_num_draft_tokens = 0
         # From here on, whether steps can speculate.
-        self.mtp_enabled = has_head and self.speculative_num_draft_tokens > 0
+        self.mtp_enabled = has_draft and self.speculative_num_draft_tokens > 0
         # The drafter behind the shared speculative pipeline: DSpark, or the
         # target's own MTP head.
         self._drafter = None
+        # Hidden states of the target's layers on their way to a DSpark draft.
+        self._taps = None
         if self.dspark_enabled:
-            # DSpark drives the shared MTP pipeline through a drafter: its K/V
-            # are extra layers of the target segment, fed from hidden taps that
-            # every target forward writes to a persistent sink.
-            self.mtp_enabled = True
-            text = getattr(self.model, "language_model", self.model)
-            layer_ids = tuple(self.dspark.config.target_layer_ids)
-            taps = torch.empty(
-                (self.max_num_batched_tokens, len(layer_ids) * text.config.hidden_size),
-                dtype=self.model_loader.dtype, device="cuda",
-            )
-            text.model.set_hidden_tap_sink(layer_ids, taps)
-            self._drafter = DSparkDrafter(
-                self.dspark,
-                kv_base_layer=getattr(self.model, "num_kv_layers", self.model.num_layers),
-                taps=taps,
-            )
-            self._drafter.attach(self)
+            self._init_dspark()
         elif self.mtp_enabled and is_last_pp_rank():
             self._drafter = MtpHeadDrafter(self)
         if self.config.speculative_backend == "mtp" and not self.mtp_enabled:
@@ -121,6 +108,30 @@ class MtpMixin:
             self.speculative_backend.name,
             self.config.speculative_num_draft_tokens, count, count + 1,
         )
+
+    def _init_dspark(self) -> None:
+        """Tap the target's layers, and set up the draft on the last stage: its
+        K/V are extra layers of the target segment, written from the taps of
+        every target forward."""
+        text = getattr(self.model, "language_model", self.model)
+        rows, hidden = self.max_num_batched_tokens, text.config.hidden_size
+        fc = self.dspark.fc if is_last_pp_rank() else self.dspark
+
+        def buffer(width):
+            return torch.zeros((rows, width), dtype=self.model_loader.dtype, device="cuda")
+
+        self._taps = TargetTaps(
+            fc, buffer(len(fc.layer_ids) * hidden),
+            None if is_first_pp_rank() else buffer(hidden))
+        if fc.layer_ids:
+            text.model.set_hidden_tap_sink(fc.layer_ids, self._taps.sink)
+        if is_last_pp_rank():
+            self._drafter = DSparkDrafter(
+                self.dspark,
+                kv_base_layer=getattr(self.model, "num_kv_layers", self.model.num_layers),
+                taps=self._taps,
+            )
+            self._drafter.attach(self)
 
     def _init_speculation(self) -> None:
         """State of the speculative steps, by what the drafter needs."""

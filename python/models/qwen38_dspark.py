@@ -29,6 +29,10 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 
+from gllm.distributed.parallel_state import (
+    get_tp_size,
+    tensor_model_parallel_all_reduce,
+)
 from gllm.layers.layernorm import RMSNorm
 from gllm.layers.linear import (
     ColumnParallelLinear,
@@ -158,6 +162,26 @@ def _spread_target_layers(num_target_layers: int, num_draft_layers: int) -> list
         int(round(start + (i * span) / (num_draft_layers - 1)))
         for i in range(num_draft_layers)
     ]
+
+
+class Qwen38DSparkTapProjection(ReplicatedLinear):
+    """The columns of the checkpoint's ``fc`` for the taps of one pipeline
+    stage, ``layer_ids`` (possibly none). The stages' outputs, and under TP
+    the ranks', sum to the projected context.
+    """
+
+    def __init__(self, config: Qwen38DSparkConfig, layer_ids: tuple[int, ...]) -> None:
+        super().__init__(len(layer_ids) * config.hidden_size, config.hidden_size, bias=False)
+        self.layer_ids = layer_ids
+        self._columns = [config.target_layer_ids.index(i) for i in layer_ids]
+
+    @torch.no_grad()
+    def load_columns(self, weight: torch.Tensor) -> None:
+        """Copy this stage's columns of the whole ``fc``."""
+        hidden = self.weight.shape[0]
+        for at, column in enumerate(self._columns):
+            self.weight[:, at * hidden:(at + 1) * hidden].copy_(
+                weight[:, column * hidden:(column + 1) * hidden])
 
 
 class Qwen38DSparkMarkovHead(nn.Module):
@@ -328,6 +352,7 @@ class Qwen38DSpark(nn.Module):
         embed: nn.Module,
         lm_head: nn.Module | None = None,
         speculative_num_draft_tokens: int | None = None,
+        tap_layer_ids: tuple[int, ...] | None = None,
     ) -> None:
         # Validate before constructing CUDA modules. The checkpoint config is
         # immutable; only this model instance's fixed execution width changes.
@@ -349,9 +374,8 @@ class Qwen38DSpark(nn.Module):
         self._embed = [embed]
         self._lm_head = [lm_head]
 
-        self.fc = ReplicatedLinear(
-            config.target_hidden_size, config.hidden_size, bias=False
-        )
+        self.fc = Qwen38DSparkTapProjection(
+            config, config.target_layer_ids if tap_layer_ids is None else tap_layer_ids)
         self.hidden_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.layers = nn.ModuleList(
             Qwen38DSparkDecoderLayer(config)
@@ -375,10 +399,6 @@ class Qwen38DSpark(nn.Module):
 
     # -- internals ---------------------------------------------------------
 
-    def _project_context(self, main_hidden: torch.Tensor) -> torch.Tensor:
-        """``[B, S, taps * H]`` -> ``[B, S, H]`` (``hidden_norm(fc(...))``)."""
-        return self.hidden_norm(self.fc(main_hidden))
-
     def _embed_noise(self, anchors: torch.Tensor) -> torch.Tensor:
         """Anchor token ids ``[B]`` -> the ``noise_width``-row embedding block."""
         block = anchors.new_full(
@@ -396,7 +416,7 @@ class Qwen38DSpark(nn.Module):
         target KV segment and shares its page tables and slot mapping. Its
         K/V geometry must have the target's bytes per token per layer.
         """
-        heads, dim = self.config.num_key_value_heads, self.config.head_dim
+        heads, dim = self.layers[0].self_attn.num_kv_heads, self.config.head_dim
         views = []
         for index in range(len(self.layers)):
             k_cache = segment.k_cache[base_layer + index]
@@ -410,16 +430,19 @@ class Qwen38DSpark(nn.Module):
         return views
 
     @torch.no_grad()
-    def write_context_kv(self, taps, positions, slot_mapping, kv_views) -> None:
-        """Write draft K/V for target rows from their hidden taps.
+    def write_context_kv(self, context, positions, slot_mapping, kv_views) -> None:
+        """Write draft K/V for target rows from their projected taps.
 
-        ``taps`` is ``[rows, taps * target_hidden]`` in target query order;
+        ``context`` is this TP rank's share of ``fc(taps)``, ``[rows, H]`` in
+        target query order;
         ``positions`` / ``slot_mapping`` are the target forward's. Slots < 0
         (padding) are skipped. Device-only, so CUDA-graph capturable.
         """
         from gllm.layers.ops.cache_kernels import reshape_and_cache_flash
 
-        context = self._project_context(taps.unsqueeze(0))
+        if get_tp_size() > 1:
+            context = tensor_model_parallel_all_reduce(context)
+        context = self.hidden_norm(context.unsqueeze(0))
         for layer, (k_cache, v_cache) in zip(self.layers, kv_views):
             key, value = layer.self_attn.prefill_context(
                 context, positions, self.rotary_emb.cos_sin_cache
@@ -613,7 +636,8 @@ class Qwen38DSparkMapping:
             WeightRule(contains("mlp.down_proj"), h_proj_dim1, "down_proj"),
             # -- Markov tables: vocab-parallel, one shard per rank ---------
             WeightRule(contains("markov_w"), _h_markov_vocab_shard, "markov"),
-            # -- everything else is replicated (fc, norms) -----
+            WeightRule(lambda key: key == "fc.weight", _h_tap_columns, "fc"),
+            # -- the norms are replicated ---------------------------------
             WeightRule(lambda _: True, _h_replicated, "replicated"),
         ]
 
@@ -626,6 +650,7 @@ class Qwen38DSparkMapping:
             num_kv_heads=attn.num_kv_heads,
             head_dim=attn.head_dim,
             extra={
+                "fc": self.draft.fc,
                 "vocab_shards": {
                     "markov_head.markov_w1.weight": (
                         self.draft.markov_head.markov_w1.shard_indices
@@ -638,8 +663,12 @@ class Qwen38DSparkMapping:
         )
 
 
+def _h_tap_columns(ctx: LoadContext, key: str, param: Any) -> None:
+    ctx.extra["fc"].load_columns(get_tensor_from_dict(ctx.weights, key))
+
+
 def _h_replicated(ctx: LoadContext, key: str, param: Any) -> None:
-    """Whole tensor on every rank (``fc`` and the norms)."""
+    """Whole tensor on every rank."""
     param.copy_(get_tensor_from_dict(ctx.weights, key))
 
 

@@ -25,14 +25,10 @@ import numpy as np
 import torch
 
 from gllm.distributed.parallel_state import (
-    get_last_pp_rank,
-    get_next_pp_rank,
     get_tp_size,
     is_first_pp_rank,
     is_last_pp_rank,
-    recv_pp_data_async,
     recv_pp_tokens_from_last_stage,
-    send_pp_data_async,
     send_pp_tokens_to_previous_stages,
 )
 from gllm.layers.sampling_kernels import ProposalDist
@@ -221,10 +217,7 @@ class MtpPipelineMixin:
                 self.forward_stream.wait_stream(default_stream)
             graph = self._stage_verify_ahead(seqs, plan, step)
             if not is_first_pp_rank():
-                recv_pp_data_async(
-                    get_last_pp_rank(), num_tokens, self.input_hidden_states,
-                    self.input_residual, self.model.ret_residual,
-                )
+                self._recv_activations(num_tokens)
             with torch.profiler.record_function("gllm::mtp_target_verify"):
                 if dp is not None:
                     self._run_dp_target(num_tokens, dp)
@@ -233,10 +226,7 @@ class MtpPipelineMixin:
                 elif not self._run_piecewise_forward(num_tokens):
                     self.forward()
             if not is_last_pp_rank():
-                output = self.output_hidden_states[:num_tokens]
-                if self.model.ret_residual:
-                    output = (output, self.output_residual[:num_tokens])
-                send_pp_data_async(output, get_next_pp_rank())
+                self._pass_activations(num_tokens)
                 return self._recv_ahead(len(seqs), buf_idx), buf_idx
             self._accept_ahead(seqs, plan, step, graphed=graph is not None)
             done = torch.cuda.Event()

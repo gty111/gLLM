@@ -15,12 +15,8 @@ from typing import List, NamedTuple, Optional, Tuple
 import torch
 
 from gllm.distributed.parallel_state import (
-    get_last_pp_rank,
-    get_next_pp_rank,
     is_first_pp_rank,
     is_last_pp_rank,
-    recv_pp_data_async,
-    send_pp_data_async,
     set_dp_forward_counts,
 )
 
@@ -165,16 +161,12 @@ class DpStepMixin:
                 self.input_data.stage_padding(decodes=1, width=own.tokens)
                 self.prepare_input()
             if not is_first_pp_rank():
-                recv_pp_data_async(get_last_pp_rank(), own.tokens, self.input_hidden_states,
-                                   self.input_residual, self.model.ret_residual)
+                self._recv_activations(own.tokens)
             elif self.use_mm:
                 self._fixup_vl_decode_embeddings()
             self._run_dp_target(own.tokens, plan)
             if not is_last_pp_rank():
-                output = self.output_hidden_states[:own.tokens]
-                if self.model.ret_residual:
-                    output = (output, self.output_residual[:own.tokens])
-                send_pp_data_async(output, get_next_pp_rank())
+                self._pass_activations(own.tokens)
             elif self.mtp_ahead:
                 self._join_dp_drafts(plan)
             done.record()

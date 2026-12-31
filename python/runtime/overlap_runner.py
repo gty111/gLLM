@@ -219,18 +219,31 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         # widths (16 tokens, 164 KB) the cross-stream handoff costs more
         # than the slack it buys.
         if not is_first_pp_rank():
-            recv_pp_data_async(
-                get_last_pp_rank(),
-                num_tokens,
-                self.input_hidden_states,
-                self.input_residual,
-                self.model.ret_residual,
-            )
+            self._recv_activations(num_tokens)
 
         # The VL re-embed of the leading text tokens.
         if self.use_mm:
             self._fixup_vl_decode_embeddings()
         return num_tokens
+
+    def _recv_activations(self, num_tokens: int) -> None:
+        """Receive what :meth:`_pass_activations` of the stage before sent."""
+        buffers = [self.input_hidden_states[:num_tokens]]
+        if self.model.ret_residual:
+            buffers.append(self.input_residual[:num_tokens])
+        if self._taps is not None:
+            buffers.append(self._taps.received[:num_tokens])
+        recv_pp_data_async(get_last_pp_rank(), buffers)
+
+    def _pass_activations(self, num_tokens: int) -> None:
+        """Send the next stage this forward's output, and with it what a
+        separate draft model reads of the layers so far."""
+        tensors = [self.output_hidden_states[:num_tokens]]
+        if self.model.ret_residual:
+            tensors.append(self.output_residual[:num_tokens])
+        if self._taps is not None:
+            tensors.append(self._taps.context(num_tokens))
+        send_pp_data_async(tensors, get_next_pp_rank())
 
     def _send_activations(self, num_tokens: int, rows: StepRows, buf_idx: int):
         """Pass the stage's activations on and post the receive of the tokens
@@ -238,8 +251,7 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         # The input metadata may be overwritten as soon as this stage's
         # forward completes; activation/token P2P below touches only the
         # output and last-token buffers.
-        output = (self.output_hidden_states[:num_tokens], self.output_residual[:num_tokens])
-        send_pp_data_async(output if self.model.ret_residual else output[0], get_next_pp_rank())
+        self._pass_activations(num_tokens)
         # Post the sampled-token receive now, outside the
         # ``forward_stream`` context: this batch's activations are on
         # their way, so the collective has a full stage time to drain

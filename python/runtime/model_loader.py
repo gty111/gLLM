@@ -10,6 +10,7 @@ from huggingface_hub.utils import disable_progress_bars
 from logger import logger
 from transformers import AutoConfig, GenerationConfig
 
+from gllm.distributed.parallel_state import is_last_pp_rank
 from gllm.models import MODEL_ARCH_REGISTRY
 from gllm.runtime.checkpoint import LazySafetensors, open_checkpoint
 from gllm.utils import get_lock
@@ -31,23 +32,26 @@ def quiet_hub_logging() -> None:
 
 @torch.no_grad()
 def load_dspark_draft(
-    path: str, target, model_max_length: int, *, speculative_num_draft_tokens: int | None = None,
+    path: str, target, model_max_length: int, *,
+    speculative_num_draft_tokens: int | None = None, load_format: str = "auto",
 ):
-    """Load a local standalone drafter, borrowing the target's vocabulary.
+    """Load what this pipeline stage holds of a local standalone drafter.
 
-    Target FP8 weights are independent of activation/cache precision. Only the
-    BF16 embedding/head and FP32 temporal/BF16 conv configuration are required
-    here; no second tokenizer, embedding, or LM head is constructed.
+    The last stage gets the draft model, borrowing the target's vocabulary;
+    the others only the ``fc`` columns that project their taps
+    (``Qwen38DSparkTapProjection``). Target FP8 weights are independent of
+    activation/cache precision. Only the BF16 embedding/head and FP32
+    temporal/BF16 conv configuration are required here; no second tokenizer,
+    embedding, or LM head is constructed.
     """
-    from gllm.distributed.parallel_state import get_pp_size, get_tp_size
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
-    from gllm.models.qwen38_dspark import Qwen38DSpark, Qwen38DSparkConfig
+    from gllm.models.qwen38_dspark import (
+        Qwen38DSpark, Qwen38DSparkConfig, Qwen38DSparkTapProjection,
+    )
 
-    if (get_tp_size(), get_pp_size()) != (1, 1):
-        raise ValueError("DSpark requires TP=PP=1")
     text = getattr(target, "language_model", target)
-    if not isinstance(text, Qwen3_5ForCausalLM) or getattr(text, "mtp", None) is not None:
-        raise ValueError("DSpark requires a Qwen3.5 text target without an MTP head")
+    if not isinstance(text, Qwen3_5ForCausalLM):
+        raise ValueError("DSpark requires a Qwen3.5 text target")
     with open(os.path.join(path, "config.json"), encoding="utf-8") as stream:
         config = Qwen38DSparkConfig.from_dict(json.load(stream))
     backbone = text.model
@@ -57,7 +61,7 @@ def load_dspark_draft(
         or config.vocab_size != text.config.vocab_size
         or not 0 <= config.mask_token_id < config.vocab_size
         or not layer_ids or len(set(layer_ids)) != len(layer_ids)
-        or any(not backbone.start_layer <= i < backbone.end_layer for i in layer_ids)
+        or any(not 0 <= i < text.config.num_hidden_layers for i in layer_ids)
     ):
         raise ValueError("DSpark checkpoint has incompatible width, vocabulary or target taps")
     count = config.block_size if speculative_num_draft_tokens is None else speculative_num_draft_tokens
@@ -67,35 +71,46 @@ def load_dspark_draft(
     # required by startup profiling. This does not set request prompt lengths.
     if not count + 2 <= model_max_length <= min(text.max_model_len, config.max_position_embeddings):
         raise ValueError("DSpark serving length must fit the target and draft context windows")
-    embed, head = backbone.embed_tokens, text.lm_head
-    if (
-        embed.weight.shape != (config.vocab_size, config.hidden_size)
-        or head.weight.shape != embed.weight.shape
-        or embed.weight.dtype != torch.bfloat16 or head.weight.dtype != torch.bfloat16
-        or embed.weight.device.type != "cuda" or head.weight.device != embed.weight.device
-    ):
-        raise ValueError("DSpark requires compatible BF16 target embedding/head on CUDA")
+    if is_last_pp_rank():
+        embed, head = backbone.embed_tokens, text.lm_head
+        if (
+            embed.weight.shape[1] != config.hidden_size or head.weight.shape != embed.weight.shape
+            or embed.weight.dtype != torch.bfloat16 or head.weight.dtype != torch.bfloat16
+            or embed.weight.device.type != "cuda" or head.weight.device != embed.weight.device
+        ):
+            raise ValueError("DSpark requires compatible BF16 target embedding/head on CUDA")
     state = text.ssm_cache_config
     if state.dtype != torch.float32 or state.conv_state_dtype != torch.bfloat16:
         raise ValueError("DSpark requires FP32 temporal and BF16 conv state")
-    weights = open_checkpoint(path)
-    if weights is None:
-        raise FileNotFoundError("DSpark directory contains no safetensors weights")
+    weights = None
+    if load_format == "auto":
+        weights = open_checkpoint(path)
+        if weights is None:
+            raise FileNotFoundError("DSpark directory contains no safetensors weights")
+    taps = tuple(i for i in layer_ids if backbone.start_layer <= i < backbone.end_layer)
     previous_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
+        if not is_last_pp_rank():
+            fc = Qwen38DSparkTapProjection(config, taps)
+            if weights is not None:
+                fc.load_columns(weights["fc.weight"])
+            return fc
         draft = Qwen38DSpark(
-            config, embed=embed, lm_head=head, speculative_num_draft_tokens=count
+            config, embed=embed, lm_head=head, speculative_num_draft_tokens=count,
+            tap_layer_ids=taps,
         ).eval()
         if model_max_length > draft.rotary_emb.cos_sin_cache.shape[0]:
             raise ValueError("DSpark serving length exceeds the draft RoPE cache")
-        draft.load_weights(weights)
+        if weights is not None:
+            draft.load_weights(weights)
         if any(p.dtype != torch.bfloat16 or p.device != embed.weight.device
                for p in draft.parameters()):
             raise ValueError("DSpark parameters must share the target BF16 device")
         return draft
     finally:
-        weights.close()
+        if weights is not None:
+            weights.close()
         torch.set_default_dtype(previous_dtype)
 
 

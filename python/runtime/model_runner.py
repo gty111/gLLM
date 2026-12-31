@@ -194,18 +194,21 @@ class ModelRunner(
         )
         # Several pipeline stages speculate too: see ``gllm.speculative.pipeline``.
         # The process groups do not exist yet: only the config knows the stages.
-        self.mtp_ahead = bool(resolved_mtp_enabled and config.pp_size > 1)
-        if (resolved_mtp_enabled and config.disable_cuda_graph
+        speculates = resolved_mtp_enabled or self.dspark_enabled
+        self.mtp_ahead = bool(speculates and config.pp_size > 1)
+        if (speculates and config.disable_cuda_graph
                 and (config.pp_size > 1 or (config.dp_size > 1 and config.use_ep))):
-            logger.info("MTP across pipeline stages or DP replicas that share experts needs "
+            logger.info("Speculation across pipeline stages or DP replicas that share experts needs "
                         "CUDA graphs: decoding without it.")
-            self.mtp_ahead = False
+            self.mtp_ahead = self.dspark_enabled = False
             resolved_mtp_enabled, self.speculative_num_draft_tokens = False, 0
         self.model_loader.config.mtp_enabled = resolved_mtp_enabled
         # Nested text config (Qwen3.5-VL wrapper) reads ``mtp_enabled`` off its
         # own config object, so mirror the flag there too.
         if _text_cfg is not _cfg:
             _text_cfg.mtp_enabled = resolved_mtp_enabled
+        # A DSpark draft on the last stage embeds its tokens there.
+        _text_cfg.draft_embeds = self.dspark_enabled
         propagate_serving_config(self.model_loader.config)
 
         # Media arrive preprocessed by the front end; the worker only needs the
@@ -489,18 +492,7 @@ class ModelRunner(
         return self._mtp_max_batch
 
     def init(self):
-        # verify_config rewrites attention_backend when it falls back.
-        requested_backend = self.attention_backend
         self.verify_config()
-        if self.dspark_enabled and (
-            self._validated_qkv_attention_backend.name != requested_backend
-        ):
-            # DSpark runs only on the backend it was configured (and
-            # validated) for; a silent fallback would change verify numerics.
-            raise RuntimeError(
-                f"DSpark requested the {requested_backend} attention backend "
-                f"but {self._validated_qkv_attention_backend.name} was bound"
-            )
         # ``gpu_memory_util`` is a share of the memory free before the weights.
         free_before_load = torch.cuda.mem_get_info()[0]
         self._load_model()
@@ -528,6 +520,7 @@ class ModelRunner(
                 self.dspark = load_dspark_draft(
                     self.config.dspark_model_path, self.model, self.model_max_length,
                     speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+                    load_format=self.model_loader.load_format,
                 )
         if sleep_mode:
             # Release load-time temporaries so they are neither kept resident

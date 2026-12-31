@@ -51,7 +51,6 @@ from torch import nn
 
 from gllm.distributed.parallel_state import (
     get_pp_layers,
-    get_pp_size,
     get_tp_rank,
     get_tp_size,
     is_first_pp_rank,
@@ -1281,6 +1280,7 @@ class Qwen3_5Model(nn.Module):
         # extra copy of the table on that rank.
         needs_embed_for_head = is_last_pp_rank() and (
             getattr(config, "tie_word_embeddings", False) or _use_mtp(config)
+            or getattr(config, "draft_embeds", False)  # a separate draft model
         )
         if is_first_pp_rank() or needs_embed_for_head:
             self.embed_tokens = VocabParallelEmbedding(
@@ -1375,18 +1375,30 @@ class Qwen3_5Model(nn.Module):
         captured CUDA graphs write it at a fixed address. Columns follow
         ``layer_ids`` order; each is the complete post-block residual stream,
         before the next layer's input norm (or the final norm).
+
+        ``layer_ids`` are layers of this pipeline stage. Under TP the ranks'
+        buffers *sum* to the taps: a layer may hand its output on unreduced,
+        and the reader reduces once, after its own projection.
         """
         layer_ids = tuple(layer_ids)
-        if (get_tp_size(), get_pp_size()) != (1, 1):
-            raise ValueError("Qwen3.5 hidden taps require TP=PP=1")
         if (
             not layer_ids or len(set(layer_ids)) != len(layer_ids)
             or any(not self.start_layer <= i < self.end_layer for i in layer_ids)
         ):
-            raise ValueError("tap layer ids must be unique block indices")
+            raise ValueError("tap layer ids must be unique block indices of this stage")
         if buffer.ndim != 2 or buffer.shape[1] != len(layer_ids) * self.config.hidden_size:
             raise ValueError("tap sink must be [max_tokens, taps * hidden]")
         self._tap_sink = (layer_ids, buffer)
+
+    def _write_tap(self, layer, hidden_states, residual, out) -> None:
+        """This rank's share of the stream after ``layer``."""
+        if get_tp_rank() == 0:
+            # The next fused norm mutates both inputs; ``out`` owns its storage.
+            torch.add(hidden_states, residual, out=out)
+        elif getattr(layer, "_fuse_mlp", False):
+            out.copy_(hidden_states)
+        else:
+            out.zero_()
 
     def _forward(
         self,
@@ -1413,13 +1425,8 @@ class Qwen3_5Model(nn.Module):
             global_idx = local_idx + self.start_layer
             hidden_states, residual = layer(input_data, hidden_states, residual)
             if tap_columns is not None and global_idx in tap_columns:
-                # The layer returns an MLP branch plus its residual. Save the
-                # complete stream now: the next fused norm mutates both inputs.
-                # Writing into owned storage leaves the model's pair unchanged.
-                torch.add(
-                    hidden_states, residual,
-                    out=taps[:, tap_columns[global_idx]],
-                )
+                self._write_tap(
+                    layer, hidden_states, residual, taps[:, tap_columns[global_idx]])
             if (
                 deepstack_input_embeds is not None
                 and f"deepstack_input_embeds_{global_idx}" in deepstack_input_embeds

@@ -6,17 +6,9 @@ import torch.distributed as dist
 from logger import logger
 
 
-def _send_tensors(output):
-    """Normalize a PP payload to the tuple of tensors to send element-wise."""
-    if type(output) == tuple:
-        assert len(output) == 2
-        return output
-    return (output,)
-
-
-def send_pp_data_async(output, dst):
+def send_pp_data_async(tensors, dst):
     """Enqueue PP activations and order output-buffer reuse on this stream."""
-    works = [dist.isend(tensor, dst) for tensor in _send_tensors(output)]
+    works = [dist.isend(tensor, dst) for tensor in tensors]
     # For NCCL, Work.wait() inserts a dependency on the current CUDA stream;
     # it does not CPU-synchronize in the default non-blocking-wait mode.  This
     # keeps the output buffer alive until the transport has consumed it.
@@ -25,27 +17,15 @@ def send_pp_data_async(output, dst):
     return works
 
 
-def _recv_buffers(num_tokens, recv_hidden_states, recv_residual, has_residual):
-    """Per-element receive buffers for one PP payload, in wire order."""
-    buffers = [recv_hidden_states[:num_tokens]]
-    if has_residual:
-        buffers.append(recv_residual[:num_tokens])
-    return buffers
-
-
-def recv_pp_data_async(
-    src, num_tokens, recv_hidden_states, recv_residual, has_residual
-):
+def recv_pp_data_async(src, buffers):
     """Enqueue a pipeline activation receive on the current CUDA stream.
 
-    This does not make the worker thread wait for the upstream stage.  NCCL establishes the dependency on the current stream,
-    so the model forward enqueued immediately afterwards consumes the received
-    activation in-order.
+    ``buffers`` match the sender's tensors in order. This does not make the
+    worker thread wait for the upstream stage.  NCCL establishes the
+    dependency on the current stream, so the model forward enqueued
+    immediately afterwards consumes the received activation in-order.
     """
-    works = [
-        dist.irecv(buffer, src)
-        for buffer in _recv_buffers(num_tokens, recv_hidden_states, recv_residual, has_residual)
-    ]
+    works = [dist.irecv(buffer, src) for buffer in buffers]
     for work in works:
         work.wait()
     return works
