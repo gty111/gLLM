@@ -17,7 +17,6 @@ from gllm.layers.ops.flashinfer_utils import ensure_ninja_on_path
 ensure_ninja_on_path()
 
 from flashinfer.activation import (
-    gelu_and_mul as _flashinfer_gelu_and_mul,
     silu_and_mul as _flashinfer_silu_and_mul,
 )
 from flashinfer.fused_moe import (
@@ -116,22 +115,6 @@ def silu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
         _triton_silu_and_mul(out, x)
         return
     _flashinfer_silu_and_mul(x, out=out)
-
-
-def gelu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
-    """
-    Fused GELU activation: out = gelu(x[..., :d]) * x[..., d:]
-
-    Note: the fused kernel requires 16-byte alignment on the last dimension.
-    Falls back to PyTorch native when alignment is not met.
-    """
-    d = x.shape[-1] // 2
-    if d * x.element_size() % 16 != 0:
-        x_flat = x.view(-1, x.shape[-1])
-        out_flat = out.view(-1, d)
-        out_flat.copy_(torch.nn.functional.gelu(x_flat[..., :d]) * x_flat[..., d:])
-        return
-    _flashinfer_gelu_and_mul(x, out=out)
 
 
 # =============================================================================

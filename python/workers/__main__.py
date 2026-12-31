@@ -1,4 +1,4 @@
-"""One engine worker, started by the Rust front end (``gllm-frontend``, or the
+"""One engine worker (``python -m gllm.workers``), started by the Rust front end (``gllm-frontend``, or the
 offline ``gllm.LLM`` in-process).
 
 The front end parses and checks the engine arguments and starts one process
@@ -20,7 +20,7 @@ from logger import logger
 
 
 def _mrope_spec(model_runner):
-    spec = model_runner.mm_mrope_spec()
+    spec = model_runner.media.mrope_spec()
     if spec is None:
         return None
     config = model_runner.model.config
@@ -85,8 +85,8 @@ def main():
     from gllm.runtime.model_loader import quiet_hub_logging
     from gllm.runtime.overlap_runner import OverlapModelRunner
     from gllm.utils import init_logger
-    from gllm.workers.core_worker import CoreWorker
-    from gllm.workers.worker import Launch, run_worker
+    from gllm.workers.launch import Launch, run_worker
+    from gllm.workers.worker import Worker
 
     launch = Launch.from_json(sys.argv[1])
     _exit_with_parent()
@@ -103,7 +103,7 @@ def main():
         print("GLLM_READY " + json.dumps(info), flush=True)
 
     logger.info(f"Starting rank {launch.rank}")
-    run_worker(CoreWorker(launch, model_runner, report_ready))
+    run_worker(Worker(launch, model_runner, report_ready))
 
 
 if __name__ == "__main__":

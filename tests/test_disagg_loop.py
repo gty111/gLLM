@@ -149,7 +149,7 @@ def lm(tmp_path, monkeypatch):
     monkeypatch.setattr(lm_manager, "processor_config_hash", lambda path: "h")
     mr = SimpleNamespace(
         config=EngineConfig("/m", skip_visual=True, discovery_endpoint=registry, nixl_advertise_host="127.0.0.1"),
-        mm_mrope_spec=lambda: None,
+        media=SimpleNamespace(mrope_spec=lambda: None),
         model=SimpleNamespace(config=SimpleNamespace(image_token_id=IMAGE, video_token_id=VIDEO)))
     handshakes = [{"agent_name": f"lm-tp{i}", "nixl_meta": b"lm-meta",
                    "region": RemoteRegion(f"lm-tp{i}", 1 << 40, 1 << 20, i)} for i in range(2)]

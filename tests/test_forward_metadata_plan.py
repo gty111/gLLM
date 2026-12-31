@@ -87,7 +87,7 @@ def test_the_tests_encode_steps_as_rust_does():
             check(encoded, [1, 1, 0, 0], [[1] * width] * 2 + [[1] * 20, [1] * 40], layout,
                   num_decode=2, decode_width=width)
     blocks = np.asarray([[5, 50], [6, 60]])
-    check(draft_step([4, 20], [7, 2], [1, 2], blocks.reshape(-1).tolist()), [4, 20], [[1], [1]],
+    check(draft_step([4, 20], [7, 2], [1, 2], blocks.reshape(-1).tolist(), [0, 0]), [4, 20], [[1], [1]],
           RowLayout([7, 2], [1, 2], blocks), num_decode=2)
     for bad in ((1, 0, []), (1, 1, [0])):
         with pytest.raises(ValueError, match="empty"):

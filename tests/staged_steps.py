@@ -12,6 +12,7 @@ from gllm.runtime.cache_arena import CacheArena, page_grid
 from gllm.runtime.cache_segments import SSMSegment
 from gllm.runtime.core_plan import HEADER, VERSION, DeviceStep, Plan, shared_host_plan_staging
 from gllm.runtime.input_data import InputData, sample_flags
+from gllm.speculative.drafter import SpecStep
 
 
 def commit(seq, token):
@@ -102,15 +103,17 @@ def encode_rows(ctx, ids, layout, sampling, *, num_decode=0, decode_width=1, sna
 
 
 def sample_rows(seqs, vocab_size=1 << 16, reqs=None):
-    """The host fields the sampler reads for ``seqs``, as one staged step
-    of sampling rows names them: their packed flags, request slots
-    (``reqs``, ``0..n-1`` by default) and that each row samples."""
+    """The host fields of a ``SampleRows`` of ``seqs``, all of which sample:
+    their packed flags, input ends and request slots (``reqs``, ``0..n-1`` by
+    default)."""
     n = len(seqs)
     sampling = pack_sampling(seqs, vocab_size).reshape(-1)
     return dict(
-        sample_flags=sample_flags(sampling, 0, n), sample_first_row=0,
-        row_req_cpu=np.asarray(range(n) if reqs is None else reqs, dtype=np.int64),
-        row_samples_cpu=np.ones(n, dtype=np.int64), needs_repetition_penalty=False,
+        seqs=seqs, flags=sample_flags(sampling, 0, n),
+        reqs=np.asarray(range(n) if reqs is None else reqs, dtype=np.int64),
+        ends=np.array([getattr(s, "computed_token_num", 0) + getattr(s, "to_compute_token_num", 0)
+                       for s in seqs], dtype=np.int64),
+        samples=np.ones(n, dtype=bool), penalty_mask=None,
     )
 
 
@@ -180,7 +183,7 @@ class RecordedInputData(InputData):
 
 
 def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
-    """``(plan, DeviceStep)`` of a decode-only verify step over ``seqs``, as
+    """The ``SpecStep`` of a decode-only verify step over ``seqs``, as
     the worker hands it to the runner: ``width`` ids per row, the context
     before each row's uncached last token (``ctx``, default the records')
     and the rows' sampling parameters, and the records' recurrent-state
@@ -195,7 +198,7 @@ def staged_verify_step(seqs, vocab_size, width, *, ctx=None, device="cuda"):
         ctx, [[0] * width] * n, RowLayout(np.zeros(n), np.ones(n), state), pack_sampling(seqs, vocab_size),
         num_decode=n, decode_width=width, req=[getattr(s, "slot", None) or 0 for s in seqs],
         seq=[getattr(s, "seq_id", 0) for s in seqs]))
-    return plan, DeviceStep(plan, torch.from_numpy(plan.words.copy()).to(device))
+    return SpecStep(plan, DeviceStep(plan, torch.from_numpy(plan.words.copy()).to(device)))
 
 
 # ---- cache ownership the engine core holds in serving -------------------

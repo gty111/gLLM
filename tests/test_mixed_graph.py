@@ -143,7 +143,7 @@ def test_attention_layout_matches_the_eager_split():
     data = SimpleNamespace(
         query_start_loc_cpu=torch.tensor(qsl, dtype=torch.int32),
         num_mtp_verify_rows=R if width > 1 else 0, num_decodes=R if width == 1 else 0,
-        max_query_len=max(lengths), seq_lens=seq_lens,
+        max_query_len=max(lengths), seq_lens=seq_lens, forward_metadata_plan=None,
     )
     assert layout.prepare(data, bucket)
     out = torch.full_like(q, 7.0)

@@ -8,10 +8,10 @@ from .qwen2 import Qwen2Attention, Qwen2DecoderLayer, Qwen2ForCausalLM, Qwen2Mod
 
 
 class LlamaAttention(Qwen2Attention):
-    def __init__(self, layer_id: int, config):
-        super().__init__(layer_id, config, qkv_bias=False)
+    def __init__(self, layer_id: int, config, settings):
+        super().__init__(layer_id, config, settings, qkv_bias=False)
 
-    def _make_rotary_emb(self, config, rope_scaling):
+    def _make_rotary_emb(self, config, settings, rope_scaling):
         limit = config.max_position_embeddings
         dims = (self.head_dim, self.head_dim)
         if rope_scaling is None:
@@ -20,7 +20,7 @@ class LlamaAttention(Qwen2Attention):
         if kind == "llama3":
             return Llama3RotaryEmbedding(
                 *dims,
-                getattr(config, "model_max_length", limit),
+                limit if settings.max_seq_len is None else settings.max_seq_len,
                 self.rope_theta,
                 True,
                 rope_scaling["factor"],
@@ -35,17 +35,17 @@ class LlamaAttention(Qwen2Attention):
 
 
 class LlamaDecoderLayer(Qwen2DecoderLayer):
-    def __init__(self, layer_id: int, config):
-        super().__init__(layer_id, config, attention_type=LlamaAttention)
+    def __init__(self, layer_id: int, config, settings):
+        super().__init__(layer_id, config, settings, attention_type=LlamaAttention)
 
 
 class LlamaModel(Qwen2Model):
 
-    def __init__(self, config):
-        super().__init__(config, LlamaDecoderLayer)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, LlamaDecoderLayer)
 
 
 class LlamaForCausalLM(Qwen2ForCausalLM):
 
-    def __init__(self, config):
-        super().__init__(config, LlamaModel)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, LlamaModel)

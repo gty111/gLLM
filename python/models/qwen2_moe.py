@@ -183,7 +183,7 @@ class Qwen2MoeDecoderLayer(Qwen2DecoderLayer):
     """A decoder layer with a sparse MoE block, except where the config asks
     for a dense MLP."""
 
-    def __init__(self, layer_id, config, attention_type=Qwen2Attention):
+    def __init__(self, layer_id, config, settings, attention_type=Qwen2Attention):
         # Note: Qwen/Qwen2-57B-A14B-Instruct does not have
         # `mlp_only_layers` in the config.
         sparse = (
@@ -192,17 +192,17 @@ class Qwen2MoeDecoderLayer(Qwen2DecoderLayer):
             and (layer_id + 1) % config.decoder_sparse_step == 0
         )
         super().__init__(
-            layer_id, config, attention_type, Qwen2MoeSparseMoeBlock if sparse else Qwen2MLP)
+            layer_id, config, settings, attention_type, Qwen2MoeSparseMoeBlock if sparse else Qwen2MLP)
 
 
 class Qwen2MoeModel(Qwen2Model):
-    def __init__(self, config, decoder_layer_type=Qwen2MoeDecoderLayer):
-        super().__init__(config, decoder_layer_type)
+    def __init__(self, config, settings, decoder_layer_type=Qwen2MoeDecoderLayer):
+        super().__init__(config, settings, decoder_layer_type)
 
 
 class Qwen2MoeForCausalLM(Qwen2ForCausalLM):
-    def __init__(self, config, model_type=Qwen2MoeModel):
-        super().__init__(config, model_type)
+    def __init__(self, config, settings, model_type=Qwen2MoeModel):
+        super().__init__(config, settings, model_type)
 
     def _resolve_num_experts(self):
         n = getattr(

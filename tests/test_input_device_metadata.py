@@ -18,7 +18,7 @@ def _input_data(max_rows=8, max_len=4096, use_mla=False):
     mm = SimpleNamespace(
         page_size=PAGE, use_mla=use_mla, kv_head_dim=576, use_recurrent_state=False,
         use_ssm_cache=False, dummy_state=(),
-        dtype=torch.bfloat16, vocab_size=1000, requires_mrope_buffer=True,
+        dtype=torch.bfloat16, vocab_size=1000, uses_mrope=True,
         penalty_pool=SimpleNamespace(gather=lambda seqs, ids, rows, penalties: None),
     )
     return InputData(mm, max_len, max_running_seqs=max_rows)
@@ -71,7 +71,7 @@ def _check(idata, seqs):
     idata.copy_to_input_buffer()
     torch.cuda.synchronize()
     pos, slots, seq_lens, bt = _reference(seqs)
-    assert idata.get_position().tolist() == pos
+    assert idata.positions[:len(pos)].tolist() == pos
     assert idata.get_slot_mapping().tolist() == slots
     assert idata.get_seq_lens().tolist() == seq_lens
     got_bt = idata.get_block_table()[:, : bt.shape[1]].cpu().numpy()
@@ -219,7 +219,7 @@ class _CoreRunner:
         self.idata.copy_to_input_buffer()
         torch.cuda.synchronize()
         pos, slots, seq_lens, bt = _reference(seqs)
-        assert self.idata.get_position().tolist() == pos
+        assert self.idata.positions[:len(pos)].tolist() == pos
         assert self.idata.get_slot_mapping().tolist() == slots
         assert self.idata.get_seq_lens().tolist() == seq_lens
         got_bt = self.idata.get_block_table()[:, : bt.shape[1]].cpu().numpy()
@@ -276,13 +276,13 @@ def test_mixed_step_samples_its_trailing_rows():
         seqs.append(seq)
     stage_rows(idata, seqs, recorded_rows(seqs), recorded_layout(idata, seqs))
     idata.copy_to_input_buffer()
-    idata.seqs = seqs[1:]
-    idata.prepare_sample(first_row=1)
+    sampled = idata.sample_rows(1)
+    assert sampled.seqs == seqs[1:] and idata.seqs == seqs
     torch.cuda.synchronize()
     # Exact in FP32: 16-bit floats would round top-p .999 to 1.
-    assert idata.temperature.tolist() == pytest.approx([0.7, 1.3], rel=1e-6)
-    assert idata.top_p.tolist() == pytest.approx([0.999, 0.5], rel=1e-6)
-    assert idata.top_k.tolist() == [20, 1000]
+    assert sampled.temperature.tolist() == pytest.approx([0.7, 1.3], rel=1e-6)
+    assert sampled.top_p.tolist() == pytest.approx([0.999, 0.5], rel=1e-6)
+    assert sampled.top_k.tolist() == [20, 1000]
 
 
 def test_leading_verify_rows_come_from_the_caller_not_the_sequence():
@@ -306,9 +306,30 @@ def test_leading_verify_rows_come_from_the_caller_not_the_sequence():
 
     assert (idata.num_mtp_verify_rows, idata.num_decodes) == (1, 0)
     assert idata.tokens_cpu.tolist() == [39, 7, 8, 9] + list(range(100, 130))
-    assert idata.get_position().tolist() == [39, 40, 41, 42] + list(range(30))
+    assert idata.get_position().tolist() == [[39, 40, 41, 42] + list(range(30))] * 3
     assert idata.get_seq_lens().tolist() == [43, 30]
     slots = [decode.page_table[p // PAGE] * PAGE + p % PAGE for p in range(39, 43)]
     assert idata.get_slot_mapping().tolist()[:4] == slots
     assert (decode.computed_token_num, decode.to_compute_token_num,
             decode.to_compute_tokens) == view
+
+
+def test_uniform_batches_rotate_after_an_image():
+    """Draft and verify batches laid out on the device read mrope positions,
+    as every other forward does: after an image they are not the token count."""
+    from gllm.runtime.input_kernels import RowField
+    from gllm.speculative.gpu_prep import MtpGpuPrep
+
+    idata = _input_data(max_rows=4)
+    prep = MtpGpuPrep(
+        max_bs=4, page_tables=idata.page_tables, state_width=0, page_size=PAGE,
+        uses_mrope=idata.uses_mrope, device=torch.device("cuda"))
+    prep.fill_padding()
+    prep._d_rows[:2, RowField.CTX] = torch.tensor([20, 40], device="cuda")
+    prep._d_rows[:2, RowField.DELTA] = torch.tensor([0, -25], device="cuda")
+    prep.bucket, prep.nd = 2, 2
+    prep.prepare_verify(idata, [], 3, torch.zeros((2, 2), dtype=torch.int64, device="cuda"))
+    assert idata.positions[:6].tolist() == [20, 21, 22, 40, 41, 42]
+    assert idata.get_position().tolist() == [[20, 21, 22, 15, 16, 17]] * 3
+    prep.prepare_draft(idata, [])
+    assert idata.get_position().tolist() == [[19, 14]] * 3

@@ -159,7 +159,7 @@ def test_prefill_selection_ignores_the_scores_the_kernel_leaves_unwritten(monkey
         block_table=torch.tensor([[2, 1]]), query_start_loc=torch.tensor([0, 6]),
         seq_lens=torch.tensor([6]), context_lens=torch.tensor([0]),
     )
-    step = NS(memory_manager=memory, metadata=NS(prefill=prefill))
+    step = NS(memory_manager=memory, forward_metadata_plan=None, metadata=NS(prefill=prefill))
     chosen = DeepseekV32MLAAttention._select_topk_prefill_fp8(
         layer, step, torch.randn(6, 2, 128), torch.ones(6, 2)
     )

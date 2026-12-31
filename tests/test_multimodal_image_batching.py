@@ -7,17 +7,16 @@ import torch
 
 import frontend_wire
 from gllm._worker import EngineCore
-from gllm.multimodal.mixin import MmMixin
+from gllm.multimodal.step_media import StepMedia
 from mm_slots import media_key
 
 IMAGE, VIDEO = 126, 127
 
 
 def runner(encode):
-    instance = MmMixin()
-    instance.model = SimpleNamespace(embed_multimodal=encode)
-    instance._mm_pool = torch.zeros((64, 2, 1))
-    instance._mm_rows_per_slot = 2
+    instance = StepMedia(SimpleNamespace(model=SimpleNamespace(embed_multimodal=encode)))
+    instance.pool = torch.zeros((64, 2, 1))
+    instance.rows_per_slot = 2
     return instance
 
 
@@ -40,7 +39,7 @@ def encoder(calls, limit=None):
 
 
 def rows_of(instance, slots, rows):
-    pool = instance._mm_pool
+    pool = instance.pool
     return [int(pool[slots[j // 2], j % 2, 0]) for j in range(rows)]
 
 
@@ -49,7 +48,7 @@ def test_a_calls_items_land_in_their_slots():
     instance = runner(encoder(calls))
     first = SimpleNamespace(mm_contents=[item(IMAGE, 2, 0), item(IMAGE, 3, 2)])
     second = SimpleNamespace(mm_contents=[item(IMAGE, 4, 10)])
-    instance._mm_encode([(first, 0, 2, [5]), (first, 1, 3, [0, 3]), (second, 0, 4, [2, 1])])
+    instance._encode([(first, 0, 2, [5]), (first, 1, 3, [0, 3]), (second, 0, 4, [2, 1])])
     assert calls == [(False, [2, 3, 4])]
     assert rows_of(instance, [5], 2) == [0, 1]
     assert rows_of(instance, [0, 3], 3) == [2, 3, 4]
@@ -61,20 +60,20 @@ def test_out_of_memory_retries_the_items_alone(monkeypatch):
     instance = runner(encoder(calls, limit=1))
     seq = SimpleNamespace(mm_contents=[item(IMAGE, 3, 0), item(IMAGE, 2, 20)])
     call = [(seq, 0, 3, [0, 1]), (seq, 1, 2, [2])]
-    instance._mm_encode(call)
+    instance._encode(call)
     assert calls == [(False, [3, 2]), (False, [3]), (False, [2])]
     assert rows_of(instance, [2], 2) == [20, 21]
     # The other ranks of a TP group would not follow.
-    monkeypatch.setattr("gllm.multimodal.mixin.get_tp_size", lambda: 2)
+    monkeypatch.setattr("gllm.multimodal.step_media.get_tp_size", lambda: 2)
     with pytest.raises(torch.OutOfMemoryError):
-        instance._mm_encode(call)
+        instance._encode(call)
 
 
 def test_an_encoder_that_disagrees_with_the_prompt_is_an_error():
     instance = runner(encoder([]))
     seq = SimpleNamespace(mm_contents=[item(IMAGE, 3, 0)])
     with pytest.raises(ValueError, match="visual embedding rows"):
-        instance._mm_encode([(seq, 0, 4, [0, 1])])
+        instance._encode([(seq, 0, 4, [0, 1])])
 
 
 def _record(seq_id, tokens, items):
@@ -127,7 +126,7 @@ def test_the_core_groups_a_steps_items_across_requests():
 
     core.tick(Runner())
     for call in seen:
-        instance._mm_encode(call)
+        instance._encode(call)
     assert calls == [(False, [2, 5]), (True, [3])]
     got = {(seq.seq_id, at): rows_of(instance, slots, rows) for call in seen for seq, at, rows, slots in call}
     assert got == {(1, 0): [0, 1, 2], (1, 1): [10, 11], (2, 0): [20, 21, 22, 23, 24]}

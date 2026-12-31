@@ -55,13 +55,13 @@ def test_staged_input_embeds_verify_rows_as_decode_rows(monkeypatch):
         set_mrope_position=lambda positions: None,
     )
 
-    def mm_prepare_inputs(seqs, *, num_decodes, rows):
+    def mm_prepare(seqs, *, num_decodes, rows):
         seen.update(num_decodes=num_decodes, rows=rows)
-        return None, None
+        return None
 
     runner = SimpleNamespace(
         input_data=data, use_mm=True, uses_mrope=True,
-        mm_prepare_inputs=mm_prepare_inputs, prepare_input_embeddings=lambda e: None,
+        media=SimpleNamespace(prepare=mm_prepare),
     )
     model_runner.ModelRunner.prepare_input(runner)
     assert seen == {"num_decodes": 2, "rows": "rows"}
@@ -70,7 +70,7 @@ def test_staged_input_embeds_verify_rows_as_decode_rows(monkeypatch):
 def _text_owner(**kw):
     from types import SimpleNamespace
 
-    return SimpleNamespace(**{"uses_mrope": True, "disagg_embeds": {}, "_mm_encodes": [], **kw})
+    return SimpleNamespace(**{"uses_mrope": True, "input_data": SimpleNamespace(), **kw})
 
 
 def test_steps_without_media_skip_the_host_pass():
@@ -80,19 +80,18 @@ def test_steps_without_media_skip_the_host_pass():
 
     import pytest
 
-    from gllm.multimodal.mixin import MmMixin
+    from gllm.multimodal.step_media import StepMedia
 
     owner = _text_owner()
     media = SimpleNamespace(seq_id=1, has_media=True)
     text = SimpleNamespace(seq_id=2, has_media=False)
     rows = SimpleNamespace(qsl=torch.tensor([0, 2, 9, 14]), mm=None,
-                           ids=torch.zeros(14, dtype=torch.long), dev_ids=None)
+                           ids=torch.zeros(14, dtype=torch.long), encodes=())
     # A media request's decode row does not count.
-    ctx = MmMixin._mm_prepare_cpu(owner, [media, text, text], num_decodes=1, rows=rows)
-    assert ctx["num_text_tokens"] == 14 and ctx["num_decode_tokens"] == 2
-    assert ctx["mrope_positions"] is None and ctx["encodes"] == []
+    assert StepMedia(owner).prepare([media, text, text], num_decodes=1, rows=rows) is None
+    assert owner.input_data.mm_step == (2, 14, None, None)
     with pytest.raises(RuntimeError, match="without the plan's media rows"):
-        MmMixin._mm_prepare_cpu(owner, [text, media], num_decodes=1, rows=rows)
+        StepMedia(owner).prepare([text, media], num_decodes=1, rows=rows)
 
 
 def test_text_mrope_positions_add_each_rows_delta():
@@ -110,39 +109,31 @@ def test_text_mrope_positions_add_each_rows_delta():
     meta[:, RowField.DELTA] = delta
     positions = torch.cat([torch.arange(c, c + n) for c, n in zip(ctx, qlen)])
     data = SimpleNamespace(
-        tokens_cpu=torch.zeros(8), positions=positions,
-        mrope_positions=torch.full((3, 16), -1, dtype=torch.long),
+        tokens_cpu=torch.zeros(8), positions=positions, uses_mrope=True,
+        mrope_positions=torch.nn.functional.pad(positions.expand(3, -1), (0, 8), value=-1).clone(),
         row_meta_cpu=meta, row_qlen_cpu=np.array(qlen, dtype=np.int32))
     InputData.derive_text_mrope_positions(data)
     want = positions + torch.tensor(np.repeat(delta, qlen))
     assert torch.equal(data.mrope_positions[:, :8], want.expand(3, -1))
-    assert data.mrope_positions_cpu.shape == (3, 8)
+    assert (data.mrope_positions[:, 8:] == -1).all()
     assert InputData.get_position(data).data_ptr() == data.mrope_positions.data_ptr()
 
 
 def test_text_tokens_embed_prompt_placeholders_as_zero():
-    """The leading text tokens embed from their ids; a prompt token naming a
-    media placeholder embeds as id 0, decode tokens as sampled."""
+    """A prompt token naming a media placeholder embeds as id 0, decode
+    tokens as sampled."""
     from types import SimpleNamespace
 
-    import gllm.multimodal.mixin as mixin
+    from gllm.multimodal.step_media import MmStep, StepMedia
 
     table = torch.nn.Embedding(16, 4)
-    model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(embed_tokens=table)),
-                            get_mm_placeholder_token_ids=lambda: [9])
-    hidden = torch.zeros(8, 4)
+    data = SimpleNamespace(mm_step=MmStep(2, 6, None), tokens=torch.tensor([9, 3, 4, 9, 5, 9, 7, 7]))
     owner = SimpleNamespace(
-        use_mm=True, model=model, input_hidden_states=hidden, _vl_text_tokens=(6, 2),
-        input_data=SimpleNamespace(embedding_size=6, tokens=torch.tensor([9, 3, 4, 9, 5, 9, 7, 7])))
-    owner._mm_placeholder_ids = lambda: mixin.MmMixin._mm_placeholder_ids(owner)
-    orig = mixin.is_first_pp_rank
-    mixin.is_first_pp_rank = lambda: True
-    with torch.no_grad():
-        mixin.MmMixin._fixup_vl_decode_embeddings(owner)
-    mixin.is_first_pp_rank = orig
-    with torch.no_grad():
-        want = table(torch.tensor([9, 3, 4, 0, 5, 0]))
-    assert torch.equal(hidden[:6], want) and torch.equal(hidden[6:], torch.zeros(2, 4))
+        input_data=data, input_hidden_states=torch.empty(0),
+        model=SimpleNamespace(get_mm_placeholder_token_ids=lambda: [9], embed_input_ids=lambda ids, media, mask: (table(ids), None)))
+    want = table(torch.tensor([9, 3, 4, 0, 5, 0]))
+    assert torch.equal(StepMedia(owner).embeddings(), want)
+    assert data.tokens[3] == 9
 
 
 def test_later_pipeline_stage_installs_the_same_positions(monkeypatch):

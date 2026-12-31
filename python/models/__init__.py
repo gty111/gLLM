@@ -11,9 +11,8 @@ Capability flags (an absent key means False):
   switches the KV cache to the MLA layout (``ModelLoader.use_mla``).
 - ``mm``: the model is multimodal and consumes multimodal inputs
   (``ModelLoader.use_mm``).
-- ``hybrid``: the model has linear-attention (Mamba/GDN) layers that need a
-  recurrent-state cache in addition to the regular KV cache
-  (``ModelLoader.use_hybrid_state``).
+- ``mtp``: the model class builds the checkpoint's MTP head, if it ships one
+  (``ModelLoader.has_mtp_head``).
 - ``normalize_kimi_quant``: ``ModelLoader.load_config`` must translate this
   checkpoint family's compressed-tensors config into gLLM's int4-MoE hint
   (``ModelLoader._normalize_kimi_quant_config``).
@@ -49,17 +48,17 @@ MODEL_ARCH_REGISTRY: Dict[str, Tuple[type, Dict[str, bool]]] = {
     "MixtralForCausalLM": (MixtralForCausalLM, {}),
     "DeepseekV2ForCausalLM": (DeepseekV2ForCausalLM, {"mla": True}),
     "DeepseekV3ForCausalLM": (DeepseekV2ForCausalLM, {"mla": True}),
-    "DeepseekV32ForCausalLM": (DeepseekV32ForCausalLM, {"mla": True}),
+    "DeepseekV32ForCausalLM": (DeepseekV32ForCausalLM, {"mla": True, "mtp": True}),
     "DeepseekV4ForCausalLM": (DeepseekV4ForCausalLM, {"mla": True}),
     "Qwen2_5_VLForConditionalGeneration": (Qwen2_5_VLForConditionalGeneration, {"mm": True}),
     "Qwen3VLForConditionalGeneration": (Qwen3VLForConditionalGeneration, {"mm": True}),
     "Qwen3VLMoeForConditionalGeneration": (Qwen3VLMoeForConditionalGeneration, {"mm": True}),
-    "Qwen3_5ForConditionalGeneration": (Qwen3_5ForConditionalGeneration, {"mm": True, "hybrid": True}),
-    "Qwen3_5MoeForConditionalGeneration": (Qwen3_5MoeForConditionalGeneration, {"mm": True, "hybrid": True}),
-    "Qwen4ExpForConditionalGeneration": (Qwen4ExpForConditionalGeneration, {"mm": True, "hybrid": True}),
+    "Qwen3_5ForConditionalGeneration": (Qwen3_5ForConditionalGeneration, {"mm": True, "mtp": True}),
+    "Qwen3_5MoeForConditionalGeneration": (Qwen3_5MoeForConditionalGeneration, {"mm": True, "mtp": True}),
+    "Qwen4ExpForConditionalGeneration": (Qwen4ExpForConditionalGeneration, {"mm": True, "mtp": True}),
     "Qwen4MoeForConditionalGeneration": (
         Qwen4ExpForConditionalGeneration,
-        {"mm": True, "hybrid": True, "remote_processor": True},
+        {"mm": True, "mtp": True, "remote_processor": True},
     ),
     "KimiK25ForConditionalGeneration": (
         KimiK25ForConditionalGeneration,

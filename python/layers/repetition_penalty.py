@@ -167,37 +167,37 @@ class RepetitionPenaltyPool:
         batch_rows_t = async_tensor_h2d(rows.tolist(), torch.long, "cuda", True)
         return self.rows.index_select(0, batch_rows_t)
 
-    def apply_resolved_tokens(self, input_data) -> None:
+    def apply_resolved_tokens(self, sampled, tokens, num_decodes: int) -> None:
         """Add overlap-resolved decode tokens to persistent penalty rows.
 
         In the overlap path, CPU metadata may contain token placeholders
-        while ``input_data.tokens`` already contains their real GPU values.
+        while ``tokens``, the step's device input, already contains their real
+        values. ``sampled`` are its ``SampleRows``, the decode rows first.
         Update both the persistent pool and this batch's gathered mask before
         sampling so PP followers never need a CPU token round trip merely to
         apply repetition penalty correctly.
         """
-        mask = getattr(input_data, "repetition_penalty", None)
-        num_decodes = int(getattr(input_data, "num_decodes", 0))
+        mask = sampled.penalty_mask
         if mask is None or num_decodes <= 0:
             return
 
-        pool_rows = np.asarray(input_data.rep_rows[:num_decodes])
+        pool_rows = np.asarray(sampled.pool_rows[:num_decodes])
         rows = np.flatnonzero(pool_rows).tolist()
         if not rows:
             return
         slots = pool_rows[rows].tolist()
-        penalties = np.asarray(input_data.rep_penalties)[rows].tolist()
+        penalties = np.asarray(sampled.penalties)[rows].tolist()
 
         # Pinned + non_blocking: this runs on ``forward_stream`` right after the
         # forward is enqueued, and a pageable ``as_tensor(..., device=cuda)``
         # copy would block the host until that whole forward finished,
         # serializing the overlap pipeline.
-        device = input_data.tokens.device
+        device = tokens.device
         row_t = async_tensor_h2d(rows, torch.long, device, True)
         slot_t = async_tensor_h2d(slots, torch.long, device, True)
         penalty_t = async_tensor_h2d(penalties, self.dtype, device, True)
         # Ordinary overlap decode has one input token per decode row and decode
         # rows form the leading batch partition.
-        token_t = input_data.tokens[:num_decodes].index_select(0, row_t)
+        token_t = tokens[:num_decodes].index_select(0, row_t)
         self.rows[slot_t, token_t] = penalty_t
         mask[row_t, token_t] = penalty_t

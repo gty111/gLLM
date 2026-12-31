@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 from gllm.layers.deepseek_v4_mhc import mhc_post, mhc_pre
+from gllm.models.settings import ModelSettings
 from gllm.models.deepseek_v4 import DeepseekV4DecoderLayer
 
 
@@ -120,7 +121,7 @@ def _reference(layer, hidden, input_ids):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_deepseek_v4_block_matches_official_mhc_operation_order():
     torch.manual_seed(317)
-    layer = DeepseekV4DecoderLayer(0, _config())
+    layer = DeepseekV4DecoderLayer(0, _config(), ModelSettings())
     layer.attn = _AttentionStub()
     layer.ffn = _FFNStub()
     layer.attn_norm.weight.data.normal_(mean=1.0, std=0.02)

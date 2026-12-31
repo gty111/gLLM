@@ -121,8 +121,8 @@ class Qwen2_5_VisionTransformer(VisionTransformerBase):
 
 
 class Qwen2_5_VLForConditionalGeneration(QwenVLForConditionalGeneration):
-    def __init__(self, config):
-        super().__init__(config, Qwen2_5_VisionTransformer, Qwen2ForCausalLM)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, Qwen2_5_VisionTransformer, Qwen2ForCausalLM)
 
     def _vision_rules(self):
         return [

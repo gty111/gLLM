@@ -9,7 +9,6 @@ from torch import nn
 
 from gllm.distributed.parallel_state import get_tp_rank
 from gllm.layers.attention.deepseek_v4.layer import DeepseekV4Attention
-from gllm.layers.attention.deepseek_v4.ops import serving_max_length
 from gllm.layers.attention.sparse.deepseek import DEEPSEEK_V4_BACKEND
 from gllm.layers.deepseek_v4_mhc import mhc_head, mhc_post, mhc_pre
 from gllm.layers.layernorm import RMSNorm
@@ -19,13 +18,13 @@ from gllm.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from gllm.models.settings import ModelSettings
 from gllm.models.weight_loader import (
     LoadContext,
     WeightRule,
     contains,
     run_weight_loader,
 )
-from gllm.models.mtp_utils import detached_head
 from gllm.models.weight_utils import (
     copy_single_proj_dim0,
     copy_single_proj_dim1,
@@ -47,8 +46,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self,
         layer_id: int,
         config: Any,
-        *,
-        attention_cls=DeepseekV4Attention,
+        settings: ModelSettings,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -58,7 +56,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_eps = config.hc_eps
         self.norm_eps = config.rms_norm_eps
 
-        self.attn = attention_cls(layer_id, config)
+        self.attn = DeepseekV4Attention(
+            layer_id, config, settings.seq_len_within(config.max_position_embeddings))
         self.ffn = DeepseekV4MoE(layer_id, config)
         self.attn_norm = RMSNorm(
             self.hidden_size, self.norm_eps, params_dtype=torch.bfloat16
@@ -161,7 +160,7 @@ class DeepseekV4DecoderLayer(nn.Module):
 class DeepseekV4Model(nn.Module):
     """Embedding, decoder stack, mHC head fold and the packed serving forward."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, settings: ModelSettings) -> None:
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
@@ -175,7 +174,7 @@ class DeepseekV4Model(nn.Module):
         )
         self.layers = nn.ModuleList(
             [
-                DeepseekV4DecoderLayer(layer_id, config)
+                DeepseekV4DecoderLayer(layer_id, config, settings)
                 for layer_id in range(config.num_hidden_layers)
             ]
         )
@@ -382,7 +381,7 @@ class DeepseekV4ForCausalLM(nn.Module):
     # The runner prepares the attention layers' per-forward index memo.
     sparse_attention_backend = DEEPSEEK_V4_BACKEND
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, settings: ModelSettings) -> None:
         super().__init__()
         from gllm.distributed.parallel_state import get_pp_size, is_dp_attn
 
@@ -395,28 +394,16 @@ class DeepseekV4ForCausalLM(nn.Module):
                 "DeepSeek-V4 initial support does not yet implement DP-attention/EP routing"
             )
         self.config = config
-        self.max_model_len = serving_max_length(config)
+        self.max_model_len = settings.seq_len_within(config.max_position_embeddings)
         self.num_kv_heads = 1
         self.head_dim = config.head_dim
-        self.model = DeepseekV4Model(config)
+        self.model = DeepseekV4Model(config, settings)
         self.lm_head = self.model.head
         self.num_layers = len(self.model.layers)
         self.start_layer = 0
         self.end_layer = self.num_layers
         self.ret_residual = False
         self.mtp = None
-        self.dspark = None
-        if (
-            getattr(config, "mtp_enabled", False)
-            and getattr(config, "dspark_block_size", 0) > 0
-        ):
-            from gllm.models.deepseek_v4_dspark import DeepseekV4DSpark
-
-            self.dspark = DeepseekV4DSpark(
-                config,
-                embed=self.model.embed,
-                lm_head=self.lm_head,
-            )
         self.dsv4_kv_cache_config = DeepseekV4KVCacheConfig.from_model_config(
             config
         )
@@ -504,25 +491,18 @@ class DeepseekV4ForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights) -> None:
-        # DSpark's parameters live under ``mtp.*`` in the checkpoint, a
-        # namespace the rule table above knows nothing about. Detach the head
-        # for the base pass and load it separately, as DeepSeek-V3.2 does.
-        with detached_head(self, "dspark") as dspark:
-            run_weight_loader(
-                self,
-                weights,
-                self.weight_rules(),
-                pp_idx_offset=2,
-                start_layer=self.start_layer,
-                ctx=self._make_load_context(weights),
-                src_key_fn=_v4_src_key,
-            )
+        run_weight_loader(
+            self,
+            weights,
+            self.weight_rules(),
+            pp_idx_offset=2,
+            start_layer=self.start_layer,
+            ctx=self._make_load_context(weights),
+            src_key_fn=_v4_src_key,
+        )
 
         for layer in self.model.layers:
             layer.ffn.experts.process_weights_after_loading()
-        if dspark is not None:
-            dspark.load_weights(weights, self)
-            dspark.process_weights_after_loading()
 
 
 __all__ = [

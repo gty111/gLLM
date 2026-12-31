@@ -9,12 +9,6 @@ use clap::{ArgAction, CommandFactory as _, Parser, ValueEnum};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-/// Proposals of the one supported DSpark checkpoint.
-const DSPARK_MAX_DRAFT_TOKENS: u32 = 7;
-/// Attention backends DSpark's target verify has been validated with. It must
-/// be chosen explicitly: a silent fallback would change verify numerics.
-const DSPARK_ATTENTION_BACKENDS: [&str; 3] = ["fa3", "flashinfer", "fa4"];
-
 /// `auto`, or forced on or off; `null`, `true` or `false` in JSON.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Switch {
@@ -204,7 +198,7 @@ pub struct EngineConfig {
     /// Choose the drafter; by default `--mtp-enabled` decides.
     #[arg(long, value_parser = ["none", "mtp", "dspark"], help_heading = "Speculative decoding")]
     pub speculative_backend: Option<String>,
-    /// Draft tokens per step. Default: 3 for MTP, 7 (the most) for DSpark.
+    /// Draft tokens per step. Default: 3 for MTP, the checkpoint's block for DSpark.
     #[arg(long, value_parser = positive(), help_heading = "Speculative decoding")]
     pub speculative_num_draft_tokens: Option<u32>,
     /// Local DSpark checkpoint directory.
@@ -341,22 +335,9 @@ impl EngineConfig {
             return ensure(self.dspark_model_path.is_none(), "--dspark-model-path requires --speculative-backend dspark");
         }
         ensure(self.dspark_model_path.as_deref().is_some_and(|p| !p.is_empty()), "DSpark requires --dspark-model-path")?;
-        let drafts = self.speculative_num_draft_tokens.unwrap_or(DSPARK_MAX_DRAFT_TOKENS);
-        ensure(
-            drafts <= DSPARK_MAX_DRAFT_TOKENS,
-            "DSpark's --speculative-num-draft-tokens must be within the checkpoint range [1, 7]",
-        )?;
-        // Target hidden taps (the draft's input) come from one GPU for now,
-        // which a DP replica of the whole model is.
-        ensure((self.tp_size, self.pp_size) == (1, 1), "DSpark requires --tp 1 and --pp 1")?;
-        ensure(self.schedule_method == "chunked_prefill", "DSpark requires --schedule-method chunked_prefill")?;
-        ensure(self.load_format == "auto", "DSpark requires --load-format auto")?;
-        ensure(
-            DSPARK_ATTENTION_BACKENDS.contains(&self.attention_backend.as_str()),
-            "DSpark requires an explicit --attention-backend (fa3, flashinfer or fa4)",
-        )?;
-        ensure(self.maxp > drafts, "DSpark requires --maxp to cover one verify window (the draft tokens and one more)")?;
-        ensure(!self.skip_visual && self.assigned_layers.is_none(), "DSpark does not support disaggregation or --assigned-layers")
+        // Without a count the worker takes the checkpoint's and checks it.
+        let drafts = self.speculative_num_draft_tokens.unwrap_or(1);
+        ensure(self.maxp > drafts, "DSpark requires --maxp to cover one verify window (the draft tokens and one more)")
     }
 }
 
@@ -452,20 +433,15 @@ mod tests {
     }
 
     #[test]
-    fn dspark_needs_one_verify_window_on_one_gpu() {
+    fn dspark_needs_a_draft_and_one_verify_window() {
         let dspark = "--speculative-backend dspark --dspark-model-path d";
-        for ok in ["", "--maxp 8", "--dp 2", "--maxp 2 --speculative-num-draft-tokens 1"] {
+        for ok in ["", "--maxp 8", "--dp 2", "--tp 2", "--pp 2", "--skip-visual", "--attention-backend auto",
+            "--load-format dummy", "--maxp 2 --speculative-num-draft-tokens 1"] {
             parse(&format!("{dspark} {ok}")).unwrap();
         }
         for (bad, message) in [
-            ("--tp 2", "--tp"),
-            ("--pp 2", "--pp"),
-            ("--maxp 7", "--maxp"),
+            ("--maxp 7 --speculative-num-draft-tokens 7", "--maxp"),
             ("--maxp 1 --speculative-num-draft-tokens 1", "--maxp"),
-            ("--speculative-num-draft-tokens 8", "checkpoint range"),
-            ("--attention-backend auto", "--attention-backend"),
-            ("--load-format dummy", "--load-format"),
-            ("--skip-visual", "disaggregation"),
         ] {
             assert!(parse(&format!("{dspark} {bad}")).unwrap_err().contains(message), "{bad}");
         }

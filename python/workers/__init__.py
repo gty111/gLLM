@@ -1,1 +1,2 @@
-"""Worker process implementations for synchronous and overlap execution."""
+"""The processes that run models, one per GPU, which the Rust programs start:
+engine workers (``__main__``) and the encoder service's (``encoder_main``)."""

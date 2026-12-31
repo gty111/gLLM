@@ -64,10 +64,10 @@ class Qwen3_5MoeLLMForCausalLM(Qwen3_5ForCausalLM):
     the GQA-replicated qkv_proj where ``TP > total_num_kv_heads``).
     """
 
-    def __init__(self, config):
+    def __init__(self, config, settings):
         # The MoE/dense dispatch happens inside ``Qwen3_5DecoderLayer`` via
         # ``_is_moe_text_config``, so the plain ``Qwen3_5Model`` suffices.
-        super().__init__(config, model_type=Qwen3_5Model)
+        super().__init__(config, settings, model_type=Qwen3_5Model)
 
     def _make_load_context(self, weights):
         ctx = super()._make_load_context(weights)
@@ -172,5 +172,5 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     :func:`gllm.runtime.model_loader.propagate_quantization_config`.
     """
 
-    def __init__(self, config):
-        super().__init__(config, language_model_type=Qwen3_5MoeLLMForCausalLM)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, language_model_type=Qwen3_5MoeLLMForCausalLM)

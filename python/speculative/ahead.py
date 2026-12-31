@@ -25,24 +25,23 @@ import numpy as np
 import torch
 
 from gllm.distributed.parallel_state import (
-    get_last_pp_rank,
-    get_next_pp_rank,
     get_tp_size,
     is_first_pp_rank,
     is_last_pp_rank,
-    recv_pp_data_async,
     recv_pp_tokens_from_last_stage,
-    send_pp_data_async,
     send_pp_tokens_to_previous_stages,
 )
 from gllm.layers.sampling_kernels import ProposalDist
 from gllm.runtime.graph_capture import GraphBuckets, capture_sizes_progress
+from gllm.runtime.async_runtime import StepOutput
 from gllm.runtime.input_kernels import RowField
-from gllm.speculative.drafter import DraftRequest
+from gllm.speculative.acceptance import broadcast_tp, target_accept
+from gllm.speculative.drafter import DraftRequest, SpecStep
 from gllm.speculative.repetition_penalty import (
     SpeculativeRepetitionPenalty,
     apply_speculative_penalties,
 )
+from gllm.speculative.speculator import DraftingSpeculator
 from gllm.utils import async_tensor_h2d
 
 
@@ -106,28 +105,36 @@ class DraftStore:
         return ProposalDist(self.dist.probs, self.dist.cutoff, self.dist.mass, index)
 
 
-class MtpPipelineMixin:
-    """Drafting ahead, mixed into ``OverlapModelRunner``."""
+class AheadSpeculator(DraftingSpeculator):
+    """Drafts after each step, for the one that follows."""
 
-    def _init_ahead_buffers(self) -> None:
+    @property
+    def draft_page_limit(self) -> int:
+        return self.runner.model_max_length
+
+    def init_output_buffers(self) -> None:
         """A device and host record per step that can be in flight."""
-        k = self.speculative_num_draft_tokens
-        self._ahead_width = 3 + 2 * k
-        shape = (self.max_running_seqs, self._ahead_width)
-        device = self.forward_stream.device
-        self._ahead_device = [] if is_last_pp_rank() else [
+        k = self.num_drafts
+        self._width = 3 + 2 * k
+        shape = (self.runner.max_running_seqs, self._width)
+        device = self.runner.forward_stream.device
+        self._device_records = [] if is_last_pp_rank() else [
             torch.empty(shape, dtype=torch.int64, device=device)
-            for _ in range(self._num_output_bufs)
+            for _ in range(self.runner.num_output_bufs)
         ]
-        self._ahead_host = [] if not is_first_pp_rank() else [
+        self._host_records = [] if not is_first_pp_rank() else [
             torch.empty(shape, dtype=torch.int64, pin_memory=True)
-            for _ in range(self._num_output_bufs)
+            for _ in range(self.runner.num_output_bufs)
         ]
 
     # Requests an accept graph holds. Its cost is in the vocabulary rows, padding
     # included, so the sizes lie closer than those of the forward's graphs. The
     # logits a graph pins bound the largest; a step with more replays again.
     _ACCEPT_BUCKETS = (8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256)
+
+    def capture_graphs(self, pool) -> None:
+        super().capture_graphs(pool)
+        self._capture_accept_graphs(pool)
 
     @torch.inference_mode()
     def _capture_accept_graphs(self, pool) -> None:
@@ -142,13 +149,13 @@ class MtpPipelineMixin:
         self._accept_graphs = {kind: GraphBuckets() for kind in ("greedy", "sampled", "edited")}
         if not is_last_pp_rank():
             return
-        k = self.speculative_num_draft_tokens
-        width, hidden, dev = 1 + k, self.output_hidden_states, self.output_hidden_states.device
+        k = self.num_drafts
+        width, hidden, dev = 1 + k, self.runner.output_hidden_states, self.runner.output_hidden_states.device
         self._draft_store = DraftStore(
-            self.max_running_seqs, k, self.memory_manager.vocab_size, hidden.dtype, dev)
-        rows = min(self._ACCEPT_BUCKETS[-1], self.max_running_seqs, hidden.shape[0] // width)
+            self.runner.max_running_seqs, k, self.runner.memory_manager.vocab_size, hidden.dtype, dev)
+        rows = min(self._ACCEPT_BUCKETS[-1], self.runner.max_running_seqs, hidden.shape[0] // width)
         buckets = [rows, *(b for b in reversed(self._ACCEPT_BUCKETS) if b < rows)]
-        vocab = self.memory_manager.vocab_size
+        vocab = self.runner.memory_manager.vocab_size
         # What a step does not fill stays valid: padding rows accept something
         # nobody reads.
         self._accept_ids = torch.zeros((rows, width), dtype=torch.int64, device=dev)
@@ -162,9 +169,9 @@ class MtpPipelineMixin:
 
         def accept(b, kind):
             verified = hidden[: b * width]
-            logits = self.model.logits_from_hidden(verified)
+            logits = self.runner.model.logits_from_hidden(verified)
             if kind == "edited":
-                history, values = self._drafter.penalty_buffers
+                history, values = self.drafter.penalty_buffers
                 apply_speculative_penalties(
                     logits, history[:b], values[:b], self._accept_ids[:b],
                     allowed=self._accept_allowed)
@@ -179,133 +186,135 @@ class MtpPipelineMixin:
                 accept(b, kind)  # compiles kernels outside the capture
                 graphs.capture(b, lambda: accept(b, kind), pool)
 
-    def release_ahead(self, req: int) -> None:
+    def release(self, req: int) -> None:
         """A request ended: its drafts are never verified."""
         if self._draft_store is not None:
             self._draft_store.take([req])
 
-    def run_ahead(self, seqs, plan, step, dp=None):
-        """Launch this stage's part of a step on the forward stream; returns
-        ``(done, buf_idx, lp_k)`` as :meth:`run_batch_async` does, which also
-        describes ``dp``."""
-        self._mtp_staged_step, self._mtp_dp = (plan, step), dp
+    # ---- steps -----------------------------------------------------------
+
+    def begin_step(self, step: SpecStep) -> None:
         if self._draft_store is not None:
-            self._draft_rows = self._draft_store.take(plan.view("req").tolist())
-        if plan.decode_width > 1:
-            done, buf_idx = self._run_verify_ahead(seqs, plan, step)
-            lp_k = None
-        else:
-            self.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
-            self.last_tokens.set_rows(
-                plan.view("req").tolist(), step.slots, self.forward_stream)
-            with torch.cuda.stream(self.forward_stream):
-                self.prepare_input()
-            done, buf_idx, lp_k = self.run_batch_async(dp)
-        self._mtp_staged_step = self._mtp_dp = None
-        return done, buf_idx, lp_k
+            self._draft_rows = self._draft_store.take(step.plan.view("req").tolist())
 
-    def ahead_records(self, buf_idx: int, num_rows: int):
-        """A finished step's records as the engine core reads them."""
-        rows = self._ahead_host[buf_idx][:num_rows]
-        return rows.numpy().tobytes(), self._ahead_width, b"", self.speculative_num_draft_tokens
+    def before_sampling(self, seqs) -> None:
+        if self.runner.sampler._structured is not None:
+            # What a request's last verify step accepted.
+            self.runner.sampler._structured.finish_speculative(seqs)
 
-    # ---- the verify step -------------------------------------------------
+    def join_after(self, plan) -> None:
+        self._join_chains(plan)
+
+    def finish_plain(self, step: SpecStep, hidden, tokens, rows) -> None:
+        """Draft what follows the sampled tokens and return both."""
+        data = self.runner.input_data
+        self.sync_kv(data, hidden, tail_seqs=data.seqs, tail_next_tokens=tokens)
+        n = len(data.seqs)
+        meta = step.device.meta
+        record = torch.full((n, self._width), -1, dtype=torch.int64, device=tokens.device)
+        record[:, 0] = 1
+        record[:, 2] = tokens
+        ctx = meta[:, RowField.CTX] + meta[:, RowField.QLEN]
+        self._draft_next(step, data.seqs, record[:, 2], self._last_token_hidden(hidden, 0, n), ctx,
+                         record[:, 3 + self.num_drafts:])
+        self._send_records(record)
+
+    def host_tokens(self, buf_idx: int, num_rows: int):
+        """A finished step's records, plain or not, as the engine core reads them."""
+        rows = self._host_records[buf_idx][:num_rows]
+        return rows.numpy().tobytes(), self._width, b"", self.num_drafts
 
     @torch.inference_mode()
-    def _run_verify_ahead(self, seqs, plan, step):
-        num_tokens, buf_idx = int(plan.ids.shape[0]), self._next_output_buf()
-        dp, default_stream = self._mtp_dp, torch.cuda.current_stream()
-        with torch.cuda.stream(self.forward_stream):
+    def launch_verify(self, seqs, step: SpecStep) -> StepOutput:
+        plan = step.plan
+        num_tokens, buf_idx = int(plan.ids.shape[0]), self.runner.next_output_buf()
+        dp, default_stream = step.dp, torch.cuda.current_stream()
+        with torch.cuda.stream(self.runner.forward_stream):
             if dp is not None:
                 # The replicas' barrier ran there.
-                self.forward_stream.wait_stream(default_stream)
-            graph = self._stage_verify_ahead(seqs, plan, step)
+                self.runner.forward_stream.wait_stream(default_stream)
+            graph = self._stage_verify(seqs, step)
             if not is_first_pp_rank():
-                recv_pp_data_async(
-                    get_last_pp_rank(), num_tokens, self.input_hidden_states,
-                    self.input_residual, self.model.ret_residual,
-                )
+                self.runner.receive_activations(num_tokens)
             with torch.profiler.record_function("gllm::mtp_target_verify"):
                 if dp is not None:
-                    self._run_dp_target(num_tokens, dp)
+                    self.runner.dp.run_target(num_tokens, dp)
                 elif graph is not None:
                     graph.replay()
-                elif not self._run_piecewise_forward(num_tokens):
-                    self.forward()
+                elif not self.runner.graphs.run_piecewise(num_tokens):
+                    self.runner.forward()
             if not is_last_pp_rank():
-                output = self.output_hidden_states[:num_tokens]
-                if self.model.ret_residual:
-                    output = (output, self.output_residual[:num_tokens])
-                send_pp_data_async(output, get_next_pp_rank())
-                return self._recv_ahead(len(seqs), buf_idx), buf_idx
-            self._accept_ahead(seqs, plan, step, graphed=graph is not None)
+                self.runner.pass_activations(num_tokens)
+                return StepOutput(self.receive_step(len(seqs), None, buf_idx), buf_idx)
+            self._finish_verify(seqs, step, graphed=graph is not None)
             done = torch.cuda.Event()
-            done.record(self.forward_stream)
-        return done, buf_idx
+            done.record(self.runner.forward_stream)
+        return StepOutput(done, buf_idx)
 
-    def _stage_verify_ahead(self, seqs, plan, step):
+    def _stage_verify(self, seqs, step: SpecStep):
         """Fill the device inputs of a verify step; returns the graph that
         holds its forward, if one does."""
+        plan, device, dp = step.plan, step.device, step.dp
         nd, width = plan.num_decode, plan.decode_width
-        self._mtp_prep_epoch += 1
-        dp, selected = self._mtp_dp, None
+        self._epoch += 1
+        selected = None
         if dp is not None:
             on_graph = dp.target is not None and dp.target.kind == "verify"
         else:
-            on_graph = self._mtp_verify_graph and nd == plan.num_rows
+            on_graph = self.verify_on_graph and nd == plan.num_rows
         if on_graph:
             selected = self._select_verify_graph(
                 nd, width, plan.meta[:, RowField.CTX].tolist(),
                 None if dp is None else dp.target.bucket)
         if selected is None:
-            self.input_data.stage_plan(
-                seqs, plan, step, num_decodes=0, num_mtp_verify_rows=nd)
-            self.prepare_input()
+            self.runner.input_data.stage_plan(
+                seqs, plan, device, num_decodes=0, num_mtp_verify_rows=nd)
+            self.runner.prepare_input()
             return None
         bucket, graph = selected
-        prep = self._mtp_gpu_prep_batch(seqs, bucket)
-        prep.prepare_verify(self.input_data, seqs, width, step.ids.view(nd, width)[:, 1:])
+        prep = self._stage_rows(step, seqs, bucket)
+        prep.prepare_verify(self.runner.input_data, seqs, width, device.ids.view(nd, width)[:, 1:])
         return graph
 
-    def _accept_ahead(self, seqs, plan, step, *, graphed: bool) -> None:
+    def _finish_verify(self, seqs, step: SpecStep, *, graphed: bool) -> None:
         """Sample a verify step on the last stage: accept the verify rows'
         drafts, sample the prompts beside them, and draft ahead for all."""
+        plan, device = step.plan, step.device
         nd, width, n = plan.num_decode, plan.decode_width, plan.num_rows
         num_verify = nd * width
-        hidden = self.output_hidden_states[: plan.ids.shape[0]]
+        hidden = self.runner.output_hidden_states[: plan.ids.shape[0]]
         verify_hidden = hidden[:num_verify]
-        candidates = step.ids[:num_verify].view(nd, width)
+        candidates = device.ids[:num_verify].view(nd, width)
         penalties = SpeculativeRepetitionPenalty.prepare(
-            self.memory_manager.penalty_pool, seqs[:nd], plan.view("seq")[:nd],
+            self.runner.memory_manager.penalty_pool, seqs[:nd], plan.view("seq")[:nd],
             plan.penalty_row[:nd], plan.penalty[:nd])
 
         tail_tokens = tail_hidden = None
         if n > nd:
             tail_hidden = self._last_token_hidden(hidden, nd, n)
-            tail_tokens = self._mtp_sample_tail(
-                self.model.logits_from_hidden(tail_hidden), seqs[nd:], nd)
+            tail_tokens = self._sample_prompts(
+                self.runner.model.logits_from_hidden(tail_hidden), nd)
         if not graphed:
             # A verify graph refreshes the head's KV itself.
-            self.input_data.seqs = seqs
-            self._mtp_sync_kv(self.input_data, hidden, tail_seqs=seqs[nd:],
-                              tail_next_tokens=tail_tokens, num_verify_rows=nd)
+            self.sync_kv(self.runner.input_data, hidden, tail_seqs=seqs[nd:],
+                         tail_next_tokens=tail_tokens, num_verify_rows=nd)
 
         grammars, allowed = [], None
-        if self.sampler.any_structured(plan.view("req")[:nd]):
-            grammars, allowed = self.sampler._structured.speculative_mask(
+        if self.runner.sampler.any_structured(plan.view("req")[:nd]):
+            grammars, allowed = self.runner.sampler._structured.speculative_mask(
                 seqs[:nd], plan.meta[:nd, RowField.CTX].tolist(),
                 plan.ids[:num_verify].reshape(nd, width).tolist(),
-                num_verify, self.memory_manager.vocab_size, True)
-        record = torch.full((n, self._ahead_width), -1, dtype=torch.int64, device=hidden.device)
+                num_verify, self.runner.memory_manager.vocab_size, True)
+        record = torch.full((n, self._width), -1, dtype=torch.int64, device=hidden.device)
         with torch.profiler.record_function("gllm::mtp_accept"):
             seeds = self._replay_accept(
-                verify_hidden, candidates, step.sampling[:3 * n].view(3, n)[:, :nd],
+                step, verify_hidden, candidates, device.sampling[:3 * n].view(3, n)[:, :nd],
                 penalties, allowed, record[:nd, :2 + width])
         if penalties is not None:
             penalties.commit(candidates, record[:nd, 0] - 1)
 
-        ctx = step.meta[:, RowField.CTX] + step.meta[:, RowField.QLEN]
-        ctx[:nd] = step.meta[:nd, RowField.CTX] + record[:nd, 0]
+        ctx = device.meta[:, RowField.CTX] + device.meta[:, RowField.QLEN]
+        ctx[:nd] = device.meta[:nd, RowField.CTX] + record[:nd, 0]
         # The last token of each row, where the accepted ones end.
         newest = record[:nd].gather(1, record[:nd, :1] + 1).squeeze(1)
         if tail_tokens is not None:
@@ -314,17 +323,17 @@ class MtpPipelineMixin:
             seeds = torch.cat((seeds, tail_hidden))
             newest = torch.cat((newest, tail_tokens.to(torch.int64)))
         if grammars:
-            self.sampler._structured.record_speculative(grammars, self._copy_ahead(record[:nd]))
-        self._draft_ahead(seqs, newest, seeds, ctx, record[:, 2 + width:])
-        self._send_ahead(record)
+            self.runner.sampler._structured.record_speculative(grammars, self._copy_records(record[:nd]))
+        self._draft_next(step, seqs, newest, seeds, ctx, record[:, 2 + width:])
+        self._send_records(record)
 
-    def _replay_accept(self, hidden, candidates, params, penalties, allowed, record):
+    def _replay_accept(self, step, hidden, candidates, params, penalties, allowed, record):
         """Accept a step's verify rows on the captured graphs, writing the
         leading columns of their records into ``record``; returns their draft
         seeds. Overwrites ``hidden`` when the rows take several replays."""
         nd, width = candidates.shape
         edited = penalties is not None or allowed is not None
-        kind = "edited" if edited else "sampled" if self._mtp_any_sampled(nd) else "greedy"
+        kind = "edited" if edited else "greedy" if step.greedy_rows().all() else "sampled"
         most = self._accept_ids.shape[0]
         seeds = []
         for at in range(0, nd, most):
@@ -340,7 +349,7 @@ class MtpPipelineMixin:
                 index = torch.tensor(self._draft_rows[rows], pin_memory=True)
                 self._accept_index[:m].copy_(index, non_blocking=True)
             if edited:
-                history, values = self._drafter.penalty_buffers
+                history, values = self.drafter.penalty_buffers
                 if penalties is None:
                     history[:m].fill_(1.0)
                     values[:m].fill_(1.0)
@@ -368,12 +377,12 @@ class MtpPipelineMixin:
         k, drafts = width - 1, candidates[:, 1:]
         if q is not None:
             temps, top_ps = params[0].view(torch.float32), params[1].view(torch.float32)
-            accepted, bonus = self._mtp_target_accept(
+            accepted, bonus = target_accept(
                 logits, temps.repeat_interleave(width), params[2].repeat_interleave(width),
                 top_ps.repeat_interleave(width), drafts, q,
                 torch.rand((nd, k), device=logits.device))
             if get_tp_size() > 1:
-                accepted, bonus = self._mtp_bcast_tp(torch.stack((accepted, bonus))).unbind(0)
+                accepted, bonus = broadcast_tp(torch.stack((accepted, bonus))).unbind(0)
         else:
             target = logits.argmax(dim=-1).view(nd, width)
             accepted = (target[:, :k] == drafts).long().cumprod(1).sum(1)
@@ -389,36 +398,23 @@ class MtpPipelineMixin:
 
     def _last_token_hidden(self, hidden, start: int, stop: int):
         """The hidden state of the last token of rows ``[start, stop)``."""
-        ends = self.input_data.query_start_loc[start + 1:stop + 1].to(torch.int64) - 1
+        ends = self.runner.input_data.query_start_loc[start + 1:stop + 1].to(torch.int64) - 1
         return hidden.index_select(0, ends)
 
     # ---- drafting ahead --------------------------------------------------
 
-    def publish_ahead(self, seqs, tokens, hidden) -> None:
-        """Last stage, after a one-token step sampled ``tokens``: draft what
-        follows them and return both."""
-        n = len(seqs)
-        step = self._mtp_staged_step[1]
-        record = torch.full((n, self._ahead_width), -1, dtype=torch.int64, device=tokens.device)
-        record[:, 0] = 1
-        record[:, 2] = tokens
-        ctx = step.meta[:, RowField.CTX] + step.meta[:, RowField.QLEN]
-        self._draft_ahead(seqs, record[:, 2], self._last_token_hidden(hidden, 0, n), ctx,
-                          record[:, 3 + self.speculative_num_draft_tokens:])
-        self._send_ahead(record)
-
-    def _can_draft_ahead(self, plan) -> np.ndarray:
+    def _can_draft(self, plan) -> np.ndarray:
         """Rows that sample and whose pages and context hold drafts after
         all the tokens this step may commit."""
-        k = self.speculative_num_draft_tokens
+        k = self.num_drafts
         meta = plan.meta
         ends = meta[:, RowField.CTX] + meta[:, RowField.QLEN]
         return np.flatnonzero(
             (plan.view("samples") != 0)
-            & (meta[:, RowField.PAGES] * self.page_size >= ends + k)
-            & (ends + k + 2 <= self.model_max_length))
+            & (meta[:, RowField.PAGES] * self.runner.page_size >= ends + k)
+            & (ends + k + 2 <= self.runner.model_max_length))
 
-    def _draft_ahead(self, seqs, tokens, hidden, ctx, out) -> None:
+    def _draft_next(self, step: SpecStep, seqs, tokens, hidden, ctx, out) -> None:
         """Draft the ``k`` tokens after each row's newest one, ``tokens`` at
         position ``ctx`` predicted by ``hidden``, into ``out`` ``[rows, k]``.
         Runs on the head's captured chains, in as many as the rows need.
@@ -427,21 +423,20 @@ class MtpPipelineMixin:
         room for (preempted requests can hold some rows) take the argmax: it
         is certain, and as lossless. With DP attention the replicas replay
         the chains together, some of them perhaps without rows."""
-        plan, step = self._mtp_staged_step
-        rows = self._can_draft_ahead(plan)
-        most = max(self._drafter.graphs(sampled=False, penalized=False))
+        plan, device, dp = step.plan, step.device, step.dp
+        rows = self._can_draft(plan)
+        most = max(self.drafter.graphs(sampled=False, penalized=False))
         n, reqs = plan.num_rows, plan.view("req")
         any_sampled = bool((plan.sampling[2 * n:3 * n][rows] != 1).any())
         room = self._draft_store.room() if any_sampled else 0
-        params = (step.sampling[:n].view(torch.float32), step.sampling[2 * n:3 * n],
-                  step.sampling[n:2 * n].view(torch.float32))
-        dp = self._mtp_dp
+        params = (device.sampling[:n].view(torch.float32), device.sampling[2 * n:3 * n],
+                  device.sampling[n:2 * n].view(torch.float32))
         chains = 0 if dp is None else len(dp.drafts)
         for chain in range(max(chains, -(-len(rows) // most))):
             part = rows[chain * most:(chain + 1) * most]
-            graph = self._enter_dp_draft(dp, chain) if chains else None
+            graph = self.runner.dp.enter_draft(dp, chain) if chains else None
             if not len(part):
-                self._drafter.join_chain(graph)
+                self.drafter.join_chain(graph)
                 continue
             pick = None
             if len(part) != plan.num_rows:
@@ -452,10 +447,10 @@ class MtpPipelineMixin:
 
             chosen = [seqs[i] for i in part]
             newest = take(tokens)
-            self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(
-                self.memory_manager.penalty_pool, chosen, plan.view("seq")[part],
+            penalties = SpeculativeRepetitionPenalty.prepare(
+                self.runner.memory_manager.penalty_pool, chosen, plan.view("seq")[part],
                 plan.penalty_row[part], plan.penalty[part])
-            self._mtp_prep_epoch += 1
+            self._epoch += 1
             temps, top_ks, top_ps = map(take, params)
             drawn = min(len(part), room) if any_sampled else 0
             room -= drawn
@@ -464,19 +459,19 @@ class MtpPipelineMixin:
                 top_ks[drawn:] = 1
 
             def prepare(bucket):
-                self._mtp_gpu_prep.push_meta(
-                    chosen, bucket, epoch=self._mtp_prep_epoch, row_meta=plan.meta[part],
-                    device_meta=take(step.meta), row_state=take(step.state),
-                    dummy_page=self.memory_manager.dummy_page,
-                    dummy_state=self.memory_manager.dummy_state,
+                self.prep.push_meta(
+                    chosen, bucket, epoch=self._epoch, row_meta=plan.meta[part],
+                    device_meta=take(device.meta), row_state=take(device.state),
+                    dummy_page=self.runner.memory_manager.dummy_page,
+                    dummy_state=self.runner.memory_manager.dummy_state,
                     ctx_lens_gpu=take(ctx), x1_gpu=newest,
                 )
-                return self._mtp_gpu_prep
+                return self.prep
 
             with torch.profiler.record_function("gllm::mtp_draft_chain"):
-                proposal = self._drafter.draft_step(DraftRequest(
+                proposal = self.drafter.draft_step(DraftRequest(
                     seqs=chosen, x1=newest, hidden=take(hidden), k=out.shape[1],
-                    prepare=prepare, sampled=any_sampled,
+                    step=step, prepare=prepare, sampled=any_sampled, penalties=penalties,
                     sampling=(temps, top_ks, top_ps), graph=graph,
                 ))
                 drafts = proposal.drafts
@@ -486,41 +481,40 @@ class MtpPipelineMixin:
                 out.copy_(drafts)
             else:
                 out.index_copy_(0, pick, drafts)
-        self._mtp_penalties = None
 
     # ---- records between the stages --------------------------------------
 
-    def _send_ahead(self, record) -> None:
+    def _send_records(self, record) -> None:
         # On the feedback stream, as ordinary sampled tokens: the broadcast
         # must not hold up this stage's next forward.
-        self.feedback_stream.wait_stream(self.forward_stream)
-        record.record_stream(self.feedback_stream)
-        with torch.cuda.stream(self.feedback_stream):
+        self.runner.feedback_stream.wait_stream(self.runner.forward_stream)
+        record.record_stream(self.runner.feedback_stream)
+        with torch.cuda.stream(self.runner.feedback_stream):
             send_pp_tokens_to_previous_stages(record)
 
-    def _recv_ahead(self, num_rows: int, buf_idx: int) -> torch.cuda.Event:
+    def receive_step(self, num_rows: int, rows, buf_idx: int) -> torch.cuda.Event:
         """Receive a step's records on an earlier stage; the first one
         copies them to the host."""
-        record = self._ahead_device[buf_idx][:num_rows]
+        record = self._device_records[buf_idx][:num_rows]
         done = torch.cuda.Event()
-        with torch.cuda.stream(self.feedback_stream):
+        with torch.cuda.stream(self.runner.feedback_stream):
             recv_pp_tokens_from_last_stage(record)
-            done.record(self.feedback_stream)
+            done.record(self.runner.feedback_stream)
         if not is_first_pp_rank():
             return done
         copied = torch.cuda.Event()
-        with torch.cuda.stream(self.copy_stream):
-            self.copy_stream.wait_event(done)
-            self._ahead_host[buf_idx][:num_rows].copy_(record, non_blocking=True)
-            copied.record(self.copy_stream)
+        with torch.cuda.stream(self.runner.copy_stream):
+            self.runner.copy_stream.wait_event(done)
+            self._host_records[buf_idx][:num_rows].copy_(record, non_blocking=True)
+            copied.record(self.runner.copy_stream)
         return copied
 
-    def _copy_ahead(self, record) -> AheadCompletion:
+    def _copy_records(self, record) -> AheadCompletion:
         host = torch.empty(record.shape, dtype=record.dtype, pin_memory=True)
         event = torch.cuda.Event()
-        self.copy_stream.wait_stream(self.forward_stream)
-        with torch.cuda.stream(self.copy_stream):
+        self.runner.copy_stream.wait_stream(self.runner.forward_stream)
+        with torch.cuda.stream(self.runner.copy_stream):
             host.copy_(record, non_blocking=True)
-            event.record(self.copy_stream)
-        record.record_stream(self.copy_stream)
+            event.record(self.runner.copy_stream)
+        record.record_stream(self.runner.copy_stream)
         return AheadCompletion(host, event)

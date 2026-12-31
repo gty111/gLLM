@@ -143,5 +143,5 @@ def test_attention_takes_the_mrope_layout_from_the_config(scaling, interleaved):
 
     layer = SimpleNamespace(head_dim=128, rope_theta=10_000)
     rope = Qwen2Attention._make_rotary_emb(
-        layer, SimpleNamespace(max_position_embeddings=512), scaling)
+        layer, SimpleNamespace(max_position_embeddings=512), None, scaling)
     assert rope.pair_axes.tolist() == _axes(scaling["mrope_section"], interleaved)

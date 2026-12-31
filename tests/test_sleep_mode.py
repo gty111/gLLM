@@ -91,6 +91,25 @@ def test_partial_tags_and_repeat_cycles(allocator):
     assert not allocator.is_sleeping()
 
 
+def test_trimming_waits_for_kernels_that_use_a_dropped_tensor():
+    from gllm.runtime.sleep_mode import SleepAllocator
+
+    allocator = SleepAllocator()
+    _KEEP_ALIVE.append(allocator)
+    busy = torch.randn(8192, 8192, device="cuda")
+    with allocator.use_pool("weights"):
+        keep = torch.zeros(16 << 20, device="cuda")
+        tmp = torch.ones(64 << 20, device="cuda")
+    busy @ busy, tmp[:keep.numel()] + keep  # the kernels' first use is slow
+    torch.cuda.synchronize()
+    for _ in range(20):
+        busy = busy @ busy  # keeps the GPU behind Python
+    keep += tmp[:keep.numel()]
+    del tmp
+    allocator.close_and_trim("weights")
+    assert bool((keep == 1).all())
+
+
 def test_close_and_trim_releases_free_segments():
     from gllm.runtime.sleep_mode import SleepAllocator
 

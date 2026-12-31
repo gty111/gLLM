@@ -41,13 +41,15 @@ impl Padding {
 /// One token per row after `ctx` cached ones, over the page-table rows
 /// (`row`, `pages`) and the recurrent-state slots (`state`, packed by row)
 /// that a planned step gave the same requests.
-pub fn draft_step(ctx: Vec<u32>, row: Vec<u32>, pages: Vec<u32>, state: Vec<u32>) -> Result<BatchPlan, String> {
+pub fn draft_step(
+    ctx: Vec<u32>, row: Vec<u32>, pages: Vec<u32>, state: Vec<u32>, mrope_delta: Vec<i64>,
+) -> Result<BatchPlan, String> {
     let n = ctx.len();
-    if n == 0 || row.len() != n || pages.len() != n || !state.len().is_multiple_of(n) {
+    if n == 0 || row.len() != n || pages.len() != n || mrope_delta.len() != n || !state.len().is_multiple_of(n) {
         return Err(format!("{n} contexts, {} table rows, {} page counts and {} state blocks do not make a batch",
                            row.len(), pages.len(), state.len()));
     }
-    Ok(rows(n, 1, ctx, vec![1; n], row, pages, state))
+    Ok(BatchPlan { mrope_delta, ..rows(n, 1, ctx, vec![1; n], row, pages, state) })
 }
 
 /// Rows that name no request and sample nothing.
@@ -111,11 +113,12 @@ mod tests {
 
     #[test]
     fn a_draft_step_reads_its_requests_rows() {
-        let step = draft_step(vec![4, 20], vec![7, 2], vec![1, 2], vec![5, 50, 6, 60]).unwrap();
+        let step = draft_step(vec![4, 20], vec![7, 2], vec![1, 2], vec![5, 50, 6, 60], vec![0, -9]).unwrap();
+        assert_eq!(step.mrope_delta, [0, -9]);
         assert_eq!((step.num_decode, step.decode_width, step.state_width), (2, 1, 2));
         assert_eq!((&step.row[..], &step.row_pages[..], &step.row_state[..]), (&[7, 2][..], &[1, 2][..], &[5, 50, 6, 60][..]));
         step.encode();
-        assert!(draft_step(vec![4, 20], vec![7], vec![1, 2], vec![]).is_err());
-        assert!(draft_step(vec![4, 20], vec![7, 2], vec![1, 2], vec![1]).is_err());
+        assert!(draft_step(vec![4, 20], vec![7], vec![1, 2], vec![], vec![0; 2]).is_err());
+        assert!(draft_step(vec![4, 20], vec![7, 2], vec![1, 2], vec![1], vec![0; 2]).is_err());
     }
 }

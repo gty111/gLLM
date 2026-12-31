@@ -379,7 +379,7 @@ It skips a checkpoint larger than 80% of the available memory.
 ## Running the core
 
 The worker loop is Rust (`rust/worker/src`): `FirstStage` on every PP-0 TP
-rank and `LaterStage` on the other stages. `gllm.workers.core_worker.CoreWorker`
+rank and `LaterStage` on the other stages. `gllm.workers.worker.Worker`
 is its runner, which it calls back for everything that touches the model.
 Each iteration of `FirstStage`:
 
@@ -403,7 +403,7 @@ core's (`rust/engine_core/src/unplanned.rs`): warm-up and graph capture, the
 filler of an idle DP replica, and the eager forwards of a draft chain.
 
 - `launch(plan, released, admitted, rows, encodes, dp)` launches the step
-  through the input builder and `run_batch_async`. The core keeps each
+  through `OverlapModelRunner.launch`. The core keeps each
   request's `Request` record (`rust/worker/src/record.rs`: sampling
   parameters, prompt, output constraint) and hands the runner the records
   the plan names; they carry no progress.

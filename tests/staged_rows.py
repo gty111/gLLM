@@ -30,8 +30,18 @@ def staged(seqs, num_decodes=0, runner=None):
         from mm_reference import runner_media_rows
 
         mm, positions = runner_media_rows(runner, seqs, rows, num_decodes)
-        rows = rows._replace(mm=mm, positions=positions)
+        # Encoded once, by the step whose plan names them.
+        rows = rows._replace(mm=mm, positions=positions, encodes=runner.encodes)
+        runner.encodes = ()
     return {"num_decodes": num_decodes, "rows": rows}
+
+
+def embed(runner, seqs, num_decodes=0):
+    """What the forward of the step embeds, and its rotary positions."""
+    step = staged(seqs, num_decodes, runner)
+    positions = runner.media.prepare(seqs, **step)
+    runner.input_data.tokens = step["rows"].ids
+    return runner.media.embeddings(), positions
 
 
 def structured_rows(seqs):

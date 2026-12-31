@@ -86,7 +86,8 @@ def test_decode_selection_matches_per_layer_formula_and_is_shared():
     table = _table(4, 6)
     decode = SimpleNamespace(block_table=table, seq_lens=lens)
     metadata = SimpleNamespace(decode=decode, num_decodes=4)
-    input_data = SimpleNamespace(metadata=metadata, memory_manager=SimpleNamespace(segment=segment))
+    input_data = SimpleNamespace(
+        forward_metadata_plan=None, metadata=metadata, memory_manager=SimpleNamespace(segment=segment))
     q = torch.randn(4, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
     w = torch.rand(4, HEADS, device="cuda")
 
@@ -110,7 +111,7 @@ def test_verify_selection_matches_per_query_causal_formula():
     table = _table(3, 5)
     prefill = SimpleNamespace(block_table=table, seq_lens=lens)
     input_data = SimpleNamespace(
-        metadata=SimpleNamespace(prefill=prefill), memory_manager=SimpleNamespace(segment=segment)
+        forward_metadata_plan=None, metadata=SimpleNamespace(prefill=prefill), memory_manager=SimpleNamespace(segment=segment)
     )
     rows = 3 * qlen
     q = torch.randn(rows, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
@@ -131,7 +132,7 @@ def test_unprepared_dsa_forwards_never_share_layout():
     unprepared forward must not see a previous forward's layout."""
     from gllm.layers.attention.sparse.deepseek import DSA_BACKEND
 
-    holder = SimpleNamespace(metadata=object())
+    holder = SimpleNamespace(forward_metadata_plan=None, metadata=object())
     assert DSA_BACKEND.memo(holder) is not DSA_BACKEND.memo(holder)
     memo = _prepare(holder)
     assert DSA_BACKEND.memo(holder) is memo

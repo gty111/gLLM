@@ -325,6 +325,9 @@ class SleepAllocator:
         if pool is None:
             return 0
         self._closed_pools.append(pool)
+        # Unlike freeing, unmapping does not wait for the kernels that still
+        # use a tensor Python has dropped.
+        torch.cuda.synchronize()
         released = 0
         for seg in pool.snapshot():
             if any(b["state"] != "inactive" for b in seg["blocks"]):

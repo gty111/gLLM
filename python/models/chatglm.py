@@ -221,7 +221,7 @@ class ChatGLMModel(nn.Module):
 
 
 class ChatGLMForCausalLM(StandardCausalLMMixin, nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, settings):
         super().__init__()
 
         self.config = config

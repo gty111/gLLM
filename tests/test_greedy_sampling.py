@@ -18,7 +18,7 @@ pytestmark = pytest.mark.core
 def test_zero_temperature_uses_argmax_without_sampling(monkeypatch, device):
     seq = Request(1, [1], [], output_len=4, temperature=0, top_k=20, top_p=0.95)
     assert seq.top_k == 1
-    data = SimpleNamespace(seqs=[seq], **sample_rows([seq]))
+    data = SimpleNamespace(**sample_rows([seq]))
     logits = torch.tensor([[2.0, 5.0, 1.0]], device=device)
 
     def unexpected_sampling(*args):
@@ -39,7 +39,7 @@ def test_logprobs_use_the_same_temperature_alone_and_in_a_batch(temperature, top
     if sampled_peer:
         seqs.append(Request(2, [1], [], output_len=4, temperature=0.75, top_k=2, top_p=1.0))
     data = SimpleNamespace(
-        seqs=seqs, **sample_rows(seqs),
+        **sample_rows(seqs),
         temperature=torch.tensor([seq.temperature for seq in seqs]),
         top_k=torch.tensor([seq.top_k for seq in seqs]),
         top_p=torch.tensor([seq.top_p for seq in seqs]),
@@ -63,7 +63,7 @@ def test_mixed_batch_keeps_zero_temperature_rows_greedy(monkeypatch, device):
         Request(2, [1], [], output_len=4, temperature=0.5, top_k=3, top_p=0.7),
     ]
     data = SimpleNamespace(
-        seqs=seqs, **sample_rows(seqs),
+        **sample_rows(seqs),
         temperature=torch.tensor([1.0, 0.5], device=device),
         top_k=torch.tensor([seq.top_k for seq in seqs], device=device),
         top_p=torch.tensor([seq.top_p for seq in seqs], device=device),
@@ -102,6 +102,9 @@ def test_sample_metadata_normalizes_zero_temperature_before_gpu_staging():
     data.row_sampling_cpu = sampling.reshape(-1)
     data.row_seq_cpu = np.zeros(len(data.seqs), dtype=np.int64)
     data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling.reshape(-1)).cuda())
-    data.prepare_sample()
+    data.row_req_cpu = np.arange(2)
+    data.staged_rows = lambda: SimpleNamespace(
+        ctx=np.zeros(2), qlen=np.ones(2), samples=np.ones(2), next=np.full(2, -1))
+    data = data.sample_rows()
     assert data.top_k.tolist() == [1, 20]
     assert data.temperature.tolist() == [1.0, 0.5]

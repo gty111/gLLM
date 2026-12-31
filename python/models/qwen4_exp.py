@@ -203,7 +203,7 @@ def _sequence_layout():
 
 def _ple_verify_rows(input_data):
     """The step's speculative rows' slots, or ``None`` without any."""
-    count = int(getattr(input_data, "num_mtp_verify_rows", 0))
+    count = input_data.num_mtp_verify_rows
     return input_data.get_window_rows(count) if count else None
 
 
@@ -273,7 +273,7 @@ class QSAIndexer(nn.Module):
 
 
 class Qwen4ExpAttention(nn.Module):
-    def __init__(self, config, kv_layer_id, rotary_emb=None):
+    def __init__(self, config, settings, kv_layer_id, rotary_emb=None):
         super().__init__()
         self.kv_layer_id = kv_layer_id
         self.total_num_heads = config.num_attention_heads
@@ -302,10 +302,7 @@ class Qwen4ExpAttention(nn.Module):
         self.k_scale = self.v_scale = 1.0
         self.budget = config.indexer_budget
         self.ratio = config.indexer_compress_ratio
-        self.max_context = min(
-            config.max_position_embeddings,
-            getattr(config, "model_max_length", config.max_position_embeddings),
-        )
+        self.max_context = settings.seq_len_within(config.max_position_embeddings)
         self.rotary_emb = (
             _build_rope(self.head_dim, self.max_context, config)
             if rotary_emb is None else rotary_emb
@@ -452,6 +449,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
     def __init__(
         self,
         config,
+        settings,
         parsed,
         layer_id,
         *,
@@ -470,7 +468,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 raise NotImplementedError(f"Unsupported GDN output gate: {activation}")
             self.linear_attn.norm.activation = activation
         else:
-            self.self_attn = Qwen4ExpAttention(config, kv_layer_id, rotary_emb)
+            self.self_attn = Qwen4ExpAttention(config, settings, kv_layer_id, rotary_emb)
         self.mlp = Qwen2MoeSparseMoeBlock(config)
         for name in ("attn_hyper_connection", "mlp_hyper_connection"):
             setattr(
@@ -532,7 +530,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
             if states is not None:
                 states.index_copy_(0, slots, history)
-                checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
+                checkpoints = input_data.ssm_chunk_checkpoints
                 if checkpoints is not None:
                     copy_prefill_history_checkpoints(
                         normalized, states,
@@ -577,9 +575,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
 
 class Qwen4ExpModel(nn.Module):
-    def __init__(self, config, parsed):
+    def __init__(self, config, settings, parsed):
         super().__init__()
         self.config = config
+        # The MTP head reads every residual stream, not their mix.
+        self.returns_streams = settings.mtp
         self.parsed = parsed
         self.start_layer, self.end_layer = 0, parsed.num_hidden_layers
         self.embed_tokens = VocabParallelEmbedding(
@@ -593,6 +593,7 @@ class Qwen4ExpModel(nn.Module):
         for index, kind in enumerate(parsed.layer_types):
             layer = Qwen4ExpDecoderLayer(
                 config,
+                settings,
                 parsed,
                 index,
                 kv_layer_id=kv if kind == "indexed_attention" else None,
@@ -647,13 +648,13 @@ class Qwen4ExpModel(nn.Module):
             streams = piecewise_dynamic_tensor(
                 lambda x: self._finish_states(input_data, x), streams
             )
-        if getattr(self.config, "mtp_enabled", False):
+        if self.returns_streams:
             return streams
         hidden, _ = self.hyper_connection_mixer.mix(streams)
         return hidden
 
     def _finish_states(self, input_data, streams):
-        checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
+        checkpoints = input_data.ssm_chunk_checkpoints
         if not self.parsed.ple_layer_ids:
             return streams
         segment = input_data.memory_manager.ssm_segment
@@ -713,14 +714,11 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
             return 0
         return alignment
 
-    def __init__(self, config):
+    def __init__(self, config, settings):
         nn.Module.__init__(self)
         if get_pp_size() != 1 or is_dp_attn():
             raise NotImplementedError("Flash-Next requires PP=1 and DP=1")
         text = getattr(config, "text_config", config)
-        text.mtp_enabled = getattr(
-            config, "mtp_enabled", getattr(text, "mtp_enabled", False)
-        )
         quant = getattr(text, "quantization_config", None)
         if quant:
             if quant.get("quant_method") != "fp8" or quant.get("weight_block_size") != [
@@ -775,7 +773,7 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
             text.quantization_config = None
         if torch.get_default_dtype() != torch.bfloat16:
             raise ValueError("Flash-Next requires BF16 activations")
-        if getattr(config, "skip_language", False):
+        if settings.skip_language:
             raise NotImplementedError(
                 "Flash-Next visual-only execution is not implemented"
             )
@@ -783,7 +781,7 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
         validate_tp_config(parsed, get_tp_size())
         self.config = text
         self.parsed_config = parsed
-        self.model = Qwen4ExpModel(text, parsed)
+        self.model = Qwen4ExpModel(text, settings, parsed)
         self.num_layers = parsed.num_hidden_layers
         self.start_layer, self.end_layer = 0, self.num_layers
         self.max_model_len = text.max_position_embeddings
@@ -803,7 +801,7 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
         )
         self.ret_residual = False
         self.mtp = None
-        self.ssm_cache_config = self._build_ssm_cache_config(text)
+        self.ssm_cache_config = self._build_ssm_cache_config(text, settings)
         if parsed.ple_layer_ids:
             self.ssm_cache_config.auxiliary_shapes["ple_tokens"] = (
                 parsed.ngram_size - 1,
@@ -817,12 +815,12 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
         self.lm_head = ParallelLMHead(parsed.vocab_size, parsed.hidden_size)
         self.output_hidden_size = (
             parsed.hyper_hidden_size
-            if getattr(config, "mtp_enabled", False)
+            if settings.mtp
             else parsed.hidden_size
         )
-        if getattr(config, "mtp_enabled", False):
+        if settings.mtp:
             self.mtp = Qwen4ExpMTP(
-                text, parsed, self.model, self.lm_head, self.model.num_kv_layers
+                text, settings, parsed, self.model, self.lm_head, self.model.num_kv_layers
             )
         # One backend prepares each forward's QSA layout for every QSA layer,
         # the MTP block included. It binds one K/V view for all layers, which
@@ -837,7 +835,7 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
             dtype=torch.bfloat16,
             kv_dtype=(
                 torch.float8_e4m3fn
-                if getattr(config, "kv_cache_dtype", "auto") == "fp8"
+                if settings.kv_cache_dtype == "fp8"
                 else torch.bfloat16
             ),
         )
@@ -848,7 +846,7 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
                 module.sparse_backend = self.sparse_attention_backend
                 layers = max(layers, module.kv_layer_id + 1)
         self.sparse_attention_backend.layers = layers
-        self.checkpoint_path = getattr(config, "checkpoint_path", None)
+        self.ple_cpu_offload = settings.ple_cpu_offload
 
     def logits_from_hidden(self, hidden_states):
         if hidden_states.shape[-1] == self.parsed_config.hyper_hidden_size:
@@ -878,13 +876,9 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
                 if source.shape != buffer.shape or source.dtype != torch.int64:
                     raise ValueError(f"Invalid PLE hash buffer: {prefix}.{name}")
                 buffer.copy_(source)
-            if self.checkpoint_path is None:
-                raise ValueError(
-                    "Flash-Next needs a local indexed checkpoint for PLE lookup"
-                )
             prefix = f"model.language_model.layers.{layer.layer_id}.ple.ple_embedding.ngram_embedding"
             source = ShardedEmbeddingLookup(
-                self.checkpoint_path,
+                weights.files,
                 [
                     f"{prefix}.shard_{part}.weight"
                     for part in range(self.parsed_config.split_ngram_parts)
@@ -892,7 +886,7 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
             )
             try:
                 layer.ple_lookup = source.load_parallel(
-                    host=bool(getattr(self.config, "ple_cpu_offload", False))
+                    host=self.ple_cpu_offload
                 )
             finally:
                 source.close()
@@ -901,7 +895,7 @@ class Qwen4ExpForCausalLM(Qwen3_5MoeLLMForCausalLM):
 class Qwen4ExpMTP(nn.Module):
     """MTP carries all HC branches between target and successive draft steps."""
 
-    def __init__(self, config, parsed, parent, lm_head, kv_layer_id):
+    def __init__(self, config, settings, parsed, parent, lm_head, kv_layer_id):
         super().__init__()
         self._parent, self._head = [parent], [lm_head]
         self.hidden_size, self.hc_count = parsed.hidden_size, parsed.hc_count
@@ -920,7 +914,8 @@ class Qwen4ExpMTP(nn.Module):
         draft = copy.deepcopy(parsed)
         draft.layer_types = ["indexed_attention"]
         draft.ple_layer_ids = []
-        self.mtp_block = Qwen4ExpDecoderLayer(config, draft, 0, kv_layer_id=kv_layer_id)
+        self.mtp_block = Qwen4ExpDecoderLayer(
+            config, settings, draft, 0, kv_layer_id=kv_layer_id)
         self.hyper_connection_mixer = GatedResidual(
             parsed.hidden_size,
             parsed.hc_count,
@@ -974,9 +969,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     supports_mtp_verify_cuda_graph = True
     supports_fp8_kv_cache = True
 
-    def __init__(self, config):
-        config.text_config.checkpoint_path = getattr(config, "checkpoint_path", None)
-        super().__init__(config, language_model_type=Qwen4ExpForCausalLM)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, language_model_type=Qwen4ExpForCausalLM)
         lm = self.language_model
         self.ssm_cache_config = None if lm is None else lm.ssm_cache_config
         self.num_kv_layers = 0 if lm is None else lm.num_kv_layers
