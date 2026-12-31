@@ -1368,68 +1368,13 @@ class Qwen3_5Model(nn.Module):
             input_data, hidden_states, residual, deepstack_input_embeds
         )
 
-    @torch.no_grad()
-    def forward_with_hidden_taps(
-        self,
-        input_data: InputData,
-        hidden_states: Optional[torch.Tensor] = None,
-        residual: Optional[torch.Tensor] = None,
-        *,
-        target_layer_ids: Tuple[int, ...],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return final hidden and owned [1, tokens, taps * hidden] features.
-
-        Layer IDs are zero-based decoder-block indices, in checkpoint order.
-        Each feature is the complete post-block residual stream, before the
-        next layer's input norm (and before the final norm for the last block).
-        Unlike the final hidden, these features are not post-norm outputs.
-
-        Pure-text requests are packed in InputData query order. The caller
-        splits the owned taps with the same query offsets; the leading one
-        dimension is retained for the draft context interface. TP=PP=1;
-        this does not select accepted rows or advance any draft history.
-        """
-        if (get_tp_size(), get_pp_size()) != (1, 1):
-            raise ValueError("Qwen3.5 hidden taps require TP=PP=1")
-        if not input_data.seqs or any(
-            seq.mm_contents is not None for seq in input_data.seqs
-        ):
-            raise ValueError("Qwen3.5 hidden taps require pure-text requests")
-        layer_ids = tuple(target_layer_ids)
-        if (
-            not layer_ids
-            or any(
-                not isinstance(i, int) or not self.start_layer <= i < self.end_layer
-                for i in layer_ids
-            )
-            or len(set(layer_ids)) != len(layer_ids)
-        ):
-            raise ValueError("target_layer_ids must be nonempty, unique block indices")
-
-        rows = input_data.get_tokens().shape[0]
-        shape = (rows, self.config.hidden_size)
-        if rows == 0:
-            raise ValueError("Qwen3.5 hidden taps require nonempty input")
-        source = self.embed_tokens.weight
-        for value in (hidden_states, residual):
-            if value is not None and (
-                value.shape != shape
-                or value.dtype != source.dtype
-                or value.device != source.device
-            ):
-                raise ValueError(
-                    "hidden input must match target token rows, width, dtype and device"
-                )
-        return self._forward(
-            input_data, hidden_states, residual, hidden_tap_layers=layer_ids
-        )
-
     def set_hidden_tap_sink(self, layer_ids: Tuple[int, ...], buffer: torch.Tensor) -> None:
         """Make every forward also write hidden taps into ``buffer[:tokens]``.
 
         ``buffer`` is persistent ``[max_tokens, len(layer_ids) * hidden]`` so
         captured CUDA graphs write it at a fixed address. Columns follow
-        ``layer_ids`` order, as in :meth:`forward_with_hidden_taps`.
+        ``layer_ids`` order; each is the complete post-block residual stream,
+        before the next layer's input norm (or the final norm).
         """
         layer_ids = tuple(layer_ids)
         if (get_tp_size(), get_pp_size()) != (1, 1):
@@ -1449,35 +1394,21 @@ class Qwen3_5Model(nn.Module):
         hidden_states: Optional[torch.Tensor] = None,
         residual: Optional[torch.Tensor] = None,
         deepstack_input_embeds=None,
-        *,
-        hidden_tap_layers: Optional[Tuple[int, ...]] = None,
     ):
         if is_first_pp_rank() and hidden_states is None:
             hidden_states = self.embed_tokens(input_data.get_tokens())
 
-        taps = None
-        tap_columns = None
-        sink_taps = None
-        if hidden_tap_layers is None and self._tap_sink is not None:
+        taps = tap_columns = None
+        if self._tap_sink is not None:
             sink_layers, sink = self._tap_sink
             if hidden_states.shape[0] > sink.shape[0]:
                 raise ValueError("forward exceeds the hidden tap sink capacity")
-            sink_taps = sink[: hidden_states.shape[0]]
+            taps = sink[: hidden_states.shape[0]]
             width = self.config.hidden_size
             tap_columns = {
                 layer_id: slice(index * width, (index + 1) * width)
                 for index, layer_id in enumerate(sink_layers)
             }
-        if hidden_tap_layers is not None:
-            width = self.config.hidden_size
-            taps = hidden_states.new_empty(
-                (hidden_states.shape[0], len(hidden_tap_layers) * width)
-            )
-            tap_columns = {
-                layer_id: slice(index * width, (index + 1) * width)
-                for index, layer_id in enumerate(hidden_tap_layers)
-            }
-
         for local_idx, layer in enumerate(self.layers):
             global_idx = local_idx + self.start_layer
             hidden_states, residual = layer(input_data, hidden_states, residual)
@@ -1487,7 +1418,7 @@ class Qwen3_5Model(nn.Module):
                 # Writing into owned storage leaves the model's pair unchanged.
                 torch.add(
                     hidden_states, residual,
-                    out=(taps if sink_taps is None else sink_taps)[:, tap_columns[global_idx]],
+                    out=taps[:, tap_columns[global_idx]],
                 )
             if (
                 deepstack_input_embeds is not None
@@ -1513,8 +1444,6 @@ class Qwen3_5Model(nn.Module):
         hidden_states, _ = maybe_fused_norm(
             hidden_states, residual, self.norm, self._fuse_tail
         )
-        if taps is not None:
-            return hidden_states, taps.unsqueeze(0)
         return hidden_states
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1935,15 +1864,6 @@ class Qwen3_5ForCausalLM(StandardCausalLMMixin, nn.Module):
     def forward(self, input_data: InputData, hidden_states=None, residual=None):
         return self.model(input_data, hidden_states, residual)
 
-    def forward_with_hidden_taps(
-        self, input_data: InputData, hidden_states=None, residual=None,
-        *, target_layer_ids: Tuple[int, ...],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Expose the text backbone's opt-in, caller-owned hidden features."""
-        return self.model.forward_with_hidden_taps(
-            input_data, hidden_states, residual, target_layer_ids=target_layer_ids
-        )
-
     # ----- weight loading --------------------------------------------------
 
     # Sub-keys of a GDN block filled en bloc by ``_load_gdn_layer_weights``
@@ -2054,17 +1974,6 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.ssm_cache_config = getattr(self.language_model, "ssm_cache_config", None)
         self.num_kv_layers = getattr(self.language_model, "num_kv_layers", 0)
         self.num_ssm_layers = getattr(self.language_model, "num_ssm_layers", 0)
-
-    def forward_with_hidden_taps(
-        self, input_data: InputData, hidden_states=None, residual=None,
-        *, target_layer_ids: Tuple[int, ...],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Collect pure-text taps through the actual conditional wrapper."""
-        if self.language_model is None:
-            raise ValueError("hidden taps require a language model")
-        return self.language_model.forward_with_hidden_taps(
-            input_data, hidden_states, residual, target_layer_ids=target_layer_ids
-        )
 
     @property
     def mtp(self):

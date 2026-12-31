@@ -66,6 +66,8 @@ def _setup(context_lens, page_size=16, base_layer=3):
 
 @requires_cuda
 def test_paged_drafter_matches_dense_reference():
+    from dspark_reference import dense_noise_hidden, greedy_chain
+
     context_lens = [37, 20]
     page_size = 16
     config, draft, segment, tables = _setup(context_lens, page_size)
@@ -98,14 +100,9 @@ def test_paged_drafter_matches_dense_reference():
     proposals = draft.greedy_proposals(hidden, anchors)
 
     for request, n in enumerate(context_lens):
-        cache = draft.prefill(taps[request][None, : n - 1], anchors[request : request + 1])
-        expected, _ = draft.forward_draft(
-            taps[request][None, n - 1 :], anchors[request : request + 1],
-            start_pos=n, caches=cache,
-        )
-        torch.testing.assert_close(hidden[request].float(), expected[0].float(), atol=3e-2, rtol=3e-2)
-        reference, _, _ = draft.forward_head(hidden[request : request + 1].clone(), anchors[request : request + 1])
-        assert proposals[request].tolist() == reference[0, 1:].tolist()
+        expected = dense_noise_hidden(draft, taps[request], anchors[request])
+        torch.testing.assert_close(hidden[request].float(), expected.float(), atol=3e-2, rtol=3e-2)
+        assert proposals[request].tolist() == greedy_chain(draft, hidden[request], anchors[request])
 
 
 @requires_cuda

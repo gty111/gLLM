@@ -4,8 +4,9 @@ The adapter's module tree needs CUDA to build (``RMSNorm`` allocates on
 ``cuda``), but two pieces are pure and can be pinned down here: the config
 reader, and the rule table that decides how each checkpoint tensor is sharded.
 
-The key set below is the real one -- 62 tensors read straight out of
-``RadixArk/Qwen3.8-27B-DSpark``'s ``model.safetensors`` header -- so this also
+The key set below is the real one, read straight out of
+``RadixArk/Qwen3.8-27B-DSpark``'s ``model.safetensors`` header (without its
+confidence head, which nothing reads), so this also
 catches the failure mode that matters most for a standalone drafter: a module
 path that maps to a checkpoint key which does not exist.
 """
@@ -67,8 +68,6 @@ TOP_LEVEL_PARAMS = (
     "fc.weight",
     "hidden_norm.weight",
     "norm.weight",
-    "confidence_head.proj.weight",
-    "confidence_head.proj.bias",
     "markov_head.markov_w1.weight",
     "markov_head.markov_w2.weight",
 )
@@ -160,8 +159,6 @@ EXPECTED_RULES = [
     # Everything else is small enough to sit on every rank in full.
     ("fc.weight", "replicated"),
     ("hidden_norm.weight", "replicated"),
-    ("confidence_head.proj.weight", "replicated"),
-    ("confidence_head.proj.bias", "replicated"),
     ("layers.0.input_layernorm.weight", "replicated"),
     ("layers.0.post_attention_layernorm.weight", "replicated"),
     ("layers.0.self_attn.q_norm.weight", "replicated"),
@@ -180,108 +177,71 @@ def test_weight_rules_claim_each_parameter_family():
 # --- proposal row alignment: deterministic head-only checks -----------------
 
 
-def _head_stub(block_size):
-    """Exercise the real head without constructing CUDA-only backbone layers."""
+def _chain_stub(width):
+    """The head's tables without the CUDA-only backbone.
+
+    Token 0 biases the next logits by [-2, 2], token 1 by [3, -3] and token 2
+    by [7, -7]; no token biases the ids past 1.
+    """
     from types import SimpleNamespace
 
-    lm_head = torch.nn.Linear(2, 8, bias=False, device="cpu", dtype=torch.float32)
-    markov_w1 = torch.nn.Embedding(8, 1, device="cpu", dtype=torch.float32)
-    markov_w2 = torch.nn.Linear(1, 8, bias=False, device="cpu", dtype=torch.float32)
-    confidence = torch.nn.Linear(3, 1, device="cpu", dtype=torch.float32)
-    with torch.no_grad():
-        for module in (lm_head, markov_w1, markov_w2, confidence):
-            module.weight.zero_()
-        confidence.bias.zero_()
-    return SimpleNamespace(
-        block_size=block_size,
-        _lm_head=[lm_head],
-        markov_head=SimpleNamespace(markov_w1=markov_w1, markov_w2=markov_w2),
-        confidence_head=SimpleNamespace(proj=confidence),
-    )
-
-
-@pytest.mark.parametrize("block_size", [7])
-def test_forward_head_preserves_every_noise_row(block_size):
-    """Distinct row values expose a dropped first row or shifted logits."""
     from gllm.models.qwen38_dspark import Qwen38DSpark
 
-    model = _head_stub(block_size)
+    markov_w1 = torch.nn.Embedding(8, 1, device="cpu", dtype=torch.float32)
+    markov_w2 = torch.nn.Linear(1, 8, bias=False, device="cpu", dtype=torch.float32)
     with torch.no_grad():
-        model._lm_head[0].weight[:2].copy_(torch.eye(2))
-        model.confidence_head.proj.weight[0, 0] = 1
+        markov_w1.weight.zero_()
+        markov_w2.weight.zero_()
+        markov_w1.weight[:3, 0] = torch.tensor([-2., 3., 7.])
+        markov_w2.weight[:2, 0] = torch.tensor([1., -1.])
+    stub = SimpleNamespace(
+        block_size=width, markov_head=SimpleNamespace(markov_w1=markov_w1, markov_w2=markov_w2))
+    stub.markov_bias = lambda previous: Qwen38DSpark.markov_bias(stub, previous)
+    return stub
 
-    rows = torch.arange(1, block_size + 1, dtype=torch.float32)
-    hidden = torch.stack((rows, rows + 10), dim=-1).unsqueeze(0)
-    anchor = torch.tensor([4])
-    ids, logits, confidence = Qwen38DSpark.forward_head(model, hidden, anchor)
 
-    expected_logits = torch.zeros(1, block_size, 8)
-    expected_logits[0, :, :2] = hidden[0]
-    torch.testing.assert_close(logits, expected_logits, rtol=0, atol=0)
-    torch.testing.assert_close(confidence, rows.unsqueeze(0), rtol=0, atol=0)
-    assert ids.tolist() == [[4] + [1] * block_size]
+def _run_chain(width, logits, anchor, choose):
+    """The proposals, and the biased logits each was picked from."""
+    from gllm.models.qwen38_dspark import Qwen38DSpark
+
+    seen = []
+
+    def pick(step_logits):
+        seen.append(step_logits.clone())
+        return choose(step_logits)
+
+    tokens = Qwen38DSpark.chain_proposals(
+        _chain_stub(width), logits, torch.tensor([anchor]), pick)
+    return tokens[0].tolist(), torch.stack(seen, dim=1)[0]
+
+
+def test_chain_gives_every_noise_row_its_own_proposal():
+    """Distinct rows expose a dropped first row or shifted logits."""
+    logits = torch.zeros(1, 5, 8)
+    logits[0, torch.arange(5), torch.arange(3, 8)] = 1
+    tokens, seen = _run_chain(5, logits, 4, lambda x: x.argmax(-1))
+    assert tokens == [3, 4, 5, 6, 7]
+    torch.testing.assert_close(seen, logits[0], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("width", [1, 7])
-def test_forward_head_aligns_markov_and_confidence_with_previous_tokens(width):
-    """A hand-computed alternating chain pins each proposal's conditioning."""
-    from gllm.models.qwen38_dspark import Qwen38DSpark
-
-    model = _head_stub(width)
-    with torch.no_grad():
-        # Token 0 contributes [-2, 2]; token 1 contributes [3, -3].
-        # With zero base logits, greedy proposals alternate 1, 0, 1, ...
-        model.markov_head.markov_w1.weight[:2, 0] = torch.tensor([-2., 3.])
-        model.markov_head.markov_w2.weight[:2, 0] = torch.tensor([1., -1.])
-        # Raw confidence = 2 * hidden[0] + previous-token embedding + 5.
-        model.confidence_head.proj.weight[0] = torch.tensor([2., 0., 1.])
-        model.confidence_head.proj.bias.fill_(5)
-
-    rows = torch.arange(1, width + 1, dtype=torch.float32)
-    hidden = torch.stack((rows, rows * 10), dim=-1).unsqueeze(0)
-    ids, logits, confidence = Qwen38DSpark.forward_head(
-        model, hidden, torch.tensor([0])
-    )
-
-    expected_logits = torch.zeros(1, 7, 8)
-    expected_logits[0, :, :2] = torch.tensor([
-        [-2., 2.], [3., -3.], [-2., 2.], [3., -3.],
-        [-2., 2.], [3., -3.], [-2., 2.],
-    ])
-    assert ids.tolist() == [[0] + [1, 0, 1, 0, 1, 0, 1][:width]]
-    torch.testing.assert_close(logits, expected_logits[:, :width], rtol=0, atol=0)
-    torch.testing.assert_close(
-        confidence, torch.tensor([[5., 12., 9., 16., 13., 20., 17.]])[:, :width],
-        rtol=0, atol=0,
-    )
+def test_chain_biases_each_proposal_by_the_one_before(width):
+    tokens, seen = _run_chain(width, torch.zeros(1, width, 8), 0, lambda x: x.argmax(-1))
+    assert tokens == [1, 0, 1, 0, 1, 0, 1][:width]
+    expected = torch.zeros(7, 8)
+    expected[0::2, :2] = torch.tensor([-2., 2.])
+    expected[1::2, :2] = torch.tensor([3., -3.])
+    torch.testing.assert_close(seen, expected[:width], rtol=0, atol=0)
 
 
-def test_forward_head_conditions_on_sampled_token_instead_of_argmax():
-    """The next bias must follow the callback's token, even if it is not greedy."""
-    from gllm.models.qwen38_dspark import Qwen38DSpark
-
-    model = _head_stub(5)
-    with torch.no_grad():
-        model.markov_head.markov_w1.weight[0, 0] = -2
-        model.markov_head.markov_w1.weight[2, 0] = 7
-        model.markov_head.markov_w2.weight[:2, 0] = torch.tensor([1., -1.])
-        model.confidence_head.proj.weight[0, 2] = 1
-
-    ids, logits, confidence = Qwen38DSpark.forward_head(
-        model, torch.zeros(1, 5, 2), torch.tensor([0]),
-        sample=lambda step_logits: torch.full_like(step_logits.argmax(dim=-1), 2),
-    )
-
-    # Greedy would choose token 1 first, but the callback always chooses 2.
-    expected_logits = torch.zeros(1, 5, 8)
-    expected_logits[0, :, :2] = torch.tensor([
-        [-2., 2.], [7., -7.], [7., -7.], [7., -7.], [7., -7.],
-    ])
-    assert ids.tolist() == [[0, 2, 2, 2, 2, 2]]
-    torch.testing.assert_close(logits, expected_logits, rtol=0, atol=0)
-    torch.testing.assert_close(
-        confidence, torch.tensor([[-2., 7., 7., 7., 7.]]), rtol=0, atol=0
-    )
+def test_chain_conditions_on_the_drawn_token_instead_of_argmax():
+    tokens, seen = _run_chain(
+        5, torch.zeros(1, 5, 8), 0, lambda x: torch.full_like(x.argmax(-1), 2))
+    assert tokens == [2] * 5
+    expected = torch.zeros(5, 8)
+    expected[0, :2] = torch.tensor([-2., 2.])
+    expected[1:, :2] = torch.tensor([7., -7.])
+    torch.testing.assert_close(seen, expected, rtol=0, atol=0)
 
 
 # --- GPU forward path -------------------------------------------------------
@@ -339,14 +299,6 @@ def _build_model(config, *, speculative_num_draft_tokens=None):
         torch.set_default_dtype(previous_dtype)
 
 
-def _rows(config, context_len):
-    """A ``[1, context_len, taps * hidden]`` block of target hidden states."""
-    return torch.randn(
-        1, context_len, config.target_hidden_size,
-        device="cuda", dtype=torch.bfloat16,
-    )
-
-
 @pytest.mark.parametrize("block_size", [7])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_model_proposal_width_matches_checkpoint(block_size):
@@ -366,10 +318,9 @@ def _source_for(key, shape, dtype):
 
 def _build_synthetic_checkpoint(model, config):
     '''Build the exact key set the Qwen3.8 mapping expects to read.'''
-    mapping = Qwen38DSparkMapping(model)
     weights = {}
     for path, param in model.named_parameters():
-        key = mapping.checkpoint_key(path)
+        key = path
         if key.endswith('mlp.gate_up_proj.weight'):
             half = param.shape[0] // 2
             gate_key = key.replace('gate_up_proj', 'gate_proj')
@@ -394,9 +345,8 @@ def _build_synthetic_checkpoint(model, config):
 
 def _assert_loaded_checkpoint(model, weights):
     '''Every model parameter must equal its checkpoint tensor or fused slice.'''
-    mapping = Qwen38DSparkMapping(model)
     for path, param in model.named_parameters():
-        key = mapping.checkpoint_key(path)
+        key = path
         if key.endswith('mlp.gate_up_proj.weight'):
             half = param.shape[0] // 2
             gate_key = key.replace('gate_up_proj', 'gate_proj')
@@ -445,149 +395,19 @@ def test_load_weights_round_trips_the_synthetic_checkpoint():
     assert torch.all(model._embed[0].weight == 17)
     assert torch.all(model._lm_head[0].weight == 23)
 
-# --- cache statefulness: context accumulates across draft steps -------------
 
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_forward_draft_appends_its_context_to_the_cache():
-    """One draft step grows the history by exactly the new context rows."""
-    config = _tensor_config()
-    model = _build_model(config)
-    torch.manual_seed(9)
-
-    prompt_len = 6
-    prompt = _rows(config, prompt_len)
-    new_context = _rows(config, 1)
-    anchor = torch.tensor([5], device="cuda")
-
-    cache = model.prefill(prompt, anchor)
-    assert cache.context_length() == prompt_len
-
-    model.forward_draft(
-        new_context, anchor, start_pos=prompt_len + 1, caches=cache
+def _forward_with_taps(model, data, layer_ids, hidden_states=None):
+    """Final hidden and the taps a forward wrote to a fresh sink."""
+    backbone = getattr(model, "language_model", model).model
+    weight = backbone.embed_tokens.weight
+    sink = torch.zeros(
+        data.get_tokens().shape[0], len(layer_ids) * weight.shape[1],
+        dtype=weight.dtype, device=weight.device,
     )
-
-    assert cache.context_length() == prompt_len + 1
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_two_consecutive_draft_steps_reuse_the_grown_cache():
-    """The second step builds on the first instead of replaying the prefix.
-
-    Two routes reach the same state:
-
-    * ``prefill(prompt)`` then a step for ``row_a`` and a step for ``row_b``;
-    * ``prefill(prompt ++ row_a)`` then a step for ``row_b``.
-
-    The second step's hidden states have to agree.  If the first route
-    re-projected the prefix, or handed ``row_b`` a position range that
-    overlapped ``row_a``, the two would diverge.
-    """
-    config = _tensor_config()
-    model = _build_model(config)
-    torch.manual_seed(11)
-
-    prompt_len = 6
-    prompt = _rows(config, prompt_len)
-    row_a = _rows(config, 1)
-    row_b = _rows(config, 1)
-    anchor = torch.tensor([5], device="cuda")
-
-    cache = model.prefill(prompt, anchor)
-    model.forward_draft(row_a, anchor, start_pos=prompt_len + 1, caches=cache)
-    assert cache.context_length() == prompt_len + 1
-    stepped, _ = model.forward_draft(
-        row_b, anchor, start_pos=prompt_len + 2, caches=cache
-    )
-    assert cache.context_length() == prompt_len + 2
-
-    reference_cache = model.prefill(torch.cat([prompt, row_a], dim=1), anchor)
-    assert reference_cache.context_length() == prompt_len + 1
-    one_shot, _ = model.forward_draft(
-        row_b, anchor, start_pos=prompt_len + 2, caches=reference_cache
-    )
-
-    # bf16: the two routes batch their matmuls differently, so this is a
-    # closeness check rather than bit equality.  A wrong position range moves
-    # the rotation far more than this tolerance.
-    torch.testing.assert_close(stepped, one_shot, rtol=2e-2, atol=2e-2)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_draft_noise_never_enters_the_cache():
-    """The history holds context only -- the block is attended and dropped.
-
-    SpecForge appends both halves and then ``crop(start)``s the tail back off;
-    the end state has to match that.  A leak would show up as ``noise_width``
-    extra rows, and the rows that do land have to be exactly what a prefill of
-    the same context produces.
-    """
-    config = _tensor_config()
-    model = _build_model(config)
-    torch.manual_seed(13)
-
-    prompt_len = 6
-    prompt = _rows(config, prompt_len)
-    new_row = _rows(config, 1)
-    anchor = torch.tensor([5], device="cuda")
-
-    cache = model.prefill(prompt, anchor)
-    model.forward_draft(new_row, anchor, start_pos=prompt_len + 1, caches=cache)
-
-    # The noisy block is ``noise_width`` rows wide; only context may land.
-    assert model.noise_width > 1
-    assert cache.context_length() == prompt_len + 1
-
-    expected = model.prefill(torch.cat([prompt, new_row], dim=1), anchor)
-    for got, want in zip(cache.keys, expected.keys):
-        torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
-    for got, want in zip(cache.values, expected.values):
-        torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_forward_draft_and_head_run_end_to_end():
-    """The real check: the module tree actually forwards.
-
-    Shapes carry the meaning here -- ``forward_head`` must emit
-    ``block_size + 1`` ids (anchor first) over ``block_size`` proposal
-    positions, using every row of the ``block_size``-row noisy block.
-    """
-    config = _tensor_config()
-    torch.manual_seed(7)
-    model = _build_model(config)
-
-    # The checkpoint and contract count proposals; verification adds the anchor.
-    assert model.block_size == config.block_size
-    assert model.noise_width == config.block_size
-
-    batch, prompt_len = 1, 6
-    prompt = torch.randn(
-        batch, prompt_len, config.target_hidden_size,
-        device="cuda", dtype=torch.bfloat16,
-    )
-    anchor = torch.tensor([3] * batch, device="cuda")
-
-    cache = model.prefill(prompt, anchor)
-    assert cache.context_length() == prompt_len
-
-    current = torch.randn(
-        batch, 1, config.target_hidden_size, device="cuda", dtype=torch.bfloat16
-    )
-    hidden, draft_ids = model.forward_draft(
-        current, anchor, start_pos=prompt_len + 1, caches=cache
-    )
-    assert hidden.shape == (batch, model.noise_width, config.hidden_size)
-    assert draft_ids.shape == (batch, model.noise_width)
-    assert draft_ids[0, 0].item() == 3
-    assert (draft_ids[0, 1:] == config.mask_token_id).all()
-
-    ids, logits, confidence = model.forward_head(hidden, anchor)
-    assert ids.shape == (batch, config.block_size + 1)
-    assert logits.shape == (batch, config.block_size, config.vocab_size)
-    assert confidence.shape == (batch, config.block_size)
-    assert ids[0, 0].item() == 3
-    assert not torch.isnan(hidden).any()
+    backbone.set_hidden_tap_sink(layer_ids, sink)
+    hidden = backbone(data, hidden_states)
+    backbone._tap_sink = None
+    return hidden, sink
 
 
 def _target_tap_fixture():
@@ -650,21 +470,17 @@ def test_target_taps_preserve_block_indices_order_and_owned_storage(layer_ids):
     expected = torch.cat([
         embedded + (layer_id + 1) * (layer_id + 2) / 64
         for layer_id in layer_ids
-    ], dim=-1).unsqueeze(0)
+    ], dim=-1)
 
     normal = model(data)
-    final_hidden, taps = wrapper.forward_with_hidden_taps(
-        data, target_layer_ids=layer_ids
-    )
+    final_hidden, taps = _forward_with_taps(wrapper, data, layer_ids)
     torch.testing.assert_close(final_hidden, normal, rtol=0, atol=0)
     torch.testing.assert_close(final_hidden, (embedded + 65) * 3, rtol=0, atol=0)
     torch.testing.assert_close(taps, expected, rtol=0, atol=0)
-    assert taps.shape == (1, 3, len(layer_ids) * 4)
+    assert taps.shape == (3, len(layer_ids) * 4)
 
     saved = taps.clone()
-    next_hidden, next_taps = wrapper.forward_with_hidden_taps(
-        data, embedded + 1, target_layer_ids=layer_ids
-    )
+    next_hidden, next_taps = _forward_with_taps(wrapper, data, layer_ids, embedded + 1)
     assert next_taps.data_ptr() != taps.data_ptr()
     torch.testing.assert_close(next_taps, expected + 1, rtol=0, atol=0)
     torch.testing.assert_close(next_hidden, final_hidden + 3, rtol=0, atol=0)
@@ -674,8 +490,8 @@ def test_target_taps_preserve_block_indices_order_and_owned_storage(layer_ids):
 @pytest.mark.parametrize("layer_ids", [(5, 5), (64,)])
 def test_target_taps_reject_invalid_layers_before_forward(layer_ids):
     wrapper, model, data = _target_tap_fixture()
-    with pytest.raises(ValueError, match="target_layer_ids"):
-        wrapper.forward_with_hidden_taps(data, target_layer_ids=layer_ids)
+    with pytest.raises(ValueError, match="tap layer ids"):
+        _forward_with_taps(wrapper, data, layer_ids)
     assert all(layer.calls == 0 for layer in model.layers)
 
 
@@ -686,27 +502,7 @@ def test_target_taps_reject_unsupported_parallelism_before_forward(monkeypatch, 
     wrapper, model, data = _target_tap_fixture()
     monkeypatch.setattr(qwen3_5, f"get_{dimension}_size", lambda: 2)
     with pytest.raises(ValueError, match="TP=PP=1"):
-        wrapper.forward_with_hidden_taps(data, target_layer_ids=(5,))
-    assert all(layer.calls == 0 for layer in model.layers)
-
-
-@pytest.mark.parametrize("invalid", ["empty_batch", "multimodal"])
-def test_target_taps_reject_invalid_input_before_forward(invalid):
-    wrapper, model, data = _target_tap_fixture()
-    kwargs = {}
-    if invalid == "empty_batch":
-        data.seqs = []
-    elif invalid == "multimodal_second":
-        from types import SimpleNamespace
-        data.seqs.append(SimpleNamespace(mm_contents=object()))
-    elif invalid == "multimodal":
-        data.seqs[0].mm_contents = object()
-    elif invalid == "empty":
-        data.get_tokens = lambda: torch.empty(0, dtype=torch.long)
-    else:
-        kwargs["hidden_states" if invalid == "hidden" else "residual"] = torch.zeros(4, 4)
-    with pytest.raises(ValueError):
-        wrapper.forward_with_hidden_taps(data, target_layer_ids=(5,), **kwargs)
+        _forward_with_taps(wrapper, data, (5,))
     assert all(layer.calls == 0 for layer in model.layers)
 
 
@@ -815,9 +611,7 @@ def test_target_taps_match_hf_hybrid_residual_stream():
     collected, collected_manager, collected_seq = make_input((1, 2, 3, 4))
     # Independent initial cache/state is essential: a prior forward advances GDN.
     normal = model(ordinary)
-    final_hidden, taps = model.forward_with_hidden_taps(
-        collected, target_layer_ids=(1, 0)
-    )
+    final_hidden, taps = _forward_with_taps(model, collected, (1, 0))
     output = reference(
         torch.tensor([[1, 2, 3, 4]], device="cuda"),
         use_cache=False, output_hidden_states=True, return_dict=True,
@@ -827,7 +621,7 @@ def test_target_taps_match_hf_hybrid_residual_stream():
     )
     assert torch.isfinite(taps).all() and torch.isfinite(final_hidden).all()
     # BF16 fused residual+norm and the unfused reference round differently.
-    torch.testing.assert_close(taps, expected_taps, atol=2e-3, rtol=1e-2)
+    torch.testing.assert_close(taps, expected_taps[0], atol=2e-3, rtol=1e-2)
     # Preserve the target's existing final-norm numerics exactly. Its fused
     # BF16 path already differs from the unfused HF final output at baseline;
     # selected pre-norm block features are the independent oracle above.
@@ -1000,20 +794,20 @@ def test_target_taps_packed_batch_preserves_request_rows_and_storage(lengths):
     data.get_tokens = lambda: tokens
     data.seqs = [SimpleNamespace(mm_contents=None) for _ in lengths]
     embedded = model.embed_tokens(tokens).clone()
-    hidden, taps = wrapper.forward_with_hidden_taps(data, target_layer_ids=(5, 19))
+    hidden, taps = _forward_with_taps(wrapper, data, (5, 19))
     expected = torch.cat(
         [embedded + (layer + 1) * (layer + 2) / 64 for layer in (5, 19)], dim=-1
-    ).unsqueeze(0)
+    )
     assert all(layer.calls == 1 for layer in model.layers)
     begin = 0
     for length in lengths:
         torch.testing.assert_close(
-            taps[:, begin:begin + length], expected[:, begin:begin + length], rtol=0, atol=0
+            taps[begin:begin + length], expected[begin:begin + length], rtol=0, atol=0
         )
         begin += length
     torch.testing.assert_close(hidden, (embedded + 65) * 3, rtol=0, atol=0)
     saved = taps.clone()
-    wrapper.forward_with_hidden_taps(data, embedded + 1, target_layer_ids=(19, 5))
+    _forward_with_taps(wrapper, data, (19, 5), embedded + 1)
     torch.testing.assert_close(taps, saved, rtol=0, atol=0)
 
 
@@ -1060,19 +854,17 @@ def test_target_taps_packed_batch_matches_independent_hybrid_states(batch):
     data.forward_metadata_plan.attention_metadata = [
         (seq.page_table, len(tokens)) for seq, tokens in zip(seqs, token_rows)
     ]
-    hidden, taps = model.forward_with_hidden_taps(data, target_layer_ids=(1, 0))
+    hidden, taps = _forward_with_taps(model, data, (1, 0))
     begin = 0
     for seq, tokens in zip(seqs, token_rows):
         reference_data, reference_manager, reference_seq = make_input(tokens)
-        expected_hidden, expected_taps = model.forward_with_hidden_taps(
-            reference_data, target_layer_ids=(1, 0)
-        )
+        expected_hidden, expected_taps = _forward_with_taps(model, reference_data, (1, 0))
         length = len(tokens)
         torch.testing.assert_close(
             hidden[begin:begin + length], expected_hidden, rtol=2e-2, atol=2e-2
         )
         torch.testing.assert_close(
-            taps[:, begin:begin + length], expected_taps, rtol=1e-2, atol=2e-3
+            taps[begin:begin + length], expected_taps, rtol=1e-2, atol=2e-3
         )
         for actual_bank, expected_bank in zip(
             manager.segment.k_cache + manager.segment.v_cache,
@@ -1153,23 +945,6 @@ def test_runtime_width_loads_identical_checkpoint_without_changing_config(width)
     for name in ("block_size", "noise_width"):
         with pytest.raises(AttributeError):
             setattr(model, name, 2)
-
-    if width == 7:
-        # Explicit default and omitted default must produce identical outputs,
-        # not merely matching shapes or an unchanged state_dict.
-        with torch.no_grad():
-            model._embed[0].weight.copy_(reference._embed[0].weight)
-            model._lm_head[0].weight.copy_(reference._lm_head[0].weight)
-        prompt = _rows(config, 4)
-        suffix = _rows(config, 1)
-        anchor = torch.tensor([5], device="cuda")
-        results = []
-        for draft in (reference, model):
-            cache = draft.prefill(prompt, anchor)
-            hidden, noise = draft.forward_draft(suffix, anchor, start_pos=5, caches=cache)
-            results.append((hidden, noise, *draft.forward_head(hidden, anchor)))
-        for before, after in zip(*results):
-            torch.testing.assert_close(before, after, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("count", [0, True])
