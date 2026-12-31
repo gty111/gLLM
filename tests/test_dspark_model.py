@@ -1,4 +1,4 @@
-"""Qwen3.8 DSpark config parsing and checkpoint mapping, without a GPU.
+"""DSpark config parsing and checkpoint mapping, without a GPU.
 
 The adapter's module tree needs CUDA to build (``RMSNorm`` allocates on
 ``cuda``), but two pieces are pure and can be pinned down here: the config
@@ -14,9 +14,9 @@ path that maps to a checkpoint key which does not exist.
 import pytest
 import torch
 
-from gllm.models.qwen38_dspark import (
-    Qwen38DSparkConfig,
-    Qwen38DSparkMapping,
+from gllm.models.dspark import (
+    DSparkConfig,
+    DSparkMapping,
     _spread_target_layers,
 )
 from staged_steps import install_ssm, return_pages, return_state, take_pages, take_state
@@ -88,7 +88,7 @@ def _match(rules, key):
 
 
 def test_config_reads_the_published_layout():
-    config = Qwen38DSparkConfig.from_dict(PUBLISHED_CONFIG)
+    config = DSparkConfig.from_dict(PUBLISHED_CONFIG)
 
     assert config.hidden_size == 5120
     assert config.num_attention_heads == 32
@@ -107,7 +107,7 @@ def test_config_reads_the_published_layout():
 
 def test_config_accepts_dspark_fields_at_top_level_too():
     flat = {k: v for k, v in PUBLISHED_CONFIG.items() if k != "dspark_config"}
-    config = Qwen38DSparkConfig.from_dict(flat)
+    config = DSparkConfig.from_dict(flat)
 
     assert config.target_layer_ids == (5, 19, 33, 47, 61)
     assert config.mask_token_id == 248070
@@ -120,7 +120,7 @@ def test_config_derives_taps_when_they_are_absent():
         for k, v in PUBLISHED_CONFIG.items()
         if k not in ("dspark_config", "target_layer_ids")
     }
-    config = Qwen38DSparkConfig.from_dict(flat)
+    config = DSparkConfig.from_dict(flat)
 
     # The reference ``build_target_layer_ids`` formula, which is what the
     # drafter falls back to when a config omits the explicit list.  Note this
@@ -137,7 +137,51 @@ def test_config_rejects_a_checkpoint_without_a_noise_token():
         if k not in ("dspark_config", "mask_token_id")
     }
     with pytest.raises(ValueError, match="mask_token_id"):
-        Qwen38DSparkConfig.from_dict(flat)
+        DSparkConfig.from_dict(flat)
+
+
+# A speculators checkpoint of the same structure, trimmed likewise.
+SPECULATORS_CONFIG = {
+    "architectures": ["DSparkDraftModel"],
+    "speculators_model_type": "dspark",
+    "aux_hidden_state_layer_ids": [4, 12, 20, 28, 36, 44, 52, 60],
+    "block_size": 8,
+    "draft_vocab_size": 248320,
+    "markov_head_type": "vanilla",
+    "markov_rank": 256,
+    "mask_token_id": 248077,
+    "sample_from_anchor": True,
+    "sliding_window_non_causal": False,
+    "transformer_layer_config": {
+        "head_dim": 256, "hidden_size": 5120, "intermediate_size": 17408,
+        "layer_types": ["sliding_attention"] * 4 + ["full_attention"],
+        "max_position_embeddings": 262144, "num_attention_heads": 20,
+        "num_hidden_layers": 5, "num_key_value_heads": 4, "rms_norm_eps": 1e-06,
+        "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+        "sliding_window": 2048, "vocab_size": 248320,
+    },
+}
+
+
+def test_config_reads_the_speculators_layout():
+    config = DSparkConfig.from_dict(SPECULATORS_CONFIG)
+    # Its layer ids count the embedding.
+    assert config.target_layer_ids == (3, 11, 19, 27, 35, 43, 51, 59)
+    assert (config.block_size, config.mask_token_id, config.markov_rank) == (8, 248077, 256)
+    assert (config.head_dim, config.num_attention_heads, config.vocab_size) == (256, 20, 248320)
+    assert config.sliding_windows == (2048,) * 4 + (None,) and config.causal
+    assert config.rope_theta == 1e7 and config.rope_scaling is None
+    published = DSparkConfig.from_dict(PUBLISHED_CONFIG)
+    assert published.sliding_windows == (None,) * 5 and not published.causal
+
+
+@pytest.mark.parametrize("change", [
+    {"sample_from_anchor": False}, {"draft_vocab_size": 32000},
+    {"markov_head_type": "gated"}, {"speculators_model_type": "eagle3"},
+])
+def test_config_rejects_what_the_draft_model_does_not_do(change):
+    with pytest.raises(ValueError):
+        DSparkConfig.from_dict({**SPECULATORS_CONFIG, **change})
 
 
 # module parameter fragment -> the rule that must claim it.
@@ -169,7 +213,7 @@ EXPECTED_RULES = [
 
 
 def test_weight_rules_claim_each_parameter_family():
-    rules = Qwen38DSparkMapping().weight_rules()
+    rules = DSparkMapping().weight_rules()
 
     for path, expected in EXPECTED_RULES:
         assert _match(rules, path) == expected, path
@@ -186,7 +230,7 @@ def _chain_stub(width):
     """
     from types import SimpleNamespace
 
-    from gllm.models.qwen38_dspark import Qwen38DSpark
+    from gllm.models.dspark import DSparkDraftModel
 
     markov_w1 = torch.nn.Embedding(8, 1, device="cpu", dtype=torch.float32)
     markov_w2 = torch.nn.Linear(1, 8, bias=False, device="cpu", dtype=torch.float32)
@@ -197,13 +241,13 @@ def _chain_stub(width):
         markov_w2.weight[:2, 0] = torch.tensor([1., -1.])
     stub = SimpleNamespace(
         block_size=width, markov_head=SimpleNamespace(markov_w1=markov_w1, markov_w2=markov_w2))
-    stub.markov_bias = lambda previous: Qwen38DSpark.markov_bias(stub, previous)
+    stub.markov_bias = lambda previous: DSparkDraftModel.markov_bias(stub, previous)
     return stub
 
 
 def _run_chain(width, logits, anchor, choose):
     """The proposals, and the biased logits each was picked from."""
-    from gllm.models.qwen38_dspark import Qwen38DSpark
+    from gllm.models.dspark import DSparkDraftModel
 
     seen = []
 
@@ -211,7 +255,7 @@ def _run_chain(width, logits, anchor, choose):
         seen.append(step_logits.clone())
         return choose(step_logits)
 
-    tokens = Qwen38DSpark.chain_proposals(
+    tokens = DSparkDraftModel.chain_proposals(
         _chain_stub(width), logits, torch.tensor([anchor]), pick)
     return tokens[0].tolist(), torch.stack(seen, dim=1)[0]
 
@@ -250,7 +294,7 @@ def test_chain_conditions_on_the_drawn_token_instead_of_argmax():
 
 def _tensor_config():
     """A tiny stand-in with the same *structure* as the published config."""
-    return Qwen38DSparkConfig(
+    return DSparkConfig(
         hidden_size=64,
         num_attention_heads=4,
         num_key_value_heads=2,
@@ -281,7 +325,7 @@ def _build_model(config, *, speculative_num_draft_tokens=None):
         ParallelLMHead,
         VocabParallelEmbedding,
     )
-    from gllm.models.qwen38_dspark import Qwen38DSpark
+    from gllm.models.dspark import DSparkDraftModel
 
     previous_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
@@ -293,7 +337,7 @@ def _build_model(config, *, speculative_num_draft_tokens=None):
         with torch.no_grad():
             embed.weight.normal_(0, 0.02)
             lm_head.weight.normal_(0, 0.02)
-        return Qwen38DSpark(
+        return DSparkDraftModel(
             config, embed=embed, lm_head=lm_head, speculative_num_draft_tokens=speculative_num_draft_tokens
         )
     finally:
@@ -923,14 +967,14 @@ def test_dspark_backend_reserves_the_shared_verify_window(decodes, width):
 @pytest.mark.parametrize("width", [0, True])
 def test_runtime_width_rejected_before_module_allocation(monkeypatch, width):
     from dataclasses import replace
-    from gllm.models import qwen38_dspark as module
+    from gllm.models import dspark as module
 
     def forbidden(*args, **kwargs):
         pytest.fail("invalid width reached a CUDA module constructor")
 
     monkeypatch.setattr(module, "ReplicatedLinear", forbidden)
     with pytest.raises(ValueError, match="speculative_num_draft_tokens"):
-        module.Qwen38DSpark(
+        module.DSparkDraftModel(
             replace(_tensor_config(), block_size=7),
             embed=torch.nn.Identity(), speculative_num_draft_tokens=width,
         )

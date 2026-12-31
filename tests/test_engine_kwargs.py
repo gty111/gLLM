@@ -65,7 +65,23 @@ def test_explicit_backend_resolves_head_construction(backend, enabled, layers, e
     values.update(speculative_backend=backend, mtp_enabled=enabled)
     config = EngineConfig(**values)
     assert config.resolve_mtp_enabled("Qwen3_5ForConditionalGeneration", layers) is expected
-    assert config.resolve_num_draft_tokens(backend) == {"none": 0, "mtp": 3, "dspark": 7}[backend]
+    if backend != "dspark":
+        assert config.resolve_num_draft_tokens(backend) == {"none": 0, "mtp": 3}[backend]
+
+
+def test_a_dspark_checkpoint_bounds_the_draft_tokens(tmp_path):
+    import json
+    from test_dspark_model import SPECULATORS_CONFIG
+
+    (tmp_path / "config.json").write_text(json.dumps(SPECULATORS_CONFIG))
+    for count, drafts in ((None, 8), (3, 3)):
+        config = EngineConfig("/tmp/target", speculative_backend="dspark", dspark_model_path=str(tmp_path),
+                              speculative_num_draft_tokens=count)
+        assert config.resolve_num_draft_tokens("dspark") == drafts
+    config = EngineConfig("/tmp/target", speculative_backend="dspark", dspark_model_path=str(tmp_path),
+                              speculative_num_draft_tokens=9)
+    with pytest.raises(ValueError, match="at most 8"):
+        config.resolve_num_draft_tokens("dspark")
 
 
 @pytest.mark.parametrize("architecture,layers,k", [
@@ -114,9 +130,10 @@ def test_runtime_width_explicit_mtp_count_requires_compatible_checkpoint(backend
         config.resolve_mtp_enabled(architecture, layers)
 
 
-@pytest.mark.parametrize("backend,count,width", [("mtp", None, 4), ("mtp", 7, 8), ("dspark", None, 8), ("none", None, 1)])
-def test_the_step_budget_covers_one_verify_window(backend, count, width):
-    config = EngineConfig("/tmp/target", speculative_num_draft_tokens=count)
-    config.validate_speculative_token_budget(width, backend)
-    with pytest.raises(ValueError, match=f"{width}-row {backend} verify window"):
-        config.validate_speculative_token_budget(width - 1, backend)
+@pytest.mark.parametrize("drafts", [3, 7])
+def test_the_step_budget_covers_one_verify_window(drafts):
+    config = EngineConfig("/tmp/target")
+    config.validate_speculative_token_budget(drafts + 1, drafts)
+    config.validate_speculative_token_budget(1, 0)
+    with pytest.raises(ValueError, match=f"{drafts + 1}-row verify window"):
+        config.validate_speculative_token_budget(drafts, drafts)

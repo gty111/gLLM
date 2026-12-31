@@ -1,28 +1,28 @@
-"""Qwen3.8 DSpark draft model: a standalone DFlash backbone plus DSpark heads.
+"""DSpark draft models: a block of Qwen3-style layers plus a Markov head.
 
-The published drafter (``RadixArk/Qwen3.8-27B-DSpark``) is a *standalone*
-DSpark checkpoint rather than a ``mtp.*`` appendix to its target, so nothing
-here borrows a parent model's rule table. Its checkpoint keys are already the
-names its module tree exposes, without a ``model.`` prefix.
+One definition covers every checkpoint of this structure, whatever target it
+was trained for: SpecForge's (``RadixArk/Qwen3.8-27B-DSpark``) and
+speculators' (``RedHatAI/*-speculator.dspark``) name the same tensors and
+differ in how ``config.json`` spells them (:class:`DSparkConfig`).
 
-Two details of this drafter are easy to get subtly wrong:
+Two details are easy to get subtly wrong:
 
 * **The draft block is dual-source.**  ``q`` comes from the noisy block alone
   while ``k``/``v`` come from ``cat([target context, noisy block])``, so a
   fused ``qkv_proj`` cannot express it and the projections stay separate.
-* **``block_size`` counts proposals.**  Each noisy row predicts one next
-  token, including the row whose input is the anchor.  Verification consumes the anchor plus those
-  proposals, so its width is one larger than the noisy block.
-The context K/V lives in extra layers of the target's paged cache: rows are
-written once, by :meth:`Qwen38DSpark.write_context_kv`, and the noisy block is
-attended against them and dropped. The checkpoint's confidence head is unused.
+* **Every noisy row proposes the token after it**, including the first, whose
+  input is the anchor. Verification consumes the anchor plus the proposals, so
+  its width is one larger than the noisy block.
 
-Reference: SpecForge's ``specforge/modeling/draft/{dflash,dspark}.py``, the code
-that trained this checkpoint.
+The context K/V lives in extra layers of the target's paged cache: rows are
+written once, by :meth:`DSparkDraftModel.write_context_kv`, and the noisy
+block is attended against them and dropped. A confidence head is not used.
 """
 
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -62,14 +62,8 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class Qwen38DSparkConfig:
-    """The slice of the checkpoint's ``config.json`` this adapter reads.
-
-    Only fields the drafter cannot infer are carried.  The DSpark-specific ones
-    (``block_size`` / ``target_layer_ids`` / ``mask_token_id`` / ``markov_rank``)
-    are mirrored both at the top level and inside a ``dspark_config`` block;
-    :meth:`from_dict` prefers the nested block and falls back to the top level.
-    """
+class DSparkConfig:
+    """What the draft model needs of a checkpoint's ``config.json``."""
 
     hidden_size: int
     num_attention_heads: int
@@ -79,13 +73,19 @@ class Qwen38DSparkConfig:
     num_hidden_layers: int
     rms_norm_eps: float
     vocab_size: int
+    # The most tokens one block proposes.
     block_size: int
+    # Zero-based target layers whose output the draft reads.
     target_layer_ids: tuple[int, ...]
     mask_token_id: int
     markov_rank: int
     rope_theta: float
     max_position_embeddings: int
     rope_scaling: dict[str, Any] | None = None
+    # Per layer, how many tokens up to its own a row attends; ``None``: all.
+    sliding_windows: tuple[int | None, ...] = ()
+    # Whether a noisy row attends only the ones before it.
+    causal: bool = False
 
     @property
     def target_hidden_size(self) -> int:
@@ -93,57 +93,81 @@ class Qwen38DSparkConfig:
         return len(self.target_layer_ids) * self.hidden_size
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "Qwen38DSparkConfig":
-        """Read the published ``config.json`` layout.
+    def load(cls, path: str) -> "DSparkConfig":
+        with open(os.path.join(path, "config.json"), encoding="utf-8") as stream:
+            return cls.from_dict(json.load(stream))
 
-        The nested DSpark block is the authoritative copy of the drafter fields,
-        but it is absent from some derived configs, so every lookup falls back
-        to the top level.
-        """
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "DSparkConfig":
+        if raw.get("speculators_model_type") is not None:
+            return cls._from_speculators(raw)
+        # SpecForge mirrors the draft's fields in a nested block, which some
+        # derived configs lack.
         dspark = raw.get("dspark_config") or raw.get("dflash_config") or {}
-
-        def pick(name: str, default: Any = None) -> Any:
-            if name in dspark:
-                return dspark[name]
-            return raw.get(name, default)
-
-        target_layer_ids = pick("target_layer_ids")
-        if target_layer_ids is None:
-            num_target_layers = raw.get("num_target_layers")
-            if num_target_layers is None:
+        fields = {**raw, **dspark}
+        layer_ids = fields.get("target_layer_ids")
+        if layer_ids is None:
+            if raw.get("num_target_layers") is None:
                 raise ValueError(
-                    "Qwen3.8 DSpark config needs target_layer_ids or "
-                    "num_target_layers to know which target taps to read"
-                )
-            target_layer_ids = _spread_target_layers(
-                num_target_layers, raw["num_hidden_layers"]
-            )
+                    "a DSpark config needs target_layer_ids or num_target_layers to "
+                    "know which target layers to read")
+            layer_ids = _spread_target_layers(raw["num_target_layers"], raw["num_hidden_layers"])
+        return cls._build(
+            raw, fields, layer_ids, block_size=raw["block_size"], causal=False,
+            rope_scaling=raw.get("rope_scaling"), rope_theta=raw.get("rope_theta", 10000.0))
 
-        mask_token_id = pick("mask_token_id")
-        if mask_token_id is None:
-            raise ValueError(
-                "Qwen3.8 DSpark config needs mask_token_id: it is the noise "
-                "token the draft block is filled with"
-            )
+    @classmethod
+    def _from_speculators(cls, raw: dict[str, Any]) -> "DSparkConfig":
+        if raw["speculators_model_type"] != "dspark":
+            raise ValueError(f"not a DSpark checkpoint: {raw['speculators_model_type']!r}")
+        layers = raw["transformer_layer_config"]
+        rope = layers.get("rope_parameters") or {}
+        scaled = rope.get("rope_type", "default") != "default"
+        # Its layer ids count the embedding as 0. Without ``sample_from_anchor``
+        # the anchor row proposes nothing.
+        if not raw.get("sample_from_anchor", False):
+            raise ValueError("DSpark checkpoints without sample_from_anchor are not supported")
+        return cls._build(
+            layers, raw, [i - 1 for i in raw["aux_hidden_state_layer_ids"]],
+            block_size=raw["block_size"], causal=not raw.get("sliding_window_non_causal", True),
+            rope_scaling=rope if scaled else None,
+            rope_theta=rope.get("rope_theta", layers.get("rope_theta", 10000.0)))
 
+    @classmethod
+    def _build(cls, layers, fields, layer_ids, *, block_size, causal, rope_scaling, rope_theta):
+        """``layers`` describes the decoder layers, ``fields`` the draft."""
+        if fields.get("mask_token_id") is None:
+            raise ValueError("a DSpark config needs mask_token_id, the token noisy rows embed")
+        if fields.get("markov_head_type", "vanilla") != "vanilla":
+            raise ValueError(f"unsupported DSpark markov head {fields['markov_head_type']!r}")
+        vocab = layers["vocab_size"]
+        if (fields.get("draft_vocab_size") or vocab) != vocab:
+            raise ValueError("DSpark checkpoints with a pruned vocabulary are not supported")
+        if rope_scaling and rope_scaling.get("rope_type", rope_scaling.get("type")) != "yarn":
+            raise ValueError(f"unsupported DSpark rope scaling {rope_scaling}")
+        count = layers["num_hidden_layers"]
+        kinds = layers.get("layer_types") or ["full_attention"] * count
+        window = layers.get("sliding_window")
+        if "sliding_attention" in kinds and not window:
+            raise ValueError("DSpark sliding attention needs a sliding_window")
         return cls(
-            hidden_size=raw["hidden_size"],
-            num_attention_heads=raw["num_attention_heads"],
-            num_key_value_heads=raw["num_key_value_heads"],
-            head_dim=raw.get(
-                "head_dim", raw["hidden_size"] // raw["num_attention_heads"]
-            ),
-            intermediate_size=raw["intermediate_size"],
-            num_hidden_layers=raw["num_hidden_layers"],
-            rms_norm_eps=raw["rms_norm_eps"],
-            vocab_size=raw["vocab_size"],
-            block_size=raw["block_size"],
-            target_layer_ids=tuple(int(i) for i in target_layer_ids),
-            mask_token_id=int(mask_token_id),
-            markov_rank=int(pick("markov_rank", 0)),
-            rope_theta=float(raw.get("rope_theta", 10000.0)),
-            max_position_embeddings=int(raw.get("max_position_embeddings", 8192)),
-            rope_scaling=raw.get("rope_scaling"),
+            hidden_size=layers["hidden_size"],
+            num_attention_heads=layers["num_attention_heads"],
+            num_key_value_heads=layers["num_key_value_heads"],
+            head_dim=layers.get("head_dim") or layers["hidden_size"] // layers["num_attention_heads"],
+            intermediate_size=layers["intermediate_size"],
+            num_hidden_layers=count,
+            rms_norm_eps=layers["rms_norm_eps"],
+            vocab_size=vocab,
+            block_size=int(block_size),
+            target_layer_ids=tuple(int(i) for i in layer_ids),
+            mask_token_id=int(fields["mask_token_id"]),
+            markov_rank=int(fields.get("markov_rank", 0)),
+            rope_theta=float(rope_theta),
+            max_position_embeddings=int(layers.get("max_position_embeddings", 8192)),
+            rope_scaling=rope_scaling,
+            sliding_windows=tuple(window if k == "sliding_attention" else None for k in kinds),
+            causal=causal,
         )
 
 
@@ -164,13 +188,13 @@ def _spread_target_layers(num_target_layers: int, num_draft_layers: int) -> list
     ]
 
 
-class Qwen38DSparkTapProjection(ReplicatedLinear):
+class DSparkTapProjection(ReplicatedLinear):
     """The columns of the checkpoint's ``fc`` for the taps of one pipeline
     stage, ``layer_ids`` (possibly none). The stages' outputs, and under TP
     the ranks', sum to the projected context.
     """
 
-    def __init__(self, config: Qwen38DSparkConfig, layer_ids: tuple[int, ...]) -> None:
+    def __init__(self, config: DSparkConfig, layer_ids: tuple[int, ...]) -> None:
         super().__init__(len(layer_ids) * config.hidden_size, config.hidden_size, bias=False)
         self.layer_ids = layer_ids
         self._columns = [config.target_layer_ids.index(i) for i in layer_ids]
@@ -184,7 +208,7 @@ class Qwen38DSparkTapProjection(ReplicatedLinear):
                 weight[:, column * hidden:(column + 1) * hidden])
 
 
-class Qwen38DSparkMarkovHead(nn.Module):
+class DSparkMarkovHead(nn.Module):
     """Low-rank previous-token logit bias (SpecForge ``VanillaMarkovHead``).
 
     ``markov_w2`` is stored ``[vocab, rank]`` in the checkpoint, i.e. a
@@ -198,7 +222,7 @@ class Qwen38DSparkMarkovHead(nn.Module):
         self.markov_w2 = ParallelLMHead(vocab_size, markov_rank)
 
 
-class Qwen38DSparkAttention(nn.Module):
+class DSparkAttention(nn.Module):
     """Dual-source GQA: ``q`` from the draft block, ``k``/``v`` from context too.
 
     Mirrors SpecForge's ``Qwen3DFlashAttention._compute_qkv``: the keys are
@@ -207,9 +231,10 @@ class Qwen38DSparkAttention(nn.Module):
     context-plus-draft position range.
     """
 
-    def __init__(self, config: Qwen38DSparkConfig) -> None:
+    def __init__(self, config: DSparkConfig, window: int | None = None) -> None:
         super().__init__()
-        tp_size = _tp_size()
+        self.window, self.causal = window, config.causal
+        tp_size = get_tp_size()
         if config.num_attention_heads % tp_size:
             raise ValueError(
                 f"num_attention_heads ({config.num_attention_heads}) must be "
@@ -295,6 +320,14 @@ class Qwen38DSparkAttention(nn.Module):
         noise_k = _repeat_kv(k_noise, self.num_key_value_groups)
         noise_v = _repeat_kv(v_noise, self.num_key_value_groups)
         scores = torch.matmul(q.float(), noise_k.float().transpose(-1, -2)) * self.scaling
+        if self.causal:
+            scores = scores.masked_fill(
+                torch.ones(query_len, query_len, dtype=torch.bool, device=q.device).triu(1),
+                float("-inf"))
+        # A window ends at the row's own token, and holds the whole block.
+        first = None
+        if self.window is not None:
+            first = (noise_positions.view(-1) + 1 - self.window).clamp_(min=0).to(torch.int32)
         noise_output = torch.matmul(scores.softmax(-1), noise_v.float()).to(q.dtype)
         rows = batch * query_len
         query = q.transpose(1, 2).reshape(rows, self.num_heads, self.head_dim).contiguous()
@@ -308,7 +341,7 @@ class Qwen38DSparkAttention(nn.Module):
         decode_attention_fwd(
             query, cached_k, cached_v, history_output, history_lse,
             block_rows, seq_lens_rows, scratch, num_splits, self.scaling,
-            cached_k.shape[1],
+            cached_k.shape[1], first,
         )
         merged = torch.empty_like(history_output)
         merge_attn_states(
@@ -319,12 +352,12 @@ class Qwen38DSparkAttention(nn.Module):
         return self.o_proj(merged.view(batch, query_len, -1))
 
 
-class Qwen38DSparkDecoderLayer(nn.Module):
+class DSparkDecoderLayer(nn.Module):
     """Pre-norm residual block: dual-source attention then a SwiGLU MLP."""
 
-    def __init__(self, config: Qwen38DSparkConfig) -> None:
+    def __init__(self, config: DSparkConfig, window: int | None = None) -> None:
         super().__init__()
-        self.self_attn = Qwen38DSparkAttention(config)
+        self.self_attn = DSparkAttention(config, window)
         self.mlp = Qwen2MLP(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -342,12 +375,12 @@ class Qwen38DSparkDecoderLayer(nn.Module):
         return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
 
 
-class Qwen38DSpark(nn.Module):
-    """The Qwen3.8 draft network over the target's paged K/V."""
+class DSparkDraftModel(nn.Module):
+    """A DSpark draft network over the target's paged K/V."""
 
     def __init__(
         self,
-        config: Qwen38DSparkConfig,
+        config: DSparkConfig,
         *,
         embed: nn.Module,
         lm_head: nn.Module | None = None,
@@ -374,15 +407,15 @@ class Qwen38DSpark(nn.Module):
         self._embed = [embed]
         self._lm_head = [lm_head]
 
-        self.fc = Qwen38DSparkTapProjection(
+        self.fc = DSparkTapProjection(
             config, config.target_layer_ids if tap_layer_ids is None else tap_layer_ids)
         self.hidden_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.layers = nn.ModuleList(
-            Qwen38DSparkDecoderLayer(config)
-            for _ in range(config.num_hidden_layers)
+            DSparkDecoderLayer(config, window)
+            for window in config.sliding_windows or (None,) * config.num_hidden_layers
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.markov_head = Qwen38DSparkMarkovHead(
+        self.markov_head = DSparkMarkovHead(
             config.vocab_size, config.markov_rank
         )
         self.rotary_emb = _build_rope(config)
@@ -508,7 +541,7 @@ class Qwen38DSpark(nn.Module):
     @torch.no_grad()
     def load_weights(self, weights) -> None:
         """Load the standalone draft checkpoint through the shared mapping."""
-        mapping = Qwen38DSparkMapping(self)
+        mapping = DSparkMapping(self)
         run_weight_loader(
             self,
             weights,
@@ -519,13 +552,7 @@ class Qwen38DSpark(nn.Module):
         )
 
 
-def _tp_size() -> int:
-    from gllm.distributed.parallel_state import get_tp_size
-
-    return get_tp_size()
-
-
-def _rope_cache_length(config: Qwen38DSparkConfig) -> int:
+def _rope_cache_length(config: DSparkConfig) -> int:
     """Pre-scaling length to hand YaRN so its cache spans the serving window.
 
     ``YaRNScalingRotaryEmbedding`` builds ``max_position_embeddings *
@@ -546,7 +573,7 @@ def _rope_cache_length(config: Qwen38DSparkConfig) -> int:
     return max(int(config.max_position_embeddings / max(factor, 1.0)), 1)
 
 
-def _build_rope(config: Qwen38DSparkConfig) -> YaRNScalingRotaryEmbedding:
+def _build_rope(config: DSparkConfig) -> YaRNScalingRotaryEmbedding:
     """Qwen's generic YaRN: one ``mscale`` term, no DeepSeek ratio form."""
     scaling = config.rope_scaling or {}
     return YaRNScalingRotaryEmbedding(
@@ -613,7 +640,7 @@ def _repeat_kv(x: torch.Tensor, groups: int) -> torch.Tensor:
     return x.repeat_interleave(groups, dim=1)
 
 
-class Qwen38DSparkMapping:
+class DSparkMapping:
     """How the drafter's standalone ``model.safetensors`` is sharded.
 
     Its keys are the module paths. ``q_proj`` / ``k_proj`` / ``v_proj`` stay
@@ -690,7 +717,7 @@ def _h_markov_vocab_shard(ctx: LoadContext, key: str, param: Any) -> None:
     )
 
 __all__ = [
-    "Qwen38DSpark",
-    "Qwen38DSparkConfig",
-    "Qwen38DSparkMapping",
+    "DSparkDraftModel",
+    "DSparkConfig",
+    "DSparkMapping",
 ]

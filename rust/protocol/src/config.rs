@@ -9,9 +9,6 @@ use clap::{ArgAction, CommandFactory as _, Parser, ValueEnum};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-/// Proposals of the one supported DSpark checkpoint.
-const DSPARK_MAX_DRAFT_TOKENS: u32 = 7;
-
 /// `auto`, or forced on or off; `null`, `true` or `false` in JSON.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Switch {
@@ -201,7 +198,7 @@ pub struct EngineConfig {
     /// Choose the drafter; by default `--mtp-enabled` decides.
     #[arg(long, value_parser = ["none", "mtp", "dspark"], help_heading = "Speculative decoding")]
     pub speculative_backend: Option<String>,
-    /// Draft tokens per step. Default: 3 for MTP, 7 (the most) for DSpark.
+    /// Draft tokens per step. Default: 3 for MTP, the checkpoint's block for DSpark.
     #[arg(long, value_parser = positive(), help_heading = "Speculative decoding")]
     pub speculative_num_draft_tokens: Option<u32>,
     /// Local DSpark checkpoint directory.
@@ -338,11 +335,8 @@ impl EngineConfig {
             return ensure(self.dspark_model_path.is_none(), "--dspark-model-path requires --speculative-backend dspark");
         }
         ensure(self.dspark_model_path.as_deref().is_some_and(|p| !p.is_empty()), "DSpark requires --dspark-model-path")?;
-        let drafts = self.speculative_num_draft_tokens.unwrap_or(DSPARK_MAX_DRAFT_TOKENS);
-        ensure(
-            drafts <= DSPARK_MAX_DRAFT_TOKENS,
-            "DSpark's --speculative-num-draft-tokens must be within the checkpoint range [1, 7]",
-        )?;
+        // Without a count the worker takes the checkpoint's and checks it.
+        let drafts = self.speculative_num_draft_tokens.unwrap_or(1);
         ensure(self.maxp > drafts, "DSpark requires --maxp to cover one verify window (the draft tokens and one more)")
     }
 }
@@ -446,9 +440,8 @@ mod tests {
             parse(&format!("{dspark} {ok}")).unwrap();
         }
         for (bad, message) in [
-            ("--maxp 7", "--maxp"),
+            ("--maxp 7 --speculative-num-draft-tokens 7", "--maxp"),
             ("--maxp 1 --speculative-num-draft-tokens 1", "--maxp"),
-            ("--speculative-num-draft-tokens 8", "checkpoint range"),
         ] {
             assert!(parse(&format!("{dspark} {bad}")).unwrap_err().contains(message), "{bad}");
         }

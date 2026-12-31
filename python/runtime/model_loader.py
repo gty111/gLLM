@@ -1,5 +1,4 @@
 import glob
-import json
 import logging
 import os
 from typing import Dict, Tuple
@@ -39,25 +38,24 @@ def load_dspark_draft(
 
     The last stage gets the draft model, borrowing the target's vocabulary;
     the others only the ``fc`` columns that project their taps
-    (``Qwen38DSparkTapProjection``). Target FP8 weights are independent of
+    (``DSparkTapProjection``). Target FP8 weights are independent of
     activation/cache precision. Only the BF16 embedding/head and FP32
     temporal/BF16 conv configuration are required here; no second tokenizer,
     embedding, or LM head is constructed.
     """
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
-    from gllm.models.qwen38_dspark import (
-        Qwen38DSpark, Qwen38DSparkConfig, Qwen38DSparkTapProjection,
+    from gllm.models.dspark import (
+        DSparkDraftModel, DSparkConfig, DSparkTapProjection,
     )
 
     text = getattr(target, "language_model", target)
     if not isinstance(text, Qwen3_5ForCausalLM):
         raise ValueError("DSpark requires a Qwen3.5 text target")
-    with open(os.path.join(path, "config.json"), encoding="utf-8") as stream:
-        config = Qwen38DSparkConfig.from_dict(json.load(stream))
+    config = DSparkConfig.load(path)
     backbone = text.model
     layer_ids = config.target_layer_ids
     if (
-        config.block_size != 7 or config.hidden_size != text.config.hidden_size
+        config.block_size < 1 or config.hidden_size != text.config.hidden_size
         or config.vocab_size != text.config.vocab_size
         or not 0 <= config.mask_token_id < config.vocab_size
         or not layer_ids or len(set(layer_ids)) != len(layer_ids)
@@ -87,16 +85,20 @@ def load_dspark_draft(
         weights = open_checkpoint(path)
         if weights is None:
             raise FileNotFoundError("DSpark directory contains no safetensors weights")
+        own = [k for k in ("embed_tokens.weight", "lm_head.weight") if k in weights]
+        if own:
+            weights.close()
+            raise ValueError(f"DSpark drafts share the target's vocabulary, not their own {own}")
     taps = tuple(i for i in layer_ids if backbone.start_layer <= i < backbone.end_layer)
     previous_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
         if not is_last_pp_rank():
-            fc = Qwen38DSparkTapProjection(config, taps)
+            fc = DSparkTapProjection(config, taps)
             if weights is not None:
                 fc.load_columns(weights["fc.weight"])
             return fc
-        draft = Qwen38DSpark(
+        draft = DSparkDraftModel(
             config, embed=embed, lm_head=head, speculative_num_draft_tokens=count,
             tap_layer_ids=taps,
         ).eval()

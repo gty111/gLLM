@@ -13,7 +13,7 @@ handling as MTP.
 gllm-frontend --model-path Qwen/Qwen3.8-27B -- \
     --speculative-backend dspark \
     --dspark-model-path /path/to/Qwen3.8-27B-DSpark \
-    [--speculative-num-draft-tokens K]   # 1..7, default 7
+    [--speculative-num-draft-tokens K]   # at most the checkpoint's block, the default
 ```
 
 * Works with `--tp`, `--pp` and `--dp`; `--pp` needs CUDA graphs, as MTP does.
@@ -90,7 +90,19 @@ speedup keeps growing while concurrency-16 throughput holds, whereas MTP's
 speedup flattens at `k = 5` and its concurrency-16 throughput drops at
 `k = 7` (the verify window grows with `k`).
 
+## Checkpoints
+
+`models/dspark.py` covers draft models made of Qwen3-style layers and a
+vanilla Markov head, in the config layouts of SpecForge
+(`RadixArk/Qwen3.8-27B-DSpark`) and speculators
+(`RedHatAI/Qwen3.8-27B-speculator.dspark-preview`), with full or sliding-window
+attention. Nothing in it depends on the target.
+
 ## Limitations
 
-* Only the Qwen3.8 DSpark checkpoint layout is supported
-  (`models/qwen38_dspark.py`).
+* The target is a Qwen3.5-architecture model (Qwen3.5, Qwen3.8), the only one
+  that exports its hidden states, and its K/V must take as many bytes per token
+  and layer as the draft's.
+* The draft shares the target's vocabulary, embedding and LM head, and proposes
+  from the anchor (`sample_from_anchor`).
+* Batches with logprobs requests decode without speculation, as with MTP.

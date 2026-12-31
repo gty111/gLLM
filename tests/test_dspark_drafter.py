@@ -8,21 +8,21 @@ import torch
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
-def _tensor_config():
-    from gllm.models.qwen38_dspark import Qwen38DSparkConfig
+def _tensor_config(**changes):
+    from gllm.models.dspark import DSparkConfig
 
-    return Qwen38DSparkConfig(
+    return DSparkConfig(
         hidden_size=64, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
         intermediate_size=128, num_hidden_layers=2, rms_norm_eps=1e-6, vocab_size=128,
         block_size=5, target_layer_ids=(0, 1), mask_token_id=127, markov_rank=8,
-        rope_theta=10000.0, max_position_embeddings=64, rope_scaling=None,
+        rope_theta=10000.0, max_position_embeddings=64, rope_scaling=None, **changes,
     )
 
 
 def _build_model(config):
     """Build on CUDA in BF16, with random stand-ins for the target vocab."""
     from gllm.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
-    from gllm.models.qwen38_dspark import Qwen38DSpark
+    from gllm.models.dspark import DSparkDraftModel
 
     previous = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
@@ -32,7 +32,7 @@ def _build_model(config):
         with torch.no_grad():
             embed.weight.normal_(0, 0.02)
             lm_head.weight.normal_(0, 0.02)
-        model = Qwen38DSpark(config, embed=embed, lm_head=lm_head)
+        model = DSparkDraftModel(config, embed=embed, lm_head=lm_head)
         with torch.no_grad():
             for param in model.parameters():
                 param.normal_(0, 0.05)
@@ -41,9 +41,9 @@ def _build_model(config):
         torch.set_default_dtype(previous)
 
 
-def _setup(context_lens, page_size=16, base_layer=3):
+def _setup(context_lens, page_size=16, base_layer=3, **changes):
     torch.manual_seed(0)
-    config = _tensor_config()
+    config = _tensor_config(**changes)
     draft = _build_model(config)
     width = draft.noise_width
     # Target geometry: 1 head x (2 * 16) dims = the draft's 2 heads x 16 dims.
@@ -65,12 +65,13 @@ def _setup(context_lens, page_size=16, base_layer=3):
 
 
 @requires_cuda
-def test_paged_drafter_matches_dense_reference():
+@pytest.mark.parametrize("changes", [{}, dict(causal=True, sliding_windows=(13, None))])
+def test_paged_drafter_matches_dense_reference(changes):
     from dspark_reference import dense_noise_hidden, greedy_chain
 
     context_lens = [37, 20]
     page_size = 16
-    config, draft, segment, tables = _setup(context_lens, page_size)
+    config, draft, segment, tables = _setup(context_lens, page_size, **changes)
     views = draft.kv_layer_views(segment, base_layer=3)
     taps = [torch.randn(n, config.target_hidden_size, device="cuda", dtype=torch.bfloat16)
             for n in context_lens]
@@ -283,7 +284,7 @@ def test_graph_replays_refresh_tap_sink_and_draft_kv():
 def test_pipeline_stages_sum_to_the_projected_taps():
     """Each stage projects its own taps, in any split, and adds the ones
     before it."""
-    from gllm.models.qwen38_dspark import Qwen38DSparkTapProjection
+    from gllm.models.dspark import DSparkTapProjection
     from gllm.speculative.dspark_drafter import TargetTaps
 
     config = _tensor_config()
@@ -292,7 +293,7 @@ def test_pipeline_stages_sum_to_the_projected_taps():
     for split in ([(0, 1)], [(0,), (1,)], [(), (0, 1)], [(1,), (), (0,)]):
         received = None
         for layer_ids in split:
-            fc = Qwen38DSparkTapProjection(config, layer_ids)
+            fc = DSparkTapProjection(config, layer_ids)
             fc.load_columns(whole)
             sink = torch.cat([taps[:, i * hidden:(i + 1) * hidden] for i in layer_ids]
                              or [taps[:, :0]], dim=1)

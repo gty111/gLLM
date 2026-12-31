@@ -83,7 +83,7 @@ class DSparkDrafter(Drafter):
         return self.draft.propose(anchors, context_lens, block_table, self.kv_views)
 
     def propose_with(self, anchors, context_lens, block_table, pick) -> torch.Tensor:
-        """Proposals drawn by ``pick`` (see ``Qwen38DSpark.chain_proposals``).
+        """Proposals drawn by ``pick`` (see ``DSparkDraftModel.chain_proposals``).
 
         Used for sampled requests: ``pick`` applies the request's sampling
         transform, records the proposal distribution ``q`` for rejection

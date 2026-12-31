@@ -41,6 +41,7 @@ def _fwd_grouped_kernel_stage1(
     sm_scale,
     Req_to_tokens,
     B_Seqlen,
+    B_Seqstart,
     Att_Out,
     stride_req_to_tokens_b,
     stride_qbs,
@@ -65,6 +66,7 @@ def _fwd_grouped_kernel_stage1(
     PAGE_SIZE: tl.constexpr,
     Lk: tl.constexpr,
     Lv: tl.constexpr,
+    HAS_START: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
@@ -84,6 +86,7 @@ def _fwd_grouped_kernel_stage1(
     mask_d = offs_d < Lk
     mask_dv = offs_dv < Lv
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
+    seq_start = tl.load(B_Seqstart + cur_batch) if HAS_START else 0
 
     offs_q = cur_batch * stride_qbs + cur_head[:, None] * stride_qh + offs_d[None, :]
     q = tl.load(Q + offs_q, mask=(mask_h[:, None]) & (mask_d[None, :]), other=0.0)
@@ -98,8 +101,8 @@ def _fwd_grouped_kernel_stage1(
             Q + off_qpe, mask=(mask_h[:, None]) & (mask_dpe[None, :]), other=0.0
         )
 
-    kv_len_per_split = tl.cdiv(cur_batch_seq_len, NUM_KV_SPLITS)
-    split_kv_start = kv_len_per_split * split_kv_id
+    kv_len_per_split = tl.cdiv(cur_batch_seq_len - seq_start, NUM_KV_SPLITS)
+    split_kv_start = seq_start + kv_len_per_split * split_kv_id
     split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
     e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
@@ -202,6 +205,7 @@ def _fwd_kernel_stage2(
     o,
     lse,
     B_Seqlen,
+    B_Seqstart,
     stride_mid_ob,
     stride_mid_oh,
     stride_mid_os,
@@ -211,11 +215,13 @@ def _fwd_kernel_stage2(
     NUM_KV_SPLITS: tl.constexpr,
     BLOCK_DV: tl.constexpr,
     Lv: tl.constexpr,
+    HAS_START: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
 
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
+    seq_start = tl.load(B_Seqstart + cur_batch) if HAS_START else 0
 
     offs_d = tl.arange(0, BLOCK_DV)
     mask_d = offs_d < Lv
@@ -228,8 +234,8 @@ def _fwd_kernel_stage2(
     offs_logic = cur_batch * stride_mid_ob + cur_head * stride_mid_oh + Lv
 
     for split_kv_id in range(0, NUM_KV_SPLITS):
-        kv_len_per_split = tl.cdiv(cur_batch_seq_len, NUM_KV_SPLITS)
-        split_kv_start = kv_len_per_split * split_kv_id
+        kv_len_per_split = tl.cdiv(cur_batch_seq_len - seq_start, NUM_KV_SPLITS)
+        split_kv_start = seq_start + kv_len_per_split * split_kv_id
         split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
         if split_kv_end > split_kv_start:
@@ -271,10 +277,13 @@ def decode_attention_fwd(
     num_kv_splits,
     sm_scale,
     page_size=1,
+    b_seq_start=None,
 ):
     """Attention of ``q`` [batch, heads, dim] over caches laid out as
     (..., page, kv heads, dim). ``attn_logits`` [batch, heads, splits, dim + 1]
-    holds each split's partial output and log-sum-exp between the two stages."""
+    holds each split's partial output and log-sum-exp between the two stages.
+    Row ``i`` attends its tokens ``[b_seq_start[i], b_seq_len[i])``, which must not
+    be empty; from the first one without ``b_seq_start``."""
     assert num_kv_splits == attn_logits.shape[2]
     batch, head_num = q.shape[:2]
     Lk, Lv = k_buffer.shape[-1], v_buffer.shape[-1]
@@ -295,6 +304,7 @@ def decode_attention_fwd(
         sm_scale,
         req_to_token,
         b_seq_len,
+        b_seq_len if b_seq_start is None else b_seq_start,
         attn_logits,
         req_to_token.stride(0),
         q.stride(0),
@@ -321,12 +331,14 @@ def decode_attention_fwd(
         num_stages=2,
         Lk=Lk,
         Lv=Lv,
+        HAS_START=b_seq_start is not None,
     )
     _fwd_kernel_stage2[(batch, head_num)](
         attn_logits,
         o,
         lse,
         b_seq_len,
+        b_seq_len if b_seq_start is None else b_seq_start,
         attn_logits.stride(0),
         attn_logits.stride(1),
         attn_logits.stride(2),
@@ -336,6 +348,7 @@ def decode_attention_fwd(
         NUM_KV_SPLITS=num_kv_splits,
         BLOCK_DV=BLOCK_DV,
         Lv=Lv,
+        HAS_START=b_seq_start is not None,
         num_warps=4,
         num_stages=2,
     )

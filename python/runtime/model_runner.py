@@ -301,9 +301,7 @@ class ModelRunner(
                 )
 
         self.config.validate_speculative_token_budget(
-            self.max_num_batched_tokens,
-            "dspark" if self.dspark_enabled else "mtp" if resolved_mtp_enabled else "none",
-        )
+            self.max_num_batched_tokens, self.speculative_num_draft_tokens)
 
     @cached_property
     def tokenizer(self):

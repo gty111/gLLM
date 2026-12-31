@@ -1,4 +1,4 @@
-"""Dense reference of the Qwen3.8 DSpark draft, for one request.
+"""Dense reference of the DSpark draft, for one request.
 
 The engine keeps the context K/V in the target's paged cache and attends the
 noise block with a history pass plus a merge. Here the whole context is
@@ -7,7 +7,7 @@ projected afresh and history and noise go through one attention call.
 
 import torch
 
-from gllm.models.qwen38_dspark import _repeat_kv, _rotate
+from gllm.models.dspark import _repeat_kv, _rotate
 
 
 def _attend(attn, hidden, context, rotary):
@@ -18,9 +18,16 @@ def _attend(attn, hidden, context, rotary):
     q = _rotate(attn.q_norm(q).transpose(1, 2), rotary, positions[start:])
     k, v = attn._project_kv(torch.cat([context, hidden], dim=1))
     k = _rotate(k, rotary, positions)
+    rows = torch.arange(start, start + width, device=hidden.device)[:, None]
+    columns = torch.arange(start + width, device=hidden.device)
+    mask = torch.ones(width, start + width, dtype=torch.bool, device=hidden.device)
+    if attn.causal:
+        mask &= columns <= rows
+    if attn.window is not None:
+        mask &= columns > rows - attn.window
     out = torch.nn.functional.scaled_dot_product_attention(
         q, _repeat_kv(k, attn.num_key_value_groups), _repeat_kv(v, attn.num_key_value_groups),
-        scale=attn.scaling,
+        attn_mask=mask, scale=attn.scaling,
     )
     return attn.o_proj(out.transpose(1, 2).reshape(1, width, -1))
 

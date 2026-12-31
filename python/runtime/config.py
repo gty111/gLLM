@@ -38,18 +38,27 @@ class EngineConfig:
         return self.nnodes == 1 and not self.skip_visual
 
     def resolve_num_draft_tokens(self, backend: str) -> int:
-        """Draft tokens per step of the backend in use (``none``: 0)."""
+        """Draft tokens per step of the backend in use (``none``: 0). A DSpark
+        checkpoint proposes a block of its own size at most."""
         if backend == "none":
             return 0
-        return self.speculative_num_draft_tokens or {"mtp": 3, "dspark": 7}[backend]
+        if backend != "dspark":
+            return self.speculative_num_draft_tokens or 3
+        from gllm.models.dspark import DSparkConfig
 
-    def validate_speculative_token_budget(self, token_budget: int, backend: str) -> None:
+        block = DSparkConfig.load(self.dspark_model_path).block_size
+        count = self.speculative_num_draft_tokens or block
+        if count > block:
+            raise ValueError(f"the DSpark checkpoint proposes at most {block} tokens, not {count}")
+        return count
+
+    def validate_speculative_token_budget(self, token_budget: int, drafts: int) -> None:
         """Speculation runs only when the decode batch's verify windows fit the
         step budget, so the budget the runner settled on must cover one."""
-        width = self.resolve_num_draft_tokens(backend) + 1
-        if token_budget < width:
+        width = drafts + 1
+        if drafts and token_budget < width:
             raise ValueError(f"the step's token budget ({token_budget}) must cover one {width}-row "
-                             f"{backend} verify window")
+                             "verify window")
 
     def resolve_mtp_enabled(self, architecture: str, nextn_layers: int) -> bool:
         """Whether to build the checkpoint's MTP head."""
