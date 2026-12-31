@@ -390,6 +390,26 @@ def propagate_serving_config(
                 setattr(sub, field, getattr(config, field))
 
 
+def _fill_dummy_weights(model: torch.nn.Module) -> None:
+    """Small random values, the same in every run. Memory as it was allocated
+    holds anything, and the packed FP8 kernels fault on a scale that is not a
+    power of two."""
+    generator = torch.Generator("cuda").manual_seed(0)
+    for name, param in model.named_parameters():
+        data = param.data
+        if "scale" in name and data.is_floating_point():
+            data.fill_(2.0**-7)
+        elif not data.is_floating_point():
+            data.random_(2, generator=generator)  # expert ids among them
+        elif data.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            # By rows: a stack of experts takes twice its size as BF16.
+            for rows in data.split(max(1, len(data) // 64)):
+                rows.copy_(torch.empty(rows.shape, dtype=torch.bfloat16, device=rows.device)
+                           .normal_(std=0.02 * 2**7, generator=generator))
+        else:
+            data.normal_(std=0.02, generator=generator)
+
+
 def _arch_capabilities(architecture: str) -> Dict[str, bool]:
     """Capability flags for an architecture; all-False for unknown names.
 
@@ -681,6 +701,8 @@ class ModelLoader:
             # Every parameter has its values: drop the blocks they came from.
             if isinstance(self.weights, LazySafetensors):
                 self.weights.close()
+        else:
+            _fill_dummy_weights(model)
 
         # Backend-specific weight layouts are materialized only after every
         # checkpoint tensor has reached its final parameter. Unsupported
