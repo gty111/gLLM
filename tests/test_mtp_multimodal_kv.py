@@ -34,7 +34,7 @@ def test_shifted_visual_span(make_mm_runner, start, end):
     seq = image_seq()
     mask, features = install_visual(runner, seq)
     seq.computed_token_num, seq.to_compute_token_num = start, end - start
-    runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
+    runner.mm_prepare([seq], **staged([seq], runner=runner))
     visual = runner._mtp_prefill_visual
     assert visual.ready and visual.tokens == end - start
     full = weight[torch.tensor(seq.token_ids)].clone()
@@ -56,7 +56,7 @@ def test_shifted_visual_waits_for_a_disaggregated_lookahead_row(make_mm_runner):
     # Item 1 (positions 5-6) has no rows yet: the core bounds prefill at 5.
     runner.prefill_limits[seq.seq_id] = 5
     seq.computed_token_num, seq.to_compute_token_num = 3, 2
-    runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
+    runner.mm_prepare([seq], **staged([seq], runner=runner))
     assert not runner._mtp_prefill_visual.ready
 
 
@@ -71,7 +71,7 @@ def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
     decode = Request(1, [1, 2, 3], [], output_len=8)
     decode.prompt_len = decode.computed_token_num = 2
     decode.to_compute_token_num = 1
-    runner.mm_prepare_inputs([decode, media], **staged([decode, media], 1, runner=runner))
+    runner.mm_prepare([decode, media], **staged([decode, media], 1, runner=runner))
     # Batch positions: the media row starts after the decode token.
     data = SimpleNamespace(tokens_cpu=torch.zeros(3, dtype=torch.long))
     indices, values = runner._mtp_shifted_visual_inputs(data)

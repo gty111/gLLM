@@ -6,12 +6,12 @@ Method bodies here were moved verbatim out of ``gllm.runtime.model_runner``;
 original meaning.
 """
 
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
 
-from gllm.distributed.parallel_state import get_tp_size, is_first_pp_rank
+from gllm.distributed.parallel_state import get_tp_size
 from gllm.multimodal.common import media_row_width, profile_images
 from gllm.multimodal.paged_rows import MM_EMBED, PagedRows, embed_layout, rows_per_page
 from gllm.runtime.core_plan import MASK_MEDIA, MASK_STRAY, MM_MISSING, MM_MTP, MM_STRAY, MM_WAITING
@@ -28,6 +28,15 @@ class MtpVisual(NamedTuple):
     tokens: int
     indices: torch.Tensor
     rows: Optional[torch.Tensor]
+
+
+class MmStep(NamedTuple):
+    """What a prepared step embeds: its ``tokens``, those of prompts from
+    ``first_prompt`` on, and their ``media`` rows (``None`` without any)."""
+
+    first_prompt: int
+    tokens: int
+    media: Optional[object]
 
 
 def _leaf_rows(embeddings):
@@ -131,48 +140,46 @@ class MmMixin:
             getattr(self.model, "mtp", None), "supports_visual_inputs", False)
 
     @torch.inference_mode()
-    def _mm_prepare_cpu(
-        self, seqs: List[Request], *, num_decodes: int, rows,
-    ) -> Dict:
-        """CPU phase of :meth:`mm_prepare_inputs`.
+    def mm_prepare(self, seqs: List[Request], *, num_decodes: int, rows) -> Optional[torch.Tensor]:
+        """Get a staged step's media ready: encode the items its plan names
+        into their slots, and leave :meth:`mm_embeddings` what to read.
+        Returns the step's ``[3, N]`` rotary positions, or ``None`` when they
+        follow from the plain ones.
 
         ``rows`` (:class:`~gllm.runtime.input_data.StagedRows`) describes
         each row as staged and its leading ``num_decodes`` rows are decode
         (or verify) rows: a request's record need not follow its progress.
-
         The engine core describes what the prefill rows embed (``rows.mm``,
         :class:`~gllm.runtime.core_plan.MmRows`): the placeholder mask of
         their tokens, the slots holding each placeholder's media row (written
-        by the plan's encodes, run first in :meth:`_mm_prepare_gpu`, or
-        earlier by a disaggregated encoder), the MTP head's shifted media
-        and, with mrope, every row's positions; for a staged step all of
-        it already sits on the device. Decode rows only contribute a token
-        count: their embedding rows are re-written in one fused call by
-        :meth:`OverlapModelRunner._fixup_vl_decode_embeddings`.
+        by the plan's encodes, now or earlier, or by a disaggregated
+        encoder), and the MTP head's shifted media.
         """
-        if num_decodes is not None and not 0 <= num_decodes < len(rows.qsl):
+        if not 0 <= num_decodes < len(rows.qsl):
             raise ValueError("decode partition is outside the current batch")
         # Encoded once, by the step whose plan named them.
         encodes, self._mm_encodes = self._mm_encodes, []
-        num_decode_tokens = int(rows.qsl[num_decodes])
-        mm = rows.mm
-        ids = rows.ids if rows.dev_ids is None else rows.dev_ids
-        ctx = {"encodes": encodes, "ids": ids[num_decode_tokens:int(rows.qsl[-1])],
-               "mm": mm, "mrope_positions": None, "num_decode_tokens": num_decode_tokens}
+        # Forward-stream-owned, consumed by the MTP KV refresh before the
+        # next step is prepared.
+        self._mtp_prefill_visual = None
+        mm, tokens = rows.mm, int(rows.qsl[-1])
+        step = self.input_data.mm_step = MmStep(int(rows.qsl[num_decodes]), tokens, mm)
         if mm is None:
             if encodes or any(seq.has_media for seq in seqs[num_decodes:]):
                 raise RuntimeError("media prefill rows without the plan's media rows")
-            if self.uses_mrope:
-                # The forward embeds every token from its id and derives
-                # the positions on the device.
-                ctx.update(encodes=[], num_text_tokens=int(rows.qsl[-1]))
-            return ctx
+            return None
         if mm.flags & MM_MISSING:
             raise RuntimeError("media rows without slots")
-        if self.uses_mrope:
-            # Qwen-VL's ``[3, N]`` positions; Kimi keeps plain positions.
-            ctx["mrope_positions"] = rows.positions
-        return ctx
+        for call in encodes:
+            self._mm_encode(call)
+        if mm.flags & MM_MTP and tokens > step.first_prompt:
+            shifted = self._mm_rows(mm.mtp_slot, mm.mtp_off) if len(mm.mtp_slot) else None
+            self._mtp_prefill_visual = MtpVisual(
+                ready=not mm.flags & MM_WAITING, tokens=tokens,
+                indices=torch.as_tensor(mm.mtp_idx).to(self._mm_pool.device, non_blocking=True),
+                rows=None if shifted is None else shifted[:, :self.hidden_size])
+        # Qwen-VL's three-axis positions; Kimi keeps plain ones.
+        return rows.positions if self.uses_mrope else None
 
     def mm_mrope_spec(self) -> Optional[Tuple[int, float, bool]]:
         """``(spatial_merge_size, tokens_per_second, per_frame_video)`` the
@@ -215,121 +222,40 @@ class MmMixin:
             self._mm_store_rows(embedding, slots, rows)
 
     @torch.inference_mode()
-    def _mm_prepare_gpu(self, ctx: Dict) -> Optional[torch.Tensor]:
-        """GPU phase of :meth:`mm_prepare_inputs`.
-
-        Encodes the media items the plan named into their slots, then embeds
-        every prefill token in one call, merging the media rows read in
-        place from their slots, and produces a single ``input_embeddings``
-        tensor laid out as ``[decode_rows, prefill_rows]``. Decode rows are
-        an uninitialized placeholder; they will be overwritten by
-        :meth:`OverlapModelRunner._fixup_vl_decode_embeddings` on the forward
-        stream right before the model runs.
+    def mm_embeddings(self) -> Optional[torch.Tensor]:
+        """The input embeddings of the prepared step, media rows merged in;
+        ``None`` when the model can embed the token ids itself. Runs right
+        before the forward, once the tokens of steps in flight are resolved.
         """
-        device = self.input_hidden_states.device
-        # Forward-stream-owned, consumed by the MTP KV refresh before the
-        # next GPU prep.
-        self._mtp_prefill_visual = None
-        for call in ctx["encodes"]:
-            self._mm_encode(call)
-        num_decode_tokens = ctx["num_decode_tokens"]
-        # Leading tokens the forward embeds from their ids: the decode rows,
-        # or every row of a step without media.
-        num_text_tokens = ctx.get("num_text_tokens")
-        self._vl_text_tokens = (num_text_tokens or num_decode_tokens, num_decode_tokens)
-        if num_text_tokens is not None:
-            if not num_text_tokens:
-                return None
-            # Overwritten by ``_fixup_vl_decode_embeddings`` before the
-            # forward reads it.
-            return torch.empty((num_text_tokens, self.hidden_size), device=device,
-                               dtype=self.input_hidden_states.dtype)
-        ids = ctx["ids"].to(device, non_blocking=True)
-        if not ids.shape[0]:
-            # Decode rows only.
-            return torch.empty((num_decode_tokens, self.hidden_size), device=device,
-                               dtype=self.input_hidden_states.dtype) if num_decode_tokens else None
-        mm = ctx["mm"]
-        visual = None
+        step = self.input_data.mm_step
+        if step is None or (step.media is None and step.first_prompt == step.tokens):
+            return None
+        first, mm = step.first_prompt, step.media
+        ids = self.input_data.tokens[:step.tokens]
+        visual = mask = None
         if mm is None:
-            # A step without media: text rows only.
-            mask = torch.isin(ids, self._mm_placeholder_ids())
-            ids = ids.masked_fill(mask, 0)
-            mask = torch.zeros_like(mask)
+            # A prompt's token that names a placeholder embeds as id 0.
+            stray = torch.isin(ids, self._mm_placeholder_ids())
+            stray[:first] = False
+            ids = ids.masked_fill(stray, 0)
         else:
-            byte = torch.as_tensor(mm.mask).to(device, non_blocking=True)
+            byte = torch.as_tensor(mm.mask).to(ids.device, non_blocking=True)
+            byte = torch.nn.functional.pad(byte, (first, 0))
             mask = (byte & MASK_MEDIA).bool()
             if mm.flags & MM_STRAY:
                 ids = ids.masked_fill((byte & MASK_STRAY).bool(), 0)
             if len(mm.slot):
+                # Read in place from their slots.
                 visual = (self._mm_rows(mm.slot, mm.off)[:],)
-            if mm.flags & MM_MTP:
-                rows = self._mm_rows(mm.mtp_slot, mm.mtp_off) if len(mm.mtp_slot) else None
-                self._mtp_prefill_visual = MtpVisual(
-                    ready=not mm.flags & MM_WAITING,
-                    tokens=num_decode_tokens + ids.shape[0],
-                    indices=torch.as_tensor(mm.mtp_idx).to(device, non_blocking=True),
-                    rows=None if rows is None else rows[:, :self.hidden_size])
-        embed_result = self.model.embed_input_ids(ids, visual, mask)
-        if isinstance(embed_result, tuple):
-            embedding, deepstack = embed_result
-        else:
-            embedding, deepstack = embed_result, None
-        if deepstack is not None and hasattr(self.model, "_set_deepstack_input_embeds"):
-            # The residual of each prefill token lands at its batch row;
-            # decode rows have none (their visual residuals are in the KV
-            # cache already). ``_clear_deepstack_input_embeds`` after the
-            # previous forward only zeroed that batch's rows.
-            self.model._clear_deepstack_input_embeds(num_decode_tokens + embedding.shape[0])
-            self.model._set_deepstack_input_embeds(deepstack, offset=num_decode_tokens)
-        if not num_decode_tokens:
-            return embedding
-        # Placeholder rows; ``_fixup_vl_decode_embeddings`` re-embeds these
-        # token positions in one fused launch on the forward stream.
-        placeholder = torch.empty((num_decode_tokens, self.hidden_size), device=device,
-                                  dtype=self.input_hidden_states.dtype)
-        return torch.cat((placeholder, embedding))
+        embeddings = self.model.embed_input_ids(ids, visual, mask)
+        if isinstance(embeddings, tuple):
+            embeddings, deepstack = embeddings
+            if deepstack is not None:
+                self.model._set_deepstack_input_embeds(deepstack)
+        return embeddings
 
     def _mm_rows(self, slot, off) -> PagedRows:
         """Media rows read in place from their slots."""
         device = self._mm_pool.device
         return PagedRows(self._mm_pool, torch.as_tensor(slot).to(device, non_blocking=True),
                          torch.as_tensor(off).to(device, non_blocking=True))
-
-    @torch.inference_mode()
-    def mm_prepare_inputs(
-        self, seqs: List[Request], *, num_decodes: int, rows,
-    ):
-        """Prepare embeddings and positions using the caller-owned partition."""
-        ctx = self._mm_prepare_cpu(seqs, num_decodes=num_decodes, rows=rows)
-        input_embeddings = self._mm_prepare_gpu(ctx)
-        return input_embeddings, ctx["mrope_positions"]
-
-    def _fixup_vl_decode_embeddings(self) -> None:
-        """Embed the leading text tokens into ``input_hidden_states``.
-
-        ``_mm_prepare_gpu`` inserts an ``torch.empty()`` placeholder for the
-        decode rows of every VL batch (every row of a batch without media)
-        and relies on this method to overwrite those rows with the real text
-        embeddings *before* the model forward reads them. Prompt tokens that
-        name a media placeholder embed as id 0, as the multimodal pass
-        embeds text. Both the no-overlap base path (:meth:`forward`) and the
-        overlap path (:meth:`OverlapModelRunner.run_batch_async`) must call
-        this; otherwise the model consumes uninitialized memory for every
-        decode token and silently produces garbage from the first decode
-        step onward.
-        """
-        num_tokens, num_decode_tokens = getattr(self, "_vl_text_tokens", (0, 0))
-        if (
-            self.use_mm
-            and is_first_pp_rank()
-            and self.input_data.embedding_size > 0
-            and num_tokens > 0
-        ):
-            ids = self.input_data.tokens[:num_tokens]
-            if num_tokens > num_decode_tokens:
-                ids = ids.clone()
-                prompt = ids[num_decode_tokens:]
-                prompt.masked_fill_(torch.isin(prompt, self._mm_placeholder_ids()), 0)
-            self.input_hidden_states[:num_tokens] = (
-                self.model.language_model.model.embed_tokens(ids))

@@ -196,8 +196,8 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
 
     def _receive_inputs(self) -> int:
         """Complete the staged input on the device: the tokens of steps still
-        in flight, the activations of the stage before this one, and the
-        embeddings of media. Returns the step's token count."""
+        in flight and the activations of the stage before this one. Returns
+        the step's token count."""
         tokens_cpu = self.input_data.tokens_cpu
         num_tokens = tokens_cpu.shape[0]
         if is_last_pp_rank():
@@ -221,9 +221,6 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         if not is_first_pp_rank():
             self._recv_activations(num_tokens)
 
-        # The VL re-embed of the leading text tokens.
-        if self.use_mm:
-            self._fixup_vl_decode_embeddings()
         return num_tokens
 
     def _recv_activations(self, num_tokens: int) -> None:

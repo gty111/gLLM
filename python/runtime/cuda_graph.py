@@ -339,19 +339,14 @@ class CudaGraphMixin:
         """Return explicit model inputs for a piecewise forward.
 
         Piecewise capture starts immediately after token embedding so every
-        graph bucket has a single ``[bucket, hidden]`` input address. VL input
-        preparation already materializes the exact embeddings in the shared
-        runner buffer. Text-only models use their common ``embed_input_ids``
-        API here; embedding remains eager because its row count is dynamic and
-        it is a negligible fraction of prefill execution.
+        graph bucket has a single ``[bucket, hidden]`` input address. It stays
+        eager because its row count is dynamic and it is a negligible fraction
+        of prefill execution.
         """
         num_tokens = int(num_tokens)
-        embedding_size = int(self.input_data.embedding_size)
-        if embedding_size:
-            if embedding_size != num_tokens:
-                return None
-            self._fixup_vl_decode_embeddings()
-            return self.input_hidden_states[:num_tokens]
+        hidden_states = self.mm_embeddings() if self.use_mm else None
+        if hidden_states is not None:
+            return hidden_states
 
         embed = getattr(self.model, "embed_input_ids", None)
         if embed is None:

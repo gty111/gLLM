@@ -35,10 +35,12 @@ def _make_mm_runner(uses_mrope, tuple_output):
     runner._mm_rows_per_slot = 2
     runner._mm_encodes, runner.plan_reads = [], {}
     runner.max_num_batched_tokens = 1 << 20
+    runner.input_data = SimpleNamespace(tokens=None, mm_step=None)
     weight = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4)
     calls = []
 
-    def embed(ids, media, mask):
+    def embed(ids, media=None, mask=None):
+        mask = torch.zeros_like(ids, dtype=torch.bool) if mask is None else mask
         calls.append(ids.clone())
         value = torch.nn.functional.embedding(ids.masked_fill(mask, 0), weight)
         deepstack = None
@@ -53,6 +55,7 @@ def _make_mm_runner(uses_mrope, tuple_output):
     runner.model = SimpleNamespace(
         get_mm_placeholder_token_ids=lambda: [126, 127],
         embed_input_ids=embed,
+        _set_deepstack_input_embeds=lambda rows: None,
         config=SimpleNamespace(
             image_token_id=126, video_token_id=127,
             vision_config=SimpleNamespace(spatial_merge_size=1, tokens_per_second=1.0)),

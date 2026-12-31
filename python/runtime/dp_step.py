@@ -162,8 +162,6 @@ class DpStepMixin:
                 self.prepare_input()
             if not is_first_pp_rank():
                 self._recv_activations(own.tokens)
-            elif self.use_mm:
-                self._fixup_vl_decode_embeddings()
             self._run_dp_target(own.tokens, plan)
             if not is_last_pp_rank():
                 self._pass_activations(own.tokens)

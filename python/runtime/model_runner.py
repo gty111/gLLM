@@ -714,15 +714,9 @@ class ModelRunner(
         return (torch.cuda.max_memory_allocated() - allocated,
                 torch.cuda.max_memory_reserved() - reserved)
 
-    def prepare_input_embeddings(self, hidden_states=None):
-        if hidden_states is not None:
-            assert is_first_pp_rank()
-            self.input_hidden_states[: hidden_states.shape[0]] = hidden_states
-            self.input_data.embedding_size = hidden_states.shape[0]
-
     def prepare_input(self) -> None:
         """Write the step staged in ``input_data`` to its device buffers and
-        embed its media, all in the current stream's order.
+        encode its media, all in the current stream's order.
 
         The buffers are shared with the previous step, whose forward must
         precede this on the stream; no other synchronization is needed, and
@@ -731,7 +725,7 @@ class ModelRunner(
         self.input_data.copy_to_input_buffer()
         if self.use_mm and is_first_pp_rank():
             # Verify rows embed and position like decode rows.
-            input_embeddings, mrope_positions = self.mm_prepare_inputs(
+            mrope_positions = self.mm_prepare(
                 self.input_data.seqs, num_decodes=self.input_data.num_decode_rows(),
                 rows=self.input_data.staged_rows(),
             )
@@ -739,7 +733,6 @@ class ModelRunner(
             # the Qwen-VL family overrides them with 3-D mrope.
             if self.uses_mrope:
                 self.input_data.set_mrope_position(mrope_positions)
-            self.prepare_input_embeddings(input_embeddings)
         elif self.uses_mrope:
             # A later pipeline stage embeds nothing, but its layers rotate by
             # the same positions, and its graphs read them from the buffer.
@@ -823,17 +816,7 @@ class ModelRunner(
         self._prepare_attention_metadata(self.input_data)
         num_cal_tokens = self.input_data.tokens_cpu.shape[0]
         if is_first_pp_rank() and self.use_mm:
-            # See ``_fixup_vl_decode_embeddings`` for why this is required
-            # without overlap scheduling.
-            self._fixup_vl_decode_embeddings()
-            output = self.model(
-                self.input_data,
-                (
-                    self.input_hidden_states[: self.input_data.embedding_size]
-                    if self.input_data.embedding_size > 0
-                    else None
-                ),
-            )
+            output = self.model(self.input_data, self.mm_embeddings())
         elif is_first_pp_rank():
             output = self.model(self.input_data)
         else:

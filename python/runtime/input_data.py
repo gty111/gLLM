@@ -40,8 +40,7 @@ class StagedRows(NamedTuple):
     request's multimodal rotary offset; for a multimodal step whose
     prefill rows the engine core described, what they embed
     (:class:`~gllm.runtime.core_plan.MmRows`) and, with mrope, every row's
-    ``[3, tokens]`` positions; for a staged step, the input ids on the
-    device."""
+    ``[3, tokens]`` positions."""
 
     ctx: np.ndarray
     qlen: np.ndarray
@@ -52,7 +51,6 @@ class StagedRows(NamedTuple):
     delta: np.ndarray
     mm: Optional[object] = None
     positions: Optional[torch.Tensor] = None
-    dev_ids: Optional[torch.Tensor] = None
 
     def span(self, i: int):
         """Row ``i``'s ``(start, end, ids)``."""
@@ -349,8 +347,7 @@ class InputData:
         return StagedRows(self.row_ctx_cpu, self.row_qlen_cpu, self.tokens_cpu,
                           self.query_start_loc_cpu, self.row_samples_cpu, self.row_next_cpu,
                           self.row_meta_cpu[:, RowField.DELTA], self.row_mm,
-                          getattr(self.staged_dev, "mrope", None),
-                          getattr(self.staged_dev, "ids", None))
+                          getattr(self.staged_dev, "mrope", None))
 
     def num_decode_rows(self) -> int:
         """Leading rows whose prompt is computed (decode or verify rows)."""
@@ -526,7 +523,7 @@ class InputData:
         """Install the sole description of the current buffers."""
         self.forward_metadata_plan = plan
         self.seqs = seqs
-        self.embedding_size = 0
+        self.mm_step = None  # set when the step's media are prepared
         self.num_mtp_verify_rows = plan.num_mtp_verify_rows
         self.is_mtp_verify = 0 < plan.num_mtp_verify_rows == plan.batch_size
         self.max_query_len = plan.max_query_len

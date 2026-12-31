@@ -192,43 +192,19 @@ class Qwen3VLForConditionalGeneration(QwenVLForConditionalGeneration):
             for idx in range(self.deepstack_num_level)
         }
 
-    def _set_deepstack_input_embeds(
-        self,
-        deepstack_input_embeds: torch.Tensor,
-        offset: int = 0,
-    ) -> None:
-        """Write a chunk of deepstack residuals into the per-batch buffer.
-
-        ``deepstack_input_embeds`` is ``[L, N, hidden]`` and is copied into
-        rows ``[offset : offset + N]`` of the buffer (one row per token
-        in the *final batch layout*, i.e. ``hidden_states.size(0)``).
-
-        With prefix caching + chunked prefill, a single forward batch can
-        contain ``[decode_rows ‖ seq1_chunk ‖ seq2_chunk ‖ ...]`` where
-        each prefill seq only contributes the un-cached tail of its
-        prompt. The deepstack buffer must mirror that layout exactly,
-        otherwise rows produced by the embed-time vision merger get added
-        to the wrong tokens at every ``deepstack_visual_indexes`` layer
-        and the LM output degrades (silently — embed_tokens still
-        works, but the residual stream picks up bogus per-token visual
-        deltas). The caller (model runner) is responsible for zeroing
-        positions that no chunk will write to (decode rows, text-only
-        prefill chunks); see ``_clear_deepstack_input_embeds``.
-        """
+    def _set_deepstack_input_embeds(self, deepstack_input_embeds: torch.Tensor) -> None:
+        """Write a batch's deepstack residuals, ``[L, N, hidden]`` with a row
+        per token (zero without media), into the buffers the forward reads."""
         if not getattr(self, "deepstack_input_embeds", None):
             return
-
         num_tokens = deepstack_input_embeds.size(1)
-        end = offset + num_tokens
         # The buffer keeps its address: captured graphs read it in place.
-        if end > self.deepstack_input_embeds[0].size(0):
+        if num_tokens > self.deepstack_input_embeds[0].size(0):
             raise RuntimeError(
-                f"deepstack rows {offset}:{end} exceed the "
+                f"{num_tokens} deepstack rows exceed the "
                 f"{self.deepstack_input_embeds[0].size(0)}-row buffer")
         for idx in range(self.deepstack_num_level):
-            self.deepstack_input_embeds[idx][offset:end].copy_(
-                deepstack_input_embeds[idx]
-            )
+            self.deepstack_input_embeds[idx][:num_tokens].copy_(deepstack_input_embeds[idx])
 
     def _clear_deepstack_input_embeds(self, num_tokens: int) -> None:
         if not getattr(self, "deepstack_input_embeds", None):
@@ -293,10 +269,8 @@ class Qwen3VLForConditionalGeneration(QwenVLForConditionalGeneration):
         including when a prefix-cache hit starts partway through an image.
 
         Return the residual instead of eagerly writing the shared model
-        buffer: the caller places it at the offset matching this sequence's
-        rows in the combined decode + prefill batch via
-        :meth:`_set_deepstack_input_embeds`. Chunks without visual rows and
-        non-deepstack models return ``None`` here.
+        buffer: the caller passes it to :meth:`_set_deepstack_input_embeds`.
+        Batches without visual rows and non-deepstack models return ``None``.
         """
         inputs_embeds = self._embed_text(input_ids, is_multimodal)
         if not multimodal_embeddings:
