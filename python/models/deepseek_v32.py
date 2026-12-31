@@ -189,8 +189,8 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
     correctness oracle used to validate the sparse path.
     """
 
-    def __init__(self, layer_id: int, config):
-        super().__init__(layer_id, config)
+    def __init__(self, layer_id: int, config, settings):
+        super().__init__(layer_id, config, settings)
         self.indexer = DeepseekV32Indexer(config)
 
     @torch.no_grad()
@@ -493,7 +493,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
                 # BATCHED paged selector (one kernel over all seqs+positions)
                 # instead of the per-seq Python-loop prefill selector -- the
                 # latter's nd x 61-layer launches/syncs are the verify hot spot.
-                is_mtp_verify = getattr(input_data, "is_mtp_verify", False)
+                is_mtp_verify = input_data.is_mtp_verify
                 if is_mtp_verify:
                     sel_prefill = self._select_topk_verify_fp8
                 else:
@@ -522,13 +522,12 @@ class DeepseekV32DecoderLayer(DeepseekV2DecoderLayer):
 
     The base ``__init__`` builds the (identical) MLP/MoE + norms and a
     ``DeepseekV2MLAAttention``; we replace ``self_attn`` with the V3.2 variant
-    that adds the indexer + sparse selection. V3.2 is always MLA
-    (``config.use_mla`` forced True), so ``self_attn`` is always the MLA path.
+    that adds the indexer + sparse selection. V3.2 is always MLA.
     """
 
-    def __init__(self, layer_id: int, config):
-        super().__init__(layer_id, config)
-        self.self_attn = DeepseekV32MLAAttention(layer_id, config)
+    def __init__(self, layer_id: int, config, settings):
+        super().__init__(layer_id, config, settings)
+        self.self_attn = DeepseekV32MLAAttention(layer_id, config, settings)
 
 
 class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
@@ -549,15 +548,15 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
     # The runner prepares the DSA layers' shared per-forward layout.
     sparse_attention_backend = DSA_BACKEND
 
-    def __init__(self, config):
+    def __init__(self, config, settings):
         super().__init__(
             config,
+            settings,
             model_type=partial(
                 DeepseekV2Model, decoder_layer_type=DeepseekV32DecoderLayer
             ),
         )
         attn = self.model.layers[0].self_attn
-        # V3.2 is always MLA (loader forces config.use_mla=True).
         self.head_dim = attn.kv_lora_rank + attn.qk_rope_head_dim
         # Surface the DSA indexer key-cache head dim so the ModelRunner sizes a
         # parallel paged index cache in the MemoryManager (see Segment).
@@ -569,19 +568,13 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
         self.qk_rope_head_dim = config.qk_rope_head_dim
 
         # Optional MTP (Multi-Token Prediction) head for speculative decoding.
-        # Built only when requested (env flag for now; a proper CLI arg later),
-        # and only on the last PP rank (where the base lm_head / final hidden
+        # Built only when requested, and only on the last PP rank (where the base lm_head / final hidden
         # live). The head is layer ``num_hidden_layers`` (61 for V3.2).
         self.mtp = None
-        num_nextn = getattr(config, "num_nextn_predict_layers", 0) or 0
-        # ``mtp_enabled`` is resolved by ModelRunner (auto-detect from nextn
-        # layers unless explicitly set) and stamped onto the config. Build the
-        # MTP head only when enabled AND the checkpoint has a nextn layer.
-        want_mtp = getattr(config, "mtp_enabled", False) and num_nextn >= 1
-        if want_mtp and is_last_pp_rank():
+        if settings.mtp and is_last_pp_rank():
             from .deepseek_mtp import DeepseekMTP
 
-            self.mtp = DeepseekMTP(config, layer_id=config.num_hidden_layers)
+            self.mtp = DeepseekMTP(config, settings, layer_id=config.num_hidden_layers)
 
     @property
     def num_kv_layers(self):

@@ -11,28 +11,28 @@ use gllm_engine_core::unplanned::{self, Padding};
 
 /// `decodes` rows of `width` tokens after one cached token (verify rows if
 /// `width` is above 1), then a whole prompt of each length in `prefills`, all
-/// on the page table's `row` (see [`Padding::step`]).
+/// on the page table's `row` and the recurrent-state slots `state` (see [`Padding::step`]).
 #[pyfunction]
-#[pyo3(signature = (decodes, width, prefills, *, row, page_size, max_pages, state_width))]
+#[pyo3(signature = (decodes, width, prefills, *, row, page_size, max_pages, state))]
 #[allow(clippy::too_many_arguments)]
 pub fn padding_step<'py>(
     py: Python<'py>, decodes: usize, width: u32, prefills: Vec<u32>,
-    row: u32, page_size: u32, max_pages: u32, state_width: usize,
+    row: u32, page_size: u32, max_pages: u32, state: Vec<u32>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     if width == 0 || page_size == 0 || max_pages == 0 || prefills.contains(&0) {
         return Err(PyValueError::new_err("a padding step of empty rows or pages"));
     }
-    let step = Padding { row, page_size, max_pages, state_width }.step(decodes, width, &prefills);
+    let step = Padding { row, page_size, max_pages, state }.step(decodes, width, &prefills);
     Ok(PyBytes::new(py, &step.encode()))
 }
 
 /// One token per row after `ctx` cached ones, on the page-table rows and
-/// recurrent-state blocks of a planned step (see [`unplanned::draft_step`]).
+/// recurrent-state slots of a planned step (see [`unplanned::draft_step`]).
 #[pyfunction]
 pub fn draft_step(
-    py: Python<'_>, ctx: Vec<u32>, rows: Vec<u32>, pages: Vec<u32>, state: Vec<u32>,
+    py: Python<'_>, ctx: Vec<u32>, rows: Vec<u32>, pages: Vec<u32>, state: Vec<u32>, mrope_delta: Vec<i64>,
 ) -> PyResult<Bound<'_, PyBytes>> {
-    let step = unplanned::draft_step(ctx, rows, pages, state).map_err(PyValueError::new_err)?;
+    let step = unplanned::draft_step(ctx, rows, pages, state, mrope_delta).map_err(PyValueError::new_err)?;
     Ok(PyBytes::new(py, &step.encode()))
 }
 

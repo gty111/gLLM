@@ -6,8 +6,52 @@ from gllm.layers.attention.deepseek_v4.ops import (
     fp8_fake_quantize_inplace,
     precompute_rope_frequencies,
     sparse_attention_fused,
-    sparse_attention_reference,
 )
+
+
+def sparse_attention_reference(
+    query: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sinks: torch.Tensor,
+    softmax_scale: float,
+) -> torch.Tensor:
+    """Reference DeepSeek-V4 MQA with sparse indices and attention sinks.
+
+    ``query`` has shape ``[B,S,H,D]``, ``kv`` is the shared MQA cache
+    ``[B,T,D]``, and ``indices`` is ``[B,S,K]`` with ``-1`` padding.  A sink
+    contributes to the softmax denominator but has zero value, matching the
+    official kernel.
+    """
+    if query.ndim != 4 or kv.ndim != 3 or indices.ndim != 3:
+        raise ValueError("query, kv and indices must be 4D, 3D and 3D")
+    b, s, h, d = query.shape
+    if tuple(kv.shape[:1] + kv.shape[2:]) != (b, d):
+        raise ValueError("kv batch/head dimension does not match query")
+    if tuple(indices.shape[:2]) != (b, s):
+        raise ValueError("indices batch/sequence dimensions do not match query")
+    if tuple(sinks.shape) != (h,):
+        raise ValueError(f"sinks must have shape ({h},)")
+    if kv.shape[1] == 0:
+        return torch.zeros_like(query)
+
+    valid = indices >= 0
+    safe_indices = indices.clamp(min=0).to(torch.int64)
+    batch = torch.arange(b, device=kv.device)[:, None, None]
+    selected = kv[batch, safe_indices]  # [B,S,K,D]
+    scores = torch.einsum("bshd,bskd->bshk", query.float(), selected.float())
+    scores = scores * softmax_scale
+    scores = scores.masked_fill(~valid.unsqueeze(2), -torch.inf)
+
+    sink_logits = sinks.float().view(1, 1, h, 1)
+    max_score = torch.maximum(scores.amax(dim=-1, keepdim=True), sink_logits)
+    weights = torch.exp(scores - max_score)
+    weights = torch.where(valid.unsqueeze(2), weights, 0.0)
+    denominator = weights.sum(dim=-1, keepdim=True) + torch.exp(
+        sink_logits - max_score
+    )
+    output = torch.einsum("bshk,bskd->bshd", weights, selected.float())
+    return (output / denominator).to(query.dtype)
 
 
 def test_deepseek_v4_rope_matches_official_complex_formula():

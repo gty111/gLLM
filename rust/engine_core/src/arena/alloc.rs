@@ -486,6 +486,23 @@ impl ArenaCore {
         let g = &self.groups[id];
         Ok((g.free_count, g.live_count))
     }
+    /// Whether the next slot of `id` comes from memory with nothing cached.
+    pub fn has_empty_slot(&mut self, id: usize) -> Result<bool> {
+        self.check_group(id)?;
+        let cold = self.clock == 0;
+        let g = &mut self.groups[id];
+        if cold {
+            return Ok(g.free_count > 0);
+        }
+        while let Some(&Reverse((priority, key))) = g.heap.peek() {
+            let slot = if g.high { -key } else { key } as usize;
+            if g.free[slot] && priority == g.priority[slot] {
+                return Ok(priority == 0);
+            }
+            g.heap.pop();
+        }
+        Ok(false)
+    }
     /// Slots owned by a holder, ascending.
     pub fn live_slots(&self, id: usize) -> Result<Vec<usize>> {
         self.check_group(id)?;

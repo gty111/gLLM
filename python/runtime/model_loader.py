@@ -1,5 +1,4 @@
 import glob
-import json
 import logging
 import os
 from typing import Dict, Tuple
@@ -10,7 +9,9 @@ from huggingface_hub.utils import disable_progress_bars
 from logger import logger
 from transformers import AutoConfig, GenerationConfig
 
+from gllm.distributed.parallel_state import is_last_pp_rank
 from gllm.models import MODEL_ARCH_REGISTRY
+from gllm.models.settings import ModelSettings
 from gllm.runtime.checkpoint import LazySafetensors, open_checkpoint
 from gllm.utils import get_lock
 
@@ -31,33 +32,35 @@ def quiet_hub_logging() -> None:
 
 @torch.no_grad()
 def load_dspark_draft(
-    path: str, target, model_max_length: int, *, speculative_num_draft_tokens: int | None = None,
+    path: str, target, model_max_length: int, *,
+    speculative_num_draft_tokens: int | None = None, load_format: str = "auto",
 ):
-    """Load a local standalone drafter, borrowing the target's vocabulary.
+    """Load what this pipeline stage holds of a local standalone drafter.
 
-    Target FP8 weights are independent of activation/cache precision. Only the
-    BF16 embedding/head and FP32 temporal/BF16 conv configuration are required
-    here; no second tokenizer, embedding, or LM head is constructed.
+    The last stage gets the draft model, borrowing the target's vocabulary;
+    the others only the ``fc`` columns that project their taps
+    (``DSparkTapProjection``). Target FP8 weights are independent of
+    activation/cache precision. Only the BF16 embedding/head and FP32
+    temporal/BF16 conv configuration are required here; no second tokenizer,
+    embedding, or LM head is constructed.
     """
-    from gllm.distributed.parallel_state import get_pp_size, get_tp_size
     from gllm.models.qwen3_5 import Qwen3_5ForCausalLM
-    from gllm.models.qwen38_dspark import Qwen38DSpark, Qwen38DSparkConfig
+    from gllm.models.dspark import (
+        DSparkDraftModel, DSparkConfig, DSparkTapProjection,
+    )
 
-    if (get_tp_size(), get_pp_size()) != (1, 1):
-        raise ValueError("DSpark requires TP=PP=1")
     text = getattr(target, "language_model", target)
-    if not isinstance(text, Qwen3_5ForCausalLM) or getattr(text, "mtp", None) is not None:
-        raise ValueError("DSpark requires a Qwen3.5 text target without an MTP head")
-    with open(os.path.join(path, "config.json"), encoding="utf-8") as stream:
-        config = Qwen38DSparkConfig.from_dict(json.load(stream))
+    if not isinstance(text, Qwen3_5ForCausalLM):
+        raise ValueError("DSpark requires a Qwen3.5 text target")
+    config = DSparkConfig.load(path)
     backbone = text.model
     layer_ids = config.target_layer_ids
     if (
-        config.block_size != 7 or config.hidden_size != text.config.hidden_size
+        config.block_size < 1 or config.hidden_size != text.config.hidden_size
         or config.vocab_size != text.config.vocab_size
         or not 0 <= config.mask_token_id < config.vocab_size
         or not layer_ids or len(set(layer_ids)) != len(layer_ids)
-        or any(not backbone.start_layer <= i < backbone.end_layer for i in layer_ids)
+        or any(not 0 <= i < text.config.num_hidden_layers for i in layer_ids)
     ):
         raise ValueError("DSpark checkpoint has incompatible width, vocabulary or target taps")
     count = config.block_size if speculative_num_draft_tokens is None else speculative_num_draft_tokens
@@ -67,35 +70,50 @@ def load_dspark_draft(
     # required by startup profiling. This does not set request prompt lengths.
     if not count + 2 <= model_max_length <= min(text.max_model_len, config.max_position_embeddings):
         raise ValueError("DSpark serving length must fit the target and draft context windows")
-    embed, head = backbone.embed_tokens, text.lm_head
-    if (
-        embed.weight.shape != (config.vocab_size, config.hidden_size)
-        or head.weight.shape != embed.weight.shape
-        or embed.weight.dtype != torch.bfloat16 or head.weight.dtype != torch.bfloat16
-        or embed.weight.device.type != "cuda" or head.weight.device != embed.weight.device
-    ):
-        raise ValueError("DSpark requires compatible BF16 target embedding/head on CUDA")
+    if is_last_pp_rank():
+        embed, head = backbone.embed_tokens, text.lm_head
+        if (
+            embed.weight.shape[1] != config.hidden_size or head.weight.shape != embed.weight.shape
+            or embed.weight.dtype != torch.bfloat16 or head.weight.dtype != torch.bfloat16
+            or embed.weight.device.type != "cuda" or head.weight.device != embed.weight.device
+        ):
+            raise ValueError("DSpark requires compatible BF16 target embedding/head on CUDA")
     state = text.ssm_cache_config
     if state.dtype != torch.float32 or state.conv_state_dtype != torch.bfloat16:
         raise ValueError("DSpark requires FP32 temporal and BF16 conv state")
-    weights = open_checkpoint(path)
-    if weights is None:
-        raise FileNotFoundError("DSpark directory contains no safetensors weights")
+    weights = None
+    if load_format == "auto":
+        weights = open_checkpoint(path)
+        if weights is None:
+            raise FileNotFoundError("DSpark directory contains no safetensors weights")
+        own = [k for k in ("embed_tokens.weight", "lm_head.weight") if k in weights]
+        if own:
+            weights.close()
+            raise ValueError(f"DSpark drafts share the target's vocabulary, not their own {own}")
+    taps = tuple(i for i in layer_ids if backbone.start_layer <= i < backbone.end_layer)
     previous_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        draft = Qwen38DSpark(
-            config, embed=embed, lm_head=head, speculative_num_draft_tokens=count
+        if not is_last_pp_rank():
+            fc = DSparkTapProjection(config, taps)
+            if weights is not None:
+                fc.load_columns(weights["fc.weight"])
+            return fc
+        draft = DSparkDraftModel(
+            config, embed=embed, lm_head=head, speculative_num_draft_tokens=count,
+            tap_layer_ids=taps,
         ).eval()
         if model_max_length > draft.rotary_emb.cos_sin_cache.shape[0]:
             raise ValueError("DSpark serving length exceeds the draft RoPE cache")
-        draft.load_weights(weights)
+        if weights is not None:
+            draft.load_weights(weights)
         if any(p.dtype != torch.bfloat16 or p.device != embed.weight.device
                for p in draft.parameters()):
             raise ValueError("DSpark parameters must share the target BF16 device")
         return draft
     finally:
-        weights.close()
+        if weights is not None:
+            weights.close()
         torch.set_default_dtype(previous_dtype)
 
 
@@ -282,95 +300,24 @@ def propagate_quantization_config(
             sub.quantization_config = resolved
 
 
-# Runtime serving flags written by :class:`ModelLoader.load_config` and
-# :class:`ModelRunner` onto the top-level HF config. VL wrappers construct
-# their language backbone from ``text_config``, so each field here must be
-# propagated explicitly (see :func:`propagate_serving_config`).
-SERVING_CONFIG_FIELDS: Tuple[str, ...] = (
-    "attention_backend",
-    "mla_decode_backend",
-    "page_size",
-    "use_mla",
-    "use_hybrid_state",
-    "max_num_batched_tokens",
-    # Recurrent-state cache precision for hybrid linear-attention models; the
-    # nested text config is what builds the SSMCacheConfig.
-    "mamba_ssm_cache_dtype",
-    # Where n-gram embedding (PLE) tables live; read when loading weights.
-    "ple_cpu_offload",
-    # Attention K/V cache precision; models build their kernels for it.
-    "kv_cache_dtype",
-)
-
-
-def resolve_vision_attention_backend(config, requested: str, dtype) -> str:
-    """The vision tower's attention kernel for ``requested``, validated on the
-    current GPU for the tower's head shape, stamped on ``config`` as
-    ``vision_attention_backend``. Vision attention has no KV cache, so the
-    choice is independent of the language model's ``attention_backend``."""
-    from gllm.layers.ops.flash_attn_compat import resolve_varlen_backend
-
-    vc = config.vision_config
-    hidden = getattr(vc, "hidden_size", None) or getattr(vc, "vt_hidden_size")
-    heads = getattr(vc, "num_heads", None) or getattr(vc, "vt_num_attention_heads")
-    resolved, skipped = resolve_varlen_backend(
-        requested, heads, hidden // heads, dtype,
-        torch.device("cuda", torch.cuda.current_device()),
-    )
-    for name, why in skipped.items():
-        logger.warning(f"Vision attention backend {name} skipped: {why}")
-    logger.info(f"Vision attention backend: {resolved} (requested {requested})")
-    config.vision_attention_backend = resolved
-    return resolved
-
-
-def check_vision_attention_backend(model, backend: str) -> None:
-    """Fail when a vision tower's attention layers were not built with the
-    resolved ``backend`` (a constructor that drops the argument silently
-    falls back to its default kernel)."""
-    visual = getattr(model, "visual", None)
-    if visual is None:
-        return
-    built = {
-        m.attention_backend for m in visual.modules()
-        if isinstance(getattr(m, "attention_backend", None), str)
-    }
-    if built and built != {backend}:
-        raise RuntimeError(
-            f"vision tower built with attention backends {sorted(built)}, "
-            f"resolved {backend!r}"
-        )
-
-
-def propagate_serving_config(
-    config,
-    propagate_to: Tuple[str, ...] = ("text_config",),
-    fields: Tuple[str, ...] = SERVING_CONFIG_FIELDS,
-) -> None:
-    """Mirror gLLM runtime serving flags from the top-level config to nested
-    sub-configs (default: ``text_config``).
-
-    Multimodal wrappers (``KimiK25ForConditionalGeneration``, Qwen-VL, …)
-    build their language sub-model from ``config.text_config``. Serving
-    decisions such as ``mla_decode_backend``, ``page_size``, and
-    ``max_num_batched_tokens`` are stamped on the top-level config by
-    :class:`ModelRunner` / :meth:`ModelLoader.load_config`; without this
-    helper the LM silently keeps HF defaults (e.g. MLA decode falls back to
-    Triton).
-
-    Top-level wins: every listed field that exists on the top-level config
-    overwrites the corresponding sub-config attribute.
-
-    Mutates ``config`` in place. Safe to call repeatedly. No-op when a listed
-    sub-config is absent.
-    """
-    for name in propagate_to:
-        sub = getattr(config, name, None)
-        if sub is None:
-            continue
-        for field in fields:
-            if hasattr(config, field):
-                setattr(sub, field, getattr(config, field))
+def _fill_dummy_weights(model: torch.nn.Module) -> None:
+    """Small random values, the same in every run. Memory as it was allocated
+    holds anything, and the packed FP8 kernels fault on a scale that is not a
+    power of two."""
+    generator = torch.Generator("cuda").manual_seed(0)
+    for name, param in model.named_parameters():
+        data = param.data
+        if "scale" in name and data.is_floating_point():
+            data.fill_(2.0**-7)
+        elif not data.is_floating_point():
+            data.random_(2, generator=generator)  # expert ids among them
+        elif data.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            # By rows: a stack of experts takes twice its size as BF16.
+            for rows in data.split(max(1, len(data) // 64)):
+                rows.copy_(torch.empty(rows.shape, dtype=torch.bfloat16, device=rows.device)
+                           .normal_(std=0.02 * 2**7, generator=generator))
+        else:
+            data.normal_(std=0.02, generator=generator)
 
 
 def _arch_capabilities(architecture: str) -> Dict[str, bool]:
@@ -390,16 +337,8 @@ class ModelLoader:
         self,
         load_format,
         model_path,
-        max_num_batched_tokens,
-        skip_visual: bool = False,
-        skip_language: bool = False,
     ):
         self.model_path = model_path
-        self.max_num_batched_tokens = max_num_batched_tokens
-        # Encoder-disaggregation role flags. Set before ``load_config`` stamps
-        # them onto ``self.config``.
-        self.skip_visual = skip_visual
-        self.skip_language = skip_language
         self.load_config()
         self.load_format = load_format
 
@@ -421,9 +360,6 @@ class ModelLoader:
         if weights is None:
             return False
         self.weights = weights
-        if os.path.isfile(os.path.join(path, "model.safetensors.index.json")):
-            if hasattr(self, "config"):
-                self.config.checkpoint_path = path
         return True
 
     def load_bin(self, path):
@@ -516,17 +452,6 @@ class ModelLoader:
         if _arch_capabilities(self.architecture).get("normalize_kimi_quant", False):
             self._normalize_kimi_quant_config()
         self.quantization_config = getattr(self.config, "quantization_config", None)
-        self.config.use_mla = self.use_mla
-        self.config.use_hybrid_state = self.use_hybrid_state
-        self.config.max_num_batched_tokens = self.max_num_batched_tokens
-        # Encoder-disaggregation role flags. The LM node passes
-        # ``skip_visual=True`` so the VL wrapper does not construct / load the
-        # vision tower; the visual embeddings instead arrive over NIXL from the
-        # encoder process. The encoder passes ``skip_language=True`` to build
-        # ONLY the vision tower (no language model, KV cache, scheduler, or
-        # sampler). Both default to False so the monolith path is unaffected.
-        self.config.skip_visual = self.skip_visual
-        self.config.skip_language = self.skip_language
 
     @property
     def use_mla(self):
@@ -543,11 +468,14 @@ class ModelLoader:
         return _arch_capabilities(self.architecture).get("remote_processor", False)
 
     @property
-    def use_hybrid_state(self):
-        """Whether the model has linear-attention (Mamba/GDN) layers that need
-        a recurrent-state cache *in addition to* the regular KV cache.
-        """
-        return _arch_capabilities(self.architecture).get("hybrid", False)
+    def has_mtp_head(self) -> bool:
+        """Whether the checkpoint ships an MTP head that its model class
+        builds: declared as ``num_nextn_predict_layers`` (DeepSeek) or, by the
+        text model of a multimodal one, ``mtp_num_hidden_layers`` (Qwen)."""
+        text = getattr(self.config, "text_config", None) or self.config
+        layers = (getattr(self.config, "num_nextn_predict_layers", 0)
+                  or getattr(text, "mtp_num_hidden_layers", 0))
+        return bool(layers) and _arch_capabilities(self.architecture).get("mtp", False)
 
     def get_model_type(self):
         entry = MODEL_ARCH_REGISTRY.get(self.architecture)
@@ -610,7 +538,8 @@ class ModelLoader:
             "dense/shared bf16"
         )
 
-    def load_model(self):
+    def load_model(self, settings: ModelSettings):
+        """Build the model for ``settings`` and load its weights."""
         model_type = self.get_model_type()
 
         torch.set_default_dtype(self.dtype)
@@ -619,7 +548,7 @@ class ModelLoader:
             self.load_weights()
 
         free_gpu_memory_before, _ = torch.cuda.mem_get_info()
-        model = model_type(self.config)
+        model = model_type(self.config, settings)
         non_cuda_parameters = [
             name
             for name, parameter in model.named_parameters()
@@ -664,6 +593,8 @@ class ModelLoader:
             # Every parameter has its values: drop the blocks they came from.
             if isinstance(self.weights, LazySafetensors):
                 self.weights.close()
+        else:
+            _fill_dummy_weights(model)
 
         # Backend-specific weight layouts are materialized only after every
         # checkpoint tensor has reached its final parameter. Unsupported

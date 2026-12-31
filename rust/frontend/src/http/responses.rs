@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use vllm_chat::{AssistantBlockKind, AssistantContentBlock, ChatEvent, ChatTokenUsage, FinishReason};
 
 use super::chat::{finish_error, submit_error};
+use super::replica::Replica;
 use super::types::ChatCompletionRequest;
 use super::{ApiError, AppState, unix_now};
 
@@ -784,14 +785,14 @@ fn response_format(text: &Value) -> Option<Value> {
     }
 }
 
-pub async fn create_response(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    match run(state, body).await {
+pub async fn create_response(State(state): State<Arc<AppState>>, Replica(rank): Replica, body: Bytes) -> Response {
+    match run(state, rank, body).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
 }
 
-async fn run(state: Arc<AppState>, body: Bytes) -> Result<Response, ApiError> {
+async fn run(state: Arc<AppState>, rank: Option<u32>, body: Bytes) -> Result<Response, ApiError> {
     let mut req: Value = serde_json::from_slice(&body).map_err(|e| ApiError::invalid(e.to_string(), None, "invalid_request"))?;
     if !req.is_object() {
         return Err(ApiError::invalid("The request body must be an object.", None, "invalid_request"));
@@ -855,7 +856,8 @@ async fn run(state: Arc<AppState>, body: Bytes) -> Result<Response, ApiError> {
     }
     let chat_req: ChatCompletionRequest =
         serde_json::from_value(chat).map_err(|e| ApiError::invalid(e.to_string(), None, "invalid_request"))?;
-    let prepared = super::chat::prepare(&state, chat_req)?;
+    let mut prepared = super::chat::prepare(&state, chat_req)?;
+    prepared.request.data_parallel_rank = rank;
     let stream = prepared.stream;
     let events = state.chat.chat(prepared.request).await.map_err(submit_error)?;
     let ctx = Ctx {

@@ -78,12 +78,8 @@ impl Core {
                     req.seq_id, req.page_table.len(), req.computed
                 );
             }
-            let mut a = req.state.clone();
-            let mut b = req.state_alloc.clone();
-            a.sort_unstable();
-            b.sort_unstable();
-            if a != b {
-                bail!("request {}: state blocks {:?} differ from {:?}", req.seq_id, req.state, req.state_alloc);
+            if req.window_tokens > 0 && req.state.len() < 2 {
+                bail!("request {}: {} tokens in a window it does not hold", req.seq_id, req.window_tokens);
             }
         }
 
@@ -117,7 +113,7 @@ impl Core {
 
         // Cache ownership.
         let tables: Vec<&[u32]> = self.reqs.iter().flatten().map(|q| q.page_table.as_slice()).collect();
-        let states: Vec<&[u32]> = self.reqs.iter().flatten().map(|q| q.state_alloc.as_slice()).collect();
+        let states: Vec<&[u32]> = self.reqs.iter().flatten().map(|q| q.state.as_slice()).collect();
         let media: Vec<&[crate::request::MediaUse]> = self.reqs.iter().flatten().map(|q| q.media.as_slice()).collect();
         self.kv.check(&tables, &states, &media, &self.cfg.reserved_pages)
     }

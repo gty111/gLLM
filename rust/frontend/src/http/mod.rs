@@ -6,6 +6,7 @@ mod constraint;
 mod convert;
 pub mod generate;
 pub mod reserve;
+mod replica;
 mod responses;
 pub mod types;
 

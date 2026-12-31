@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use super::handoff::PdPhase;
 use super::{Batch, Core, Deferred, Launched, Row, Runner};
 use crate::mm_rows::{self, RowRef};
-use crate::plan::BatchPlan;
+use crate::plan::{BatchPlan, StateOp};
 use crate::{bail, Result};
 
 impl Core {
@@ -22,7 +22,7 @@ impl Core {
         let mut plan = BatchPlan {
             step,
             decode_width: if verify > 0 { width } else { 1 },
-            state_width: if self.cfg.table_rows > 0 { self.kv.state_blocks() } else { 0 },
+            state_width: if self.cfg.table_rows > 0 { self.kv.state_width() } else { 0 },
             chain,
             released: std::mem::take(&mut self.released),
             ..Default::default()
@@ -98,6 +98,13 @@ impl Core {
                 // absent while a launched step's tokens are pending.
                 plan.anchor.push(if verifying { req.tokens.get(ctx).copied().unwrap_or(0) } else { 0 });
             }
+            // A verify resumes from the tokens its request's window holds;
+            // any other row from the state block, which must have them.
+            let accepted = std::mem::take(&mut req.window_tokens);
+            plan.accepted.push(if verifying { accepted } else { 0 });
+            if let (false, 1.., &[state, window]) = (verifying, accepted, &req.state[..]) {
+                self.kv.ops.push(StateOp::Commit { state, window, accepted });
+            }
             let decode = verifying || ctx >= req.prompt_len;
             // The device has no last token of a newly imported request.
             // Stage its first sample literally, still as a decode row.
@@ -159,7 +166,8 @@ impl Core {
                 if captured_pages.contains(&page) {
                     continue;
                 }
-                if let Some(block) = self.kv.reserve_snapshot(page, end)? {
+                let req = self.reqs[rows[i].req as usize].as_mut().unwrap();
+                if let Some(block) = self.kv.reserve_snapshot(page, end, &mut req.last_snapshot)? {
                     captured_pages.insert(page);
                     plan.snapshot[i] = block as i32;
                     plan.snapshot_end[i] = end as u32;

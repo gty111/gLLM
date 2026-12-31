@@ -1,4 +1,4 @@
-//! The engine's worker processes (`gllm.entrypoints.worker`), one per local
+//! The engine's worker processes (`gllm.workers`), one per local
 //! rank, started directly by the front end in one process group.
 //!
 //! Started once at boot. Sleep level 2 stops them, which frees every byte of
@@ -148,7 +148,7 @@ impl Launcher {
                 master_fd: rendezvous.map(Rendezvous::fd),
             };
             let launch = serde_json::to_string(&launch).context("describing a worker")?;
-            command.args(["-m", "gllm.entrypoints.worker", &launch]);
+            command.args(["-m", "gllm.workers", &launch]);
             if let Some(rendezvous) = rendezvous {
                 rendezvous.hand_to(&mut command);
             }

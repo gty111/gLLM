@@ -18,8 +18,8 @@ class Qwen3Attention(Qwen2Attention):
 
     default_rope_theta = 1000000.0
 
-    def __init__(self, layer_id, config):
-        super().__init__(layer_id, config, qkv_bias=getattr(config, "attention_bias", False))
+    def __init__(self, layer_id, config, settings):
+        super().__init__(layer_id, config, settings, qkv_bias=getattr(config, "attention_bias", False))
         self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
 
@@ -78,15 +78,15 @@ class Qwen3Attention(Qwen2Attention):
 
 
 class Qwen3DecoderLayer(Qwen2DecoderLayer):
-    def __init__(self, layer_id, config):
-        super().__init__(layer_id, config, attention_type=Qwen3Attention)
+    def __init__(self, layer_id, config, settings):
+        super().__init__(layer_id, config, settings, attention_type=Qwen3Attention)
 
 
 class Qwen3Model(Qwen2Model):
-    def __init__(self, config):
-        super().__init__(config, decoder_layer_type=Qwen3DecoderLayer)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, decoder_layer_type=Qwen3DecoderLayer)
 
 
 class Qwen3ForCausalLM(Qwen2ForCausalLM):
-    def __init__(self, config):
-        super().__init__(config, model_type=Qwen3Model)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, model_type=Qwen3Model)

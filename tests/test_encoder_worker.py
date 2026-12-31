@@ -11,7 +11,7 @@ import pytest
 import torch
 import zmq
 
-from gllm.engine.encoder_worker import EncoderWorker
+from gllm.workers.encoder import EncoderWorker
 
 pytestmark = pytest.mark.core
 

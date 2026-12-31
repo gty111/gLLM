@@ -80,18 +80,18 @@ def test_the_tests_encode_steps_as_rust_does():
         assert np.frombuffer(encoded, dtype=np.int64).tolist() == words.tolist()
 
     # Every row reads row 9, as many pages as it spans and at most 2.
-    for state in (0, 1, 3):
-        layout = RowLayout([9] * 4, [1, 1, 2, 2], np.zeros((4, state)))
+    for state in (0, 1, 2):
+        layout = RowLayout([9] * 4, [1, 1, 2, 2], np.asarray([[0, 3][:state]] * 4))
         for width in (1, 4):
-            encoded = padding_step(2, width, [20, 40], row=9, page_size=16, max_pages=2, state_width=state)
+            encoded = padding_step(2, width, [20, 40], row=9, page_size=16, max_pages=2, state=[0, 3][:state])
             check(encoded, [1, 1, 0, 0], [[1] * width] * 2 + [[1] * 20, [1] * 40], layout,
                   num_decode=2, decode_width=width)
     blocks = np.asarray([[5, 50], [6, 60]])
-    check(draft_step([4, 20], [7, 2], [1, 2], blocks.reshape(-1).tolist()), [4, 20], [[1], [1]],
+    check(draft_step([4, 20], [7, 2], [1, 2], blocks.reshape(-1).tolist(), [0, 0]), [4, 20], [[1], [1]],
           RowLayout([7, 2], [1, 2], blocks), num_decode=2)
     for bad in ((1, 0, []), (1, 1, [0])):
         with pytest.raises(ValueError, match="empty"):
-            padding_step(*bad, row=9, page_size=16, max_pages=2, state_width=0)
+            padding_step(*bad, row=9, page_size=16, max_pages=2, state=[])
 
 
 def test_a_step_carries_its_snapshot_work():

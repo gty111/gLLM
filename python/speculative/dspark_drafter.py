@@ -1,6 +1,6 @@
 """DSpark as a drafter of the shared MTP speculative pipeline.
 
-The pipeline (``speculative/mtp.py``) owns verify, acceptance, GDN checkpoint
+The speculator owns verify, acceptance, GDN checkpoint
 promotion, relay/async state, GPU input prep, the verify graphs and overlap
 (see :class:`gllm.speculative.drafter.Drafter`). DSpark rests on two model
 operations:
@@ -16,21 +16,46 @@ operations:
   device, and shapes depend only on the batch size.
 """
 
+from functools import cached_property
+from typing import Optional
+
 import torch
 
 from gllm.runtime.input_kernels import RowField
+from gllm.speculative.acceptance import broadcast_tp
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter
 from gllm.layers.sampling_kernels import ProposalDist
 
 
+class TargetTaps:
+    """The target hidden states the draft reads, projected on their way.
+
+    Every pipeline stage projects the taps of its own layers and adds what
+    the stages before it sent, so one hidden-sized tensor per token travels
+    with the activations however many layers are tapped.
+    """
+
+    def __init__(self, fc, sink: torch.Tensor, received: Optional[torch.Tensor]):
+        self.fc = fc
+        # ``[max_tokens, taps * H]``, written by every target forward.
+        self.sink = sink
+        # The sum of the earlier stages; ``None`` on the first.
+        self.received = received
+
+    def context(self, num_tokens: int) -> torch.Tensor:
+        """The projections up to this stage (this TP rank's share of them)
+        for the last forward's first ``num_tokens`` rows."""
+        context = self.fc(self.sink[:num_tokens])
+        return context if self.received is None else context + self.received[:num_tokens]
+
+
 class DSparkDrafter(Drafter):
-    def __init__(self, draft, *, kv_base_layer: int, taps: torch.Tensor):
+    def __init__(self, draft, *, kv_base_layer: int, taps: TargetTaps):
         super().__init__()
         self.draft = draft
         self.kv_base_layer = kv_base_layer
         self.taps = taps
         self.kv_views = None
-        self.runner = None
 
     @property
     def num_kv_layers(self) -> int:
@@ -46,12 +71,10 @@ class DSparkDrafter(Drafter):
 
     def kv_sync(self, input_data, num_tokens: int) -> None:
         """Write draft K/V for the last target forward's first ``num_tokens`` rows."""
-        positions = input_data.get_position()
-        if positions.ndim == 2:  # MRoPE: text positions are identical per axis
-            positions = positions[0]
         self.draft.write_context_kv(
-            self.taps[:num_tokens],
-            positions[:num_tokens],
+            self.taps.context(num_tokens),
+            # The draft counts tokens, also through an image.
+            input_data.positions[:num_tokens],
             input_data.get_slot_mapping()[:num_tokens],
             self.kv_views,
         )
@@ -60,7 +83,7 @@ class DSparkDrafter(Drafter):
         return self.draft.propose(anchors, context_lens, block_table, self.kv_views)
 
     def propose_with(self, anchors, context_lens, block_table, pick) -> torch.Tensor:
-        """Proposals drawn by ``pick`` (see ``Qwen38DSpark.chain_proposals``).
+        """Proposals drawn by ``pick`` (see ``DSparkDraftModel.chain_proposals``).
 
         Used for sampled requests: ``pick`` applies the request's sampling
         transform, records the proposal distribution ``q`` for rejection
@@ -70,6 +93,15 @@ class DSparkDrafter(Drafter):
         return self.draft.chain_proposals(self.draft._lm_head[0](hidden), anchors, pick)
 
     # Pipeline interface
+    @cached_property
+    def penalty_buffers(self):
+        """The history masks and penalties an accept graph reads
+        (``AheadSpeculator``)."""
+        mm, rows = self.runner.memory_manager, max(self.runner.graphs.sizes)
+        device = self.runner.output_hidden_states.device
+        return (torch.ones((rows, mm.vocab_size), dtype=mm.dtype, device=device),
+                torch.ones(rows, dtype=mm.dtype, device=device))
+
     def sync_kv(self, input_data, target_hidden, num_tokens, *,
                 num_verify_rows, tail_seqs, tail_next_tokens):
         # Draft K/V comes from the target's hidden taps, not shifted tokens.
@@ -86,12 +118,11 @@ class DSparkDrafter(Drafter):
         the predecessor's device state, so drafting never touches the host.
         Padding rows (context 1, dummy page) produce discarded proposals.
         """
-        r = self.runner
-        gp = r._mtp_gpu_prep
+        r, gp = self.runner, self.speculator.prep
         # One draft graph per verify graph: a step drafts and verifies at the
         # same bucket.
-        buckets = sorted(r._verify_capture_sizes())
-        if not r._mtp_verify_graph or gp is None or not buckets:
+        buckets = sorted(self.speculator.verify_sizes())
+        if not self.speculator.verify_on_graph or not buckets:
             return
         self._drafts = torch.zeros(
             (buckets[-1], self.num_draft_tokens), dtype=torch.int64, device=gp.device
@@ -120,8 +151,7 @@ class DSparkDrafter(Drafter):
         use the default CUDA generator, which graphs replay with fresh
         randomness.
         """
-        r = self.runner
-        gp = r._mtp_gpu_prep
+        r, gp = self.runner, self.speculator.prep
         dev = gp.device
         block_table = gp.enable_block_table()
         rows, k = buckets[-1], self.num_draft_tokens
@@ -141,11 +171,12 @@ class DSparkDrafter(Drafter):
 
         self._capture_proposals(propose, buckets, pool, sampled=True)
 
-    @staticmethod
-    def _sampled_pick(q, temps, top_ks, top_ps):
-        """Sampler of the chain's successive positions, recorded in ``q``."""
+    def _sampled_pick(self, q, temps, top_ks, top_ps):
+        """Sampler of the chain's successive positions, recorded in ``q``.
+        TP ranks take rank 0's draws: their generators may differ."""
         positions = iter(range(q.probs.shape[0]))
-        return lambda logits: q.draw(next(positions), logits, temps, top_ks, top_ps)
+        return lambda logits: broadcast_tp(
+            q.draw(next(positions), logits, temps, top_ks, top_ps))
 
     def draft_step(self, request: DraftRequest) -> DraftResult:
         """DSpark drafts ``[nd, k]`` on the device for this verify step.
@@ -158,13 +189,13 @@ class DSparkDrafter(Drafter):
         nd = len(decode_seqs)
         dev = req.x1.device
         if sampled:
-            temps, top_ks, top_ps = r._mtp_sample_params(nd)
+            temps, top_ks, top_ps = req.sampling
         graphs = self.graphs(sampled=sampled)
         bucket = graphs.bucket_for(nd)
         if bucket is not None:
             # Stages anchor/context/page tables once; the verify graph of the
             # same bucket reuses this staging (memoized per step and bucket).
-            r._mtp_gpu_prep_batch(decode_seqs, bucket)
+            req.prepare(bucket)
             if not sampled:
                 graphs[bucket].replay()
                 return DraftResult(drafts=self._drafts[:nd])
@@ -181,7 +212,7 @@ class DSparkDrafter(Drafter):
             return DraftResult(drafts=self._sampled_drafts[:nd], q=self._q.rows(0, nd))
         # Block table straight from the shared device page tables, at the
         # rows and page counts the step's plan names (already on the device).
-        plan, step = r._mtp_staged(nd)
+        plan, step = req.step.plan, req.step.device
         width = int(plan.meta[:nd, RowField.PAGES].max())
         block_table = torch.empty((nd, width), dtype=torch.int32, device=dev)
         r.input_data.page_tables.gather_block_table(

@@ -2,7 +2,7 @@
 //!
 //! The control plane runs here (discovery, the LM job channel, media
 //! preprocessing, item bookkeeping); it starts one Python GPU worker
-//! (`gllm.entrypoints.encoder_worker`) for the vision tower and the NIXL
+//! (`gllm.workers.encoder_main`) for the vision tower and the NIXL
 //! writes into the LM's pages.
 
 use std::path::PathBuf;
@@ -109,7 +109,7 @@ async fn main() -> Result<()> {
     server::preload_turbojpeg(&python);
     let mut command = Command::new(&python);
     command
-        .args(["-m", "gllm.entrypoints.encoder_worker", "--model-path", &args.model_path])
+        .args(["-m", "gllm.workers.encoder_main", "--model-path", &args.model_path])
         .args(["--command-addr", &cmd_addr, "--event-addr", &evt_addr])
         .arg("--media-arena")
         .arg(&arena.path)

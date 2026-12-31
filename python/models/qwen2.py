@@ -143,7 +143,7 @@ class Qwen2Attention(AttentionLayerBase):
 
     default_rope_theta = 10000.0
 
-    def __init__(self, layer_id: int, config, qkv_bias=True):
+    def __init__(self, layer_id: int, config, settings, qkv_bias=True):
         super().__init__(
             config.num_attention_heads,
             config.num_key_value_heads,
@@ -168,19 +168,21 @@ class Qwen2Attention(AttentionLayerBase):
         self.rope_theta, rope_scaling = extract_rope_config(
             config, default_theta=self.default_rope_theta
         )
-        self.rotary_emb = self._make_rotary_emb(config, rope_scaling)
+        self.rotary_emb = self._make_rotary_emb(config, settings, rope_scaling)
         self.attn = QKVAttention(
             get_cache_id(layer_id, config.num_hidden_layers),
             self.scaling, self.num_heads, self.num_kv_heads, self.head_dim,
         )
 
-    def _make_rotary_emb(self, config, rope_scaling):
+    def _make_rotary_emb(self, config, settings, rope_scaling):
         limit = getattr(config, "max_position_embeddings", 8192)
         common = (self.head_dim, self.head_dim, limit, self.rope_theta, True)
         if rope_scaling is None:
             return RotaryEmbedding(*common)
         assert "mrope_section" in rope_scaling
-        return MRotaryEmbedding(*common, rope_scaling["mrope_section"])
+        return MRotaryEmbedding(
+            *common, rope_scaling["mrope_section"], rope_scaling.get("mrope_interleaved", False)
+        )
 
     def forward(self, input_data: InputData, hidden_states: torch.Tensor):
         return self.o_proj(self._core(input_data, self.qkv_proj(hidden_states)))
@@ -204,10 +206,10 @@ class Qwen2DecoderLayer(nn.Module):
     supports_piecewise_cuda_graph = True
 
     def __init__(
-        self, layer_id: int, config, attention_type=Qwen2Attention, mlp_type=Qwen2MLP
+        self, layer_id: int, config, settings, attention_type=Qwen2Attention, mlp_type=Qwen2MLP
     ):
         super().__init__()
-        self.self_attn = attention_type(layer_id, config)
+        self.self_attn = attention_type(layer_id, config, settings)
         self.mlp = mlp_type(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -253,7 +255,7 @@ class Qwen2DecoderLayer(nn.Module):
 
 
 class Qwen2Model(nn.Module):
-    def __init__(self, config, decoder_layer_type=Qwen2DecoderLayer):
+    def __init__(self, config, settings, decoder_layer_type=Qwen2DecoderLayer):
         super().__init__()
         if is_first_pp_rank() or (config.tie_word_embeddings and is_last_pp_rank()):
             self.embed_tokens = VocabParallelEmbedding(
@@ -264,7 +266,7 @@ class Qwen2Model(nn.Module):
 
         self.layers = nn.ModuleList(
             [
-                decoder_layer_type(i, config)
+                decoder_layer_type(i, config, settings)
                 for i in range(self.start_layer, self.end_layer)
             ]
         )
@@ -309,7 +311,7 @@ class Qwen2Model(nn.Module):
 
 
 class Qwen2ForCausalLM(StandardCausalLMMixin, nn.Module):
-    def __init__(self, config, model_type=Qwen2Model):
+    def __init__(self, config, settings, model_type=Qwen2Model):
         super().__init__()
         self.config = config
         self.max_model_len = config.max_position_embeddings
@@ -319,7 +321,7 @@ class Qwen2ForCausalLM(StandardCausalLMMixin, nn.Module):
             getattr(config, "head_dim", None)
             or config.hidden_size // config.num_attention_heads
         )
-        self.model = model_type(config)
+        self.model = model_type(config, settings)
         self.num_layers = len(self.model.layers)
         self.start_layer = self.model.start_layer
         self.end_layer = self.model.end_layer

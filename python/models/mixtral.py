@@ -68,17 +68,17 @@ class MixtralMoE(nn.Module):
 
 
 class MixtralAttention(Qwen2Attention):
-    def __init__(self, layer_id, config):
-        super().__init__(layer_id, config, qkv_bias=False)
+    def __init__(self, layer_id, config, settings):
+        super().__init__(layer_id, config, settings, qkv_bias=False)
 
 
 class MixtralDecoderLayer(nn.Module):
     supports_piecewise_cuda_graph = True
 
-    def __init__(self, layer_id, config):
+    def __init__(self, layer_id, config, settings):
         super().__init__()
 
-        self.self_attn = MixtralAttention(layer_id, config)
+        self.self_attn = MixtralAttention(layer_id, config, settings)
         self.block_sparse_moe = MixtralMoE(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -104,13 +104,13 @@ class MixtralDecoderLayer(nn.Module):
 
 
 class MixtralModel(Qwen2Model):
-    def __init__(self, config):
-        super().__init__(config, MixtralDecoderLayer)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, MixtralDecoderLayer)
 
 
 class MixtralForCausalLM(Qwen2ForCausalLM):
-    def __init__(self, config):
-        super().__init__(config, MixtralModel)
+    def __init__(self, config, settings):
+        super().__init__(config, settings, MixtralModel)
 
     def _make_load_context(self, weights):
         ctx = super()._make_load_context(weights)

@@ -10,11 +10,11 @@ import torch
 import frontend_wire
 from gllm._worker import Request
 from gllm.distributed import wire
-from gllm.workers.worker import run_worker
+from gllm.workers import launch
 
 
-@pytest.mark.parametrize("error,expected", [(KeyboardInterrupt, "kb"), (RuntimeError, "RuntimeError")])
-def test_run_worker_ends_through_a_handler(error, expected):
+@pytest.mark.parametrize("error,code", [(KeyboardInterrupt, 0), (RuntimeError, 1)])
+def test_run_worker_ends_the_process(monkeypatch, error, code):
     events = []
 
     def run(runner):
@@ -22,13 +22,10 @@ def test_run_worker_ends_through_a_handler(error, expected):
         events.append("run")
         raise error
 
-    worker = SimpleNamespace(
-        init=lambda: events.append("init"), loop=SimpleNamespace(run=run),
-        handle_keyboardInterrupt=lambda: events.append("kb"),
-        handle_exception=lambda e: events.append(type(e).__name__),
-    )
-    run_worker(worker)
-    assert events == ["init", "run", expected]
+    monkeypatch.setattr(launch.os, "_exit", lambda status: events.append(status))
+    worker = SimpleNamespace(init=lambda: events.append("init"), loop=SimpleNamespace(run=run))
+    launch.run_worker(worker)
+    assert events == ["init", "run", code]
 
 
 def _media_frame(seq_id, offset):

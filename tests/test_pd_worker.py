@@ -18,7 +18,7 @@ from gllm._worker import Links
 from gllm.runtime.cache_segments import Segment
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.workers import core_worker
+from gllm.workers import worker as worker_module
 from gllm.workers.pd_worker import PDWorker, build_pd_worker, compatibility_id
 from pd_process import FakeAgent, decode_peer, fake_nixl
 from staged_steps import arena_for
@@ -26,7 +26,7 @@ from staged_steps import arena_for
 
 def _patch(patch):
     fake_nixl(patch)
-    patch.setattr(core_worker, "PlanStaging", sim._CpuStaging)
+    patch.setattr(worker_module, "PlanStaging", sim._CpuStaging)
     patch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
 
 
@@ -68,7 +68,6 @@ def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_
     runner = sim._Runner(pages)
     if max_len is not None:
         runner.model_max_length = max_len
-    runner.enable_prefix_caching = False
     runner.model_path = model_path
     runner.model_loader = SimpleNamespace(load_format=load_format)
     runner.dummy = dummy
@@ -78,7 +77,8 @@ def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_
     mm.segment = _segment(pages)
     runner.kv = _TensorKV(mm.segment)
     w = PDWorker.__new__(PDWorker)
-    w.model_runner, w.schedule_method = runner, "chunked_prefill"
+    w.model_runner = runner
+    w.config = sim.worker_config(enable_prefix_caching=False)
     w.links, w.sent = Links(), []
     w.emit = lambda data: w.sent.append(decode_output(data))
     w._init_role_state()
@@ -144,7 +144,7 @@ def _decode_child(end, prompt, mode):
         elif mode == "commit":
             assert accepted is True
             assert _outputs(worker) == (oracle(prompt, 3), [7])
-            assert worker.model_runner.freed == [7]
+            assert worker.model_runner.freed == [0]
             record = worker.model_runner.input_data.seqs[0]
             assert record.token_ids == prompt and record.top_k == 1 and record.output_len == 3
             assert worker.model_runner._pages(record)[0] == 0
@@ -201,7 +201,7 @@ def test_retry_and_decode(monkeypatch):
     assert worker.core.pd_ready() == 7 and worker.core.num_records() == 1
     assert _attempt(worker, None, prompt, "commit")
     assert not worker.sent and len(worker.model_runner.forwards) == 1
-    assert worker.model_runner.freed == [7] and req.slot is None
+    assert worker.model_runner.freed == [0] and req.slot is None
     _drained(worker)
 
 

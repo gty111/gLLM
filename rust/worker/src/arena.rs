@@ -62,10 +62,14 @@ impl ArenaGrid {
     fn dummy_page(&self) -> usize {
         self.inner.dummy_page()
     }
-    fn warmup_slots(&self, kv_pages: usize, state_blocks: usize) -> usize {
-        self.inner.warmup_slots(kv_pages, state_blocks)
+    #[getter]
+    fn dummy_state(&self) -> Vec<usize> {
+        self.inner.dummy_state()
     }
-    fn request_kv_pages(&self, state_blocks: usize) -> PyResult<Option<usize>> {
-        py(self.inner.request_kv_pages(state_blocks))
+    fn warmup_slots(&self, kv_pages: usize) -> usize {
+        self.inner.warmup_slots(kv_pages)
+    }
+    fn request_kv_pages(&self) -> PyResult<Option<usize>> {
+        py(self.inner.request_kv_pages())
     }
 }

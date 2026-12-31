@@ -9,8 +9,8 @@ pub mod grid;
 pub mod prefix;
 
 pub use alloc::ArenaCore;
-pub use grid::ArenaGrid;
-pub use prefix::PrefixCore;
+pub use grid::{dummy_window, ArenaGrid};
+pub use prefix::{PrefixCore, SnapshotRef};
 
 /// Error kinds name the Python exceptions the bindings raise.
 #[derive(Debug, Clone, PartialEq, Eq)]

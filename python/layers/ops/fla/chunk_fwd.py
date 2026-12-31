@@ -9,13 +9,6 @@ from gllm.layers.ops.fla.index import prepare_chunk_indices
 from gllm.layers.ops.fla.op import safe_exp
 from gllm.layers.ops.fla.wy_fast import recompute_w_u_fwd
 
-# TF32 for the block-merge dot products (16x16 matmuls) is safe and ~2x faster on SM90.
-# The numerically sensitive forward-substitution uses scalar ops, not tl.dot.
-if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8:
-    _MERGE_DOT_PRECISION = tl.constexpr("tf32")
-else:
-    _MERGE_DOT_PRECISION = tl.constexpr("ieee")
-
 
 @triton.heuristics(
     {
@@ -47,6 +40,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     BT: tl.constexpr,
     BC: tl.constexpr,
     BK: tl.constexpr,
+    MERGE_PRECISION: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
@@ -264,39 +258,39 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     ############################################################################
 
     b_Ai10 = -tl.dot(
-        tl.dot(b_Ai11, b_A10, input_precision=_MERGE_DOT_PRECISION),
+        tl.dot(b_Ai11, b_A10, input_precision=MERGE_PRECISION),
         b_Ai00,
-        input_precision=_MERGE_DOT_PRECISION,
+        input_precision=MERGE_PRECISION,
     )
     b_Ai21 = -tl.dot(
-        tl.dot(b_Ai22, b_A21, input_precision=_MERGE_DOT_PRECISION),
+        tl.dot(b_Ai22, b_A21, input_precision=MERGE_PRECISION),
         b_Ai11,
-        input_precision=_MERGE_DOT_PRECISION,
+        input_precision=MERGE_PRECISION,
     )
     b_Ai32 = -tl.dot(
-        tl.dot(b_Ai33, b_A32, input_precision=_MERGE_DOT_PRECISION),
+        tl.dot(b_Ai33, b_A32, input_precision=MERGE_PRECISION),
         b_Ai22,
-        input_precision=_MERGE_DOT_PRECISION,
+        input_precision=MERGE_PRECISION,
     )
 
     b_Ai20 = -tl.dot(
         b_Ai22,
-        tl.dot(b_A20, b_Ai00, input_precision=_MERGE_DOT_PRECISION)
-        + tl.dot(b_A21, b_Ai10, input_precision=_MERGE_DOT_PRECISION),
-        input_precision=_MERGE_DOT_PRECISION,
+        tl.dot(b_A20, b_Ai00, input_precision=MERGE_PRECISION)
+        + tl.dot(b_A21, b_Ai10, input_precision=MERGE_PRECISION),
+        input_precision=MERGE_PRECISION,
     )
     b_Ai31 = -tl.dot(
         b_Ai33,
-        tl.dot(b_A31, b_Ai11, input_precision=_MERGE_DOT_PRECISION)
-        + tl.dot(b_A32, b_Ai21, input_precision=_MERGE_DOT_PRECISION),
-        input_precision=_MERGE_DOT_PRECISION,
+        tl.dot(b_A31, b_Ai11, input_precision=MERGE_PRECISION)
+        + tl.dot(b_A32, b_Ai21, input_precision=MERGE_PRECISION),
+        input_precision=MERGE_PRECISION,
     )
     b_Ai30 = -tl.dot(
         b_Ai33,
-        tl.dot(b_A30, b_Ai00, input_precision=_MERGE_DOT_PRECISION)
-        + tl.dot(b_A31, b_Ai10, input_precision=_MERGE_DOT_PRECISION)
-        + tl.dot(b_A32, b_Ai20, input_precision=_MERGE_DOT_PRECISION),
-        input_precision=_MERGE_DOT_PRECISION,
+        tl.dot(b_A30, b_Ai00, input_precision=MERGE_PRECISION)
+        + tl.dot(b_A31, b_Ai10, input_precision=MERGE_PRECISION)
+        + tl.dot(b_A32, b_Ai20, input_precision=MERGE_PRECISION),
+        input_precision=MERGE_PRECISION,
     )
 
     ############################################################################
@@ -383,6 +377,9 @@ def chunk_gated_delta_rule_fwd_intra(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     # Step 1: fused kkt + solve_tril
+    # TF32 for the block-merge dot products (16x16 matmuls) is safe and ~2x faster on SM90.
+    # The numerically sensitive forward-substitution uses scalar ops, not tl.dot.
+    tf32 = torch.cuda.get_device_capability(k.device)[0] >= 8
     A = torch.zeros(B, T, H, BT, device=k.device, dtype=k.dtype)
     chunk_gated_delta_rule_fwd_kkt_solve_kernel[(NT, B * H)](
         k=k,
@@ -397,6 +394,7 @@ def chunk_gated_delta_rule_fwd_intra(
         K=K,
         BT=BT,
         BC=BC,
+        MERGE_PRECISION="tf32" if tf32 else "ieee",
     )
 
     # Step 2: recompute_w_u

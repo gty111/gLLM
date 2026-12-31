@@ -53,3 +53,26 @@ def test_pages_past_int32_element_offsets(num_heads):
     scores = torch.einsum("hd,thd->ht", q[0].float(), k) * scale
     expected = torch.einsum("ht,thd->hd", scores.softmax(-1), v)
     torch.testing.assert_close(out[0].float(), expected, atol=2e-2, rtol=2e-2)
+
+
+@cuda
+@pytest.mark.parametrize("first,length", [(0, 37), (5, 37), (30, 33)])
+def test_a_row_attends_from_its_first_token(first, length):
+    """A window that starts inside a page, longer or shorter than the splits."""
+    page, heads, dim = 16, 4, 64
+    q = torch.randn(1, heads, dim, dtype=torch.bfloat16, device="cuda")
+    keys, values = torch.randn(2, 4, page, heads // 2, dim, dtype=torch.bfloat16, device="cuda")
+    out, lse = torch.empty_like(q), torch.empty(1, heads, device="cuda")
+    table = [2, 0, 3]
+    decode_attention_fwd(
+        q, keys, values, out, lse, torch.tensor([table], dtype=torch.int32, device="cuda"),
+        torch.tensor([length], dtype=torch.int32, device="cuda"),
+        torch.empty(1, heads, 4, dim + 1, device="cuda"), 4, dim ** -0.5, page,
+        torch.tensor([first], dtype=torch.int32, device="cuda"),
+    )
+    k, v = (x[table].flatten(0, 1)[first:length].float().repeat_interleave(2, dim=1)
+            for x in (keys, values))
+    scores = torch.einsum("hd,thd->ht", q[0].float(), k) * dim ** -0.5
+    torch.testing.assert_close(lse[0], scores.logsumexp(-1), atol=2e-2, rtol=2e-2)
+    expected = torch.einsum("ht,thd->hd", scores.softmax(-1), v)
+    torch.testing.assert_close(out[0].float(), expected, atol=2e-2, rtol=2e-2)

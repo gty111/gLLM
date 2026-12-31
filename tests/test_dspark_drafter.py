@@ -1,5 +1,4 @@
-"""DSpark drafter over the target KV segment vs the dense reference path, plus
-the CPU-only checkpoint-key mapping and serving checks."""
+"""DSpark drafter over the target KV segment vs the dense reference path."""
 
 from types import SimpleNamespace
 
@@ -9,21 +8,21 @@ import torch
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
-def _tensor_config():
-    from gllm.models.qwen38_dspark import Qwen38DSparkConfig
+def _tensor_config(**changes):
+    from gllm.models.dspark import DSparkConfig
 
-    return Qwen38DSparkConfig(
+    return DSparkConfig(
         hidden_size=64, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
         intermediate_size=128, num_hidden_layers=2, rms_norm_eps=1e-6, vocab_size=128,
         block_size=5, target_layer_ids=(0, 1), mask_token_id=127, markov_rank=8,
-        rope_theta=10000.0, max_position_embeddings=64, rope_scaling=None,
+        rope_theta=10000.0, max_position_embeddings=64, rope_scaling=None, **changes,
     )
 
 
 def _build_model(config):
     """Build on CUDA in BF16, with random stand-ins for the target vocab."""
     from gllm.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
-    from gllm.models.qwen38_dspark import Qwen38DSpark
+    from gllm.models.dspark import DSparkDraftModel
 
     previous = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
@@ -33,7 +32,7 @@ def _build_model(config):
         with torch.no_grad():
             embed.weight.normal_(0, 0.02)
             lm_head.weight.normal_(0, 0.02)
-        model = Qwen38DSpark(config, embed=embed, lm_head=lm_head)
+        model = DSparkDraftModel(config, embed=embed, lm_head=lm_head)
         with torch.no_grad():
             for param in model.parameters():
                 param.normal_(0, 0.05)
@@ -42,9 +41,9 @@ def _build_model(config):
         torch.set_default_dtype(previous)
 
 
-def _setup(context_lens, page_size=16, base_layer=3):
+def _setup(context_lens, page_size=16, base_layer=3, **changes):
     torch.manual_seed(0)
-    config = _tensor_config()
+    config = _tensor_config(**changes)
     draft = _build_model(config)
     width = draft.noise_width
     # Target geometry: 1 head x (2 * 16) dims = the draft's 2 heads x 16 dims.
@@ -66,10 +65,13 @@ def _setup(context_lens, page_size=16, base_layer=3):
 
 
 @requires_cuda
-def test_paged_drafter_matches_dense_reference():
+@pytest.mark.parametrize("changes", [{}, dict(causal=True, sliding_windows=(13, None))])
+def test_paged_drafter_matches_dense_reference(changes):
+    from dspark_reference import dense_noise_hidden, greedy_chain
+
     context_lens = [37, 20]
     page_size = 16
-    config, draft, segment, tables = _setup(context_lens, page_size)
+    config, draft, segment, tables = _setup(context_lens, page_size, **changes)
     views = draft.kv_layer_views(segment, base_layer=3)
     taps = [torch.randn(n, config.target_hidden_size, device="cuda", dtype=torch.bfloat16)
             for n in context_lens]
@@ -86,7 +88,7 @@ def test_paged_drafter_matches_dense_reference():
     positions.append(torch.tensor([0]))
     slots.append(torch.tensor([-1]))
     draft.write_context_kv(
-        torch.cat(rows), torch.cat(positions).cuda(), torch.cat(slots).cuda(), views
+        draft.fc(torch.cat(rows)), torch.cat(positions).cuda(), torch.cat(slots).cuda(), views
     )
 
     anchors = torch.tensor([5, 9], device="cuda")
@@ -99,14 +101,9 @@ def test_paged_drafter_matches_dense_reference():
     proposals = draft.greedy_proposals(hidden, anchors)
 
     for request, n in enumerate(context_lens):
-        cache = draft.prefill(taps[request][None, : n - 1], anchors[request : request + 1])
-        expected, _ = draft.forward_draft(
-            taps[request][None, n - 1 :], anchors[request : request + 1],
-            start_pos=n, caches=cache,
-        )
-        torch.testing.assert_close(hidden[request].float(), expected[0].float(), atol=3e-2, rtol=3e-2)
-        reference, _, _ = draft.forward_head(hidden[request : request + 1].clone(), anchors[request : request + 1])
-        assert proposals[request].tolist() == reference[0, 1:].tolist()
+        expected = dense_noise_hidden(draft, taps[request], anchors[request])
+        torch.testing.assert_close(hidden[request].float(), expected.float(), atol=3e-2, rtol=3e-2)
+        assert proposals[request].tolist() == greedy_chain(draft, hidden[request], anchors[request])
 
 
 @requires_cuda
@@ -115,7 +112,7 @@ def test_padding_slot_writes_nothing():
     views = draft.kv_layer_views(segment, base_layer=3)
     before = [k.clone() for k, _ in views]
     draft.write_context_kv(
-        torch.randn(2, config.target_hidden_size, device="cuda", dtype=torch.bfloat16),
+        torch.randn(2, config.hidden_size, device="cuda", dtype=torch.bfloat16),
         torch.tensor([0, 1], device="cuda"), torch.tensor([-1, -1], device="cuda"), views,
     )
     assert all(torch.equal(a, k) for a, (k, _) in zip(before, views))
@@ -155,7 +152,8 @@ def test_sampled_pick_records_the_distribution_it_draws_from():
     top_ks = torch.full((rows,), 8, dtype=torch.int32, device="cuda")
     top_ps = torch.full((rows,), 0.9, device="cuda")
     q = ProposalDist.zeros(rows, 2, vocab, torch.bfloat16, "cuda")
-    pick = DSparkDrafter._sampled_pick(q, temps, top_ks, top_ps)
+    drafter = DSparkDrafter(None, kv_base_layer=0, taps=None)
+    pick = drafter._sampled_pick(q, temps, top_ks, top_ps)
     tokens = torch.stack([pick(row.expand(rows, vocab)) for row in logits], dim=1)
     assert (q.at(tokens) > 0).all()
     for j in range(2):
@@ -202,14 +200,14 @@ def test_graph_replays_refresh_tap_sink_and_draft_kv():
     graph; every replay with new tokens, positions and slots must leave
     exactly what an eager run on those inputs leaves.
     """
-    from gllm.speculative.dspark_drafter import DSparkDrafter
+    from gllm.speculative.dspark_drafter import DSparkDrafter, TargetTaps
 
     rows, page_size = 6, 16
     config, draft, segment, tables = _setup([3 * page_size], page_size)
     target = _tap_target(config.hidden_size)
     taps = torch.zeros(16, config.target_hidden_size, device="cuda", dtype=torch.bfloat16)
     target.set_hidden_tap_sink(config.target_layer_ids, taps)
-    drafter = DSparkDrafter(draft, kv_base_layer=3, taps=taps)
+    drafter = DSparkDrafter(draft, kv_base_layer=3, taps=TargetTaps(draft.fc, taps, None))
     drafter.bind_kv(segment)
 
     tokens = torch.zeros(rows, dtype=torch.long, device="cuda")
@@ -217,7 +215,7 @@ def test_graph_replays_refresh_tap_sink_and_draft_kv():
     slots = torch.zeros(rows, dtype=torch.long, device="cuda")
     data = SimpleNamespace(
         seqs=[SimpleNamespace(mm_contents=None)], get_tokens=lambda: tokens,
-        get_position=lambda: positions, get_slot_mapping=lambda: slots,
+        positions=positions, get_slot_mapping=lambda: slots,
     )
 
     def step():
@@ -280,31 +278,23 @@ def test_graph_replays_refresh_tap_sink_and_draft_kv():
         previous = replayed
 
 
-def test_deepseek_v4_mapping_conforms_and_maps_to_mtp_keys():
-    from gllm.models.deepseek_v4_dspark import DeepseekV4DSparkMapping
-    from gllm.models.dspark_protocol import DSparkCheckpointMapping
+@torch.no_grad()
+@requires_cuda
+def test_pipeline_stages_sum_to_the_projected_taps():
+    """Each stage projects its own taps, in any split, and adds the ones
+    before it."""
+    from gllm.models.dspark import DSparkTapProjection
+    from gllm.speculative.dspark_drafter import TargetTaps
 
-    # ``checkpoint_key`` only needs ``num_stages``; the real module would drag
-    # in CUDA-tensor construction, and the mapping is pure string work.
-    mapping = DeepseekV4DSparkMapping(
-        parent=None, dspark=SimpleNamespace(num_stages=3)
-    )
-    assert issubclass(DeepseekV4DSparkMapping, DSparkCheckpointMapping)
-    assert DeepseekV4DSparkMapping.__abstractmethods__ == frozenset()
-
-    cases = {
-        # The draft stages live under mtp.0/1/2 ...
-        "blocks.0.attn.projections.wq_a.weight": "mtp.0.attn.wq_a.weight",
-        "blocks.2.ffn.experts.w13_weight": "mtp.2.ffn.experts.w13_weight",
-        # ... the target-hidden projection on the first stage ...
-        "main_proj.weight": "mtp.0.main_proj.weight",
-        "main_proj.weight_scale_inv": "mtp.0.main_proj.scale",
-        "main_norm.weight": "mtp.0.main_norm.weight",
-        # ... and the joint head on the last one.
-        "markov_w1.weight": "mtp.2.markov_head.markov_w1.weight",
-        "markov_w2.weight": "mtp.2.markov_head.markov_w2.weight",
-        "confidence_proj.weight": "mtp.2.confidence_head.proj.weight",
-        "norm.weight": "mtp.2.norm.weight",
-    }
-    for name, expected in cases.items():
-        assert mapping.checkpoint_key(name) == expected, name
+    config = _tensor_config()
+    hidden, whole = config.hidden_size, torch.randn(64, 128, device="cuda")
+    taps = torch.randn(7, 128, device="cuda")
+    for split in ([(0, 1)], [(0,), (1,)], [(), (0, 1)], [(1,), (), (0,)]):
+        received = None
+        for layer_ids in split:
+            fc = DSparkTapProjection(config, layer_ids)
+            fc.load_columns(whole)
+            sink = torch.cat([taps[:, i * hidden:(i + 1) * hidden] for i in layer_ids]
+                             or [taps[:, :0]], dim=1)
+            received = TargetTaps(fc, sink, received).context(7)
+        torch.testing.assert_close(received, taps @ whole.T, rtol=1e-4, atol=1e-4)

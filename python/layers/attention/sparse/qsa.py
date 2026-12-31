@@ -418,15 +418,15 @@ class QsaSparseAttentionBackend(SparseAttentionBackend):
         )
 
     def prepare_metadata(self, input_data, plan):
-        segment = getattr(input_data.memory_manager, "segment", None)
+        segment = input_data.memory_manager.segment
         if segment is None:
             return None
-        if getattr(input_data, "qsa_verify_direct_prefix", False):
+        if input_data.qsa_verify_direct_prefix:
             return QsaForwardMetadata(None, None, direct_prefix=True)
         page_size = segment.page_size
         capturing = torch.cuda.is_current_stream_capturing()
         search_context = (
-            None if capturing or getattr(input_data, "full_width_selection", False)
+            None if capturing or input_data.full_width_selection
             else input_data.block_table_cols * page_size
         )
         lens = plan.query_lens

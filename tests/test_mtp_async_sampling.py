@@ -7,12 +7,13 @@ import torch
 
 from gllm.layers import sampling_kernels as kernels
 from gllm.layers.sampler import Sampler
-from gllm.speculative import mtp as mtp_module
+from gllm.speculative import acceptance, in_step
 from gllm.runtime.input_kernels import RowField
 from gllm.runtime.graph_capture import GraphBuckets
 from gllm.speculative.drafter import DraftResult
 from gllm.speculative.dspark_drafter import DSparkDrafter
-from gllm.speculative.mtp import MtpMixin, MtpVerifyResult
+from gllm.runtime.config import Speculation
+from gllm.speculative.in_step import InStepSpeculator, MtpVerifyResult
 from gllm.speculative.mtp_head import MtpHeadDrafter
 from gllm.speculative.relay import DraftSeeds
 from gllm.layers.sampling_kernels import (
@@ -50,8 +51,10 @@ def _staged_sample_input(seqs, memory_manager):
     data.row_sampling_cpu = sampling.reshape(-1)
     data.row_seq_cpu = np.array([getattr(s, "seq_id", 0) for s in seqs], dtype=np.int64)
     data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling.reshape(-1)).cuda())
-    data.prepare_sample()
-    return data
+    data.row_req_cpu = np.arange(len(seqs))
+    data.staged_rows = lambda: SimpleNamespace(
+        ctx=np.zeros(len(seqs)), qlen=np.ones(len(seqs)), samples=np.ones(len(seqs)), next=np.full(len(seqs), -1))
+    return data.sample_rows()
 
 def _assert_target_p(actual, expected):
     """Target p matches ordinary sampling's: the same support, and values
@@ -79,9 +82,16 @@ class _StubDrafter:
         return DraftResult(self.drafts, self.q)
 
 
+def _speculator(k=3):
+    """A speculator of a stub runner, which it steps over."""
+    runner = SimpleNamespace(config=SimpleNamespace(mtp_max_batch=0), copy_stream=None)
+    return InStepSpeculator(runner, Speculation("mtp", k))
+
+
 def _runner(monkeypatch, *, top_k=-1, tp_override=False):
-    runner = MtpMixin()
     n, k, vocab, hidden = 3, 3, 8, 2
+    spec = _speculator(k)
+    runner = spec.runner
     seqs = [SimpleNamespace(
         seq_id=i, slot=i, token_ids=[4, 5], computed_token_num=1,
         to_compute_token_num=1, to_compute_tokens=[5], temperature=1.0,
@@ -92,15 +102,10 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     runner.memory_manager = SimpleNamespace(
         vocab_size=vocab, dtype=torch.float32, ssm_segment=object(),
     )
-    runner._mtp_staging = SimpleNamespace(row_idx=torch.arange(n, device="cuda"))
-    runner.speculative_num_draft_tokens = k
+    spec.staging = SimpleNamespace(row_idx=torch.arange(n, device="cuda"))
     runner.max_running_seqs = n
-    runner._mtp_async_state = None
-    runner._mtp_prep_epoch = 0
-    runner._mtp_seeds = DraftSeeds(n, "cuda", hidden, torch.float32)
-    runner._mtp_rng = None
-    runner._mtp_step = 0
-    runner._mtp_draft_graph = True
+    spec._state, spec._epoch, spec._rng, spec._rng_steps = None, 0, None, 0
+    spec._seeds = DraftSeeds(n, "cuda", hidden, torch.float32)
     runner.sampler = Sampler()
     drafts = torch.ones(n, k, device="cuda", dtype=torch.int64)
     q = torch.zeros(n, k, vocab, device="cuda")
@@ -111,9 +116,9 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     logits.scatter_(1, pred.reshape(-1, 1), 0)
     vhidden = torch.arange(n*4*hidden, device="cuda", dtype=torch.float32).reshape(n*4, hidden)
 
-    runner._drafter = _StubDrafter(drafts, _proposal(q))
-    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden)
-    runner._mtp_sample_params = lambda *args, **kwargs: (
+    spec.drafter = _StubDrafter(drafts, _proposal(q))
+    spec._verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden)
+    runner.sampling = lambda: (
         torch.ones(n, device="cuda"), torch.full((n,), 2, device="cuda"),
         torch.ones(n, device="cuda"),
     )
@@ -122,26 +127,26 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
         verify=lambda *args: None,
         commit=lambda candidates, count: runner.penalty_commits.append((candidates.clone(), count.clone())),
     )
-    monkeypatch.setattr(mtp_module.SpeculativeRepetitionPenalty, "prepare", lambda *args: penalty)
-    monkeypatch.setattr(mtp_module, "get_tp_size", lambda: 2 if tp_override else 1)
-    step = runner.step_once_mtp
+    monkeypatch.setattr(in_step.SpeculativeRepetitionPenalty, "prepare", lambda *args: penalty)
+    monkeypatch.setattr(in_step, "get_tp_size", lambda: 2 if tp_override else 1)
+    step = spec._run_step
 
     def staged_step(hidden=torch.zeros(n, 2, device="cuda")):
         # The worker stages every speculative step from the live requests.
         live = runner.input_data.seqs[:runner.input_data.num_decodes]
-        runner._mtp_staged_step = staged_verify_step(
-            live, runner.memory_manager.vocab_size, k + 1)
-        meta = runner._mtp_staged_step[1].meta
-        meta[:, RowField.X1] = 5
-        runner._mtp_seeds.record(
+        planned = staged_verify_step(live, runner.memory_manager.vocab_size, k + 1)
+        if runner.sampling is not None:
+            planned.sampling = runner.sampling
+        planned.device.meta[:, RowField.X1] = 5
+        spec._seeds.record(
             [seq.slot for seq in live], [len(seq.token_ids) - 1 for seq in live], hidden)
-        return step(live, len(live))
+        return step(live, planned)
 
-    runner.step = staged_step
+    runner.step, runner.speculator = staged_step, spec
     if tp_override:
         # Emulate rank zero overriding this rank's independently drawn result.
         decisions = torch.tensor([[2, 0, 1], [3, 3, 3]], device="cuda")
-        runner._mtp_bcast_tp = lambda value: value.copy_(decisions)
+        monkeypatch.setattr(in_step, "broadcast_tp", lambda value: value.copy_(decisions))
     return runner, seqs, vhidden
 
 
@@ -152,21 +157,20 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
 def test_chain_graph_selection_matches_ordinary_greedy_predicate(
     dspark, sampled_peer, temperature, top_k,
 ):
-    runner = MtpMixin()
+    spec = _speculator()
     seqs = [SimpleNamespace(seq_id=1, temperature=temperature, top_k=top_k, top_p=1.0)]
     if sampled_peer:
         seqs.append(SimpleNamespace(seq_id=2, temperature=.6, top_k=2, top_p=1.0))
-    runner._mtp_async_state = SimpleNamespace(batch_size=len(seqs))
-    runner._mtp_draft_graph = runner._mtp_verify_graph = True
+    spec._state = SimpleNamespace(batch_size=len(seqs))
+    spec.verify_on_graph = True
     # Only greedy graphs are available. Sampled rows must not chain through them.
-    runner._drafter = (DSparkDrafter(None, kv_base_layer=0, taps=None) if dspark
-                       else MtpHeadDrafter(runner))
-    runner._drafter.graphs(sampled=False)[4] = object()
-    runner.verify_graphs = GraphBuckets({4: object()})
-    flags = sample_rows(seqs)["sample_flags"]
+    spec.drafter = DSparkDrafter(None, kv_base_layer=0, taps=None) if dspark else MtpHeadDrafter()
+    spec.drafter.graphs(sampled=False)[4] = object()
+    spec.verify_graphs = GraphBuckets({4: object()})
+    flags = sample_rows(seqs)["flags"]
     # The engine core passes each row's top-k as the plan stages it.
     top_ks = pack_sampling(seqs, 1024)[2].tolist()
-    assert runner.mtp_async_can_chain(top_ks) == flags.all_greedy
+    assert spec.can_chain(top_ks) == flags.all_greedy
 
 
 @cuda
@@ -179,8 +183,6 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     runner, seqs, hidden = _runner(monkeypatch)
     runner.memory_manager.dtype = torch.bfloat16
     runner.memory_manager.penalty_pool = SimpleNamespace(gather=lambda seqs, ids, rows, penalties: None)
-    runner.capture_sizes = [3]
-    runner._mtp_draft_graph = backend != "mtp_eager"
     for seq in seqs:
         seq.temperature, seq.top_k, seq.top_p = temperature, top_k, .9
         seq.repetition_penalty = 1.
@@ -189,16 +191,16 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     logits[:, :2] = torch.tensor([1.21875, 1.2265625], device="cuda")
     expected = Sampler().forward_gpu(logits.clone(), data)
     assert expected.tolist() == [1, 1, 1]
-    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
+    runner.speculator._verify_target = lambda **kwargs: MtpVerifyResult(
         logits.repeat_interleave(4, dim=0), hidden)
     drafts = expected[:, None].expand(3, 3).clone()
 
-    runner._drafter = _StubDrafter(drafts)
+    runner.speculator.drafter = _StubDrafter(drafts)
 
     def sampled_path(*args, **kwargs):
         pytest.fail("An ordinary all-greedy batch entered rejection sampling")
 
-    runner._mtp_sample_params = runner._mtp_rng_step = sampled_path
+    runner.speculator._step_generator = sampled_path
     result = runner.step()
     valid, result = result.collect()
     assert valid == [4, 4, 4]
@@ -215,7 +217,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     from gllm.layers import sampler as sampler_module
 
     runner, seqs, hidden = _runner(monkeypatch, top_k=top_k)
-    del runner._mtp_sample_params  # Read the staged parameters, not the stub's.
+    runner.sampling = None  # Read the staged parameters, not the stub's.
     vocab = 129  # Larger than the erroneous 65-slot route.
     runner.memory_manager.vocab_size = vocab
     runner.memory_manager.dtype = torch.bfloat16
@@ -239,7 +241,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     assert torch.equal(data.temperature, torch.ones_like(data.temperature))
     if top_k == -1:
         assert bool((expected[:, 65:] > 0).all())
-    runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(
+    runner.speculator._verify_target = lambda **kwargs: MtpVerifyResult(
         logits.repeat_interleave(4, dim=0), hidden)
     drafts = torch.ones((3, 3), device="cuda", dtype=torch.int64)
     dense_q = torch.zeros((3, 3, vocab), device="cuda")
@@ -247,8 +249,8 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     q = _proposal(dense_q)
     saved_q = {name: getattr(q, name).clone() for name in ("probs", "cutoff", "mass")}
 
-    runner._drafter = _StubDrafter(drafts, q)
-    accept, seen = runner._mtp_target_accept, []
+    runner.speculator.drafter = _StubDrafter(drafts, q)
+    accept, seen = acceptance.target_accept, []
 
     def inspect(values, temps, ks, ps, *args, **kwargs):
         torch.testing.assert_close(temps, data.temperature.repeat_interleave(4),
@@ -261,7 +263,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
         seen.append(result)
         return result
 
-    runner._mtp_target_accept = inspect
+    monkeypatch.setattr(in_step, "target_accept", inspect)
     result = runner.step()
     valid, result = result.collect()
     assert all(1 <= n <= 4 for n in valid)
@@ -274,9 +276,9 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_target_accept_replays_changed_inputs(monkeypatch, dtype):
     """Synthetic acceptance/probability graph; no target backbone or weights."""
-    runner = MtpMixin()
     n, k, vocab = 4, 2, 129
-    runner._TARGET_P_CHUNK_BYTES = runner._TARGET_P_BYTES_PER_ELEMENT * vocab * (k + 1) * 2
+    monkeypatch.setattr(acceptance, "_TARGET_P_CHUNK_BYTES",
+                        acceptance._TARGET_P_BYTES_PER_ELEMENT * vocab * (k + 1) * 2)
     probabilities = torch.zeros(n, k + 1, vocab, device="cuda")
     probabilities[..., 0] = .2
     probabilities[..., 1] = .3
@@ -294,9 +296,9 @@ def test_target_accept_replays_changed_inputs(monkeypatch, dtype):
     seeds = torch.arange(1, n + 1, device="cuda") * 0x123456789AB
 
     def run():
-        return runner._mtp_target_accept(logits, temps, ks, ps, drafts, q, u)
+        return acceptance.target_accept(logits, temps, ks, ps, drafts, q, u)
 
-    monkeypatch.setattr(mtp_module, "draw_seeds", lambda *args: seeds)
+    monkeypatch.setattr(acceptance, "draw_seeds", lambda *args: seeds)
 
     for _ in range(2):
         run()
@@ -326,7 +328,6 @@ def test_one_proposal_first_output_matches_full_target_distribution():
     """Synthetic one-proposal output distribution through actual GPU helpers."""
     import math
 
-    runner = MtpMixin()
     n, vocab = 65536, 3
     torch.manual_seed(20261126)
     p = torch.tensor([.2, .3, .5], device="cuda")
@@ -336,7 +337,7 @@ def test_one_proposal_first_output_matches_full_target_distribution():
                     torch.full((n,), vocab, dtype=torch.int32, device="cuda"),
                     torch.ones(n, device="cuda")).unsqueeze(1)
     logits = p.log().expand(n * 2, vocab).contiguous()
-    na, bonus = runner._mtp_target_accept(
+    na, bonus = acceptance.target_accept(
         logits, torch.ones(n * 2, device="cuda"),
         torch.full((n * 2,), vocab, device="cuda"),
         torch.ones(n * 2, device="cuda"), drafts, q, torch.rand(n, 1, device="cuda"))
@@ -373,7 +374,7 @@ def test_target_temperature_matches_real_ordinary_entry(
     ks = torch.tensor([s.top_k for s in seqs], dtype=torch.int32, device="cuda")
     ps = torch.ones(len(seqs), device="cuda")
     ps[0] = scaled_softmax(logits, temps)[0, 0].float()
-    data = SimpleNamespace(seqs=seqs, temperature=temps, top_k=ks, top_p=ps,
+    data = SimpleNamespace(temperature=temps, top_k=ks, top_p=ps,
                            **sample_rows(seqs))
     captured = []
     def sample(weights, count):
@@ -398,10 +399,10 @@ def test_target_temperature_matches_real_ordinary_entry(
 @cuda
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_target_accept_replays_without_scalar_reads(monkeypatch, dtype):
-    runner = MtpMixin()
     n, k, vocab = 3, 3, 129
     dev = "cuda"
-    runner._TARGET_P_CHUNK_BYTES = runner._TARGET_P_BYTES_PER_ELEMENT*vocab*(k+1)
+    monkeypatch.setattr(acceptance, "_TARGET_P_CHUNK_BYTES",
+                        acceptance._TARGET_P_BYTES_PER_ELEMENT*vocab*(k+1))
     logits = torch.linspace(2, -10, vocab, dtype=dtype, device=dev).repeat(n*(k+1), 1)
     temps = torch.full((n*(k+1),), .6, device=dev)
     ks = torch.full((n*(k+1),), 20, device=dev)
@@ -414,8 +415,8 @@ def test_target_accept_replays_without_scalar_reads(monkeypatch, dtype):
     seeds = torch.empty(n, dtype=torch.int64, device=dev)
     def execute():
         seeds.copy_(draw_seeds(n, dev))
-        return runner._mtp_target_accept(logits, temps, ks, ps, drafts, dist, u)
-    monkeypatch.setattr(mtp_module, "draw_seeds", lambda *args: seeds)
+        return acceptance.target_accept(logits, temps, ks, ps, drafts, dist, u)
+    monkeypatch.setattr(acceptance, "draw_seeds", lambda *args: seeds)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -483,7 +484,7 @@ def test_target_accept_matches_reference_over_a_real_vocabulary(limits, dtype):
     q = _proposal(dense)
     u = torch.rand((n, k), device="cuda", generator=generator)
     expected_na, weights = reference_accept(logits, temps, ks, ps, drafts, q, u)
-    na, tokens = MtpMixin()._mtp_target_accept(
+    na, tokens = acceptance.target_accept(
         logits, temps, ks, ps, drafts, q, u, generator=torch.Generator("cuda").manual_seed(9))
     assert torch.equal(na, expected_na)
     assert 0 < int(na.sum()) < n * k
@@ -507,7 +508,7 @@ def test_certain_drafts_match_a_one_hot_proposal():
     u = torch.rand((n, k), device="cuda", generator=generator)
     store = ProposalDist(onehot.probs[:, :1], onehot.cutoff[:1], onehot.mass[:1],
                          torch.full((n,), -1, device="cuda"))
-    got = [MtpMixin()._mtp_target_accept(
+    got = [acceptance.target_accept(
         logits, ones, ks, ones, drafts, q, u, generator=torch.Generator("cuda").manual_seed(3))
         for q in (store, onehot)]
     assert torch.equal(got[0][0], got[1][0]) and 0 < int(got[0][0].sum()) < n * k
@@ -561,7 +562,7 @@ def test_stored_proposals_accept_as_those_in_order():
     store.index = at.clone()
     store.index[-4:] = torch.tensor([-1, at[0], -1, at[0]])
     u = torch.rand((n, k), device="cuda", generator=generator)
-    got = [MtpMixin()._mtp_target_accept(
+    got = [acceptance.target_accept(
         logits, ones, ks, ones, drafts, x, u, generator=torch.Generator("cuda").manual_seed(3))
         for x in (store, q)]
     assert torch.equal(got[0][0], got[1][0]) and 0 < int(got[0][0][:-4].sum()) < (n - 4) * k
@@ -578,7 +579,7 @@ def test_vanished_residual_falls_back_to_the_target():
     probs[:, 5000:5004] = .25
     q = _proposal(probs[:n, None].clone())
     drafts = torch.full((n, 1), 5000, device="cuda")
-    na, tokens = MtpMixin()._mtp_target_accept(
+    na, tokens = acceptance.target_accept(
         probs.log(), torch.ones(2 * n, device="cuda"),
         torch.full((2 * n,), vocab, dtype=torch.int32, device="cuda"),
         torch.ones(2 * n, device="cuda"), drafts, q, torch.ones(n, 1, device="cuda"))

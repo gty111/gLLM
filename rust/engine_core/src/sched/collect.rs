@@ -8,15 +8,6 @@ use super::{Core, Launched, Release, Row, Runner};
 use crate::request::Request;
 use crate::{bail, Result};
 
-/// Make state block `col`, which holds the request's committed state after
-/// a verify, its first block; the runner learns the new order with the
-/// request's next step.
-fn commit_state_column(req: &mut Request, col: usize) {
-    if col > 0 && col < req.state.len() {
-        req.state.swap(0, col);
-    }
-}
-
 /// Leading tokens a request keeps: up to and including the first finish
 /// token, within its remaining output budget.
 fn output_prefix_length(tokens: &[i32], remaining: usize, finish: &[i32], ignore_eos: bool) -> usize {
@@ -142,12 +133,10 @@ impl Core {
             req.computed -= d.width - 1;
             req.spec_pending = false;
             let successor = req.launches > d.launches;
-            if !successor {
-                // The verify left the committed state in the block of the
-                // last token it consumed. While a successor runs, the device
-                // resumes from that block; once none does, the block becomes
-                // the request's first.
-                commit_state_column(&mut req, row.len() - 1);
+            if d.width > 1 && !successor && req.state.len() > 1 {
+                // The next step has to know how much of the window counts. A
+                // successor already running took that from the device.
+                req.window_tokens = row.len() as u32;
             }
             let remaining = req.output_len.saturating_sub(req.generated()).max(1);
             let kept = output_prefix_length(row, remaining, &req.finish_tokens, req.ignore_eos);

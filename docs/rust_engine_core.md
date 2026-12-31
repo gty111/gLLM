@@ -147,7 +147,10 @@ struct StateUpdates {
     snapshot: Vec<i32>,            // per row: block receiving its final state, or -1
 }
 
-enum StateOp { Reset(u32), Restore { src: u32, dst: u32 } }
+enum StateOp {
+    Reset(u32), ResetWindow(u32), Restore { src: u32, dst: u32 },
+    Commit { state: u32, window: u32, accepted: u32 },
+}
 ```
 
 ## Recurrent state
@@ -158,13 +161,18 @@ two groups on one slot grid: working blocks owned by requests and prefix
 snapshots owned by cached pages. Block 0 is the padding target of
 graph-captured rows and is never handed out.
 
-- **Working blocks.** A request claims its blocks when it is first
+- **Working blocks.** A request claims its block when it is first
   scheduled, before the prefix lookup pins pages (pinned pages could leave no
-  room for them): one block, or `1 + k` with speculative decoding (the running
-  state and one checkpoint per verify input). Which block holds the running
-  state after a verify step is the runner's business; the core only owns the
-  set. The blocks are released with the request's pages. A request deferred
-  in the same pass gives them back at once.
+  room for it), and with speculative decoding a window slot from a group of
+  its own. Both are released with the request's pages. A request deferred in
+  the same pass gives them back at once.
+- **Windows.** A verify step cannot know how many of its tokens a request
+  keeps, so it leaves them in the window and the state block behind (see
+  `python/layers/ops/fla/gdn_window.py`). The next step must be told how many
+  count: a chained verify takes the number from the device, any other finds it
+  in its row's `accepted`, and a step that does not verify the request gets a
+  `Commit` first, which brings the state block up to date. Slot 0 of the
+  blocks and the first window slot clear of it back the padding rows.
 - **Snapshots.** A prefill row whose chunk ends on a page boundary on the
   snapshot grid (`snapshot_stride` pages) copies its final state into a
   snapshot block attached to that page. The block is reserved when the step
@@ -339,7 +347,7 @@ The core schedules every model family the engine serves.
 - Abort, completion, budget and stop rules.
 - Overlap pending tokens, MTP / DSpark reservation width and the asynchronous
   speculative chain.
-- Hybrid recurrent state: working slots and MTP block tables in the shared
+- Hybrid recurrent state: working slots and speculative windows in the shared
   arena, snapshot borrowing and LRU reclaim, chunk alignment to the snapshot
   stride, snapshot restore on prefix hits. Tensor copies and resets stay in
   the runner; the plan carries them as commands (copy snapshot to working
@@ -371,7 +379,7 @@ It skips a checkpoint larger than 80% of the available memory.
 ## Running the core
 
 The worker loop is Rust (`rust/worker/src`): `FirstStage` on every PP-0 TP
-rank and `LaterStage` on the other stages. `gllm.workers.core_worker.CoreWorker`
+rank and `LaterStage` on the other stages. `gllm.workers.worker.Worker`
 is its runner, which it calls back for everything that touches the model.
 Each iteration of `FirstStage`:
 
@@ -395,7 +403,7 @@ core's (`rust/engine_core/src/unplanned.rs`): warm-up and graph capture, the
 filler of an idle DP replica, and the eager forwards of a draft chain.
 
 - `launch(plan, released, admitted, rows, encodes, dp)` launches the step
-  through the input builder and `run_batch_async`. The core keeps each
+  through `OverlapModelRunner.launch`. The core keeps each
   request's `Request` record (`rust/worker/src/record.rs`: sampling
   parameters, prompt, output constraint) and hands the runner the records
   the plan names; they carry no progress.
@@ -406,8 +414,8 @@ filler of an idle DP replica, and the eager forwards of a draft chain.
 - `collect(step)` waits for the step's D2H copy and returns one token per
   sampling row. Generation logprobs are queued per request and attached to
   the tokens the core keeps.
-- Recurrent state: the plan's state blocks become each record's
-  `recurrent_state_slot` (and `ssm_block_table` with speculation), its state
+- Recurrent state: the plan names each row's state block, and its window and
+  the tokens it keeps of that with speculation; its state
   commands run on the forward stream before the step, and the runner's
   snapshot reservation hook returns the block the plan chose for that page.
 - Speculative decoding: `speculate` and `can_chain` answer with the runner's

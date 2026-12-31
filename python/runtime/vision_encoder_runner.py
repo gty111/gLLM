@@ -17,9 +17,9 @@ from typing import Dict
 import torch
 from logger import logger
 
-from gllm.runtime.model_loader import (
-    ModelLoader, check_vision_attention_backend, resolve_vision_attention_backend,
-)
+from gllm.models.settings import ModelSettings
+from gllm.runtime.attention_backends import check_vision_backend, select_vision_backend
+from gllm.runtime.model_loader import ModelLoader
 
 
 class VisionEncoderRunner:
@@ -33,16 +33,8 @@ class VisionEncoderRunner:
         attention_backend: str = "auto",
     ):
         self.model_path = model_path
-        # Construct ONLY the vision tower: ``skip_language=True`` so the loader
-        # builds no language model / KV cache / scheduler / sampler, and
-        # ``skip_visual=False`` so the tower itself is loaded.
-        self.model_loader = ModelLoader(
-            load_format,
-            model_path,
-            max_num_batched_tokens,
-            skip_visual=False,
-            skip_language=True,
-        )
+        self.max_num_batched_tokens = max_num_batched_tokens
+        self.model_loader = ModelLoader(load_format, model_path)
         assert self.model_loader.use_mm, (
             f"{model_path} is not a multimodal model; nothing for the encoder "
             "to do"
@@ -54,15 +46,19 @@ class VisionEncoderRunner:
         self.spatial_merge_size = self.model_loader.config.vision_config.spatial_merge_size
 
     def init(self) -> None:
-        self.attention_backend = resolve_vision_attention_backend(
-            self.model_loader.config, self.attention_backend, self.dtype
+        self.attention_backend = select_vision_backend(
+            self.model_loader.config.vision_config, self.attention_backend, self.dtype
         )
-        self.model = self.model_loader.load_model()
+        self.model = self.model_loader.load_model(ModelSettings(
+            max_num_batched_tokens=self.max_num_batched_tokens,
+            vision_attention_backend=self.attention_backend,
+            skip_language=True,
+        ))
         self.model.eval()
         assert getattr(self.model, "visual", None) is not None, (
             "encoder model has no vision tower"
         )
-        check_vision_attention_backend(self.model, self.attention_backend)
+        check_vision_backend(self.model, self.attention_backend)
         logger.info(
             "VisionEncoderRunner ready: vision tower loaded, language model skipped"
         )

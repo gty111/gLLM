@@ -27,11 +27,9 @@ class KimiK25ForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
     embedding count.
     """
 
-    def __init__(self, config):
+    def __init__(self, config, settings):
         super().__init__()
         self.full_config = config
-        # Language backbone reads ``text_config``; runtime serving flags are
-        # mirrored there by :func:`gllm.runtime.model_loader.propagate_serving_config`.
         self.config = config.text_config
 
         # ``vision_config`` ships as a plain dict on the top-level config.
@@ -47,21 +45,19 @@ class KimiK25ForConditionalGeneration(NestedLanguageModelMixin, nn.Module):
         # Encoder-disaggregation parity with the Qwen-VL wrappers: the LM node
         # skips the vision tower; the encoder node skips the LM. Vision also
         # only lives on PP0 (the embed merge happens before the first layer).
-        self.skip_visual = getattr(config, "skip_visual", False)
+        self.skip_visual = settings.skip_visual
         if self.skip_visual or not is_first_pp_rank():
             self.vision_tower = None
             self.mm_projector = None
         else:
             self.vision_tower = KimiVisionTower(
                 self.vision_config,
-                attention_backend=getattr(
-                    config, "vision_attention_backend", "flashinfer"
-                ),
+                attention_backend=settings.vision_attention_backend,
             )
             self.mm_projector = KimiPatchMerger(self.vision_config)
 
-        skip = getattr(config, "skip_language", False)
-        self._set_language_model(None if skip else DeepseekV2ForCausalLM(self.config))
+        self._set_language_model(
+            None if settings.skip_language else DeepseekV2ForCausalLM(self.config, settings))
 
     # ------------------------------------------------------------------
     # Multimodal contract (mirrors the Qwen-VL wrappers)

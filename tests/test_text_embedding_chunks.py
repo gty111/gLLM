@@ -4,7 +4,7 @@ import torch
 from gllm._worker import Request
 from mm_reference import mrope_segments, span_positions
 from mm_slots import media_of, place
-from staged_rows import staged
+from staged_rows import embed
 from staged_steps import commit
 
 
@@ -14,44 +14,32 @@ def test_chunks_match_full_embedding_and_keep_no_prompt_tensor(make_mm_runner, u
     runner, weight, calls = make_mm_runner(uses_mrope, tuple_output)
     tokens = [10, 11, 126, 13, 14, 15, 16, 17, 18, 19]
     seq = Request(1, tokens, [], output_len=8)
-    if uses_mrope:
-        # A Qwen-VL step without media embeds and positions on the device.
-        seq.computed_token_num, seq.to_compute_token_num = 3, 4
-        ctx = runner._mm_prepare_cpu([seq], **staged([seq], runner=runner))
-        assert ctx['num_text_tokens'] == 4 and ctx['mrope_positions'] is None
-        output = runner._mm_prepare_gpu(ctx)
-        assert output.shape == (4, weight.shape[1]) and runner._vl_text_tokens == (4, 0)
-        assert calls == []
-        return
     reference_ids = torch.tensor(tokens).masked_fill(torch.tensor(tokens) >= 126, 0)
     reference = torch.nn.functional.embedding(reference_ids, weight)
     for start, end in [(0, 3), (3, 7), (7, 10)]:
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
-        ctx = runner._mm_prepare_cpu([seq], **staged([seq], runner=runner))
-        assert ctx['ids'].tolist() == tokens[start:end]
-        output = runner._mm_prepare_gpu(ctx)
+        output, positions = embed(runner, [seq])
         torch.testing.assert_close(output, reference[start:end])
-        # Plain positions are the forward's own.
-        assert ctx['mrope_positions'] is None
+        # Without media, the positions follow from the plain ones.
+        assert positions is None
     assert [len(x) for x in calls] == [3, 4, 3]
 
     # A fresh request can begin after a prefix-cache hit without embedding
     # the cached prefix. Preemption must also permit recomputing old spans.
     seq.computed_token_num = 7
     seq.to_compute_token_num = 3
-    output, _ = runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
+    output, _ = embed(runner, [seq])
     torch.testing.assert_close(output, reference[7:])
     commit(seq, 20)
     seq.computed_token_num = seq.prompt_len
     seq.to_compute_token_num = 1
-    decode = runner._mm_prepare_cpu([seq], **staged([seq], 1, runner=runner))
-    assert decode['ids'].numel() == 0
-    assert decode['mrope_positions'] is None
+    # A step of decode rows alone is embedded by the model, or its graph.
+    assert embed(runner, [seq], 1) == (None, None)
     # Preempted: the whole history is prefilled again.
     seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
     seq.to_compute_token_num = 2
-    output, _ = runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
+    output, _ = embed(runner, [seq])
     torch.testing.assert_close(output, reference[:2])
 
 
@@ -77,24 +65,22 @@ def test_mixed_decode_text_and_cached_image_keep_positions_and_deepstack(make_mm
     media_of(media, [(1, 3)])
     # The item's rows sit in a slot the plan names, encoded earlier.
     place(runner, media, torch.cat([image_embeddings[1:3], deepstack[0, 1:3]], dim=1), [[5]])
-    cleared, written = [], []
-    runner.model._clear_deepstack_input_embeds = lambda n: cleared.append(n)
-    runner.model._set_deepstack_input_embeds = lambda chunk, offset: written.append((chunk.clone(), offset))
-    output, positions = runner.mm_prepare_inputs([decode, text, media], **staged([decode, text, media], 1, runner=runner))
-    assert output.shape == (5, 4)  # First row is the existing decode placeholder.
-    torch.testing.assert_close(output[1:3], weight[22:24])
+    written = []
+    runner.model._set_deepstack_input_embeds = lambda rows: written.append(rows.clone())
+    output, positions = embed(runner, [decode, text, media], 1)
+    assert output.shape == (5, 4)
+    torch.testing.assert_close(output[:3], weight[[12, 22, 23]])
     torch.testing.assert_close(output[3:], image_embeddings[1:3])
     # The image is one row of two tokens at prompt offset 1.
     want = torch.tensor([[7, 2, 3, 1, 1], [7, 2, 3, 1, 1], [7, 2, 3, 1, 2]])
     torch.testing.assert_close(positions, want)
-    # Every prefill token in one embed.
-    assert [x.tolist() for x in calls] == [[22, 23, 126, 126]]
-    assert cleared == [5]
-    # The prefill tokens' residuals, after the decode row; text has none.
-    assert len(written) == 1 and written[0][1] == 1
-    want_deepstack = torch.zeros(1, 4, 4)
-    want_deepstack[:, 2:] = deepstack[:, 1:3]
-    torch.testing.assert_close(written[0][0], want_deepstack)
+    # Every token in one embed.
+    assert [x.tolist() for x in calls] == [[12, 22, 23, 126, 126]]
+    # A residual per token of the batch; text has none.
+    assert len(written) == 1
+    want_deepstack = torch.zeros(1, 5, 4)
+    want_deepstack[:, 3:] = deepstack[:, 1:3]
+    torch.testing.assert_close(written[0], want_deepstack)
 
 
 @torch.inference_mode()
@@ -113,45 +99,42 @@ def test_visual_chunks_cross_items_prefix_hits_and_preemption(make_mm_runner):
         return [features[:3], features[3:]]
 
     runner.model.embed_multimodal = encode
-    cleared, written = [], []
-    runner.model._clear_deepstack_input_embeds = lambda n: cleared.append(n)
-    runner.model._set_deepstack_input_embeds = lambda chunk, offset: written.append(chunk.clone())
+    written = []
+    runner.model._set_deepstack_input_embeds = lambda rows: written.append(rows.clone())
     seq = Request(4, tokens, [], output_len=8, mm_contents=[{'pixel_values': torch.empty(1)}] * 2)
     assert media_of(seq, [(1, 4), (5, 7)]).rows == [3, 2]
     expected = weight[torch.tensor(tokens).masked_fill(mask, 0)].clone()
     expected[mask] = features[:, :4]
     full_deepstack = torch.zeros(1, len(tokens), 4)
     full_deepstack[0, mask] = features[:, 4:]
-    runner._mm_encodes = [[(seq, 0, 3, [7, 2]), (seq, 1, 2, [4])]]
+    runner.encodes = [[(seq, 0, 3, [7, 2]), (seq, 1, 2, [4])]]
     runner.plan_reads = {seq.slot: [[7, 2], [4]]}
     for start, end in [(2, 5), (5, 8), (8, 10)]:
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
         written.clear()
-        output, positions = runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
+        output, positions = embed(runner, [seq])
         torch.testing.assert_close(output, expected[start:end])
         assert positions is None
         if mask[start:end].any():
             torch.testing.assert_close(written[0], full_deepstack[:, start:end])
         else:
             assert written == []
-        # Encoded once, by the step whose plan named it.
-        assert runner._mm_encodes == []
     assert len(encode_calls) == 1
     assert [len(ids) for ids in calls] == [3, 3, 2]
     # Preempted, its rows reclaimed: the whole history is prefilled again.
-    runner._mm_pool.zero_()
-    runner._mm_encodes = [[(seq, 0, 3, [1, 3]), (seq, 1, 2, [5])]]
+    runner.media.pool.zero_()
+    runner.encodes = [[(seq, 0, 3, [1, 3]), (seq, 1, 2, [5])]]
     runner.plan_reads = {seq.slot: [[1, 3], [5]]}
     seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
     seq.to_compute_token_num = 3
-    output, _ = runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
+    output, _ = embed(runner, [seq])
     torch.testing.assert_close(output, expected[:3])
     assert len(encode_calls) == 2
     # Rows without slots named for them are an error, not zeros.
     runner.plan_reads = {seq.slot: [[], []]}
     with pytest.raises(RuntimeError, match='without slots'):
-        runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
+        embed(runner, [seq])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA pinned memory')
@@ -176,7 +159,7 @@ def test_disaggregated_items_read_from_their_slots(make_mm_runner):
             del runner.prefill_limits[seq.seq_id]
         seq.computed_token_num = start
         seq.to_compute_token_num = end - start
-        output, positions = runner.mm_prepare_inputs([seq], **staged([seq], runner=runner))
+        output, positions = embed(runner, [seq])
         torch.testing.assert_close(output, expected[start:end])
         torch.testing.assert_close(positions, torch.from_numpy(span_positions(seq.mrope_table, start, end)))
     assert [len(x) for x in calls] == [3, 3, 3]

@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from gllm.runtime.input_data import InputData
+from gllm.runtime.input_data import SampleRows
 from gllm.layers.repetition_penalty import apply_scaling_penalties
 from gllm.layers.sampling_kernels import sample, scaled_softmax
 
@@ -108,38 +108,26 @@ class Sampler:
         reqs = np.asarray(reqs)
         return bool(mask[reqs[reqs < mask.shape[0]]].any())
 
-    def structured_step(self, input_data) -> bool:
-        """Whether a sampling row of ``input_data`` (the staged rows from
-        ``sample_first_row`` on) follows a grammar; only sampling rows
-        advance one."""
-        if not self._num_structured:
-            return False
-        lo = input_data.sample_first_row or 0
-        hi = lo + len(input_data.seqs)
-        samples = input_data.row_samples_cpu[lo:hi]
-        return self.any_structured(input_data.row_req_cpu[lo:hi][samples != 0])
+    def structured_step(self, rows) -> bool:
+        """Whether one of ``rows`` (a ``SampleRows``) that samples follows a
+        grammar; only those advance one."""
+        return bool(self._num_structured) and self.any_structured(rows.reqs[rows.samples])
 
-    def prepare_structured(self, logits, input_data):
-        """Advance the grammars of ``input_data.seqs`` to this step's rows
-        (the staged rows from ``input_data.sample_first_row`` on)."""
-        if not self.structured_step(input_data):
+    def prepare_structured(self, logits, rows):
+        """Advance the grammars of ``rows`` to this step."""
+        if not self.structured_step(rows):
             return None
         if self._structured is None:
             from gllm.structured_output import StructuredSampler
 
             self._structured = StructuredSampler(self._grammars)
-        seqs = input_data.seqs
-        rows = input_data.staged_rows()
-        first = input_data.sample_first_row or 0
-        span = range(first, first + len(seqs))
-        ends = [int(rows.ctx[i] + rows.qlen[i]) for i in span]
-        samples = [rows.finishes_prompt(i) for i in span]
-        return self._structured.prepare(seqs, ends, samples, logits.shape[-1], logits.device)
+        return self._structured.prepare(
+            rows.seqs, rows.ends, rows.samples, logits.shape[-1], logits.device)
 
     def forward_gpu(
         self,
         logits: torch.Tensor,
-        input_data: InputData,
+        rows: SampleRows,
         return_logprobs: bool = False,
         num_logprobs: int = 0,
         *,
@@ -153,14 +141,14 @@ class Sampler:
         alternatives). Logprobs are computed after penalties, grammar masks
         and temperature scaling, before top-k and top-p filtering.
         """
-        flags = input_data.sample_flags
+        flags = rows.flags
 
-        if input_data.needs_repetition_penalty:
-            apply_scaling_penalties(logits, input_data.repetition_penalty)
+        if rows.penalty_mask is not None:
+            apply_scaling_penalties(logits, rows.penalty_mask)
 
         active = None
         if structured is None:
-            structured = self.prepare_structured(logits, input_data)
+            structured = self.prepare_structured(logits, rows)
         if structured is not None:
             active = self._structured.apply(logits, structured)
 
@@ -168,14 +156,14 @@ class Sampler:
             # Positive temperature scaling preserves argmax but changes logprobs.
             next_tokens = torch.argmax(logits, dim=-1)
         else:
-            probs = scaled_softmax(logits, input_data.temperature)
+            probs = scaled_softmax(logits, rows.temperature)
             greedy_mask = None
-            top_p = input_data.top_p
+            top_p = rows.top_p
             if flags.has_greedy:
-                greedy_mask = input_data.top_k == 1
+                greedy_mask = rows.top_k == 1
                 top_p = torch.where(greedy_mask, 1.0, top_p)
             next_tokens = _fused_top_k_top_p_sample(
-                probs, input_data.top_k, top_p
+                probs, rows.top_k, top_p
             )
             if greedy_mask is not None:
                 next_tokens = torch.where(greedy_mask, logits.argmax(dim=-1), next_tokens)
@@ -184,14 +172,11 @@ class Sampler:
             self._structured.record(active, next_tokens)
         if return_logprobs:
             if flags.temperature:
-                logits = logits.float() / input_data.temperature.unsqueeze(1)
+                logits = logits.float() / rows.temperature.unsqueeze(1)
             return next_tokens, self.compute_logprobs(
                 logits, next_tokens, num_logprobs
             )
         return next_tokens
-
-    def forward(self, logits: torch.Tensor, input_data: InputData) -> list[int]:
-        return self.forward_gpu(logits, input_data).cpu().tolist()
 
     def stage_structured_feedback(self, tokens, stream=None):
         """Hand the step's authoritative tokens to the grammars it advanced
