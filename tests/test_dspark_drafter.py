@@ -153,7 +153,6 @@ def test_sampled_pick_records_the_distribution_it_draws_from():
     top_ps = torch.full((rows,), 0.9, device="cuda")
     q = ProposalDist.zeros(rows, 2, vocab, torch.bfloat16, "cuda")
     drafter = DSparkDrafter(None, kv_base_layer=0, taps=None)
-    drafter.attach(SimpleNamespace(_mtp_bcast_tp=lambda tokens: tokens))
     pick = drafter._sampled_pick(q, temps, top_ks, top_ps)
     tokens = torch.stack([pick(row.expand(rows, vocab)) for row in logits], dim=1)
     assert (q.at(tokens) > 0).all()

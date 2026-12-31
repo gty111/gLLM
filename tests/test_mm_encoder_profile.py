@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from gllm.multimodal.common import image_pixel_limit, profile_images
-from gllm.multimodal.mixin import MmMixin
+from gllm.multimodal.step_media import StepMedia
 
 VISION = SimpleNamespace(patch_size=14, spatial_merge_size=2, temporal_patch_size=2, in_channels=3)
 MAX_PIXELS = (28 * 10) ** 2
@@ -23,9 +23,9 @@ class _Model:
 
 def _profile(budget, monkeypatch, max_pixels=MAX_PIXELS):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    return MmMixin.mm_profile_encoder(SimpleNamespace(
+    return StepMedia(SimpleNamespace(
         mm_max_pixels=max_pixels, model=_Model(), max_num_batched_tokens=budget,
-        model_loader=SimpleNamespace(config=SimpleNamespace(vision_config=VISION))))
+        model_loader=SimpleNamespace(config=SimpleNamespace(vision_config=VISION)))).profile_encoder()
 
 
 def test_packs_images_up_to_the_budget(monkeypatch):

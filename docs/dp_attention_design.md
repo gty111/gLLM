@@ -191,7 +191,7 @@ to check rank ownership and empty shards. Add `--pp 2` to check stage isolation.
 
 - **CUDA graph.** The MoE collectives are captured inside the graphs, so either
   every replica replays the same graph or all run eagerly. Each rank decides from
-  the rows the barrier gathered and nothing else (`plan_dp_step` in
+  the rows the barrier gathered and nothing else (`DpSteps.plan` in
   `python/runtime/dp_step.py`):
   - every replica decodes (or is idle): the decode graph of the smallest captured
     bucket that holds the largest replica;

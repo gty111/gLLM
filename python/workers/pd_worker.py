@@ -76,7 +76,7 @@ class PDWorker(Worker):
         off fails here and the first request does not wait for it."""
         mr = self.model_runner
         mm = mr.memory_manager
-        if (is_dp_attn() or self._pipelined or get_world_size() != 1 or mr.mtp_enabled
+        if (is_dp_attn() or self._pipelined or get_world_size() != 1 or mr.speculator.enabled
                 or self.config.enable_prefix_caching or mr.use_mm or self._state_segment is not None
                 or mm.use_mla or mm.segment.index_head_dim):
             raise ValueError("PD handoff requires a dedicated plain GQA worker")

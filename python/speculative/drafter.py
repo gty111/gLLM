@@ -1,6 +1,6 @@
 """The drafter interface of the shared speculative pipeline.
 
-``MtpMixin`` (``speculative/mtp.py``) owns everything around the draft:
+The speculators (``speculative/speculator.py``) own everything around the draft:
 verify, acceptance, relay and async state, GPU input prep, the verify CUDA
 graphs and overlap. A drafter owns the draft model and its graphs:
 
@@ -105,9 +105,16 @@ class Drafter:
         """The draft graphs of one mode; empty when it was not captured."""
         return self._graphs.setdefault((sampled, penalized), GraphBuckets())
 
-    def attach(self, runner) -> None:
-        """Bind to the model runner that drives the pipeline."""
-        self.runner = runner
+    # KV layers the draft adds to the target's, if the target model does not
+    # count them itself.
+    num_kv_layers = 0
+
+    def attach(self, speculator) -> None:
+        """Bind to the speculator that drives this drafter, and its runner."""
+        self.speculator, self.runner = speculator, speculator.runner
+
+    def bind_kv(self, segment) -> None:
+        """The caches exist: ``segment`` holds the target's KV."""
 
     def capture_graphs(self, pool) -> None:
         """Capture draft graphs; runs before the verify graphs are captured,

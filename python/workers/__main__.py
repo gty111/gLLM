@@ -20,7 +20,7 @@ from logger import logger
 
 
 def _mrope_spec(model_runner):
-    spec = model_runner.mm_mrope_spec()
+    spec = model_runner.media.mrope_spec()
     if spec is None:
         return None
     config = model_runner.model.config

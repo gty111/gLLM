@@ -37,10 +37,10 @@ and scatter them by request.
 
 import logging
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import groupby
 from math import lcm
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable
 
 import torch
 from logger import logger
@@ -64,10 +64,11 @@ from gllm.distributed.parallel_state import (
     send_object,
     warmup_pp_communicators,
 )
+from gllm.runtime.async_runtime import StepOutput
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.dp_step import ReplicaStep
-from gllm.speculative.drafter import SpecStep
 from gllm.runtime.profiler import TorchProfilerMixin
+from gllm.speculative.drafter import SpecStep
 from gllm.workers.launch import Launch
 from gllm.workers.memory import MemoryCommands
 
@@ -89,10 +90,7 @@ class _Launched:
     """One step on the device, awaiting its sampled tokens."""
 
     step: int
-    copy_done: object
-    batch_size: int
-    buf_idx: int
-    lp_k: Optional[int]
+    out: StepOutput
     seqs: list
     samples: list
     # Per row: request slot, and top-token counts of its logprobs and
@@ -100,11 +98,9 @@ class _Launched:
     reqs: list
     logprobs: list
     prompt_logprobs: list
-    # A speculative step: its device completion and decode rows.
-    completion: object = None
-    decode: list = field(default_factory=list)
-    # A speculative step's request ids, per row, from the plan.
-    seq_ids: tuple = ()
+    # Leading rows that decode, and every row's request id.
+    num_decode: int
+    seq_ids: tuple
 
 
 class Worker(TorchProfilerMixin):
@@ -209,7 +205,7 @@ class Worker(TorchProfilerMixin):
         # NCCL kernel and the eager custom kernel disagree on streams /
         # buffers and we get gradual KV drift between TP ranks (we hit
         # this exact failure mode when overlap scheduling captured on the
-        # wrong stream; see ``OverlapModelRunner.capture_graph``).
+        # wrong stream; see ``StepGraphs.capture``).
         # DP+EP note: the custom AR is a per-TP-subgroup NVLink optimization.
         # For DP the CUDA-graph capture that motivates the "init before capture"
         # ordering is disabled anyway, and the attention TP all-reduce falls
@@ -287,10 +283,10 @@ class Worker(TorchProfilerMixin):
         mr = self.model_runner
         if not mr.use_mm:
             return
-        cache = mr.mm_attach_arena()
+        cache = mr.media.attach_arena()
         self.core.register_mm(cache.arena.grid.span(cache.name),
-                              mr._mm_rows_per_slot, self._receiver is not None)
-        self.core.set_mm_rows(*mr.mm_rows_config())
+                              mr.media.rows_per_slot, self._receiver is not None)
+        self.core.set_mm_rows(*mr.media.rows_config())
 
     def _init_state(self, mm) -> dict:
         """Recurrent-state hooks; returns the core's hybrid arguments.
@@ -359,11 +355,11 @@ class Worker(TorchProfilerMixin):
             pp_size=pp,
             world_size=get_world_size(),
             collect_lag=mr.overlap_depth,
-            spec_k=mr.speculative_num_draft_tokens,
-            spec_max_batch=max(int(getattr(mr, "_mtp_max_batch", 0)), 0),
+            spec_k=mr.speculator.num_drafts,
+            spec_max_batch=mr.speculator.max_batch,
             table_rows=tables.capacity,
             # Bounds the pages reserved for a pipeline's drafts.
-            max_len=mr.model_max_length if mr.mtp_ahead else 0,
+            max_len=mr.speculator.draft_page_limit,
             **hybrid,
         )
         self._page_tables = tables
@@ -399,11 +395,12 @@ class Worker(TorchProfilerMixin):
 
     def release(self, released) -> None:
         """Forget requests: ``(seq_id, slot)``, no slot if they held none."""
-        for seq_id, slot in released:
-            self.model_runner.free_follower_state(seq_id, slot)
+        for _, slot in released:
+            if slot is not None:
+                self.model_runner.release(slot)
 
     def mm_zero_slots(self, slots) -> None:
-        self.model_runner.mm_zero_slots(slots)
+        self.model_runner.media.zero_slots(slots)
 
     def settle(self) -> None:
         """Wait for every launched step the loop has let go of."""
@@ -442,7 +439,7 @@ class Worker(TorchProfilerMixin):
         of them are idle. From these the loop (``rust/worker``) picks what a
         replica without work runs next to the others, or that all skip the
         forward in unison (a lone MoE collective would hang), and every rank
-        how they run (``ModelRunner.plan_dp_step``).
+        how they run (``DpSteps.plan``).
         """
         return dp_all_gather_rows(step, idle)
 
@@ -464,7 +461,7 @@ class Worker(TorchProfilerMixin):
         first = is_first_pp_rank()
         if first:
             self._retire_dummies(mr.overlap_depth)
-        done = mr.run_filler(mr.plan_dp_step(dp), ReplicaStep(*dp[get_dp_rank()]))
+        done = mr.dp.run_filler(mr.dp.plan(dp), ReplicaStep(*dp[get_dp_rank()]))
         if first:
             self._dummies.append(done)
         else:
@@ -483,12 +480,12 @@ class Worker(TorchProfilerMixin):
         )
         if self.config.enable_prefix_caching:
             line += " cache_hit_rate: %5.2f %%" % (100.0 * hit / max(looked_up, 1))
-        if self.model_runner.mtp_enabled:
+        if self.model_runner.speculator.enabled:
             launched, leaves, waited = core.spec_stats
             line += " spec_steps: %d spec_exits: %d exit_wait_ms: %.1f" % (
                 launched, leaves, waited / 1000.0)
         logger.info(line)
-        if self.model_runner.mtp_enabled:
+        if self.model_runner.speculator.enabled:
             self._log_spec_accept()
 
     def _log_spec_accept(self) -> None:
@@ -500,7 +497,7 @@ class Worker(TorchProfilerMixin):
         """
         drafts, accepted, per_pos = self.core.take_spec_accept()
         if drafts:
-            k = self.model_runner.speculative_num_draft_tokens
+            k = self.model_runner.speculator.num_drafts
             logger.info(
                 "MTP metrics: Mean acceptance length: %.2f, Accepted: %d tokens, "
                 "Drafted: %d tokens, Per-position acceptance rate: %s, "
@@ -516,14 +513,12 @@ class Worker(TorchProfilerMixin):
         self.release(released)
         mr = self.model_runner
         for slot, seq in admitted:
-            mr.sampler.bind(slot, seq)
-            if mr.mtp_enabled and not mr.mtp_ahead:
-                mr._mtp_seeds.admit(slot)
+            mr.admit(slot, seq)
         # In order before the forward: zero released media slots, apply the
         # state ops, then (in the multimodal prep) encode the named items
         # and read every prefill row's media from the slots the plan names.
         if plan.view("mm_zero").shape[0]:
-            mr.mm_zero_slots(plan.view("mm_zero").tolist())
+            mr.media.zero_slots(plan.view("mm_zero").tolist())
         plan.encodes = encodes
         if plan.view("state_ops").shape[0]:
             self.run_state_ops(plan["state_ops"])
@@ -561,17 +556,14 @@ class Worker(TorchProfilerMixin):
         self._apply(plan, released, admitted, encodes)
         if not seqs:
             raise RuntimeError(f"engine core launched empty step {plan.step}")
-        num_decode = plan.num_decode
         if dp is not None:
             self._retire_dummies(self.model_runner.overlap_depth)
-            dp = self.model_runner.plan_dp_step(dp)
-        if self.model_runner.mtp_ahead:
-            entry = self._launch_ahead(plan, seqs, dp)
-        elif plan.decode_width > 1:
-            entry = self._launch_speculative(plan, seqs, num_decode, dp)
-        else:
-            entry = self._launch_plain(plan, seqs, num_decode, dp)
-        self._launched.append(entry)
+            dp = self.model_runner.dp.plan(dp)
+        out = self.model_runner.launch(seqs, SpecStep(plan, self._upload(plan), dp))
+        self._launched.append(_Launched(
+            plan.step, out, seqs, plan.view("samples").tolist(), plan.view("req").tolist(),
+            plan.view("logprobs").tolist(), plan.view("prompt_logprobs").tolist(),
+            num_decode=plan.num_decode, seq_ids=tuple(plan.view("seq").tolist())))
 
     def _upload(self, plan) -> DeviceStep:
         """Copy the step's device input on the forward stream, in one copy,
@@ -585,59 +577,11 @@ class Worker(TorchProfilerMixin):
                 self._page_tables.apply_device_writes(step.writes)
         return step
 
-    def _prepare_input(self) -> None:
-        """Fill the runner's device input from the staged step."""
-        with torch.cuda.stream(self.model_runner.forward_stream):
-            self.model_runner.prepare_input()
-
-    def _launch_plain(self, plan, seqs, num_decode, dp) -> _Launched:
-        mr = self.model_runner
-        if mr.mtp_enabled:
-            # Clears the speculation decision the core may have asked for.
-            mr.mtp_begin_iter(None)
-        step = self._upload(plan)
-        mr.input_data.stage_plan(seqs, plan, step, num_decodes=num_decode)
-        mr.last_tokens.set_rows(plan.view("req").tolist(), step.slots, mr.forward_stream)
-        self._prepare_input()
-        copy_done, buf_idx, lp_k = mr.run_batch_async(dp)
-        return _Launched(
-            plan.step, copy_done, len(seqs), buf_idx, lp_k, seqs,
-            plan.view("samples").tolist(), *self._row_logprobs(plan),
-        )
-
-    def _launch_ahead(self, plan, seqs, dp) -> _Launched:
-        """A step of a pipeline whose last stage drafts ahead."""
-        copy_done, buf_idx, lp_k = self.model_runner.run_ahead(
-            seqs, SpecStep(plan, self._upload(plan), dp))
-        return _Launched(
-            plan.step, copy_done, len(seqs), buf_idx, lp_k, seqs,
-            plan.view("samples").tolist(), *self._row_logprobs(plan),
-        )
-
-    def _launch_speculative(self, plan, seqs, num_decode, dp) -> _Launched:
-        """A verify step for the decode prefix, with any prefill rows fused."""
-        mr = self.model_runner
-        default_stream = torch.cuda.current_stream()
-        forward_stream = mr.forward_stream
-        with torch.cuda.stream(forward_stream):
-            forward_stream.wait_stream(default_stream)
-            step = SpecStep(plan, self._upload(plan), dp)
-            if plan["chain"]:
-                mr.mtp_async_remap(plan)
-            completion = mr.step_once_mtp(seqs, step)
-            # A plain step that follows reads each row's last committed token.
-            mr.mtp_publish_last_tokens()
-        return _Launched(
-            plan["step"], None, len(seqs), None, None, seqs, list(plan["samples"]),
-            *self._row_logprobs(plan), completion=completion, decode=seqs[:num_decode],
-            seq_ids=tuple(plan.view("seq").tolist()),
-        )
-
     def collect(self, step: int):
         entry = self._launched.popleft()
         if entry.step != step:
             raise RuntimeError(f"collect of step {step}, oldest launched is {entry.step}")
-        if entry.completion is None:
+        if entry.out.completion is None:
             return self._collect_plain(entry)
         rows = self._collect_speculative(entry)
         prompt = self._prompt_logprobs(entry)
@@ -645,13 +589,8 @@ class Worker(TorchProfilerMixin):
         return (rows, [], prompt) if prompt else rows
 
     def _collect_plain(self, entry: _Launched):
-        entry.copy_done.synchronize()
-        mr = self.model_runner
-        if mr.mtp_ahead:
-            # Logprobs come from the last stage, as below.
-            return mr.ahead_records(entry.buf_idx, entry.batch_size)
-        # The core reads the host buffer's int64 bytes itself.
-        tokens = mr.next_tokens_bufs[entry.buf_idx][: entry.batch_size].numpy().tobytes()
+        entry.out.done.synchronize()
+        tokens = self.model_runner.speculator.host_tokens(entry.out.buf_idx, len(entry.seqs))
         # A pipelined step's logprobs come from the last stage.
         if self._pipelined or not self._is_driver():
             return tokens
@@ -661,22 +600,17 @@ class Worker(TorchProfilerMixin):
             return tokens
         return tokens, logprobs or [], prompt
 
-    @staticmethod
-    def _row_logprobs(plan):
-        return (plan.view("req").tolist(), plan.view("logprobs").tolist(),
-                plan.view("prompt_logprobs").tolist())
-
     def _logprob_rows(self, entry: _Launched):
         """The step's logprob host buffers, which the core slices per row:
         ``(sampled, top ids, top logprobs, k, samples, counts)``."""
-        if entry.lp_k is None:
+        n, (_, buf_idx, k, _) = len(entry.seqs), entry.out
+        if k is None:
             return None
         mr = self.model_runner
-        n, k = entry.batch_size, entry.lp_k
         return (
-            mr.lp_sampled_bufs[entry.buf_idx][:n].numpy().tobytes(),
-            mr.lp_topid_bufs[entry.buf_idx][:n, :k].numpy().tobytes() if k else b"",
-            mr.lp_topval_bufs[entry.buf_idx][:n, :k].numpy().tobytes() if k else b"",
+            mr.lp_sampled_bufs[buf_idx][:n].numpy().tobytes(),
+            mr.lp_topid_bufs[buf_idx][:n, :k].numpy().tobytes() if k else b"",
+            mr.lp_topval_bufs[buf_idx][:n, :k].numpy().tobytes() if k else b"",
             k, entry.samples, entry.logprobs,
         )
 
@@ -687,32 +621,30 @@ class Worker(TorchProfilerMixin):
         for i, (n, req) in enumerate(zip(entry.prompt_logprobs, entry.reqs)):
             if not (entry.samples[i] and n >= 0):
                 continue
-            data = self.model_runner.take_prompt_logprobs(req)
+            data = self.model_runner.prompt_logprobs.take(req)
             if data is not None:
                 out.append((i, data))
         return out
 
     def _collect_speculative(self, entry: _Launched):
-        mr = self.model_runner
+        completion, decode = entry.out.completion, entry.seqs[:entry.num_decode]
         # A step collected while its successor runs no longer describes the
         # device state of the successor's requests.
-        newer = any(e.completion is not None for e in self._launched)
-        committed = mr.finalize_mtp_async(
-            entry.completion, entry.decode, entry.seq_ids[:len(entry.decode)],
+        newer = any(e.out.completion is not None for e in self._launched)
+        committed = self.model_runner.speculator.collect(
+            completion, decode, entry.seq_ids[:len(decode)],
             materialize_state=not newer, materialize_seqs=entry.seqs,
         )
-        output_ids = getattr(entry.completion, "output_seq_ids", ())
-        if output_ids and entry.seq_ids != tuple(output_ids):
+        if entry.seq_ids != tuple(completion.output_seq_ids):
             raise RuntimeError(f"speculative step {entry.step} completed other requests")
         # ``(grid, width, extra)`` host bytes; the core reads the rows that sample.
         return committed
 
     def speculate(self, seq_ids, reqs, ctx) -> bool:
-        return bool(self.model_runner.mtp_begin_iter(
-            len(seq_ids), seq_ids=seq_ids, reqs=reqs, ctx=ctx))
+        return self.model_runner.speculator.can_speculate(seq_ids, reqs, ctx)
 
     def can_chain(self, seq_ids, top_ks) -> bool:
-        return bool(self.model_runner.mtp_async_can_chain(top_ks))
+        return self.model_runner.speculator.can_chain(top_ks)
 
     # ---- later pipeline stages ------------------------------------------
 
@@ -734,26 +666,19 @@ class Worker(TorchProfilerMixin):
         mr = self.model_runner
         self.release(released)
         for slot, seq in admitted:
-            mr.sampler.bind(slot, seq)
+            mr.admit(slot, seq)
         if plan.view("state_ops").shape[0]:
             self.run_state_ops(plan["state_ops"])
         step = self._upload(plan)
         if dp is not None:
-            dp = mr.plan_dp_step(dp)
-        if mr.mtp_ahead:
-            copy_done, buf_idx, lp_k = mr.run_ahead(seqs, SpecStep(plan, step, dp))
-        else:
-            mr.input_data.stage_plan(seqs, plan, step, num_decodes=plan.num_decode)
-            mr.last_tokens.set_rows(
-                plan.view("req").tolist(), step.slots, mr.forward_stream)
-            self._prepare_input()
-            copy_done, buf_idx, lp_k = mr.run_batch_async(dp)
-        self._in_flight.append(copy_done)
+            dp = mr.dp.plan(dp)
+        out = mr.launch(seqs, SpecStep(plan, step, dp))
+        self._in_flight.append(out.done)
         report = None
         tops, prompt_tops = plan.view("logprobs"), plan.view("prompt_logprobs")
         if is_output_rank() and ((tops >= 0).any() or (prompt_tops >= 0).any()):
-            copy_done.synchronize()
-            report = self._step_logprobs(plan, len(seqs), buf_idx, lp_k)
+            out.done.synchronize()
+            report = self._step_logprobs(plan, len(seqs), out.buf_idx, out.lp_k)
         self._retire(self._lag)
         return report
 
@@ -773,7 +698,7 @@ class Worker(TorchProfilerMixin):
         reqs = plan.view("req")
         done = (plan.view("prompt_logprobs") >= 0) & (plan.view("samples") != 0)
         for req in reqs[done].tolist():
-            data = mr.take_prompt_logprobs(req)
+            data = mr.prompt_logprobs.take(req)
             if data is not None:
                 prompts[req] = data
         return rows, prompts

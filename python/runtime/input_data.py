@@ -123,7 +123,7 @@ class InputData:
         # Set by the startup profile: sparse selection scores the whole
         # context window, as a step with the longest history does.
         self.full_width_selection = False
-        # What the prepared step embeds (``gllm.multimodal.mixin.MmStep``).
+        # What the prepared step embeds (``gllm.multimodal.step_media.MmStep``).
         self.mm_step = None
         # What only some models' steps set: MLA's lengths, a hybrid model's
         # snapshot work and speculative windows.

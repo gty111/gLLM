@@ -1,6 +1,6 @@
 """DSpark as a drafter of the shared MTP speculative pipeline.
 
-The pipeline (``speculative/mtp.py``) owns verify, acceptance, GDN checkpoint
+The speculator owns verify, acceptance, GDN checkpoint
 promotion, relay/async state, GPU input prep, the verify graphs and overlap
 (see :class:`gllm.speculative.drafter.Drafter`). DSpark rests on two model
 operations:
@@ -22,6 +22,7 @@ from typing import Optional
 import torch
 
 from gllm.runtime.input_kernels import RowField
+from gllm.speculative.acceptance import broadcast_tp
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter
 from gllm.layers.sampling_kernels import ProposalDist
 
@@ -55,7 +56,6 @@ class DSparkDrafter(Drafter):
         self.kv_base_layer = kv_base_layer
         self.taps = taps
         self.kv_views = None
-        self.runner = None
 
     @property
     def num_kv_layers(self) -> int:
@@ -96,8 +96,8 @@ class DSparkDrafter(Drafter):
     @cached_property
     def penalty_buffers(self):
         """The history masks and penalties an accept graph reads
-        (``MtpPipelineMixin``)."""
-        mm, rows = self.runner.memory_manager, max(self.runner.capture_sizes)
+        (``AheadSpeculator``)."""
+        mm, rows = self.runner.memory_manager, max(self.runner.graphs.sizes)
         device = self.runner.output_hidden_states.device
         return (torch.ones((rows, mm.vocab_size), dtype=mm.dtype, device=device),
                 torch.ones(rows, dtype=mm.dtype, device=device))
@@ -118,12 +118,11 @@ class DSparkDrafter(Drafter):
         the predecessor's device state, so drafting never touches the host.
         Padding rows (context 1, dummy page) produce discarded proposals.
         """
-        r = self.runner
-        gp = r._mtp_gpu_prep
+        r, gp = self.runner, self.speculator.prep
         # One draft graph per verify graph: a step drafts and verifies at the
         # same bucket.
-        buckets = sorted(r._verify_capture_sizes())
-        if not r._mtp_verify_graph or gp is None or not buckets:
+        buckets = sorted(self.speculator.verify_sizes())
+        if not self.speculator.verify_on_graph or not buckets:
             return
         self._drafts = torch.zeros(
             (buckets[-1], self.num_draft_tokens), dtype=torch.int64, device=gp.device
@@ -152,8 +151,7 @@ class DSparkDrafter(Drafter):
         use the default CUDA generator, which graphs replay with fresh
         randomness.
         """
-        r = self.runner
-        gp = r._mtp_gpu_prep
+        r, gp = self.runner, self.speculator.prep
         dev = gp.device
         block_table = gp.enable_block_table()
         rows, k = buckets[-1], self.num_draft_tokens
@@ -177,7 +175,7 @@ class DSparkDrafter(Drafter):
         """Sampler of the chain's successive positions, recorded in ``q``.
         TP ranks take rank 0's draws: their generators may differ."""
         positions = iter(range(q.probs.shape[0]))
-        return lambda logits: self.runner._mtp_bcast_tp(
+        return lambda logits: broadcast_tp(
             q.draw(next(positions), logits, temps, top_ks, top_ps))
 
     def draft_step(self, request: DraftRequest) -> DraftResult:

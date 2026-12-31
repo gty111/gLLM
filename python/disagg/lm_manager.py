@@ -57,7 +57,7 @@ class DisaggReceiver:
         self.tp_rank = tp_rank
         self.nixl_backend = nixl_backend
 
-        self.feat_dim = self.mr.mm_row_width()
+        self.feat_dim = self.mr.media.row_width()
         self.dtype = self.mr.model_loader.dtype
 
         self.nixl: Optional[NixlEndpoint] = None
@@ -75,8 +75,8 @@ class DisaggReceiver:
             name=f"lm-{self.lm_id}-tp{self.tp_rank}", backends=(self.nixl_backend,)
         )
         arena = self.mr.memory_manager.cache_arena
-        cache = self.mr.mm_attach_arena()
-        self.rows_per_page = self.mr._mm_rows_per_slot
+        cache = self.mr.media.attach_arena()
+        self.rows_per_page = self.mr.media.rows_per_slot
         self.page_stride = cache.slot_bytes
         self.num_pages = cache.num_slots
         # Only the mapped prefix: the arena reserves more address range than
@@ -186,7 +186,7 @@ def start_control_plane(mr: ModelRunner, recv: DisaggReceiver, rank_handshakes: 
         # again, at most this many times.
         redispatch_timeout_s=float(os.environ.get("GLLM_DISAGG_REDISPATCH_TIMEOUT_S", "20.0")),
         max_attempts=int(os.environ.get("GLLM_DISAGG_MAX_REDISPATCH", "5")),
-        mrope=mr.mm_mrope_spec(),
+        mrope=mr.media.mrope_spec(),
         **_ranks(rank_handshakes),
     )
     logger.info(

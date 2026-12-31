@@ -144,7 +144,7 @@ def _decode_child(end, prompt, mode):
         elif mode == "commit":
             assert accepted is True
             assert _outputs(worker) == (oracle(prompt, 3), [7])
-            assert worker.model_runner.freed == [7]
+            assert worker.model_runner.freed == [0]
             record = worker.model_runner.input_data.seqs[0]
             assert record.token_ids == prompt and record.top_k == 1 and record.output_len == 3
             assert worker.model_runner._pages(record)[0] == 0
@@ -201,7 +201,7 @@ def test_retry_and_decode(monkeypatch):
     assert worker.core.pd_ready() == 7 and worker.core.num_records() == 1
     assert _attempt(worker, None, prompt, "commit")
     assert not worker.sent and len(worker.model_runner.forwards) == 1
-    assert worker.model_runner.freed == [7] and req.slot is None
+    assert worker.model_runner.freed == [0] and req.slot is None
     _drained(worker)
 
 

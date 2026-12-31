@@ -36,8 +36,8 @@ from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.runtime.dp_step import ReplicaStep  # noqa: E402
 from gllm.workers import worker as worker_module  # noqa: E402
 from gllm.workers.worker import Worker  # noqa: E402
-from gllm.speculative.relay import DraftSeeds  # noqa: E402
 from gllm.layers.sampler import Sampler  # noqa: E402
+from gllm.runtime.async_runtime import StepOutput  # noqa: E402
 from gllm.structured_output import StructuredOutput  # noqa: E402
 
 
@@ -224,10 +224,12 @@ class _Runner:
         # The worker takes the device page table from here at start.
         self.memory_manager._device_page_tables = _Tables()
         self.input_data = _InputData(self.memory_manager)
-        self.mtp_enabled = spec_k > 0
-        self.mtp_ahead = False
-        self.speculative_num_draft_tokens = spec_k
-        self._mtp_max_batch = 0
+        self.speculator = SimpleNamespace(
+            enabled=spec_k > 0, num_drafts=spec_k, max_batch=0, draft_page_limit=0,
+            can_speculate=self.can_speculate, can_chain=self.can_chain, collect=self.collect,
+            host_tokens=lambda buf, n: self.next_tokens_bufs[buf][:n].numpy().tobytes())
+        self.dp = SimpleNamespace(plan=lambda dp: dp, run_filler=self.run_filler)
+        self.prompt_logprobs = SimpleNamespace(take=self.take_prompt_logprobs)
         # Device state per request slot: tokens in the KV cache, and the
         # uncached last token a verify leaves for its successor (the sampler's
         # ``LastTokens`` sees only plain steps).
@@ -235,11 +237,9 @@ class _Runner:
         self.dev_last = {}
         # Host draft seeds: the position of the token each one predicts.
         self.relay = {}
-        self._mtp_seeds = DraftSeeds(64, "cpu")
         self.sampler = Sampler()
         # Requests whose acceptance stays on the device for a successor.
         self.live = None
-        self.mtp_decode = None
         self.spec_steps = self.chained = self.begin_calls = 0
         self.max_num_batched_tokens = 64
         self.overlap_depth = 1
@@ -255,10 +255,30 @@ class _Runner:
         self.dummies = 0
 
 
-    def free_follower_state(self, seq_id, req=None):
-        self.freed.append(seq_id)
-        if req is not None:
-            self.sampler.release(req)
+    def admit(self, req, seq):
+        self.sampler.bind(req, seq)
+
+    def release(self, req):
+        self.freed.append(req)
+        self.sampler.release(req)
+
+    def take_prompt_logprobs(self, req):
+        return None
+
+    def launch(self, seqs, step):
+        plan = step.plan
+        if plan.decode_width > 1:
+            if plan.chain:
+                self._remap(plan)
+            completion = self._verify(step, list(seqs[:step.num_verify]), list(seqs[step.num_verify:]))
+            # A plain step that follows reads each row's last committed token.
+            for req in self.live_reqs:
+                self.last_tokens.last[req] = self.dev_last[req]
+            return StepOutput(completion=completion)
+        self.input_data.stage_plan(seqs, plan, step.device, num_decodes=plan.num_decode)
+        self.last_tokens.set_rows(plan.view("req").tolist(), step.device.slots, self.forward_stream)
+        self.prepare_input()
+        return StepOutput(*self.run_plain(step.dp))
 
     def prepare_input(self):
         assert self.input_data.staged, "no step was staged since the last one"
@@ -266,9 +286,7 @@ class _Runner:
 
     # ---- speculation --------------------------------------------------
 
-    def mtp_begin_iter(self, n, *, seq_ids=None, reqs=None, ctx=None):
-        if not n:
-            return False
+    def can_speculate(self, seq_ids, reqs, ctx):
         # Now and then a plain step, as past the batch-size crossover.
         self.begin_calls += 1
         if self.begin_calls % 7 == 0:
@@ -277,27 +295,16 @@ class _Runner:
         return all(seq_id in live or self.relay.get(seq_id) == c
                    for seq_id, c in zip(seq_ids, ctx))
 
-    def mtp_async_can_chain(self, top_ks):
+    def can_chain(self, top_ks):
         # Now and then a bucket miss: the predecessor drains first. The core
         # itself chains only rows of the cohort in flight.
         self.spec_steps += 1
         return self.live is not None and self.spec_steps % 5 != 0
 
-    def mtp_publish_last_tokens(self):
-        for req in self.live_reqs:
-            self.last_tokens.last[req] = self.dev_last[req]
-
-    def mtp_async_remap(self, plan):
+    def _remap(self, plan):
         seq_ids = plan.view("seq")[:plan.num_decode].tolist()
         assert self.live is not None and set(seq_ids) <= self.live
         self.chained += 1
-
-    def step_once_mtp(self, seqs, step):
-        nd = step.num_verify
-        return self._verify(step, list(seqs[:nd]), list(seqs[nd:]))
-
-    def plan_dp_step(self, dp):
-        return dp
 
     def run_filler(self, dp, own):
         assert tuple(own) == tuple(dp[0])
@@ -309,7 +316,7 @@ class _Runner:
         plan = step.plan
         if step.dp is not None:
             self.forwards.append(step.dp)
-        k = self.speculative_num_draft_tokens
+        k = self.speculator.num_drafts
         self.memory_manager._device_page_tables.bind(decode + prefill, plan)
         rows = []
         staged_ctx = plan.view("ctx").tolist()
@@ -353,8 +360,7 @@ class _Runner:
         ids = tuple(s.seq_id for s in decode)
         return _Completion(ids, ids + tuple(s.seq_id for s in prefill), rows)
 
-    def finalize_mtp_async(self, completion, seqs, seq_ids, *, materialize_state=True,
-                           materialize_seqs=None):
+    def collect(self, completion, seqs, seq_ids, *, materialize_state=True, materialize_seqs=None):
         # The plan's ids name the records the step ran.
         assert tuple(s.seq_id for s in seqs) == tuple(seq_ids) == completion.seq_ids
         if materialize_state:
@@ -423,7 +429,7 @@ class _Runner:
                 self.last_tokens.last[req] = tok
         return tok
 
-    def run_batch_async(self, dp=None):
+    def run_plain(self, dp=None):
         seqs = self.input_data.seqs
         rows = self.last_tokens.rows
         assert rows is not None and len(rows) == len(seqs)
@@ -501,7 +507,7 @@ class _FirstStage(_Runner):
         self.uses_mrope = False
         self.pending_bufs = deque()
 
-    def run_batch_async(self, dp=None):
+    def run_plain(self, dp=None):
         seqs = self.input_data.seqs
         rows, self.last_tokens.rows = self.last_tokens.rows, None
         assert rows is not None and len(rows) == len(seqs)
@@ -528,7 +534,7 @@ class _LastStage(_Runner):
         self.steps = 0
         self.logprobs = False
 
-    def run_batch_async(self, dp=None):
+    def run_plain(self, dp=None):
         seqs = self.input_data.seqs
         rows, self.last_tokens.rows = self.last_tokens.rows, None
         assert rows is not None and len(rows) == len(seqs)

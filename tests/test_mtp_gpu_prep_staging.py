@@ -8,10 +8,11 @@ import torch
 
 from gllm.layers.ops.state_snapshot import copy_slot_snapshots
 from gllm.speculative.async_state import MtpAsyncBatchState
+from gllm.runtime.config import Speculation
 from gllm.runtime.device_page_table import DevicePageTables
 from gllm.runtime.input_kernels import RowField
 from gllm.speculative.gpu_prep import MtpGpuPrep
-from gllm.speculative.mtp import MtpMixin
+from gllm.speculative.in_step import InStepSpeculator
 from gllm._worker import Request
 from staged_steps import commit
 
@@ -38,17 +39,16 @@ def _rows(prep, seqs, ctx_lens, anchors=None):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_production_context_boundary_stages_only_fitting_mtp_window():
-    runner = MtpMixin()
-    runner.speculative_num_draft_tokens = 3
-    runner.model_max_length = 240000
+    speculator = InStepSpeculator(
+        SimpleNamespace(config=SimpleNamespace(mtp_max_batch=0), model_max_length=240000), Speculation("mtp", 3))
     seq = Request(1, [10] * 239996, [], output_len=64)
     seq.prompt_len = 239990
     prep = MtpGpuPrep(
         max_bs=1, page_tables=DevicePageTables(4, 15000, torch.device("cuda")),
         state_width=0, page_size=16, uses_mrope=False, device=torch.device("cuda"),
     )
-    assert runner.mtp_context_compatible([len(seq) - 1])
-    reserved_length = len(seq) + 1 + runner.speculative_num_draft_tokens
+    assert speculator._fits_context([len(seq) - 1])
+    reserved_length = len(seq) + speculator.verify_width
     seq.page_table = list(range((reserved_length + 15) // 16))
     prep.push_meta([seq], 1, epoch=1, dummy_page=0, **_rows(prep, [seq], [len(seq)], [10]))
     torch.cuda.synchronize()
@@ -59,7 +59,7 @@ def test_production_context_boundary_stages_only_fitting_mtp_window():
     # This would reserve 15001 pages and crash the fixed-width copy. The
     # planner must now leave MTP before touching page or GPU metadata buffers.
     assert (len(seq) + 4 + 15) // 16 == 15001
-    assert not runner.mtp_context_compatible([len(seq) - 1])
+    assert not speculator._fits_context([len(seq) - 1])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

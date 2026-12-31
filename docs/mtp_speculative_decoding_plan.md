@@ -617,14 +617,15 @@ was removed. Fused C=1 speedup ~2.09×.
 ### 10.9 Key files (as-built)
 
 * `python/models/deepseek_mtp.py` — `DeepseekMTP` head (layer-61 nextn block).
-* `python/speculative/mtp.py` — `_mtp_decode` (draft→verify→accept), `_draft_chain_*`,
-  `_capture_{draft,verify}_graphs`, `_gumbel_argmax`, `_mtp_probs_static`,
-  `log_mtp_tie_overflow` (`MtpMixin`, mixed into `python/runtime/model_runner.py`).
+* `python/speculative/speculator.py` — what the runner asks of speculation (`Speculator`, a no-op)
+  and what both ways to speculate share; `in_step.py` drafts, verifies and accepts within a step,
+  `ahead.py` drafts after it, across pipeline stages; `acceptance.py` holds the accept itself.
+* `python/speculative/mtp_head.py`, `dspark_drafter.py` — the drafters.
   Draft acceptance is counted by the engine core (`SpecAccept`, Rust) as it collects
   verify rows, and logged by `Worker._log_spec_accept`.
 * `python/layers/attention/mla.py` — `_forward_verify_sparse` (fp8 verify kernel).
 * `python/runtime/input_data.py` — `is_mtp_verify` metadata + verify prefill-with-context path.
-* `python/workers/overlap.py` — `_run_mtp_sync`, all-rank sampling in `run_batch_async`.
+* `python/runtime/overlap_runner.py` — `launch`, all-rank sampling in `_sample`.
 * `python/workers/worker.py` — hard-exit (`os._exit`) crash/shutdown handlers (avoids NCCL
   destroy deadlock), MTP token-list broadcast skip.
 

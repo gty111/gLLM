@@ -248,12 +248,12 @@ def media_rows(seqs, rows, num_decodes: int, *, placeholders: List[int], mrope: 
 def runner_media_rows(runner, seqs, rows, num_decodes: int):
     """:func:`media_rows` as the engine core describes them for ``runner``
     (a stub multimodal runner whose plan reads are ``runner.plan_reads``)."""
-    cfg = runner.mm_rows_config()
+    cfg = runner.media.rows_config()
     ready = dict(getattr(runner, "prefill_limits", {}))
     return media_rows(seqs, rows, num_decodes, placeholders=cfg[0], mrope=cfg[1],
                       tokens_per_second=cfg[2], mtp=cfg[3],
                       reads=getattr(runner, "plan_reads", {}),
-                      rows_per_slot=runner._mm_rows_per_slot,
+                      rows_per_slot=runner.media.rows_per_slot,
                       encodes=bool(runner.encodes), ready=ready)
 
 

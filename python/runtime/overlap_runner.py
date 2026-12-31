@@ -2,8 +2,6 @@
 CUDA stream while the one before it still runs, its inputs resolved on the
 device, and its output copied to the host behind it."""
 
-from typing import Optional, Tuple
-
 import torch
 import torch.distributed as dist
 from logger import logger
@@ -28,19 +26,18 @@ from gllm.distributed.parallel_state import (
     send_pp_data_async,
     send_pp_tokens_to_previous_stages,
 )
-from gllm.runtime.async_runtime import LastTokens, OverlapRuntime, StepRows
-from gllm.runtime.dp_step import DpPlan
+from gllm.runtime.async_runtime import LastTokens, OverlapRuntime, StepOutput, StepRows
 from gllm.runtime.model_runner import ModelRunner
-from gllm.speculative.pipeline import MtpPipelineMixin
+from gllm.speculative.drafter import SpecStep
 
 
-class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
-    """ModelRunner with overlap scheduling across TP and PP."""
+class OverlapModelRunner(ModelRunner):
+    """Launches steps, with overlap scheduling across TP and PP."""
 
     def init(self):
         # Create the overlap CUDA streams BEFORE ``super().init()`` so that
-        # ``capture_graph`` (invoked from inside ``super().init()``) can use
-        # ``forward_stream`` as the capture stream. Capture stream must equal
+        # the graph capture (invoked from inside ``super().init()``) can use
+        # ``forward_stream`` as its stream. Capture stream must equal
         # replay stream: a mismatch makes the NCCL kernels baked into the
         # graph drift TP ranks out of lockstep over many decode steps.
         device = torch.device(f"cuda:{get_local_rank()}")
@@ -58,36 +55,6 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         if getattr(self.memory_manager, "ssm_segment", None) is not None:
             self.memory_manager.ssm_segment.restore_stream = self.forward_stream
         self._init_overlap_buffers()
-
-    def capture_graph(self, stream: Optional[torch.cuda.Stream] = None):
-        # Capture stream must equal replay stream (see ``init``), or NCCL
-        # kernels baked into the graph drift TP ranks out of lockstep.
-        super().capture_graph(stream=self.forward_stream)
-
-    # Read-only facades over the overlap-only state built by
-    # ``_init_overlap_buffers`` during ``init``; consumed by the worker.
-
-    @property
-    def overlap_depth(self) -> int:
-        """How many launched batches may stay un-retired."""
-        return self._overlap_depth
-
-    @property
-    def next_tokens_bufs(self):
-        """Pinned CPU staging slots for sampled tokens, keyed by buf idx."""
-        return self._next_tokens_bufs
-
-    @property
-    def lp_sampled_bufs(self):
-        return self._lp_sampled_bufs
-
-    @property
-    def lp_topval_bufs(self):
-        return self._lp_topval_bufs
-
-    @property
-    def lp_topid_bufs(self):
-        return self._lp_topid_bufs
 
     def _init_overlap_buffers(self) -> None:
         # Sampled tokens by request slot.
@@ -109,69 +76,66 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         # take the shallower one: depth also delays output publication and
         # EOS detection by that many launches. PP=1 has no cross-stage token
         # round-trip and keeps the historical lag of one.
-        self._overlap_depth = get_pp_size() + 2 if get_pp_size() > 1 else 1
+        self.overlap_depth = get_pp_size() + 2 if get_pp_size() > 1 else 1
         # One pinned staging slot per batch that can be live at once: ``depth``
         # un-retired, the one just launched, and the one being written.
-        self._num_output_bufs = max(2, self._overlap_depth + 2)
+        self.num_output_bufs = max(2, self.overlap_depth + 2)
         def output_bufs(dtype, *width):
             return [torch.zeros((self.max_running_seqs, *width), dtype=dtype, pin_memory=True)
-                    for _ in range(self._num_output_bufs)]
+                    for _ in range(self.num_output_bufs)]
 
-        self._next_tokens_bufs = output_bufs(torch.long)
+        self.next_tokens_bufs = output_bufs(torch.long)
         self._next_tokens_buf_idx = 0
         # Per-token logprobs, by the same ``buf_idx``. Only written on the
         # output rank and when a batch requested some; sized to the OpenAI
         # ``top_logprobs`` ceiling so the top-k columns never overflow.
         self._max_top_logprobs = 20
-        self._lp_sampled_bufs = output_bufs(torch.float32)
-        self._lp_topval_bufs = output_bufs(torch.float32, self._max_top_logprobs)
-        self._lp_topid_bufs = output_bufs(torch.long, self._max_top_logprobs)
-        if self.mtp_ahead:
-            self._init_ahead_buffers()
-        logger.info("Overlap scheduling enabled: depth=%s tp_size=%s", self._overlap_depth, get_tp_size())
+        self.lp_sampled_bufs = output_bufs(torch.float32)
+        self.lp_topval_bufs = output_bufs(torch.float32, self._max_top_logprobs)
+        self.lp_topid_bufs = output_bufs(torch.long, self._max_top_logprobs)
+        self.speculator.init_output_buffers()
+        logger.info("Overlap scheduling enabled: depth=%s tp_size=%s", self.overlap_depth, get_tp_size())
 
-    def _next_output_buf(self) -> int:
+    def next_output_buf(self) -> int:
         """The host output slot of the step about to launch."""
         idx = self._next_tokens_buf_idx
-        self._next_tokens_buf_idx = (idx + 1) % self._num_output_bufs
+        self._next_tokens_buf_idx = (idx + 1) % self.num_output_bufs
         return idx
 
     def _run_forward_on_stream(self, num_cal_tokens: int, dp=None) -> int:
+        """Run the staged batch, on a graph if one takes it (under DP
+        attention as ``dp`` says); returns how many output rows are its own."""
         if dp is not None:
-            return self._run_dp_forward(num_cal_tokens, dp)
+            self.speculator.join_before(dp)
+            return self.dp.run_target(num_cal_tokens, dp)
         bucket = None
         if self.check_decode_batch():
-            bucket = self.decode_graphs.bucket_for(num_cal_tokens)
+            bucket = self.graphs.decode.bucket_for(num_cal_tokens)
         if bucket is not None:
-            return self._replay_decode(bucket)
-        if not self._run_generic_piecewise_forward(num_cal_tokens):
+            return self.graphs.replay_decode(bucket)
+        if not self.graphs.run_generic(num_cal_tokens):
             self.forward()
         return num_cal_tokens
 
-    def _replay_decode(self, bucket: int) -> int:
-        num_cal_tokens = self.input_data.pad_for_cuda_graph(bucket)
-        self.decode_graphs[bucket].replay()
-        return num_cal_tokens
-
-    def _run_dp_forward(self, num_cal_tokens: int, plan: DpPlan) -> int:
-        if not self.mtp_ahead:
-            self._join_dp_drafts(plan)
-        return self._run_dp_target(num_cal_tokens, plan)
+    def launch(self, seqs, step: SpecStep) -> StepOutput:
+        """Launch a planned step over ``seqs``, its rows' records."""
+        plan = step.plan
+        self.speculator.begin_step(step)
+        if plan.decode_width > 1:
+            return self.speculator.launch_verify(seqs, step)
+        self.input_data.stage_plan(seqs, plan, step.device, num_decodes=plan.num_decode)
+        self.last_tokens.set_rows(
+            plan.view("req").tolist(), step.device.slots, self.forward_stream)
+        with torch.cuda.stream(self.forward_stream):
+            self.prepare_input()
+        return self._launch_plain(step)
 
     @torch.inference_mode()
-    def run_batch_async(
-        self, dp: Optional[DpPlan] = None, ahead=None
-    ) -> Tuple[torch.cuda.Event, int, Optional[int]]:
-        """Launch one pipeline stage on ``forward_stream`` without host waits.
-
-        ``dp`` (DP attention only) is what the replicas run together this
-        step; see :meth:`plan_dp_step`. ``ahead`` is the step as the last stage
-        drafts ahead from it (``MtpPipelineMixin``). Returns ``(done, buf_idx, lp_k)``: the
-        event after which host slot ``buf_idx`` holds the step's output, and
-        how many top alternatives its logprobs have (``None`` without any).
-        """
+    def _launch_plain(self, step: SpecStep) -> StepOutput:
+        """Launch this pipeline stage's part of the step staged in
+        ``input_data``, without host waits."""
         batch_size = len(self.input_data.seqs)
-        buf_idx = self._next_output_buf()
+        buf_idx = self.next_output_buf()
         rows = self.last_tokens.take_rows(batch_size)
 
         # ``prepare_input`` enqueued all H2D + (VL) embed work immediately
@@ -184,16 +148,28 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
                 # and must precede the forward. Nothing else does.
                 self.forward_stream.wait_stream(default_stream)
             num_tokens = self._receive_inputs()
-            num_tokens = self._run_forward_on_stream(num_tokens, dp)
+            num_tokens = self._run_forward_on_stream(num_tokens, step.dp)
             if not is_last_pp_rank():
-                return self._send_activations(num_tokens, rows, buf_idx)
+                # The input metadata may be overwritten as soon as this stage's
+                # forward completes: what follows touches only the output and
+                # last-token buffers.
+                self.pass_activations(num_tokens)
+                # Post the sampled-token receive now: this batch's activations are on
+                # their way, so the collective has a full stage time to drain
+                # before any collect asks for it. Deferring it to the collect
+                # step (or to whenever a successor's input happens to reference
+                # the slot) pinned the receive to two launches after dispatch,
+                # i.e. always while the last stage was still forwarding this
+                # batch -- its NCCL kernel then spun ~one forward and the
+                # driver's ``copy_done.synchronize()`` paid for it, no matter
+                # how deep the collect lag was.
+                return StepOutput(self.speculator.receive_step(batch_size, rows, buf_idx), buf_idx)
 
             hidden = self.output_hidden_states[:num_tokens]
             next_tokens, logprobs, lp_k = self._sample(hidden)
             self.sampler.stage_structured_feedback(next_tokens, stream=self.copy_stream)
-            self._sync_draft_state(hidden, next_tokens)
-            self._publish_tokens(hidden, next_tokens, rows, ahead)
-        return self._stage_output(next_tokens, logprobs, lp_k, buf_idx), buf_idx, lp_k
+            self.speculator.finish_plain(step, hidden, next_tokens, rows)
+        return StepOutput(self._stage_output(next_tokens, logprobs, lp_k, buf_idx), buf_idx, lp_k)
 
     def _receive_inputs(self) -> int:
         """Complete the staged input on the device: the tokens of steps still
@@ -220,51 +196,28 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         # widths (16 tokens, 164 KB) the cross-stream handoff costs more
         # than the slack it buys.
         if not is_first_pp_rank():
-            self._recv_activations(num_tokens)
+            self.receive_activations(num_tokens)
 
         return num_tokens
 
-    def _recv_activations(self, num_tokens: int) -> None:
-        """Receive what :meth:`_pass_activations` of the stage before sent."""
+    def receive_activations(self, num_tokens: int) -> None:
+        """Receive what :meth:`pass_activations` of the stage before sent."""
         buffers = [self.input_hidden_states[:num_tokens]]
         if self.model.ret_residual:
             buffers.append(self.input_residual[:num_tokens])
-        if self._taps is not None:
-            buffers.append(self._taps.received[:num_tokens])
+        if self.speculator.taps is not None:
+            buffers.append(self.speculator.taps.received[:num_tokens])
         recv_pp_data_async(get_last_pp_rank(), buffers)
 
-    def _pass_activations(self, num_tokens: int) -> None:
+    def pass_activations(self, num_tokens: int) -> None:
         """Send the next stage this forward's output, and with it what a
         separate draft model reads of the layers so far."""
         tensors = [self.output_hidden_states[:num_tokens]]
         if self.model.ret_residual:
             tensors.append(self.output_residual[:num_tokens])
-        if self._taps is not None:
-            tensors.append(self._taps.context(num_tokens))
+        if self.speculator.taps is not None:
+            tensors.append(self.speculator.taps.context(num_tokens))
         send_pp_data_async(tensors, get_next_pp_rank())
-
-    def _send_activations(self, num_tokens: int, rows: StepRows, buf_idx: int):
-        """Pass the stage's activations on and post the receive of the tokens
-        they lead to; returns what :meth:`run_batch_async` does."""
-        # The input metadata may be overwritten as soon as this stage's
-        # forward completes; activation/token P2P below touches only the
-        # output and last-token buffers.
-        self._pass_activations(num_tokens)
-        # Post the sampled-token receive now, outside the
-        # ``forward_stream`` context: this batch's activations are on
-        # their way, so the collective has a full stage time to drain
-        # before any collect asks for it. Deferring it to the collect
-        # step (or to whenever a successor's input happens to reference
-        # the slot) pinned the receive to two launches after dispatch,
-        # i.e. always while the last stage was still forwarding this
-        # batch -- its NCCL kernel then spun ~one forward and the
-        # driver's ``copy_done.synchronize()`` paid for it, no matter
-        # how deep the collect lag was.
-        if self.mtp_ahead:
-            copy_done = self._recv_ahead(len(rows.slots), buf_idx)
-        else:
-            copy_done = self.complete_pp_token_feedback(rows, buf_idx)
-        return copy_done, buf_idx, None
 
     def _sample(self, hidden):
         """Sample each row's next token from the forward's ``hidden`` states;
@@ -295,9 +248,7 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
             # The current forward is already enqueued. Advance grammar
             # from the previous authoritative D2H result while it runs;
             # only mask application and sampling follow on the GPU stream.
-            if self.mtp_ahead and self.sampler._structured is not None:
-                # What a request's last verify step accepted.
-                self.sampler._structured.finish_speculative(self.input_data.seqs)
+            self.speculator.before_sampling(self.input_data.seqs)
             structured = self.sampler.prepare_structured(logits, rows)
             tops = self.input_data.row_logprobs_cpu
             if is_output_rank() and (tops >= 0).any():
@@ -314,7 +265,7 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         # re-enters the LM head (a TP all-gather) and must stay balanced
         # across the TP group. Every rank has identical seqs, so the result
         # is identical; only the output rank's IPC package is forwarded.
-        self._compute_prompt_logprobs(self.input_data.seqs, hidden)
+        self.prompt_logprobs.record(self.model, self.input_data, self.input_data.seqs, hidden)
         if get_tp_size() > 1:
             if tokens is None:
                 tokens = torch.empty(
@@ -336,27 +287,8 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
             dist.broadcast(tokens, src=tp_src, group=get_tp_group())
         return tokens, logprobs, lp_k
 
-    def _sync_draft_state(self, hidden, next_tokens) -> None:
-        """Keep the drafter's K/V and seeds up to date over a step that did
-        not speculate.
-
-        Without its K/V these tokens leave a gap the draft would later read
-        off a recycled page. It is written AFTER the token broadcast -- a rank
-        that wrote different K/V would propose different drafts and diverge --
-        and BEFORE the next batch's FIFO-ordered input writes.
-        """
-        with torch.profiler.record_function("gllm::mtp_head_kv_sync"):
-            self._mtp_sync_kv(
-                self.input_data, hidden, tail_seqs=self.input_data.seqs,
-                tail_next_tokens=next_tokens,
-            )
-        self._mtp_record_relay(self.input_data, hidden)
-
-    def _publish_tokens(self, hidden, next_tokens, rows: StepRows, ahead) -> None:
+    def publish_tokens(self, next_tokens, rows: StepRows) -> None:
         """Hand the sampled tokens to the steps and stages that read them."""
-        if ahead is not None:
-            self.publish_ahead(ahead, self.input_data.seqs, next_tokens, hidden)
-            return
         self.last_tokens.store(rows, next_tokens)
         if get_pp_size() > 1:
             # Issue the feedback broadcast on ``feedback_stream``, not on
@@ -378,13 +310,13 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         rank the logprobs."""
         copies = []
         if is_first_pp_rank() and (get_tp_size() > 1 or is_output_rank()):
-            copies.append((self._next_tokens_bufs[buf_idx], next_tokens))
+            copies.append((self.next_tokens_bufs[buf_idx], next_tokens))
         if logprobs is not None:
             sampled, top_vals, top_ids = logprobs
-            copies.append((self._lp_sampled_bufs[buf_idx], sampled))
+            copies.append((self.lp_sampled_bufs[buf_idx], sampled))
             if lp_k > 0:
-                copies.append((self._lp_topval_bufs[buf_idx][:, :lp_k], top_vals))
-                copies.append((self._lp_topid_bufs[buf_idx][:, :lp_k], top_ids))
+                copies.append((self.lp_topval_bufs[buf_idx][:, :lp_k], top_vals))
+                copies.append((self.lp_topid_bufs[buf_idx][:, :lp_k], top_ids))
         done = torch.cuda.Event()
         if not copies:
             done.record(self.forward_stream)
@@ -420,7 +352,7 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(feedback_done)
                 tokens.record_stream(self.copy_stream)
-                self._next_tokens_bufs[buf_idx][: len(rows.slots)].copy_(tokens, non_blocking=True)
+                self.next_tokens_bufs[buf_idx][: len(rows.slots)].copy_(tokens, non_blocking=True)
             copy_done = torch.cuda.Event()
             copy_done.record(self.copy_stream)
             return copy_done

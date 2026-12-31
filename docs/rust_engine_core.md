@@ -403,7 +403,7 @@ core's (`rust/engine_core/src/unplanned.rs`): warm-up and graph capture, the
 filler of an idle DP replica, and the eager forwards of a draft chain.
 
 - `launch(plan, released, admitted, rows, encodes, dp)` launches the step
-  through the input builder and `run_batch_async`. The core keeps each
+  through `OverlapModelRunner.launch`. The core keeps each
   request's `Request` record (`rust/worker/src/record.rs`: sampling
   parameters, prompt, output constraint) and hands the runner the records
   the plan names; they carry no progress.

@@ -20,7 +20,7 @@ class Speculation(NamedTuple):
     # Tokens drafted per step.
     drafts: int = 0
     # The last of several pipeline stages drafts right after it samples (see
-    # ``gllm.speculative.pipeline``).
+    # ``gllm.speculative.ahead``).
     ahead: bool = False
 
 

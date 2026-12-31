@@ -123,7 +123,7 @@ def test_visual_chunks_cross_items_prefix_hits_and_preemption(make_mm_runner):
     assert len(encode_calls) == 1
     assert [len(ids) for ids in calls] == [3, 3, 2]
     # Preempted, its rows reclaimed: the whole history is prefilled again.
-    runner._mm_pool.zero_()
+    runner.media.pool.zero_()
     runner.encodes = [[(seq, 0, 3, [1, 3]), (seq, 1, 2, [5])]]
     runner.plan_reads = {seq.slot: [[1, 3], [5]]}
     seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0

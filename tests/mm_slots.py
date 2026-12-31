@@ -65,15 +65,15 @@ def place(runner, seq, features, slots=None):
     order) in slots and name them as the slots the plan reads
     (``runner.plan_reads``); ``slots`` per item, else consecutive from 0."""
     media = seq._media
-    per = runner._mm_rows_per_slot
+    per = runner.media.rows_per_slot
     reads, at, nxt = [], 0, 0
     for i, rows in enumerate(media.rows):
         mine = slots[i] if slots is not None else list(range(nxt, nxt + -(-rows // per)))
         nxt = max(mine) + 1
         width = features.shape[1]
-        padded = torch.zeros((rows, runner._mm_pool.shape[-1]))
+        padded = torch.zeros((rows, runner.media.pool.shape[-1]))
         padded[:, :width] = features[at:at + rows]
-        runner._mm_store_rows(padded, mine, rows)
+        runner.media._store_rows(padded, mine, rows)
         reads.append(mine)
         at += rows
     runner.plan_reads = {**getattr(runner, 'plan_reads', {}), seq.slot: reads}

@@ -22,6 +22,7 @@ def _make_mm_runner(uses_mrope, tuple_output):
     """A ModelRunner stub whose embedding table is a known arange weight."""
     import torch
 
+    from gllm.multimodal.step_media import StepMedia
     from gllm.runtime.model_runner import ModelRunner
 
     runner = ModelRunner.__new__(ModelRunner)
@@ -31,8 +32,10 @@ def _make_mm_runner(uses_mrope, tuple_output):
     # Prefill bound per sequence while an encoder's rows are on the way.
     runner.prefill_limits = {}
     # Media rows live in arena slots of 2 rows (``mm_slots.place`` fills them).
-    runner._mm_pool = torch.zeros((16, 2, 8))
-    runner._mm_rows_per_slot = 2
+    runner.media = StepMedia(runner)
+    runner.media.pool = torch.zeros((16, 2, 8))
+    runner.media.rows_per_slot = 2
+    runner.speculator = SimpleNamespace(enabled=False)
     runner.encodes, runner.plan_reads = (), {}
     runner.max_num_batched_tokens = 1 << 20
     runner.input_data = SimpleNamespace(tokens=None, mm_step=None)

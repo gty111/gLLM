@@ -19,6 +19,7 @@ from gllm.runtime.dp_step import DraftGraph
 from gllm.runtime.graph_capture import capture_sizes_progress
 from gllm.runtime.input_data import InputData
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner
+from gllm.speculative.acceptance import broadcast_tp
 from gllm.speculative.drafter import DraftRequest, DraftResult, Drafter
 from gllm.speculative.gpu_prep import MTP_DRAFT_POS_OFFSET
 from gllm.speculative.repetition_penalty import apply_speculative_penalties
@@ -26,10 +27,22 @@ from gllm.layers.sampling_kernels import ProposalDist
 
 
 
+def shifted_visual_inputs(input_data):
+    """The batch's shifted media rows: ``(batch positions, rows)``, or
+    ``None`` without any."""
+    visual = input_data.mm_step and input_data.mm_step.shifted
+    if visual is None or visual.rows is None:
+        return None
+    if visual.tokens != input_data.tokens_cpu.shape[0]:
+        raise RuntimeError("MTP visual inputs do not match the batch")
+    return visual.indices, visual.rows
+
+
 class MtpHeadDrafter(Drafter):
-    def __init__(self, runner):
+    def __init__(self):
         super().__init__()
-        self.attach(runner)
+        # Warned once that steps with media leave the head's KV behind.
+        self._warned_media = False
         self._capture_penalty = False
         # Position of ``_d_q`` the sampled step records its q at; fixed per
         # chain step at capture time.
@@ -94,8 +107,8 @@ class MtpHeadDrafter(Drafter):
             or (visual is not None and not visual.ready)
         ):
             # Partial encoder delivery may lack the next chunk's first row.
-            if not r._mtp_kv_sync_mm_warned:
-                r._mtp_kv_sync_mm_warned = True
+            if not self._warned_media:
+                self._warned_media = True
                 logger.warning(
                     "MTP head KV sync lacks shifted visual embeddings for this "
                     "backend or partial encoder result."
@@ -125,7 +138,7 @@ class MtpHeadDrafter(Drafter):
         """
         r = self.runner
         ntok = num_tokens
-        if ntok > r._mtp_staging.refresh_tokens.numel():
+        if ntok > self.speculator.staging.refresh_tokens.numel():
             return
         if target_hidden.shape[0] < ntok:
             return
@@ -134,10 +147,10 @@ class MtpHeadDrafter(Drafter):
         if tail_seqs:
             if qsl_cpu is None or qsl_cpu.shape[0] < num_verify_rows + len(tail_seqs) + 1:
                 return
-            if len(tail_seqs) > r._mtp_staging.capacity:
+            if len(tail_seqs) > self.speculator.staging.capacity:
                 return
 
-        shifted = r._mtp_staging.refresh_tokens[:ntok]
+        shifted = self.speculator.staging.refresh_tokens[:ntok]
         tokens = input_data.tokens[:ntok]
         if ntok > 1:
             shifted[:-1].copy_(tokens[1:])
@@ -166,17 +179,17 @@ class MtpHeadDrafter(Drafter):
                     gpu_pairs.append((last, j))
                 else:
                     patches.append((last, int(host_next[j])))
-            r._mtp_staging.patch_shifted_tokens(
+            self.speculator.staging.patch_shifted_tokens(
                 shifted, patches, gpu_next, gpu_pairs
             )
 
         head = r.model.mtp
-        visual_inputs = r._mtp_shifted_visual_inputs(input_data)
+        visual_inputs = shifted_visual_inputs(input_data)
         if visual_inputs is None and self._replay_kv(input_data, target_hidden[:ntok]):
             return
         if head.write_kv_is_forward:
             # A replayed graph leaves the Python-side attention plan empty.
-            r._prepare_attention_metadata(input_data)
+            r.prepare_attention(input_data)
         if visual_inputs is None:
             head.write_kv(input_data, target_hidden[:ntok], shifted)
         else:
@@ -199,7 +212,7 @@ class MtpHeadDrafter(Drafter):
             getattr(m, "supports_piecewise_cuda_graph", False) for m in head.modules()
         ):
             return None
-        tokens = r._mtp_staging.refresh_tokens
+        tokens = self.speculator.staging.refresh_tokens
         if tokens.numel() < target.capture_sizes[-1]:
             return None
         # Capture embeds the whole bucket: every id must be in range.
@@ -222,7 +235,7 @@ class MtpHeadDrafter(Drafter):
         layout = runner.mixed_graph
         if layout is None or not (layout.attention or layout.sequences):
             # The attention core breaks out of the graph and reads the plan.
-            self.runner._prepare_attention_metadata(input_data)
+            self.runner.prepare_attention(input_data)
         return runner.run(input_data, hidden) is not None
 
     def capture_verify_kv(self, input_data, target_hidden, bucket, qlen):
@@ -238,10 +251,10 @@ class MtpHeadDrafter(Drafter):
         """
         r = self.runner
         ntok = bucket * qlen
-        if ntok > r._mtp_staging.refresh_tokens.numel():
+        if ntok > self.speculator.staging.refresh_tokens.numel():
             return
         src = input_data.tokens[:ntok].view(bucket, qlen)
-        shifted = r._mtp_staging.refresh_tokens[:ntok].view(bucket, qlen)
+        shifted = self.speculator.staging.refresh_tokens[:ntok].view(bucket, qlen)
         shifted[:, :-1].copy_(src[:, 1:])
         shifted[:, -1].fill_(1)
         r.model.mtp.write_kv(input_data, target_hidden[:ntok], shifted.reshape(-1))
@@ -277,7 +290,7 @@ class MtpHeadDrafter(Drafter):
             q = ProposalDist.zeros(nd, k, r.memory_manager.vocab_size, cur_hidden.dtype, tok.device)
 
             def sample_step(logits):
-                return r._mtp_bcast_tp(q.draw(j, logits, *params, generator=req.gen))
+                return broadcast_tp(q.draw(j, logits, *params, generator=req.gen))
 
         # The draft rows read and write KV through the requests' own rows,
         # which the step's plan names, and cover its verify window.
@@ -291,7 +304,7 @@ class MtpHeadDrafter(Drafter):
             # model forward.  The graph path prepares its static draft plan in
             # ``_step_forward*``; eager fallback must prepare the dynamic
             # plan after every ``prepare_input`` as well.
-            r._prepare_attention_metadata(r.input_data)
+            r.prepare_attention(r.input_data)
             out_hidden = mtp.forward(r.input_data, cur_hidden, tok)
             logits = mtp.logits_from_hidden(out_hidden)
             if penalties is not None:
@@ -309,8 +322,7 @@ class MtpHeadDrafter(Drafter):
 
     @torch.inference_mode()
     def join_chain(self, graph: DraftGraph) -> None:
-        r = self.runner
-        gp = r._mtp_gpu_prep
+        r, gp = self.runner, self.speculator.prep
 
         def prepare(bucket):
             gp.push_padding(
@@ -319,7 +331,7 @@ class MtpHeadDrafter(Drafter):
 
         self._chain_graph(DraftRequest(
             seqs=[], x1=self._d_tok[:0], hidden=self._d_hidden[:0],
-            k=r.speculative_num_draft_tokens, step=None, prepare=prepare,
+            k=self.speculator.num_drafts, step=None, prepare=prepare,
             sampling=(self._d_temp[:0], self._d_topk[:0], self._d_topp[:0]),
         ), graph)
 
@@ -435,7 +447,7 @@ class MtpHeadDrafter(Drafter):
             forward()
             self._d_drafts[:bucket, j].copy_(self._d_next_tok[:bucket])
         try:
-            self._chain_steps(bucket, self.runner.speculative_num_draft_tokens, step)
+            self._chain_steps(bucket, self.speculator.num_drafts, step)
         finally:
             self._q_slot = 0
 
@@ -447,7 +459,7 @@ class MtpHeadDrafter(Drafter):
             return
         r = self.runner
         dev = torch.cuda.current_device()
-        B = max(r.capture_sizes)
+        B = max(r.graphs.sizes)
         H = r.output_hidden_states.shape[-1]
         dt = r.output_hidden_states.dtype
         self._d_tok = torch.zeros(B, dtype=torch.int64, device=dev)
@@ -456,7 +468,7 @@ class MtpHeadDrafter(Drafter):
         self._d_out_hidden = torch.zeros((B, H), dtype=dt, device=dev)
         # Chain outputs and position helpers are persistent: the captured
         # chain reads fixed addresses.
-        self._d_drafts = torch.empty((B, r.speculative_num_draft_tokens), dtype=torch.int64, device=dev)
+        self._d_drafts = torch.empty((B, self.speculator.num_drafts), dtype=torch.int64, device=dev)
         self._d_base_pos = torch.empty(B, dtype=torch.long, device=dev)
         self._d_row_idx = torch.arange(B, dtype=torch.int64, device=dev)
         self._d_penalty_history = torch.ones(
@@ -467,7 +479,7 @@ class MtpHeadDrafter(Drafter):
         # params + the drawn q distribution the accept step reads. The sampled
         # draft is one k-step graph like greedy, so q gets one slot per step.
         V = r.memory_manager.vocab_size
-        S = r.speculative_num_draft_tokens
+        S = self.speculator.num_drafts
         self._d_temp = torch.ones(B, dtype=torch.float32, device=dev)
         self._d_topk = torch.full((B,), V, dtype=torch.int32, device=dev)
         self._d_topp = torch.ones((B,), dtype=torch.float32, device=dev)
@@ -490,14 +502,14 @@ class MtpHeadDrafter(Drafter):
         buffers in place.
         """
         r = self.runner
-        if not r._mtp_draft_graph:
+        if r.disable_cuda_graph:
             return
         self._ensure_buffers()
         steps = {False: self._step_forward, True: self._step_forward_sampled}
-        for bucket in capture_sizes_progress("MTP draft", r.capture_sizes):
+        for bucket in capture_sizes_progress("MTP draft", r.graphs.sizes):
             self._d_nd = bucket
             if is_dp_lockstep():
-                r._set_dp_capture(bucket)
+                r.graphs.set_dp_batch(bucket)
             # Separate graphs leave neutral requests on the original fast path.
             # The penalized variants read fixed-address scratch masks, updated
             # entirely on-device between draft steps and reset per chain.
@@ -545,7 +557,7 @@ class MtpHeadDrafter(Drafter):
         r = self.runner
         nd = self._d_nd
         mtp = r.model.mtp
-        r._prepare_attention_metadata(self.input)
+        r.prepare_attention(self.input)
         out_hidden = mtp.forward(self.input, self._d_hidden[:nd], self._d_tok[:nd])
         self._d_out_hidden[:nd].copy_(out_hidden)
         logits = mtp.logits_from_hidden(out_hidden)
@@ -574,7 +586,6 @@ class MtpHeadDrafter(Drafter):
         ``q`` at position ``_q_slot`` of ``_d_q``: the accept step needs it for
         ``min(1, p/q)`` and the residual.
         """
-        r = self.runner
         nd = self._d_nd
         logits = self._head_step()
         tok = self._d_next_tok[:nd]
@@ -582,4 +593,4 @@ class MtpHeadDrafter(Drafter):
             self._q_slot, logits, self._d_temp[:nd], self._d_topk[:nd], self._d_topp[:nd]))
         # The noise is not guaranteed identical across TP ranks; rank 0's draw
         # wins before it seeds the next step (no-op without TP).
-        r._mtp_bcast_tp(tok)
+        broadcast_tp(tok)

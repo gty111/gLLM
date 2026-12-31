@@ -166,12 +166,13 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
         model=SimpleNamespace(mtp=mtp),
         input_data=SimpleNamespace(stage_draft_rows=lambda ctx, plan: None),
         prepare_input=lambda: None,
-        _prepare_attention_metadata=lambda inputs: None,
-        _mtp_bcast_tp=lambda token: token,
+        prepare_attention=lambda inputs: None,
         memory_manager=SimpleNamespace(vocab_size=4),
     )
     # History [0, 1]: one cached token before the uncached x1 = 1.
-    result = MtpHeadDrafter(runner)._chain_eager(DraftRequest(
+    drafter = MtpHeadDrafter()
+    drafter.attach(SimpleNamespace(runner=runner))
+    result = drafter._chain_eager(DraftRequest(
         seqs=[SimpleNamespace()], ctx_lens=[1], x1=torch.tensor([1], device='cuda'),
         hidden=torch.zeros(1, 2, device='cuda'), k=3, sampled=sampled, penalties=state,
         step=SimpleNamespace(plan=None), prepare=None,

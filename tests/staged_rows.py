@@ -39,9 +39,9 @@ def staged(seqs, num_decodes=0, runner=None):
 def embed(runner, seqs, num_decodes=0):
     """What the forward of the step embeds, and its rotary positions."""
     step = staged(seqs, num_decodes, runner)
-    positions = runner.mm_prepare(seqs, **step)
+    positions = runner.media.prepare(seqs, **step)
     runner.input_data.tokens = step["rows"].ids
-    return runner.mm_embeddings(), positions
+    return runner.media.embeddings(), positions
 
 
 def structured_rows(seqs):
