@@ -909,3 +909,18 @@ def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path, spec_k
         w.loop.step(w)
     assert mr.dummies == fillers
     _check(w, specs, aborts)
+
+
+@pytest.mark.parametrize("k", [1, 3, 7])
+def test_single_verify_tail_drains(monkeypatch, tmp_path, k):
+    from engine_core_sim import Spec
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(f"{__name__}.draft", model)
+    w = _worker(tmp_path, 60, spec_k=k)
+    w.model_runner.forward_stream.wait_stream = lambda stream: None
+    specs = [Spec(1, [7] * 32, k + 2, 0)]
+    aborts = _run(w, specs)
+    assert w.model_runner.spec_steps > 0
+    assert w.model_runner.chained == 0
+    _check(w, specs, aborts)
