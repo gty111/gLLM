@@ -234,44 +234,83 @@ class _State:
         elif previous is not None:
             self.accept(previous)
 
-    def fill_mask(self, mask, row):
+    def mask_rule(self):
+        """How this state constrains its next token: ``(fill, allow, forbid)``.
+        The matcher writes the row if ``fill``; then ``allow`` tokens are
+        added and ``forbid`` ones removed. A row starts out allowing all."""
         if self.guard is not None:
             if self.matcher is None or not self.guard.in_content:
                 if self.matcher is not None and not self.guard.started:
-                    self.matcher.fill_next_token_bitmask(mask, row)
-                    token = self.spec.think_start
-                    if token is not None:
-                        mask[row, token // 32] |= (1 << (token % 32)) if token % 32 != 31 else -(1 << 31)
-                    return
-                if not self.guard.allows_eos or self.matcher is not None:
-                    for token in self.stops:
-                        bit = (1 << (token % 32)) if token % 32 != 31 else -(1 << 31)
-                        mask[row, token // 32] &= ~bit
-                return
+                    start = self.spec.think_start
+                    return True, () if start is None else (start,), ()
+                closed = self.guard.allows_eos and self.matcher is None
+                return False, (), () if closed else self.stops
             # Reasoning is closed; the tool grammar owns every subsequent token.
-            if self.matcher.is_terminated():
-                mask[row].zero_()
-                for token in self.stops:
-                    bit = (1 << (token % 32)) if token % 32 != 31 else -(1 << 31)
-                    mask[row, token // 32] |= bit
-            else:
-                self.matcher.fill_next_token_bitmask(mask, row)
-            return
+            return True, (), ()
         if self.thinking:
-            allowed = []
-            for token in self.stops:
-                bit = (1 << (token % 32)) if token % 32 != 31 else -(1 << 31)
-                mask[row, token // 32] &= ~bit
-        elif self.matcher is None:
-            return
-        elif self.matcher.is_terminated():
-            mask[row].zero_()
-            allowed = self.stops
+            return False, (), self.stops
+        if self.matcher is None:
+            return False, (), ()
+        return True, (self.spec.think_start,) if self.allow_start else (), ()
+
+
+# Rows a thread fills at least: a matcher takes 2 to 17 us for its row, handing
+# rows to a thread some 40 us. More threads than this gain little.
+_THREAD_ROWS = 32
+_MAX_THREADS = 4
+
+
+@lru_cache(maxsize=1)
+def _fill_threads() -> ThreadPoolExecutor:
+    """Standing threads: xgrammar's own are created anew by every call, which
+    costs more than filling a batch of cheap rows."""
+    return ThreadPoolExecutor(_MAX_THREADS - 1, thread_name_prefix="mask")
+
+
+@lru_cache(maxsize=1)
+def _batch_matcher():
+    import xgrammar as xgr
+
+    return xgr.BatchGrammarMatcher(max_threads=1)
+
+
+def _run_matchers(matchers, mask, rows) -> None:
+    """Each matcher writes its row of ``mask``, without the GIL."""
+    fill = _batch_matcher().batch_fill_next_token_bitmask
+    n = max(1, min(_MAX_THREADS, len(rows) // _THREAD_ROWS))
+    others = [_fill_threads().submit(fill, matchers[k::n], mask, rows[k::n]) for k in range(1, n)]
+    fill(matchers[::n], mask, rows[::n])
+    for part in others:
+        part.result()
+
+
+def _set_tokens(mask, row, tokens, allowed: bool) -> None:
+    for token in tokens:
+        bit = (1 << (token % 32)) if token % 32 != 31 else -(1 << 31)
+        if allowed:
+            mask[row, token // 32] |= bit
         else:
-            self.matcher.fill_next_token_bitmask(mask, row)
-            allowed = [self.spec.think_start] if self.allow_start else []
-        for token in allowed:
-            mask[row, token // 32] |= (1 << (token % 32)) if token % 32 != 31 else -(1 << 31)
+            mask[row, token // 32] &= ~bit
+
+
+def fill_masks(mask, rows) -> None:
+    """Write the allowed tokens of ``rows``, ``(row, state)`` pairs, into
+    ``mask``, whose rows allow everything so far."""
+    matchers, at, edits = [], [], []
+    for row, state in rows:
+        fill, allow, forbid = state.mask_rule()
+        if fill and state.matcher.is_terminated():
+            mask[row].zero_()
+            fill, allow = False, state.stops
+        if fill:
+            matchers.append(state.matcher)
+            at.append(row)
+        edits.append((row, allow, forbid))
+    if at:
+        _run_matchers(matchers, mask, at)
+    for row, allow, forbid in edits:
+        _set_tokens(mask, row, allow, True)
+        _set_tokens(mask, row, forbid, False)
 
 
 class StructuredSampler:
@@ -356,7 +395,7 @@ class StructuredSampler:
 
         width = (vocab_size + 31) // 32
         mask = torch.full((rows, width), -1, dtype=torch.int32, pin_memory=pin_memory)
-        active = []
+        active, trials = [], []
         self.finish_speculative(seqs)
         for i, (seq, tokens) in enumerate(zip(seqs, candidates)):
             if getattr(seq, "structured_output", None) is None:
@@ -379,15 +418,23 @@ class StructuredSampler:
             trial = copy.copy(state)
             trial.matcher = state.matcher.fork() if state.matcher is not None else None
             trial.guard = state.guard.fork() if state.guard is not None else None
-            for j, token in enumerate(tokens):
-                row = i * len(tokens) + j
-                if j and not (int(mask[row - 1, token // 32]) & (1 << (token % 32))):
+            trials.append((i * len(tokens), tokens, trial))
+            active.append((i, state))
+        cells = mask.numpy()
+        # A row's mask decides whether the token after it is reachable, so the
+        # requests go through their tokens side by side.
+        for j in range(len(candidates[0]) if trials else 0):
+            reached = []
+            for first, tokens, trial in trials:
+                token = tokens[j]
+                if j and not (cells[first + j - 1, token // 32] >> (token % 32)) & 1:
                     # Unreachable suffix: the preceding p assigns this draft
                     # zero mass. Leave finite logits to avoid NaN softmax rows.
-                    break
+                    continue
                 trial.accept(token)
-                trial.fill_mask(mask, row)
-            active.append((i, state))
+                reached.append((first, tokens, trial))
+            trials = reached
+            fill_masks(mask, [(first + j, trial) for first, _, trial in trials])
         return active, mask
 
     def mask(self, logits, seqs, ends, samples):
@@ -439,7 +486,7 @@ class StructuredSampler:
         for row, position, state in active:
             state.advance(position, next(previous) if state.pending is not None else None)
             state.pending = None
-            state.fill_mask(mask, row)
+        fill_masks(mask, [(row, state) for row, _, state in active])
         return active, mask
 
     def apply(self, logits, prepared):
