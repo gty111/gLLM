@@ -56,7 +56,7 @@ class Grammars:
 
     A schema can take seconds to compile, so nothing on the worker's loop may
     wait for one: the first stage admits a request only once its grammar is
-    ready (``Worker._hold_for_grammars``), and every rank that samples starts
+    ready, and every rank that samples starts
     compiling when it first hears of the request. Compiling releases the GIL.
     Methods are for the worker's own thread.
     """

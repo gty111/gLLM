@@ -164,20 +164,19 @@ def test_eager_draft_uses_penalized_causal_distribution(sampled):
     )
     runner = SimpleNamespace(
         model=SimpleNamespace(mtp=mtp),
-        input_data=SimpleNamespace(stage_draft_rows=lambda ctx, plan: None), _mtp_penalties=state,
+        input_data=SimpleNamespace(stage_draft_rows=lambda ctx, plan: None),
         prepare_input=lambda: None,
         _prepare_attention_metadata=lambda inputs: None,
-        _mtp_staged=lambda nd: (SimpleNamespace(meta=np.zeros((nd, 8), dtype=np.int64), state=None), None),
         _mtp_bcast_tp=lambda token: token,
         memory_manager=SimpleNamespace(vocab_size=4),
-        _mtp_sample_params=lambda nd: (
-            torch.ones(nd, device='cuda'), torch.full((nd,), 4, dtype=torch.int32, device='cuda'),
-            torch.ones(nd, device='cuda')),
     )
     # History [0, 1]: one cached token before the uncached x1 = 1.
     result = MtpHeadDrafter(runner)._chain_eager(DraftRequest(
         seqs=[SimpleNamespace()], ctx_lens=[1], x1=torch.tensor([1], device='cuda'),
-        hidden=torch.zeros(1, 2, device='cuda'), k=3, sampled=sampled,
+        hidden=torch.zeros(1, 2, device='cuda'), k=3, sampled=sampled, penalties=state,
+        step=SimpleNamespace(plan=None), prepare=None,
+        sampling=(torch.ones(1, device='cuda'), torch.full((1,), 4, dtype=torch.int32, device='cuda'),
+                  torch.ones(1, device='cuda')),
         gen=torch.Generator(device='cuda').manual_seed(7) if sampled else None,
     ))
     drafts, q = result.drafts.tolist(), result.q

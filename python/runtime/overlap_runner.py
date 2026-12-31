@@ -160,12 +160,13 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
 
     @torch.inference_mode()
     def run_batch_async(
-        self, dp: Optional[DpPlan] = None
+        self, dp: Optional[DpPlan] = None, ahead=None
     ) -> Tuple[torch.cuda.Event, int, Optional[int]]:
         """Launch one pipeline stage on ``forward_stream`` without host waits.
 
         ``dp`` (DP attention only) is what the replicas run together this
-        step; see :meth:`plan_dp_step`. Returns ``(done, buf_idx, lp_k)``: the
+        step; see :meth:`plan_dp_step`. ``ahead`` is the step as the last stage
+        drafts ahead from it (``MtpPipelineMixin``). Returns ``(done, buf_idx, lp_k)``: the
         event after which host slot ``buf_idx`` holds the step's output, and
         how many top alternatives its logprobs have (``None`` without any).
         """
@@ -191,7 +192,7 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
             next_tokens, logprobs, lp_k = self._sample(hidden)
             self.sampler.stage_structured_feedback(next_tokens, stream=self.copy_stream)
             self._sync_draft_state(hidden, next_tokens)
-            self._publish_tokens(hidden, next_tokens, rows)
+            self._publish_tokens(hidden, next_tokens, rows, ahead)
         return self._stage_output(next_tokens, logprobs, lp_k, buf_idx), buf_idx, lp_k
 
     def _receive_inputs(self) -> int:
@@ -271,8 +272,9 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         rank. ``logprobs`` are the sampler's when a row asked for some on the
         output rank, which alone reports them, with ``lp_k`` alternatives."""
         logits = self.model.compute_logits(self.input_data, hidden)
-        self.input_data.prepare_sample()
-        self.memory_manager.penalty_pool.apply_resolved_tokens(self.input_data)
+        rows = self.input_data.sample_rows()
+        self.memory_manager.penalty_pool.apply_resolved_tokens(
+            rows, self.input_data.tokens, self.input_data.num_decodes)
         tokens = logprobs = lp_k = None
         # Determinism/deadlock note: ``compute_logits`` all-gathers, so EVERY
         # TP rank holds full logits and CAN sample -- and under the overlap
@@ -288,22 +290,22 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
         # grammar histories alive on all ranks already during prefill and
         # ordinary decode, so entering MTP never starts a fresh matcher
         # after tokens have been emitted on the output rank.
-        if (is_output_rank() or not self.input_data.sample_flags.all_greedy
-                or self.sampler.structured_step(self.input_data)):
+        if (is_output_rank() or not rows.flags.all_greedy
+                or self.sampler.structured_step(rows)):
             # The current forward is already enqueued. Advance grammar
             # from the previous authoritative D2H result while it runs;
             # only mask application and sampling follow on the GPU stream.
             if self.mtp_ahead and self.sampler._structured is not None:
                 # What a request's last verify step accepted.
                 self.sampler._structured.finish_speculative(self.input_data.seqs)
-            structured = self.sampler.prepare_structured(logits, self.input_data)
+            structured = self.sampler.prepare_structured(logits, rows)
             tops = self.input_data.row_logprobs_cpu
             if is_output_rank() and (tops >= 0).any():
                 lp_k = min(self._max_top_logprobs, int(tops.max()))
                 tokens, logprobs = self.sampler.forward_gpu(
-                    logits, self.input_data, True, lp_k, structured=structured)
+                    logits, rows, True, lp_k, structured=structured)
             else:
-                tokens = self.sampler.forward_gpu(logits, self.input_data, structured=structured)
+                tokens = self.sampler.forward_gpu(logits, rows, structured=structured)
         # Prompt logprobs accumulate directly onto the (real) seqs; the
         # scheduler ships the completed list once the prompt finishes
         # prefill. Gated inside the helper on the plan's prompt-logprobs
@@ -350,10 +352,10 @@ class OverlapModelRunner(MtpPipelineMixin, ModelRunner):
             )
         self._mtp_record_relay(self.input_data, hidden)
 
-    def _publish_tokens(self, hidden, next_tokens, rows: StepRows) -> None:
+    def _publish_tokens(self, hidden, next_tokens, rows: StepRows, ahead) -> None:
         """Hand the sampled tokens to the steps and stages that read them."""
-        if self.mtp_ahead:
-            self.publish_ahead(self.input_data.seqs, next_tokens, hidden)
+        if ahead is not None:
+            self.publish_ahead(ahead, self.input_data.seqs, next_tokens, hidden)
             return
         self.last_tokens.store(rows, next_tokens)
         if get_pp_size() > 1:

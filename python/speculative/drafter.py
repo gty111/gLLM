@@ -21,8 +21,39 @@ from typing import Callable, List, Optional
 import torch
 
 from gllm.layers.sampling_kernels import ProposalDist
+from gllm.runtime.core_plan import DeviceStep, Plan
 from gllm.runtime.dp_step import DraftGraph
 from gllm.runtime.graph_capture import GraphBuckets
+
+
+@dataclass
+class SpecStep:
+    """A speculative step being launched: the engine core's plan, whose first
+    ``num_decode`` rows verify, its device section, and what the DP replicas
+    run together (a ``DpPlan``), if there are any."""
+
+    plan: Plan
+    device: DeviceStep
+    dp: Optional[object] = None
+
+    @property
+    def num_verify(self) -> int:
+        return self.plan.num_decode
+
+    def sampling(self):
+        """``(temps, top_ks, top_ps)`` of the verify rows: views of the plan
+        on the device, as ordinary sampling reads them (temperature 1 when at
+        most 1e-5, top-k 1 for greedy rows and the vocabulary size for -1). A
+        greedy row's draft therefore proposes its argmax, as an all-greedy
+        batch's does."""
+        n, nd, values = self.plan.num_rows, self.num_verify, self.device.sampling
+        return (values[:nd].view(torch.float32), values[2 * n:2 * n + nd],
+                values[n:n + nd].view(torch.float32))
+
+    def greedy_rows(self):
+        """Per verify row, whether it takes the argmax; on the host."""
+        n = self.plan.num_rows
+        return self.plan.sampling[2 * n:2 * n + self.num_verify] == 1
 
 
 @dataclass
@@ -35,6 +66,13 @@ class DraftRequest:
     x1: torch.Tensor
     hidden: torch.Tensor
     k: int
+    step: SpecStep
+    # Stages the rows' facts for a graph bucket and returns the GPU prep.
+    prepare: Callable
+    # ``(temps, top_ks, top_ps)`` of the rows, on the device.
+    sampling: tuple
+    # The rows' repetition penalties, if one has any.
+    penalties: Optional[object] = None
     # Each row's cached tokens: on the host an upper bound while a step is in
     # flight, on the device ``[nd]`` exact. Only drafts outside a graph read
     # them, which never follow a step in flight.
@@ -43,11 +81,6 @@ class DraftRequest:
     sampled: bool = False
     # TP-synchronized generator of this step (sampled requests only).
     gen: Optional[torch.Generator] = None
-    # Stages the rows' facts for a graph bucket and returns the GPU prep;
-    # ``None``: the rows are the staged step's verify rows.
-    prepare: Optional[Callable] = None
-    # ``(temps, top_ks, top_ps)`` of the rows; ``None`` as for ``prepare``.
-    sampling: Optional[tuple] = None
     # The graph all DP replicas replay for this step; ``None``: the drafter
     # chooses by its own rows.
     graph: Optional[DraftGraph] = None

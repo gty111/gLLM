@@ -40,7 +40,8 @@ class StagedRows(NamedTuple):
     request's multimodal rotary offset; for a multimodal step whose
     prefill rows the engine core described, what they embed
     (:class:`~gllm.runtime.core_plan.MmRows`) and, with mrope, every row's
-    ``[3, tokens]`` positions."""
+    ``[3, tokens]`` positions, and the media the step encodes
+    (``Plan.encodes``)."""
 
     ctx: np.ndarray
     qlen: np.ndarray
@@ -51,6 +52,7 @@ class StagedRows(NamedTuple):
     delta: np.ndarray
     mm: Optional[object] = None
     positions: Optional[torch.Tensor] = None
+    encodes: tuple = ()
 
     def span(self, i: int):
         """Row ``i``'s ``(start, end, ids)``."""
@@ -62,6 +64,28 @@ class StagedRows(NamedTuple):
         no next prompt token follows it (a step the core did not plan covers
         whole prompts and carries neither flag)."""
         return bool(self.samples[i]) or self.next[i] < 0
+
+
+@dataclass
+class SampleRows:
+    """The rows of a staged step that are sampled together, each field a
+    value per row."""
+
+    seqs: list
+    flags: object  # their ``SampleFlags``
+    # On the device.
+    temperature: Optional[torch.Tensor] = None
+    top_p: Optional[torch.Tensor] = None
+    top_k: Optional[torch.Tensor] = None
+    # On the host: request slots, where the rows' inputs end, whether their
+    # samples count, and their penalties with the pool rows that hold them.
+    reqs: Optional[np.ndarray] = None
+    ends: Optional[np.ndarray] = None
+    samples: Optional[np.ndarray] = None
+    pool_rows: Optional[np.ndarray] = None
+    penalties: Optional[np.ndarray] = None
+    # ``[rows, vocab]`` on the device; ``None`` without a penalty.
+    penalty_mask: Optional[torch.Tensor] = None
 
 
 class InputData:
@@ -99,6 +123,19 @@ class InputData:
         # Set by the startup profile: sparse selection scores the whole
         # context window, as a step with the longest history does.
         self.full_width_selection = False
+        # What the prepared step embeds (``gllm.multimodal.mixin.MmStep``).
+        self.mm_step = None
+        # What only some models' steps set: MLA's lengths, a hybrid model's
+        # snapshot work and speculative windows.
+        self.metadata = None
+        self.ssm_windows = None
+        self.ssm_chunk_checkpoints = None
+        self.ssm_snapshot_write_slot_per_seq_cpu = None
+        self._ssm_checkpoints_cpu = None
+        self._ssm_snapshot_valid_rows = ()
+        self._query_start_loc_view = None
+        # Host shapes of uniform batches (:meth:`set_uniform_batch`).
+        self._gpu_shape_cache = {}
 
         if self.use_mla:
             self.chunked_prefill_workspace_size = 128 * 1024
@@ -196,40 +233,30 @@ class InputData:
                 max_running_seqs + 1, dtype=torch.int32, device=device
             )
 
-    def prepare_sample(self, first_row: int = 0):
-        """Sampling inputs of ``seqs``, the staged rows from ``first_row``
-        on (a mixed speculative step samples only its prefill rows): the
-        step packed temperature and top-p (f32 bits), top-k (i32), the
-        repetition penalty (f32 bits) and its pool row, each a run of its
-        rows."""
-        lo, hi = self.prepare_sample_flags(first_row)
-        sampling = self.staged_dev.sampling
-        rows = sampling.shape[0] // 5
-        # Kept in f32: a half-precision top-p of 0.999 would be 1, no limit.
-        self.temperature = sampling[lo:hi].view(torch.float32)
-        self.top_p = sampling[rows + lo:rows + hi].view(torch.float32)
-        self.top_k = sampling[2 * rows + lo:2 * rows + hi]
-        # The per-seq ``[batch, vocab]`` repetition-penalty mask, gathered
-        # from the memory manager's pool rows, which the engine core hands
-        # out per request.
-        self.rep_rows = self.row_penalty_row_cpu[lo:hi]
-        self.rep_penalties = self.row_penalty_cpu[lo:hi]
-        self.repetition_penalty = self.memory_manager.penalty_pool.gather(
-            self.seqs, self.row_seq_cpu[lo:hi], self.rep_rows, self.rep_penalties)
-        self.needs_repetition_penalty = self.repetition_penalty is not None
-
-    def prepare_sample_flags(self, first_row: int = 0):
-        """The host half of :meth:`prepare_sample`: the sampling rows' span
-        ``(lo, hi)`` and their :class:`SampleFlags`, from the plan's packed
-        settings."""
-        sampling = self.row_sampling_cpu
-        rows = sampling.shape[0] // 5
-        lo, hi = first_row, first_row + len(self.seqs)
-        if hi > rows:
-            raise RuntimeError(f"sampling rows {lo}..{hi} of a {rows}-row step")
-        self.sample_first_row = first_row
-        self.sample_flags = sample_flags(sampling, lo, hi)
-        return lo, hi
+    def sample_rows(self, first: int = 0) -> SampleRows:
+        """Sampling inputs of the staged rows from ``first`` on (a mixed
+        speculative step samples only its prompt rows): the step packed
+        temperature and top-p (f32 bits), top-k (i32), the repetition
+        penalty (f32 bits) and its pool row, each a run of its rows."""
+        seqs, rows = self.seqs[first:], self.staged_rows()
+        n = self.row_sampling_cpu.shape[0] // 5
+        span = slice(first, first + len(seqs))
+        if span.stop > n:
+            raise RuntimeError(f"sampling rows {first}..{span.stop} of a {n}-row step")
+        sampling = self.staged_dev.sampling[:3 * n].view(3, n)[:, span]
+        pool_rows, penalties = self.row_penalty_row_cpu[span], self.row_penalty_cpu[span]
+        return SampleRows(
+            seqs=seqs, flags=sample_flags(self.row_sampling_cpu, span.start, span.stop),
+            # Kept in f32: a half-precision top-p of 0.999 would be 1, no limit.
+            temperature=sampling[0].view(torch.float32),
+            top_p=sampling[1].view(torch.float32), top_k=sampling[2],
+            reqs=self.row_req_cpu[span], ends=(rows.ctx + rows.qlen)[span],
+            samples=(rows.samples[span] != 0) | (rows.next[span] < 0),
+            pool_rows=pool_rows, penalties=penalties,
+            # The per-seq ``[batch, vocab]`` mask, gathered from the memory
+            # manager's pool rows, which the engine core hands out per request.
+            penalty_mask=self.memory_manager.penalty_pool.gather(
+                seqs, self.row_seq_cpu[span], pool_rows, penalties))
 
     def stage_padding(self, *, decodes: int = 0, width: int = 1, prefills=()):
         """Stage a step no request owns, for warm-up, graph capture and the
@@ -282,6 +309,7 @@ class InputData:
         verify step's leading ``num_mtp_verify_rows`` rows hold the
         predecessor's upper-bound context and placeholder ids; the caller
         patches them on the device before the forward."""
+        self.encodes = step.encodes
         plan = ForwardMetadataPlan(
             query_lens=step.meta[:, RowField.QLEN].tolist(),
             num_decodes=num_decodes,
@@ -297,7 +325,6 @@ class InputData:
         # The device section is on its way.
         self.staged_dev = device
         self.row_meta_cpu = meta
-        self.sample_first_row = 0
         self.tokens_cpu = torch.from_numpy(step.ids)
         # The core's lengths, views of the pinned plan.
         lens = step.lens
@@ -311,10 +338,10 @@ class InputData:
         # names no requests and samples no row).
         self.row_req_cpu = step.view("req")
         self.row_seq_cpu = step.view("seq")
-        # What a multimodal step's prefill rows embed (``None``: every
-        # token from its id).
         # Rows whose request's prompt shows media, decode rows included.
         self.media_rows = step.media_rows
+        # What a multimodal step's prefill rows embed (``None``: every token
+        # from its id).
         self.row_mm = step.mm_rows(device if isinstance(device, DeviceStep) else None)
         # Each row's packed sampling settings (see ``sample_flags``).
         self.row_sampling_cpu = step.sampling
@@ -347,7 +374,7 @@ class InputData:
         return StagedRows(self.row_ctx_cpu, self.row_qlen_cpu, self.tokens_cpu,
                           self.query_start_loc_cpu, self.row_samples_cpu, self.row_next_cpu,
                           self.row_meta_cpu[:, RowField.DELTA], self.row_mm,
-                          getattr(self.staged_dev, "mrope", None))
+                          getattr(self.staged_dev, "mrope", None), self.encodes)
 
     def num_decode_rows(self) -> int:
         """Leading rows whose prompt is computed (decode or verify rows)."""
@@ -415,7 +442,7 @@ class InputData:
                 self.ssm_snapshot_dst_idx[:n_snapshot].copy_(
                     self.ssm_snapshot_dst_idx_cpu, non_blocking=True
                 )
-            if hasattr(self, "ssm_windows"):
+            if self.ssm_windows is not None:
                 self.ssm_windows[:n_seqs].copy_(staged.state[:, 1])
                 self.ssm_accepted[:n_seqs].copy_(staged.meta[:, RowField.NUM_ACCEPTED])
 
@@ -444,7 +471,7 @@ class InputData:
         self.ssm_chunk_checkpoints = None
         if not self.use_ssm_cache:
             return
-        metadata = getattr(self, "_ssm_checkpoints_cpu", None)
+        metadata = self._ssm_checkpoints_cpu
         if metadata is not None:
             view = self._ssm_checkpoint_buffer[:metadata.shape[0]]
             view.copy_(metadata, non_blocking=True)
@@ -471,9 +498,7 @@ class InputData:
             self.use_recurrent_state,
             self.use_ssm_cache,
         )
-        cache = getattr(self, "_gpu_shape_cache", None)
-        if cache is None:
-            cache = self._gpu_shape_cache = {}
+        cache = self._gpu_shape_cache
         shapes = cache.get(key)
         if shapes is None:
             ntok = num_rows * qlen
@@ -563,7 +588,7 @@ class InputData:
         return self.seq_lens[: self.seq_lens_cpu.shape[0]]
 
     def get_query_start_loc(self):
-        cached = getattr(self, "_query_start_loc_view", None)
+        cached = self._query_start_loc_view
         if cached is not None and cached._cpu_view is self.query_start_loc_cpu:
             return cached
         view = self.query_start_loc[: self.query_start_loc_cpu.shape[0]]
@@ -613,14 +638,14 @@ class InputData:
         """
         if not self.use_ssm_cache:
             return None
-        if not hasattr(self, "ssm_snapshot_write_slot_per_seq_cpu"):
+        if self.ssm_snapshot_write_slot_per_seq_cpu is None:
             return None
         n = self.ssm_snapshot_write_slot_per_seq_cpu.shape[0]
         return self.ssm_snapshot_write_slot_per_seq[:n]
 
     def get_ssm_snapshot_copy_indices(self, row_start: int = 0):
         """Return reusable GPU source/destination slot ids for snapshots."""
-        valid_rows = getattr(self, "_ssm_snapshot_valid_rows", ())
+        valid_rows = self._ssm_snapshot_valid_rows
         if not valid_rows:
             return None
         first = bisect_left(valid_rows, row_start)

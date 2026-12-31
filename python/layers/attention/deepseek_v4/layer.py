@@ -165,7 +165,7 @@ class DeepseekV4Attention(torch.nn.Module):
                 f"which are specialized for head_dim={_SPARSE_MLA_HEAD_DIM}; "
                 f"this config has head_dim={self.head_dim}."
             )
-        meta = getattr(input_data, "metadata", None)
+        meta = input_data.metadata
         if meta is None:
             raise RuntimeError(
                 "DeepSeek-V4 paged attention requires forward metadata"

@@ -153,7 +153,7 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
     ks = torch.tensor([s.top_k for s in seqs])
     ps = torch.ones(len(seqs))
     ps[0] = logits[0].softmax(-1)[0]
-    data = SimpleNamespace(seqs=seqs, temperature=temps, top_k=ks, top_p=ps,
+    data = SimpleNamespace(temperature=temps, top_k=ks, top_p=ps,
                            **sample_rows(seqs))
     captured = []
     def sample(weights, count):
@@ -208,7 +208,7 @@ def test_greedy_token_does_not_depend_on_sampled_peers(sampled_peer):
     seqs = [SimpleNamespace(temperature=.6, top_k=1, top_p=1.),
             SimpleNamespace(temperature=1., top_k=2 if sampled_peer else 1, top_p=1.)]
     logits = torch.tensor([[1.21875, 1.2265625], [0., -1.]], dtype=torch.bfloat16)
-    data = SimpleNamespace(seqs=seqs, **sample_rows(seqs),
+    data = SimpleNamespace(**sample_rows(seqs),
                            temperature=torch.tensor([.6, 1.]),
                            top_k=torch.tensor([s.top_k for s in seqs]),
                            top_p=torch.ones(2))
@@ -239,17 +239,13 @@ def test_target_matches_reference_and_independent_groups(device, dtype, top_k, t
 
 def test_target_routing_reads_staged_parameters():
     from types import SimpleNamespace
-    from gllm.speculative.mtp import MtpMixin
     from staged_steps import staged_verify_step
-
-    runner = MtpMixin()
-    runner.memory_manager = SimpleNamespace(vocab_size=129, dtype=torch.float32)
 
     def routing(*settings):
         seqs = [SimpleNamespace(temperature=t, top_k=k, top_p=1.) for t, k in settings]
-        runner._mtp_staged_step = staged_verify_step(seqs, 129, 2, ctx=[1] * len(seqs),
-                                                     device="cpu")
-        temps, _, top_ps, has_greedy = runner._mtp_target_sampling(len(seqs))
+        step = staged_verify_step(seqs, 129, 2, ctx=[1] * len(seqs), device="cpu")
+        temps, _, top_ps = step.sampling()
+        has_greedy = step.greedy_rows().any()
         assert temps.dtype == top_ps.dtype == torch.float32
         return temps.tolist(), has_greedy
 

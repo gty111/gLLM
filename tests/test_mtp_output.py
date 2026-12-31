@@ -76,9 +76,9 @@ def test_stale_draft_seed_is_never_a_relay_hit():
     rows[0, RowField.CTX] = ctx + 1
     # The staged plan names the row's request slot and context.
     plan = SimpleNamespace(meta=rows, view=lambda name: np.array([seq.slot]))
-    runner._mtp_staged = lambda nd: (plan, None)
+    step = SimpleNamespace(plan=plan, device=None, num_verify=1)
     with pytest.raises(RuntimeError, match="draft seeds"):
-        runner._mtp_begin_state(1)
+        runner._mtp_begin_state(step)
 
 
 def test_verify_graph_reserves_the_full_qsa_prefix_window():

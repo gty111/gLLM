@@ -1,4 +1,4 @@
-"""The worker loop with ``CoreWorker`` as its runner, on a CPU stand-in for
+"""The worker loop with ``Worker`` as its runner, on a CPU stand-in for
 the model and over real sockets.
 
 The fake runner executes each launched step at once: it writes the row's
@@ -34,8 +34,8 @@ from gllm._worker import ArenaGrid, Pull, Push, Request  # noqa: E402
 from gllm._worker import Links  # noqa: E402
 from gllm.runtime.input_kernels import RowField  # noqa: E402
 from gllm.runtime.dp_step import ReplicaStep  # noqa: E402
-from gllm.workers import core_worker, worker as worker_module  # noqa: E402
-from gllm.workers.core_worker import CoreWorker  # noqa: E402
+from gllm.workers import worker as worker_module  # noqa: E402
+from gllm.workers.worker import Worker  # noqa: E402
 from gllm.speculative.relay import DraftSeeds  # noqa: E402
 from gllm.layers.sampler import Sampler  # noqa: E402
 from gllm.structured_output import StructuredOutput  # noqa: E402
@@ -145,7 +145,7 @@ class _CpuStaging:
 
 @pytest.fixture(autouse=True)
 def _host_staging(monkeypatch):
-    monkeypatch.setattr(core_worker, "PlanStaging", _CpuStaging)
+    monkeypatch.setattr(worker_module, "PlanStaging", _CpuStaging)
     # The fake runner's streams are host-side stand-ins.
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
 
@@ -219,7 +219,6 @@ class _Runner:
         self.input_data = _InputData(self.memory_manager)
         self.mtp_enabled = spec_k > 0
         self.mtp_ahead = False
-        self._mtp_dp = None
         self.speculative_num_draft_tokens = spec_k
         self._mtp_max_batch = 0
         # Device state per request slot: tokens in the KV cache, and the
@@ -284,13 +283,14 @@ class _Runner:
         for req in self.live_reqs:
             self.last_tokens.last[req] = self.dev_last[req]
 
-    def mtp_async_remap(self, nd):
-        seq_ids = self._mtp_staged_step[0].view("seq")[:nd].tolist()
+    def mtp_async_remap(self, plan):
+        seq_ids = plan.view("seq")[:plan.num_decode].tolist()
         assert self.live is not None and set(seq_ids) <= self.live
         self.chained += 1
 
-    def step_once_mtp(self, seqs, nd):
-        return self._verify(list(seqs[:nd]), list(seqs[nd:]))
+    def step_once_mtp(self, seqs, step):
+        nd = step.num_verify
+        return self._verify(step, list(seqs[:nd]), list(seqs[nd:]))
 
     def plan_dp_step(self, dp):
         return dp
@@ -301,13 +301,13 @@ class _Runner:
         self.dummies += 1
         return _Event()
 
-    def _verify(self, decode, prefill):
-        if self._mtp_dp is not None:
-            self.forwards.append(self._mtp_dp)
+    def _verify(self, step, decode, prefill):
+        plan = step.plan
+        if step.dp is not None:
+            self.forwards.append(step.dp)
         k = self.speculative_num_draft_tokens
-        self.memory_manager._device_page_tables.bind(decode + prefill, self._mtp_staged_step[0])
+        self.memory_manager._device_page_tables.bind(decode + prefill, plan)
         rows = []
-        plan = self._mtp_staged_step[0]
         staged_ctx = plan.view("ctx").tolist()
         for i, seq in enumerate(decode):
             req = seq.slot
@@ -560,10 +560,9 @@ def _step_until(w, condition):
 
 def _core_worker(runner, links, rank=0):
     """A worker as ``init`` leaves it, its links' other ends the test's."""
-    w = CoreWorker.__new__(CoreWorker)
+    w = Worker.__new__(Worker)
     w.model_runner = runner
-    w.schedule_method = "chunked_prefill"
-    w.config = SimpleNamespace(nnodes=1)
+    w.config = SimpleNamespace(nnodes=1, schedule_method="chunked_prefill")
     w.rank = rank
     w.links = links
     w.profiles, w.memories = [], []
@@ -572,7 +571,7 @@ def _core_worker(runner, links, rank=0):
 
     def memory(name, tags):
         # The core is free for the runner here.
-        dropped = w.core.drop_cached_contents() if hasattr(w, "core") else 0
+        dropped = w.core.drop_cached_contents() if w.core is not None else 0
         w.memories.append((name, tags))
         return json.dumps({"cmd": name, "ok": True, "dropped": dropped})
 
@@ -607,15 +606,12 @@ class _Client:
 
 
 def _pipeline(monkeypatch, tmp_path, pages, hybrid):
-    from gllm.workers import worker as worker_mod
-
     pipe = _Pipe()
     first, last = pipe.is_stage(0), pipe.is_stage(1)
-    for mod in (core_worker, worker_mod):
-        monkeypatch.setattr(mod, "is_first_pp_rank", first)
-    monkeypatch.setattr(core_worker, "is_last_pp_rank", last)
-    monkeypatch.setattr(core_worker, "is_output_rank", last)
-    monkeypatch.setattr(core_worker, "get_pp_size", lambda: 2)
+    monkeypatch.setattr(worker_module, "is_first_pp_rank", first)
+    monkeypatch.setattr(worker_module, "is_last_pp_rank", last)
+    monkeypatch.setattr(worker_module, "is_output_rank", last)
+    monkeypatch.setattr(worker_module, "get_pp_size", lambda: 2)
     plans, logprobs = (f"ipc://{tmp_path}/{name}" for name in ("plans", "logprobs"))
     client = _Client(tmp_path)
     links = [
@@ -865,7 +861,7 @@ def test_dp_replica_joins_every_step_of_the_others(monkeypatch, tmp_path, spec_k
     """While another replica has work, each iteration joins the barrier once
     and runs a step: a filler one without requests of its own. All of them
     know what the others draft and verify."""
-    monkeypatch.setattr(core_worker, "is_dp_lockstep", lambda: True)
+    monkeypatch.setattr(worker_module, "is_dp_lockstep", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     w = _worker(tmp_path, 60, spec_k=spec_k)
     mr = w.model_runner

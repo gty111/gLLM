@@ -276,13 +276,13 @@ def test_mixed_step_samples_its_trailing_rows():
         seqs.append(seq)
     stage_rows(idata, seqs, recorded_rows(seqs), recorded_layout(idata, seqs))
     idata.copy_to_input_buffer()
-    idata.seqs = seqs[1:]
-    idata.prepare_sample(first_row=1)
+    sampled = idata.sample_rows(1)
+    assert sampled.seqs == seqs[1:] and idata.seqs == seqs
     torch.cuda.synchronize()
     # Exact in FP32: 16-bit floats would round top-p .999 to 1.
-    assert idata.temperature.tolist() == pytest.approx([0.7, 1.3], rel=1e-6)
-    assert idata.top_p.tolist() == pytest.approx([0.999, 0.5], rel=1e-6)
-    assert idata.top_k.tolist() == [20, 1000]
+    assert sampled.temperature.tolist() == pytest.approx([0.7, 1.3], rel=1e-6)
+    assert sampled.top_p.tolist() == pytest.approx([0.999, 0.5], rel=1e-6)
+    assert sampled.top_k.tolist() == [20, 1000]
 
 
 def test_leading_verify_rows_come_from_the_caller_not_the_sequence():

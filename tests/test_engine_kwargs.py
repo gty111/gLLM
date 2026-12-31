@@ -7,7 +7,7 @@ import json
 import pytest
 
 from gllm.runtime.config import EngineConfig
-from gllm.workers.worker import Launch
+from gllm.workers.launch import Launch
 
 pytestmark = pytest.mark.core
 
@@ -92,23 +92,6 @@ def test_explicit_mtp_requires_compatible_head(architecture, layers, k):
     config = EngineConfig(model_path="/tmp/x", speculative_backend="mtp", speculative_num_draft_tokens=k)
     with pytest.raises(ValueError, match="compatible MTP"):
         config.resolve_mtp_enabled(architecture, layers)
-
-
-@pytest.mark.parametrize("dspark,mtp,name,overlap,graph", [
-    (False, False, "none", True, True),
-    (False, True, "mtp", True, True),
-    (True, True, "dspark", True, True),
-])
-def test_effective_speculative_backend_selection(dspark, mtp, name, overlap, graph):
-    from gllm.speculative.backend import select_speculative_backend
-
-    backend = select_speculative_backend(dspark_enabled=dspark, mtp_enabled=mtp)
-    assert backend.name == name
-    assert backend.capabilities.overlap is overlap
-    assert backend.capabilities.cuda_graph is graph
-    # Selection carries no model, request registry or execution-context state.
-    assert not vars(backend)
-    assert backend is select_speculative_backend(dspark_enabled=dspark, mtp_enabled=mtp)
 
 
 def test_runtime_width_config_resolves_explicit_count():

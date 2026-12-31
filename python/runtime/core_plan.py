@@ -86,6 +86,10 @@ class Plan:
     (``*_at`` attributes).
     """
 
+    # The media items the step encodes: per encoder call, its items as
+    # ``(request, item, rows, slots)``. The loop hands them over beside the plan.
+    encodes = ()
+
     def __init__(self, data, words: Optional[np.ndarray] = None):
         w = np.frombuffer(data, dtype=np.int64) if words is None else words
         h = w[:HEADER].tolist()

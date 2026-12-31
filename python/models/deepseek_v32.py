@@ -493,7 +493,7 @@ class DeepseekV32MLAAttention(DeepseekV2MLAAttention):
                 # BATCHED paged selector (one kernel over all seqs+positions)
                 # instead of the per-seq Python-loop prefill selector -- the
                 # latter's nd x 61-layer launches/syncs are the verify hot spot.
-                is_mtp_verify = getattr(input_data, "is_mtp_verify", False)
+                is_mtp_verify = input_data.is_mtp_verify
                 if is_mtp_verify:
                     sel_prefill = self._select_topk_verify_fp8
                 else:
@@ -569,8 +569,7 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
         self.qk_rope_head_dim = config.qk_rope_head_dim
 
         # Optional MTP (Multi-Token Prediction) head for speculative decoding.
-        # Built only when requested (env flag for now; a proper CLI arg later),
-        # and only on the last PP rank (where the base lm_head / final hidden
+        # Built only when requested, and only on the last PP rank (where the base lm_head / final hidden
         # live). The head is layer ``num_hidden_layers`` (61 for V3.2).
         self.mtp = None
         num_nextn = getattr(config, "num_nextn_predict_layers", 0) or 0

@@ -107,7 +107,7 @@ def test_visual_chunks_cross_items_prefix_hits_and_preemption(make_mm_runner):
     expected[mask] = features[:, :4]
     full_deepstack = torch.zeros(1, len(tokens), 4)
     full_deepstack[0, mask] = features[:, 4:]
-    runner._mm_encodes = [[(seq, 0, 3, [7, 2]), (seq, 1, 2, [4])]]
+    runner.encodes = [[(seq, 0, 3, [7, 2]), (seq, 1, 2, [4])]]
     runner.plan_reads = {seq.slot: [[7, 2], [4]]}
     for start, end in [(2, 5), (5, 8), (8, 10)]:
         seq.computed_token_num = start
@@ -120,13 +120,11 @@ def test_visual_chunks_cross_items_prefix_hits_and_preemption(make_mm_runner):
             torch.testing.assert_close(written[0], full_deepstack[:, start:end])
         else:
             assert written == []
-        # Encoded once, by the step whose plan named it.
-        assert runner._mm_encodes == []
     assert len(encode_calls) == 1
     assert [len(ids) for ids in calls] == [3, 3, 2]
     # Preempted, its rows reclaimed: the whole history is prefilled again.
     runner._mm_pool.zero_()
-    runner._mm_encodes = [[(seq, 0, 3, [1, 3]), (seq, 1, 2, [5])]]
+    runner.encodes = [[(seq, 0, 3, [1, 3]), (seq, 1, 2, [5])]]
     runner.plan_reads = {seq.slot: [[1, 3], [5]]}
     seq.prompt_len, seq.computed_token_num = len(seq.token_ids), 0
     seq.to_compute_token_num = 3

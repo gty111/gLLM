@@ -254,7 +254,7 @@ def runner_media_rows(runner, seqs, rows, num_decodes: int):
                       tokens_per_second=cfg[2], mtp=cfg[3],
                       reads=getattr(runner, "plan_reads", {}),
                       rows_per_slot=runner._mm_rows_per_slot,
-                      encodes=bool(runner._mm_encodes), ready=ready)
+                      encodes=bool(runner.encodes), ready=ready)
 
 
 def assert_media_rows_equal(got: Optional[MmRows], want: Optional[MmRows]) -> None:

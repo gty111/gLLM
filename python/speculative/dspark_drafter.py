@@ -191,16 +191,13 @@ class DSparkDrafter(Drafter):
         nd = len(decode_seqs)
         dev = req.x1.device
         if sampled:
-            temps, top_ks, top_ps = req.sampling or r._mtp_sample_params(nd)
+            temps, top_ks, top_ps = req.sampling
         graphs = self.graphs(sampled=sampled)
         bucket = graphs.bucket_for(nd)
         if bucket is not None:
             # Stages anchor/context/page tables once; the verify graph of the
             # same bucket reuses this staging (memoized per step and bucket).
-            if req.prepare is not None:
-                req.prepare(bucket)
-            else:
-                r._mtp_gpu_prep_batch(decode_seqs, bucket)
+            req.prepare(bucket)
             if not sampled:
                 graphs[bucket].replay()
                 return DraftResult(drafts=self._drafts[:nd])
@@ -217,7 +214,7 @@ class DSparkDrafter(Drafter):
             return DraftResult(drafts=self._sampled_drafts[:nd], q=self._q.rows(0, nd))
         # Block table straight from the shared device page tables, at the
         # rows and page counts the step's plan names (already on the device).
-        plan, step = r._mtp_staged(nd)
+        plan, step = req.step.plan, req.step.device
         width = int(plan.meta[:nd, RowField.PAGES].max())
         block_table = torch.empty((nd, width), dtype=torch.int32, device=dev)
         r.input_data.page_tables.gather_block_table(

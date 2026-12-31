@@ -733,6 +733,7 @@ def test_qsa_backend_plans_the_selection_width_of_short_batches():
     input_data = SimpleNamespace(
         memory_manager=SimpleNamespace(segment=SimpleNamespace(page_size=page)),
         block_table_cols=cols, block_table=table, seq_lens=case["lengths"],
+        qsa_verify_direct_prefix=False, full_width_selection=False,
     )
     metadata = backend.prepare_metadata(
         input_data, SimpleNamespace(query_lens=[q for _, q in reqs])
@@ -771,7 +772,7 @@ def test_qsa_backend_profiles_full_width_selection():
     input_data = SimpleNamespace(
         memory_manager=SimpleNamespace(segment=SimpleNamespace(page_size=page)),
         block_table_cols=table.shape[1], block_table=table, seq_lens=case["lengths"],
-        full_width_selection=True,
+        qsa_verify_direct_prefix=False, full_width_selection=True,
     )
     metadata = backend.prepare_metadata(
         input_data, SimpleNamespace(query_lens=[q for _, q in reqs])

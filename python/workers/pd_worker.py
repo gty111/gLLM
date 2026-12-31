@@ -17,8 +17,8 @@ import torch
 from gllm._worker import Handoff, KvTransfer, Links
 from gllm.distributed.parallel_state import get_world_size, is_dp_attn
 from gllm.transfer.nixl_transfer import NixlEndpoint
-from gllm.workers.core_worker import CoreWorker
-from gllm.workers.worker import Launch
+from gllm.workers.launch import Launch
+from gllm.workers.worker import Worker
 
 
 def compatibility_id(runner) -> str:
@@ -61,7 +61,7 @@ def kv_transfer(runner) -> KvTransfer:
     )
 
 
-class PDWorker(CoreWorker):
+class PDWorker(Worker):
     """A single-rank worker driven by its caller, one handoff at a time."""
 
     def __init__(self, config, model_runner, emit: Callable[[bytes], None]):

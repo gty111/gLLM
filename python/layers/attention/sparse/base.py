@@ -36,7 +36,7 @@ class SparseAttentionBackend(ABC):
 
     @staticmethod
     def forward_metadata(input_data: "InputData") -> Any:
-        plan = getattr(input_data, "forward_metadata_plan", None)
+        plan = input_data.forward_metadata_plan
         return None if plan is None else plan.sparse_attention_metadata
 
     @classmethod
@@ -52,7 +52,7 @@ class SparseAttentionBackend(ABC):
         that advance a batch in place between forwards without rebuilding
         its metadata (eager draft chains) must not see the previous values.
         """
-        token = getattr(input_data, "metadata", None)
+        token = input_data.metadata
         memo = cls.forward_metadata(input_data)
         if isinstance(memo, ForwardMemo) and memo.token is token:
             return memo

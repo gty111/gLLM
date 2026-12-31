@@ -622,7 +622,7 @@ was removed. Fused C=1 speedup ~2.09×.
   `_capture_{draft,verify}_graphs`, `_gumbel_argmax`, `_mtp_probs_static`,
   `log_mtp_tie_overflow` (`MtpMixin`, mixed into `python/runtime/model_runner.py`).
   Draft acceptance is counted by the engine core (`SpecAccept`, Rust) as it collects
-  verify rows, and logged by `CoreWorker._log_spec_accept`.
+  verify rows, and logged by `Worker._log_spec_accept`.
 * `python/layers/attention/mla.py` — `_forward_verify_sparse` (fp8 verify kernel).
 * `python/runtime/input_data.py` — `is_mtp_verify` metadata + verify prefill-with-context path.
 * `python/workers/overlap.py` — `_run_mtp_sync`, all-rank sampling in `run_batch_async`.

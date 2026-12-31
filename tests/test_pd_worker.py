@@ -18,7 +18,7 @@ from gllm._worker import Links
 from gllm.runtime.cache_segments import Segment
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.workers import core_worker
+from gllm.workers import worker as worker_module
 from gllm.workers.pd_worker import PDWorker, build_pd_worker, compatibility_id
 from pd_process import FakeAgent, decode_peer, fake_nixl
 from staged_steps import arena_for
@@ -26,7 +26,7 @@ from staged_steps import arena_for
 
 def _patch(patch):
     fake_nixl(patch)
-    patch.setattr(core_worker, "PlanStaging", sim._CpuStaging)
+    patch.setattr(worker_module, "PlanStaging", sim._CpuStaging)
     patch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
 
 
@@ -78,7 +78,8 @@ def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_
     mm.segment = _segment(pages)
     runner.kv = _TensorKV(mm.segment)
     w = PDWorker.__new__(PDWorker)
-    w.model_runner, w.schedule_method = runner, "chunked_prefill"
+    w.model_runner = runner
+    w.config = SimpleNamespace(schedule_method="chunked_prefill")
     w.links, w.sent = Links(), []
     w.emit = lambda data: w.sent.append(decode_output(data))
     w._init_role_state()

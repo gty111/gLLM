@@ -1,9 +1,7 @@
 """MTP (Multi-Token Prediction) speculative decoding.
 
-Method bodies here were moved verbatim out of ``gllm.runtime.model_runner``;
-:class:`MtpMixin` is mixed into ``ModelRunner`` (and thereby
-``OverlapModelRunner``) so every ``self`` reference and call site keeps its
-original meaning.
+:class:`MtpMixin` holds the speculative steps of ``ModelRunner`` that every
+drafter shares: staging, target verification, acceptance and their state.
 """
 
 import contextlib
@@ -35,8 +33,7 @@ from gllm.layers.sampling_kernels import (
     scaled_softmax,
 )
 from gllm.runtime.graph_capture import GraphBuckets
-from gllm.speculative.backend import select_speculative_backend
-from gllm.speculative.drafter import DraftRequest
+from gllm.speculative.drafter import DraftRequest, SpecStep
 from gllm.speculative.dspark_drafter import DSparkDrafter, TargetTaps
 from gllm.speculative.gpu_prep import MtpGpuPrep
 from gllm.speculative.mtp_head import MtpHeadDrafter
@@ -61,11 +58,6 @@ class MtpVerifyResult:
 class MtpMixin:
     """MTP speculative-decoding methods mixed into ``ModelRunner``."""
 
-    # ``(plan, DeviceStep)`` of a speculative step the engine core staged,
-    # set by the worker for the duration of its launch.
-    _mtp_staged_step = None
-    # What the DP replicas run together during that launch (a ``DpPlan``).
-    _mtp_dp = None
     # The last of several pipeline stages drafts right after it samples
     # (``gllm.speculative.pipeline``) instead of when the next step starts.
     mtp_ahead = False
@@ -99,13 +91,10 @@ class MtpMixin:
             and not self.dspark_enabled and not self.mtp_enabled and is_last_pp_rank()
         ):
             raise ValueError("speculative_num_draft_tokens requires a loaded compatible MTP head")
-        self.speculative_backend = select_speculative_backend(
-            dspark_enabled=self.dspark_enabled, mtp_enabled=self.mtp_enabled,
-        )
         count = self.speculative_num_draft_tokens
         logger.info(
             "Speculative backend=%s, requested_proposals=%s, proposals=%d, verify_width=%d",
-            self.speculative_backend.name,
+            "dspark" if self.dspark_enabled else "mtp" if self.mtp_enabled else "none",
             self.config.speculative_num_draft_tokens, count, count + 1,
         )
 
@@ -137,16 +126,11 @@ class MtpMixin:
         """State of the speculative steps, by what the drafter needs."""
         device = self.output_hidden_states.device
         self._mtp_draft_graph = (
-            self.speculative_backend.capabilities.cuda_graph
-            and isinstance(self._drafter, MtpHeadDrafter)
-            and not self.disable_cuda_graph
-        )
-        self._mtp_penalties = None
+            isinstance(self._drafter, MtpHeadDrafter) and not self.disable_cuda_graph)
         # The verify forward, ``1 + k`` tokens per decode row, takes nearly all of
         # a speculative step, most of it launch overhead when it runs eagerly.
         self._mtp_verify_graph = (
-            self.speculative_backend.capabilities.cuda_graph
-            and self.mtp_enabled
+            self.mtp_enabled
             and not self.disable_cuda_graph
             and getattr(self.model, "supports_mtp_verify_cuda_graph", True)
         )
@@ -268,16 +252,15 @@ class MtpMixin:
         host = [(req, c) for seq_id, req, c in zip(seq_ids, reqs, ctx) if seq_id not in live]
         return not host or bool(self._mtp_seeds.ready(*zip(*host)).all())
 
-    def _mtp_begin_state(self, nd: int) -> MtpAsyncBatchState:
-        """The device state a speculative step of ``nd`` rows starts from: each
-        row's uncached last token ``x1``, the length of the context before it
+    def _mtp_begin_state(self, step: SpecStep) -> MtpAsyncBatchState:
+        """The device state a speculative step starts from: each verify row's uncached last token ``x1``, the length of the context before it
         and the hidden state that predicted it, the draft's seed. The state is
         that of the step in flight if this one continues it, else installed
         from the staged plan and the recorded seeds."""
         state = self._mtp_async_state
-        if state is not None and self._mtp_chained():
+        plan, device, nd = step.plan, step.device, step.num_verify
+        if state is not None and plan.chain:
             return state
-        plan, device = self._mtp_staged(nd)
         reqs = plan.view("req")[:nd].tolist()
         seq_ids = plan.view("seq")[:nd].tolist()
         ready = self._mtp_seeds.ready(reqs, plan.meta[:nd, RowField.CTX])
@@ -310,16 +293,13 @@ class MtpMixin:
         """
         if not self.mtp_enabled or self.mtp_ahead or not is_last_pp_rank():
             return
-        reqs = getattr(input_data, "row_req_cpu", None)
-        if reqs is None:
-            return  # a filler or warmup step
         rows = np.flatnonzero(input_data.row_samples_cpu)
         if not rows.size:
             return
         ends = input_data.row_ctx_cpu[rows] + input_data.row_qlen_cpu[rows]
         last = input_data.query_start_loc_cpu.numpy()[rows + 1] - 1
         index = async_tensor_h2d(last.tolist(), torch.int64, hidden.device, True)
-        self._mtp_seeds.record(reqs[rows].tolist(), ends.tolist(), hidden.index_select(0, index))
+        self._mtp_seeds.record(input_data.row_req_cpu[rows].tolist(), ends.tolist(), hidden.index_select(0, index))
 
     def mtp_async_can_chain(self, top_ks) -> bool:
         """Whether the decode rows, of resolved top-k ``top_ks`` (the engine
@@ -350,14 +330,14 @@ class MtpMixin:
         state = self._mtp_async_state
         self.last_tokens.scatter(list(state.reqs), state.relay_tokens, self.forward_stream)
 
-    def mtp_async_remap(self, nd: int) -> bool:
-        """Align persistent MTP state with the successor's ``nd`` verify
-        rows."""
+    def mtp_async_remap(self, plan) -> bool:
+        """Align persistent MTP state with the verify rows of ``plan``, which
+        continues it."""
         state = self._mtp_async_state
         if state is None:
             raise RuntimeError("MTP async state is not installed")
         # The engine core names each row's row in the predecessor's state.
-        plan = self._mtp_staged_step[0]
+        nd = plan.num_decode
         return state.remap(
             plan.view("prev_row")[:nd], plan.view("seq")[:nd], plan.view("req")[:nd])
 
@@ -402,52 +382,6 @@ class MtpMixin:
             return tok
         dist.broadcast(tok, src=get_rank() - get_tp_rank(), group=get_tp_group())
         return tok
-
-    def _mtp_chained(self) -> bool:
-        """Whether this speculative step continues the one in flight on the
-        device, which the engine core decides and has remapped the state
-        for."""
-        staged = self._mtp_staged_step
-        return staged is not None and bool(staged[0].chain)
-
-    def _mtp_staged(self, nd: int):
-        """This step's staged ``(plan, DeviceStep)``, which the worker sets
-        for every speculative launch; its first ``nd`` rows verify."""
-        staged = self._mtp_staged_step
-        if staged is None:
-            raise RuntimeError("an MTP step runs from a staged plan")
-        if staged[0].num_decode != nd:
-            raise RuntimeError(f"staged step verifies {staged[0].num_decode} rows, MTP step {nd}")
-        return staged
-
-    def _mtp_any_sampled(self, nd: int) -> bool:
-        """Whether a verify row samples (its top-k is not 1)."""
-        plan = self._mtp_staged(nd)[0]
-        n = plan.num_rows
-        return bool((plan.sampling[2 * n:2 * n + nd] != 1).any())
-
-    def _mtp_target_sampling(self, nd: int):
-        """Target p's inputs: ``(temps, top_ks, top_ps)`` on the device, and
-        from the host whether a row is greedy."""
-        plan = self._mtp_staged(nd)[0]
-        n = plan.num_rows
-        return *self._mtp_sample_params(nd), bool((plan.sampling[2 * n:2 * n + nd] == 1).any())
-
-    def _mtp_sample_params(self, nd: int):
-        """``(temps, top_ks, top_ps)`` (``[nd]`` each) of the verify
-        rows: views of the staged plan already on the device, as
-        ordinary sampling reads them (temperature 1 when at most 1e-5, top-k
-        1 for greedy rows and the vocabulary size for -1). A greedy row's
-        draft therefore proposes its argmax, as an all-greedy batch's does.
-        """
-        plan, device = self._mtp_staged(nd)
-        n = plan.num_rows
-        dev = device.sampling
-        return (
-            dev[:nd].view(torch.float32),
-            dev[2 * n:2 * n + nd],
-            dev[n:n + nd].view(torch.float32),
-        )
 
     @contextlib.contextmanager
     def mtp_profile_step(self):
@@ -645,7 +579,7 @@ class MtpMixin:
             graph = self.verify_prefix_graphs.get(bucket, graph)
         return bucket, graph
 
-    def _verify_forward_graph(self, decode_seqs, ctx_lens, drafts, bucket) -> torch.Tensor:
+    def _verify_forward_graph(self, step, decode_seqs, ctx_lens, drafts, bucket) -> torch.Tensor:
         """Replay the verify graph of ``bucket`` over ``[x1, drafts]`` of each
         row; returns the real rows' hidden states.
 
@@ -654,17 +588,12 @@ class MtpMixin:
         """
         nd, qlen = len(decode_seqs), 1 + drafts.shape[1]
         _, graph = self._select_verify_graph(nd, qlen, ctx_lens, bucket)
-        self._mtp_gpu_prep_batch(decode_seqs, bucket).prepare_verify(
+        self._mtp_gpu_prep_batch(step, decode_seqs, bucket).prepare_verify(
             self.input_data, decode_seqs, qlen, drafts)
         graph.replay()
         return self.output_hidden_states[: nd * qlen]
 
-    def _mtp_staged_rows(self, nd: int):
-        """The engine core's row meta (``[nd, ROW_W]``, host) of this step's
-        verify rows."""
-        return self._mtp_staged(nd)[0].meta[:nd]
-
-    def _mtp_gpu_prep_batch(self, decode_seqs, bucket=None):
+    def _mtp_gpu_prep_batch(self, step: SpecStep, decode_seqs, bucket=None):
         """Stage this MTP step's per-seq facts, returning the prep helper.
 
         Staging is memoized per (step, bucket), so calling this from both the
@@ -677,8 +606,8 @@ class MtpMixin:
             bucket = gp.bucket if gp.staged_for(self._mtp_prep_epoch) else nd
         # A step that continues the one in flight takes its rows' contexts,
         # tokens and accepted counts from there: the plan's are placeholders.
-        async_state = self._mtp_async_state if self._mtp_chained() else None
-        plan, device = self._mtp_staged(nd)
+        plan, device = step.plan, step.device
+        async_state = self._mtp_async_state if plan.chain else None
         gp.push_meta(
             decode_seqs,
             bucket,
@@ -733,38 +662,27 @@ class MtpMixin:
     def _mtp_shifted_visual_inputs(self, input_data):
         """The batch's shifted media rows: ``(batch positions, rows)``, or
         ``None`` without any."""
-        visual = getattr(self, "_mtp_prefill_visual", None)
+        visual = input_data.mm_step and input_data.mm_step.shifted
         if visual is None or visual.rows is None:
             return None
         if visual.tokens != input_data.tokens_cpu.shape[0]:
             raise RuntimeError("MTP visual inputs do not match the batch")
         return visual.indices, visual.rows
 
-    def _mtp_sample_tail(self, logits, seqs, nd: int) -> torch.Tensor:
-        """One token for each of ``seqs``, the prompt rows after the ``nd``
-        verify rows of the staged step. Leaves ``input_data.seqs`` narrowed
-        to them."""
-        data = self.input_data
-        data.seqs = seqs
-        data.sample_first_row = nd
-        plan = self._mtp_staged(nd)[0]
-        n, end = plan.num_rows, nd + len(seqs)
-        if ((plan.sampling[2 * n + nd:2 * n + end] == 1).all()
-                and (plan.penalty[nd:end] == 1.0).all()):
-            data.prepare_sample_flags(first_row=nd)
-            data.needs_repetition_penalty = False
-        else:
-            data.prepare_sample(first_row=nd)
-        tokens = self.sampler.forward_gpu(logits, data)
+    def _mtp_sample_tail(self, logits, nd: int) -> torch.Tensor:
+        """One token for each prompt row after the ``nd`` verify rows of the
+        staged step."""
+        tokens = self.sampler.forward_gpu(logits, self.input_data.sample_rows(nd))
         if get_tp_size() > 1:
             self._mtp_bcast_tp(tokens)
         self.sampler.stage_structured_feedback(tokens, stream=self.copy_stream)
         return tokens
 
-    def _mtp_verify_target(self, seqs, nd: int, ctx_lens, drafts) -> MtpVerifyResult:
-        """One target forward over ``[x1, drafts]`` of the first ``nd`` of
-        ``seqs`` and the prompt rows after them."""
-        dp, bucket = self._mtp_dp, None
+    def _mtp_verify_target(self, step, seqs, ctx_lens, drafts) -> MtpVerifyResult:
+        """One target forward over ``[x1, drafts]`` of the step's verify rows
+        and the prompt rows after them."""
+        plan, nd = step.plan, step.num_verify
+        dp, bucket = step.dp, None
         if dp is not None:
             if dp.target is not None and dp.target.kind == "verify":
                 bucket = dp.target.bucket
@@ -774,16 +692,15 @@ class MtpMixin:
         if bucket is not None:
             with torch.profiler.record_function("gllm::mtp_target_verify_graph"):
                 # The graph holds the drafter's KV write too.
-                hidden = self._verify_forward_graph(seqs, ctx_lens, drafts, bucket)
+                hidden = self._verify_forward_graph(step, seqs, ctx_lens, drafts, bucket)
                 return MtpVerifyResult(self.model.logits_from_hidden(hidden), hidden)
 
         # The rows run as the engine core packed them; the verify rows'
         # tokens and contexts are filled in on the device.
-        plan, device_step = self._mtp_staged(nd)
         self.input_data.stage_plan(
-            seqs, plan, device_step, num_decodes=0, num_mtp_verify_rows=nd)
+            seqs, plan, step.device, num_decodes=0, num_mtp_verify_rows=nd)
         self.prepare_input()
-        self._mtp_gpu_prep_batch(seqs[:nd]).patch_verify_rows(
+        self._mtp_gpu_prep_batch(step, seqs[:nd]).patch_verify_rows(
             self.input_data, 1 + drafts.shape[1], drafts)
         all_hidden = self._verify_forward_mixed(int(plan.ids.shape[0]), dp)
 
@@ -800,11 +717,8 @@ class MtpMixin:
             # every prompt token can otherwise allocate several GiB of logits.
             logits = self.model.logits_from_hidden(torch.cat((verify_hidden, prompt_hidden)))
             verify_logits = logits[:num_verify_tokens]
-            tokens = self._mtp_sample_tail(logits[num_verify_tokens:], seqs[nd:], nd)
+            tokens = self._mtp_sample_tail(logits[num_verify_tokens:], nd)
             prompts = self._mtp_prompt_records(plan, nd, tokens, prompt_hidden)
-            # Sampling narrowed ``input_data.seqs`` to the prompt rows; the
-            # drafter's KV write takes all of them.
-            self.input_data.seqs = seqs
         else:
             verify_logits = self.model.logits_from_hidden(verify_hidden)
         with torch.profiler.record_function("gllm::mtp_head_kv_sync"):
@@ -856,9 +770,9 @@ class MtpMixin:
         prep.prepare_verify(data, [], 1 + k, data.tokens.new_zeros((0, k)))
 
     @torch.inference_mode()
-    def step_once_mtp(self, seqs, nd: int) -> MtpAsyncCompletion:
-        """Run the staged speculative step: draft ``k`` tokens for each of the
-        first ``nd`` of ``seqs``, verify them in one target forward together
+    def step_once_mtp(self, seqs, step: SpecStep) -> MtpAsyncCompletion:
+        """Run a speculative step over ``seqs``: draft ``k`` tokens for each
+        of its verify rows, verify them in one target forward together
         with the prompt rows after them, and accept.
 
         A row emits the accepted draft prefix and the target's bonus token,
@@ -875,14 +789,14 @@ class MtpMixin:
         Everything stays on the device. The caller collects the completion
         after launching the successor when that one can continue this step.
         """
-        plan = self._mtp_staged(nd)[0]
+        plan, nd = step.plan, step.num_verify
         decode_seqs, k = seqs[:nd], self.speculative_num_draft_tokens
         # Bounds of the cached contexts: a step in flight may accept less. The
         # engine core reserved the pages of the whole window before planning.
-        ctx_lens = self._mtp_staged_rows(nd)[:, RowField.CTX].tolist()
-        state = self._mtp_begin_state(nd)
+        ctx_lens = plan.meta[:nd, RowField.CTX].tolist()
+        state = self._mtp_begin_state(step)
         x1, contexts = state.relay_tokens[:nd], state.context_lens[:nd]
-        self._mtp_penalties = SpeculativeRepetitionPenalty.prepare(
+        penalties = SpeculativeRepetitionPenalty.prepare(
             self.memory_manager.penalty_pool, decode_seqs, plan.view("seq")[:nd],
             plan.penalty_row[:nd], plan.penalty[:nd])
         self._mtp_prep_epoch += 1
@@ -891,15 +805,16 @@ class MtpMixin:
         # acceptance. Draft graphs use the default CUDA generator and broadcast
         # their tokens. A batch is greedy by ordinary sampling's predicate,
         # before temperature scaling, which can round distinct logits to a tie.
-        sampled = self._mtp_any_sampled(nd)
+        sampled = not step.greedy_rows().all()
         gen = self._mtp_rng_step(x1.device) if sampled else None
-        dp = self._mtp_dp
+        dp = step.dp
         draft_graph = self._enter_dp_draft(dp, 0) if dp is not None and dp.drafts else None
         with torch.profiler.record_function("gllm::mtp_draft_chain"):
             proposal = self._drafter.draft_step(DraftRequest(
                 seqs=decode_seqs, ctx_lens=ctx_lens, contexts=contexts, x1=x1,
                 hidden=state.relay_hidden[:nd], k=k, sampled=sampled, gen=gen,
-                graph=draft_graph,
+                graph=draft_graph, step=step, sampling=step.sampling(), penalties=penalties,
+                prepare=lambda bucket: self._mtp_gpu_prep_batch(step, decode_seqs, bucket),
             ))
         drafts = proposal.drafts
 
@@ -908,10 +823,10 @@ class MtpMixin:
             grammar_inputs = self.sampler._structured.stage_speculative_inputs(
                 contexts, x1, drafts, stream=getattr(self, "copy_stream", None))
         verify = self._mtp_verify_target(
-            seqs=seqs, nd=nd, ctx_lens=ctx_lens, drafts=drafts)
-        if self._mtp_penalties is not None:
+            step=step, seqs=seqs, ctx_lens=ctx_lens, drafts=drafts)
+        if penalties is not None:
             candidates = torch.cat((x1[:, None], drafts), dim=1)
-            self._mtp_penalties.verify(verify.logits, candidates)
+            penalties.verify(verify.logits, candidates)
         grammars = []
         if grammar_inputs is not None:
             # Verify is already enqueued. Wait only for the earlier candidate
@@ -927,13 +842,13 @@ class MtpMixin:
                 )
 
         with torch.profiler.record_function("gllm::mtp_accept_publish"):
-            acceptance = self._mtp_accept(verify, drafts, proposal.q, gen)
+            acceptance = self._mtp_accept(step, verify, drafts, proposal.q, gen)
             completion = state.publish(
                 current_x1=x1, drafts=drafts, producer_stream=torch.cuda.current_stream(),
                 **acceptance, **verify.prompts,
             )
-        if self._mtp_penalties is not None:
-            self._mtp_penalties.commit(
+        if penalties is not None:
+            penalties.commit(
                 candidates, acceptance.get("num_accepted_drafts", state.num_accepted[:nd]))
         # The completion event orders the later CPU finalize after
         # verify/accept and the D2H record.
@@ -941,7 +856,7 @@ class MtpMixin:
             self.sampler._structured.record_speculative(grammars, completion)
         return completion
 
-    def _mtp_accept(self, verify: MtpVerifyResult, drafts, q, gen) -> dict:
+    def _mtp_accept(self, step: SpecStep, verify: MtpVerifyResult, drafts, q, gen) -> dict:
         """The step's acceptance, as ``MtpAsyncBatchState.publish`` takes it.
 
         Verify row ``j`` of a request predicts the token after its input
@@ -954,12 +869,12 @@ class MtpMixin:
         if gen is None:
             return dict(verify_argmax=verify.logits.argmax(dim=-1).view(nd, width),
                         verify_hidden=verify.hidden)
-        temps, top_ks, top_ps, has_greedy = self._mtp_target_sampling(nd)
+        temps, top_ks, top_ps = step.sampling()
         accepted, bonus = self._mtp_target_accept(
             verify.logits, temps.repeat_interleave(width), top_ks.repeat_interleave(width),
             top_ps.repeat_interleave(width), drafts, q,
             torch.rand((nd, k), generator=gen, device=drafts.device),
-            generator=gen, has_greedy=has_greedy,
+            generator=gen, has_greedy=bool(step.greedy_rows().any()),
         )
         # Rank zero's acceptance must win BEFORE gathering hidden state,
         # committing penalties or publishing the next GPU relay. Use the

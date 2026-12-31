@@ -50,8 +50,10 @@ def _staged_sample_input(seqs, memory_manager):
     data.row_sampling_cpu = sampling.reshape(-1)
     data.row_seq_cpu = np.array([getattr(s, "seq_id", 0) for s in seqs], dtype=np.int64)
     data.staged_dev = SimpleNamespace(sampling=torch.from_numpy(sampling.reshape(-1)).cuda())
-    data.prepare_sample()
-    return data
+    data.row_req_cpu = np.arange(len(seqs))
+    data.staged_rows = lambda: SimpleNamespace(
+        ctx=np.zeros(len(seqs)), qlen=np.ones(len(seqs)), samples=np.ones(len(seqs)), next=np.full(len(seqs), -1))
+    return data.sample_rows()
 
 def _assert_target_p(actual, expected):
     """Target p matches ordinary sampling's: the same support, and values
@@ -113,7 +115,7 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
 
     runner._drafter = _StubDrafter(drafts, _proposal(q))
     runner._mtp_verify_target = lambda **kwargs: MtpVerifyResult(logits.clone(), vhidden)
-    runner._mtp_sample_params = lambda *args, **kwargs: (
+    runner.sampling = lambda: (
         torch.ones(n, device="cuda"), torch.full((n,), 2, device="cuda"),
         torch.ones(n, device="cuda"),
     )
@@ -129,13 +131,13 @@ def _runner(monkeypatch, *, top_k=-1, tp_override=False):
     def staged_step(hidden=torch.zeros(n, 2, device="cuda")):
         # The worker stages every speculative step from the live requests.
         live = runner.input_data.seqs[:runner.input_data.num_decodes]
-        runner._mtp_staged_step = staged_verify_step(
-            live, runner.memory_manager.vocab_size, k + 1)
-        meta = runner._mtp_staged_step[1].meta
-        meta[:, RowField.X1] = 5
+        spec = staged_verify_step(live, runner.memory_manager.vocab_size, k + 1)
+        if runner.sampling is not None:
+            spec.sampling = runner.sampling
+        spec.device.meta[:, RowField.X1] = 5
         runner._mtp_seeds.record(
             [seq.slot for seq in live], [len(seq.token_ids) - 1 for seq in live], hidden)
-        return step(live, len(live))
+        return step(live, spec)
 
     runner.step = staged_step
     if tp_override:
@@ -163,7 +165,7 @@ def test_chain_graph_selection_matches_ordinary_greedy_predicate(
                        else MtpHeadDrafter(runner))
     runner._drafter.graphs(sampled=False)[4] = object()
     runner.verify_graphs = GraphBuckets({4: object()})
-    flags = sample_rows(seqs)["sample_flags"]
+    flags = sample_rows(seqs)["flags"]
     # The engine core passes each row's top-k as the plan stages it.
     top_ks = pack_sampling(seqs, 1024)[2].tolist()
     assert runner.mtp_async_can_chain(top_ks) == flags.all_greedy
@@ -198,7 +200,7 @@ def test_decode_all_greedy_matches_ordinary_without_temperature_scaling(
     def sampled_path(*args, **kwargs):
         pytest.fail("An ordinary all-greedy batch entered rejection sampling")
 
-    runner._mtp_sample_params = runner._mtp_rng_step = sampled_path
+    runner._mtp_rng_step = sampled_path
     result = runner.step()
     valid, result = result.collect()
     assert valid == [4, 4, 4]
@@ -215,7 +217,7 @@ def test_decode_small_positive_temperature_preserves_staged_target_support(
     from gllm.layers import sampler as sampler_module
 
     runner, seqs, hidden = _runner(monkeypatch, top_k=top_k)
-    del runner._mtp_sample_params  # Read the staged parameters, not the stub's.
+    runner.sampling = None  # Read the staged parameters, not the stub's.
     vocab = 129  # Larger than the erroneous 65-slot route.
     runner.memory_manager.vocab_size = vocab
     runner.memory_manager.dtype = torch.bfloat16
@@ -373,7 +375,7 @@ def test_target_temperature_matches_real_ordinary_entry(
     ks = torch.tensor([s.top_k for s in seqs], dtype=torch.int32, device="cuda")
     ps = torch.ones(len(seqs), device="cuda")
     ps[0] = scaled_softmax(logits, temps)[0, 0].float()
-    data = SimpleNamespace(seqs=seqs, temperature=temps, top_k=ks, top_p=ps,
+    data = SimpleNamespace(temperature=temps, top_k=ks, top_p=ps,
                            **sample_rows(seqs))
     captured = []
     def sample(weights, count):

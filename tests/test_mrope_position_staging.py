@@ -70,7 +70,7 @@ def test_staged_input_embeds_verify_rows_as_decode_rows(monkeypatch):
 def _text_owner(**kw):
     from types import SimpleNamespace
 
-    return SimpleNamespace(**{"uses_mrope": True, "input_data": SimpleNamespace(), "_mm_encodes": [], **kw})
+    return SimpleNamespace(**{"uses_mrope": True, "input_data": SimpleNamespace(), **kw})
 
 
 def test_steps_without_media_skip_the_host_pass():
@@ -86,10 +86,10 @@ def test_steps_without_media_skip_the_host_pass():
     media = SimpleNamespace(seq_id=1, has_media=True)
     text = SimpleNamespace(seq_id=2, has_media=False)
     rows = SimpleNamespace(qsl=torch.tensor([0, 2, 9, 14]), mm=None,
-                           ids=torch.zeros(14, dtype=torch.long))
+                           ids=torch.zeros(14, dtype=torch.long), encodes=())
     # A media request's decode row does not count.
     assert MmMixin.mm_prepare(owner, [media, text, text], num_decodes=1, rows=rows) is None
-    assert owner.input_data.mm_step == (2, 14, None)
+    assert owner.input_data.mm_step == (2, 14, None, None)
     with pytest.raises(RuntimeError, match="without the plan's media rows"):
         MmMixin.mm_prepare(owner, [text, media], num_decodes=1, rows=rows)
 

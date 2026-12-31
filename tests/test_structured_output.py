@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import gllm.structured_output as so
-from staged_rows import commit, staged, structured_mask, structured_rows
+from staged_rows import commit, structured_mask, structured_rows
 from frontend_wire import records
 from gllm.layers.sampler import Sampler
 from gllm._worker import Request
@@ -157,8 +157,7 @@ def test_sampler_greedy_cannot_bypass_mask(backend):
     logits = torch.zeros(1, 131)
     logits[0, ord('x')] = 100
     logits[0, ord('{')] = 10
-    data = SimpleNamespace(seqs=[a], **sample_rows([a], 131),
-                           staged_rows=lambda: staged([a])["rows"])
+    data = SimpleNamespace(**sample_rows([a], 131))
     tokens, lp = sampler.forward_gpu(logits, data, True, 20)
     assert tokens.tolist() == [ord('{')]
     assert torch.isfinite(lp[0]).all()
@@ -228,7 +227,7 @@ def test_no_grammar_gpu_work_for_ordinary_requests(monkeypatch):
     monkeypatch.setattr(so.StructuredSampler, "__init__", lambda *a: pytest.fail("ordinary request initialized grammar"))
     sampler.bind(0, a)
     result = sampler.forward_gpu(torch.tensor([[0., 1.]]),
-                                 SimpleNamespace(seqs=[a], **sample_rows([a], 2)))
+                                 SimpleNamespace(**sample_rows([a], 2)))
     assert result.tolist() == [1]
 
 

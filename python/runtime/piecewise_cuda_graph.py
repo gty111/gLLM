@@ -471,16 +471,12 @@ class PiecewiseGraphRunner:
         if n < bucket:
             # Segments may store K/V for every bucket row; a negative slot
             # makes the cache write skip the padding rows.
-            slots = getattr(input_data, "slot_mapping", None)
-            if slots is not None:
-                slots[n:bucket].fill_(-1)
+            input_data.slot_mapping[n:bucket].fill_(-1)
             if self.mixed_graph is not None and self.mixed_graph.sequences:
                 # Padding tokens sit at position 0: they complete no
                 # compressed block and see no context.
                 input_data.positions[n:bucket].zero_()
-                mrope = getattr(input_data, "mrope_positions", None)
-                if mrope is not None:
-                    mrope[:, n:bucket].zero_()
+                input_data.mrope_positions[:, n:bucket].zero_()
         graph.recording.replay()
         return graph.rows(n) if graph.outputs else True
 

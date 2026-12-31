@@ -35,7 +35,7 @@ def test_shifted_visual_span(make_mm_runner, start, end):
     mask, features = install_visual(runner, seq)
     seq.computed_token_num, seq.to_compute_token_num = start, end - start
     runner.mm_prepare([seq], **staged([seq], runner=runner))
-    visual = runner._mtp_prefill_visual
+    visual = runner.input_data.mm_step.shifted
     assert visual.ready and visual.tokens == end - start
     full = weight[torch.tensor(seq.token_ids)].clone()
     full[mask] = features[:, :4]
@@ -57,7 +57,7 @@ def test_shifted_visual_waits_for_a_disaggregated_lookahead_row(make_mm_runner):
     runner.prefill_limits[seq.seq_id] = 5
     seq.computed_token_num, seq.to_compute_token_num = 3, 2
     runner.mm_prepare([seq], **staged([seq], runner=runner))
-    assert not runner._mtp_prefill_visual.ready
+    assert not runner.input_data.mm_step.shifted.ready
 
 
 @torch.inference_mode()
@@ -73,7 +73,8 @@ def test_visual_patch_uses_current_batch_offsets(make_mm_runner):
     decode.to_compute_token_num = 1
     runner.mm_prepare([decode, media], **staged([decode, media], 1, runner=runner))
     # Batch positions: the media row starts after the decode token.
-    data = SimpleNamespace(tokens_cpu=torch.zeros(3, dtype=torch.long))
+    data = runner.input_data
+    data.tokens_cpu = torch.zeros(3, dtype=torch.long)
     indices, values = runner._mtp_shifted_visual_inputs(data)
     assert indices.tolist() == [1]
     torch.testing.assert_close(values, features[2:3, :4])
@@ -89,14 +90,16 @@ def test_kv_sync_reads_the_plans_media_rows(monkeypatch):
 
     monkeypatch.setattr(mtp_head, "is_first_pp_rank", lambda: True)
     runner = SimpleNamespace(model=SimpleNamespace(mtp=SimpleNamespace(supports_visual_inputs=True)),
-                             _mtp_prefill_visual=None, _mtp_kv_sync_mm_warned=True)
+                             _mtp_kv_sync_mm_warned=True)
     drafter = mtp_head.MtpHeadDrafter.__new__(mtp_head.MtpHeadDrafter)
     drafter.runner = runner
-    assert drafter.kv_sync_active(SimpleNamespace(media_rows=0))
-    assert drafter.kv_sync_active(SimpleNamespace(media_rows=2))
-    runner._mtp_prefill_visual = SimpleNamespace(ready=False)
-    assert not drafter.kv_sync_active(SimpleNamespace(media_rows=1))
-    assert drafter.kv_sync_active(SimpleNamespace(media_rows=0))
-    runner._mtp_prefill_visual = None
+
+    def active(media_rows, shifted=None):
+        return drafter.kv_sync_active(SimpleNamespace(
+            media_rows=media_rows, mm_step=SimpleNamespace(shifted=shifted)))
+
+    assert active(0) and active(2)
+    waiting = SimpleNamespace(ready=False)
+    assert not active(1, waiting) and active(0, waiting)
     runner.model.mtp.supports_visual_inputs = False
-    assert not drafter.kv_sync_active(SimpleNamespace(media_rows=1))
+    assert not active(1)

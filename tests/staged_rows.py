@@ -30,7 +30,9 @@ def staged(seqs, num_decodes=0, runner=None):
         from mm_reference import runner_media_rows
 
         mm, positions = runner_media_rows(runner, seqs, rows, num_decodes)
-        rows = rows._replace(mm=mm, positions=positions)
+        # Encoded once, by the step whose plan names them.
+        rows = rows._replace(mm=mm, positions=positions, encodes=runner.encodes)
+        runner.encodes = ()
     return {"num_decodes": num_decodes, "rows": rows}
 
 

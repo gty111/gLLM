@@ -203,7 +203,7 @@ def _sequence_layout():
 
 def _ple_verify_rows(input_data):
     """The step's speculative rows' slots, or ``None`` without any."""
-    count = int(getattr(input_data, "num_mtp_verify_rows", 0))
+    count = input_data.num_mtp_verify_rows
     return input_data.get_window_rows(count) if count else None
 
 
@@ -532,7 +532,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
             if states is not None:
                 states.index_copy_(0, slots, history)
-                checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
+                checkpoints = input_data.ssm_chunk_checkpoints
                 if checkpoints is not None:
                     copy_prefill_history_checkpoints(
                         normalized, states,
@@ -653,7 +653,7 @@ class Qwen4ExpModel(nn.Module):
         return hidden
 
     def _finish_states(self, input_data, streams):
-        checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
+        checkpoints = input_data.ssm_chunk_checkpoints
         if not self.parsed.ple_layer_ids:
             return streams
         segment = input_data.memory_manager.ssm_segment

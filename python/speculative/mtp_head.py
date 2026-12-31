@@ -51,15 +51,14 @@ class MtpHeadDrafter(Drafter):
     def runs_experts(self) -> bool:
         return any(isinstance(m, FusedMoE) for m in self.runner.model.mtp.modules())
 
-    def draft_step(self, request: DraftRequest) -> DraftResult:
-        r, req = self.runner, request
+    def draft_step(self, req: DraftRequest) -> DraftResult:
         # Prefer the captured graph (all k draft forwards, sampling and TP
         # token broadcasts in-graph); fall back to eager when graphs are off
         # or the batch exceeds the largest bucket.
         graph = req.graph
         if graph is None:
             mode = dict(sampled=req.sampled,
-                        penalized=getattr(r, "_mtp_penalties", None) is not None)
+                        penalized=req.penalties is not None)
             bucket = self.graphs(**mode).bucket_for(len(req.seqs))
             graph = None if bucket is None else DraftGraph(bucket, **mode)
         if graph is not None:
@@ -86,7 +85,7 @@ class MtpHeadDrafter(Drafter):
         r = self.runner
         if getattr(r.model, "mtp", None) is None:
             return False
-        visual = getattr(r, "_mtp_prefill_visual", None)
+        visual = input_data.mm_step and input_data.mm_step.shifted
         # A later pipeline stage has no media embeddings. Its head reads the
         # placeholder ids instead: the drafts are worse there, but no entry
         # keeps what another request left on the page.
@@ -173,7 +172,6 @@ class MtpHeadDrafter(Drafter):
 
         head = r.model.mtp
         visual_inputs = r._mtp_shifted_visual_inputs(input_data)
-        r._mtp_prefill_visual = None
         if visual_inputs is None and self._replay_kv(input_data, target_hidden[:ntok]):
             return
         if head.write_kv_is_forward:
@@ -268,14 +266,14 @@ class MtpHeadDrafter(Drafter):
         nd, k = len(req.seqs), req.k
         tok, cur_hidden, drafts = req.x1, req.hidden, []
         q = None
-        penalties = getattr(r, "_mtp_penalties", None)
+        penalties = req.penalties
         penalty_history = penalties.history.clone() if penalties is not None else None
 
         if not req.sampled:
             def sample_step(logits):
                 return logits.argmax(dim=-1).to(torch.int64)
         else:
-            params = r._mtp_sample_params(nd)
+            params = req.sampling
             q = ProposalDist.zeros(nd, k, r.memory_manager.vocab_size, cur_hidden.dtype, tok.device)
 
             def sample_step(logits):
@@ -283,7 +281,7 @@ class MtpHeadDrafter(Drafter):
 
         # The draft rows read and write KV through the requests' own rows,
         # which the step's plan names, and cover its verify window.
-        plan = r._mtp_staged(nd)[0]
+        plan = req.step.plan
         for j in range(k):
             # One query per request at its shifted draft position.
             r.input_data.stage_draft_rows(
@@ -319,10 +317,9 @@ class MtpHeadDrafter(Drafter):
                 bucket, r.memory_manager.dummy_page, r.memory_manager.dummy_state)
             return gp
 
-        r._mtp_penalties = None
         self._chain_graph(DraftRequest(
             seqs=[], x1=self._d_tok[:0], hidden=self._d_hidden[:0],
-            k=r.speculative_num_draft_tokens, prepare=prepare,
+            k=r.speculative_num_draft_tokens, step=None, prepare=prepare,
             sampling=(self._d_temp[:0], self._d_topk[:0], self._d_topp[:0]),
         ), graph)
 
@@ -353,17 +350,15 @@ class MtpHeadDrafter(Drafter):
         KV pages for the whole speculative window were pre-allocated once by
         the engine core, so the page tables are frozen for this step.
         """
-        r = self.runner
         decode_seqs, k, nd = req.seqs, req.k, len(req.seqs)
         bucket, sampled, penalized = graph
         if penalized:
-            self._stage_penalties(getattr(r, "_mtp_penalties", None), nd, bucket)
+            self._stage_penalties(req.penalties, nd, bucket)
 
         # Fill the static draft-input buffers IN PLACE for this step (the captured
         # graph reads these exact buffers). Padded rows [nd:bucket] are written
         # as dummy rows by the GPU prep (no throwaway records).
-        gp = (req.prepare(bucket) if req.prepare is not None
-              else r._mtp_gpu_prep_batch(decode_seqs, bucket))
+        gp = req.prepare(bucket)
         gp.prepare_draft(self.input, decode_seqs)
         self._d_nd = bucket
         self._d_tok[:nd].copy_(req.x1)
@@ -375,7 +370,7 @@ class MtpHeadDrafter(Drafter):
         if sampled:
             # Copy the plan's sampling inputs, already on the device, into the
             # static buffers the graph reads.
-            _temps, _top_ks, _top_ps = req.sampling or r._mtp_sample_params(nd)
+            _temps, _top_ks, _top_ps = req.sampling
             self._d_temp[:nd].copy_(_temps)
             self._d_topk[:nd].copy_(_top_ks)
             self._d_topp[:nd].copy_(_top_ps)

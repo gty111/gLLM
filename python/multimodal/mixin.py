@@ -1,9 +1,7 @@
-"""Multimodal preprocessing for :class:`ModelRunner`.
+"""Media input of :class:`ModelRunner`.
 
-Method bodies here were moved verbatim out of ``gllm.runtime.model_runner``;
-:class:`MmMixin` is mixed into ``ModelRunner`` (and thereby
-``OverlapModelRunner``) so every ``self`` reference and call site keeps its
-original meaning.
+:class:`MmMixin` holds the parts of ``ModelRunner`` that encode media into the
+cache arena's slots and merge them into the input embeddings.
 """
 
 from typing import List, NamedTuple, Optional, Tuple
@@ -32,11 +30,13 @@ class MtpVisual(NamedTuple):
 
 class MmStep(NamedTuple):
     """What a prepared step embeds: its ``tokens``, those of prompts from
-    ``first_prompt`` on, and their ``media`` rows (``None`` without any)."""
+    ``first_prompt`` on, and their ``media`` rows (``None`` without any);
+    for an MTP head, also those of its input (``shifted``)."""
 
     first_prompt: int
     tokens: int
-    media: Optional[object]
+    media: Optional[object] = None
+    shifted: Optional[MtpVisual] = None
 
 
 def _leaf_rows(embeddings):
@@ -50,13 +50,10 @@ def _leaf_rows(embeddings):
 
 class MmMixin:
     # Arena slots holding encoded media rows (``mm_attach_arena``): the
-    # ``[slots, rows, width]`` view and rows per slot. Each plan names the
-    # media items to encode (``_mm_encodes``: per encoder call, its items as
-    # ``(seq, item, rows, slots)``), replaced with each plan, never mutated;
-    # its media rows say where every prefill row reads them.
+    # ``[slots, rows, width]`` view and rows per slot. A plan names the media
+    # items to encode, and where every prefill row reads its media.
     _mm_pool: Optional[torch.Tensor] = None
     _mm_rows_per_slot = 0
-    _mm_encodes: List = []
 
     # ---- media rows in arena slots ------------------------------------------
 
@@ -157,27 +154,24 @@ class MmMixin:
         """
         if not 0 <= num_decodes < len(rows.qsl):
             raise ValueError("decode partition is outside the current batch")
-        # Encoded once, by the step whose plan named them.
-        encodes, self._mm_encodes = self._mm_encodes, []
-        # Forward-stream-owned, consumed by the MTP KV refresh before the
-        # next step is prepared.
-        self._mtp_prefill_visual = None
         mm, tokens = rows.mm, int(rows.qsl[-1])
-        step = self.input_data.mm_step = MmStep(int(rows.qsl[num_decodes]), tokens, mm)
+        first_prompt, shifted = int(rows.qsl[num_decodes]), None
         if mm is None:
-            if encodes or any(seq.has_media for seq in seqs[num_decodes:]):
+            if rows.encodes or any(seq.has_media for seq in seqs[num_decodes:]):
                 raise RuntimeError("media prefill rows without the plan's media rows")
+            self.input_data.mm_step = MmStep(first_prompt, tokens)
             return None
         if mm.flags & MM_MISSING:
             raise RuntimeError("media rows without slots")
-        for call in encodes:
+        for call in rows.encodes:
             self._mm_encode(call)
-        if mm.flags & MM_MTP and tokens > step.first_prompt:
-            shifted = self._mm_rows(mm.mtp_slot, mm.mtp_off) if len(mm.mtp_slot) else None
-            self._mtp_prefill_visual = MtpVisual(
+        if mm.flags & MM_MTP and tokens > first_prompt:
+            media = self._mm_rows(mm.mtp_slot, mm.mtp_off) if len(mm.mtp_slot) else None
+            shifted = MtpVisual(
                 ready=not mm.flags & MM_WAITING, tokens=tokens,
                 indices=torch.as_tensor(mm.mtp_idx).to(self._mm_pool.device, non_blocking=True),
-                rows=None if shifted is None else shifted[:, :self.hidden_size])
+                rows=None if media is None else media[:, :self.hidden_size])
+        self.input_data.mm_step = MmStep(first_prompt, tokens, mm, shifted)
         # Qwen-VL's three-axis positions; Kimi keeps plain ones.
         return rows.positions if self.uses_mrope else None
 

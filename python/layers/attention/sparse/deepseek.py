@@ -24,7 +24,7 @@ class _MemoBackend(SparseAttentionBackend):
     def prepare_metadata(
         self, input_data: "InputData", plan: "ForwardMetadataPlan"
     ) -> ForwardMemo:
-        return ForwardMemo(getattr(input_data, "metadata", None))
+        return ForwardMemo(input_data.metadata)
 
 
 class DeepseekV4SparseBackend(_MemoBackend):

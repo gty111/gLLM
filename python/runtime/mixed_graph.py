@@ -318,7 +318,7 @@ class MixedGraphLayout:
         ``capture`` accepts the synthetic capture request, which the eager
         path would classify by its length alone.
         """
-        plan = getattr(input_data, "forward_metadata_plan", None)
+        plan = input_data.forward_metadata_plan
         prepared, self._prepared = self._prepared, None
         if (
             not capture and plan is not None and prepared is not None
@@ -328,8 +328,8 @@ class MixedGraphLayout:
             return True
         qsl = input_data.query_start_loc_cpu.numpy()
         n = qsl.shape[0] - 1
-        verify_rows = int(getattr(input_data, "num_mtp_verify_rows", 0) or 0)
-        decodes = int(getattr(input_data, "num_decodes", 0) or 0)
+        verify_rows = input_data.num_mtp_verify_rows
+        decodes = input_data.num_decodes
         R = verify_rows if self.width > 1 else decodes
         R_bound, P_bound = self.bounds(bucket)
         if not capture:
@@ -337,7 +337,7 @@ class MixedGraphLayout:
             # decode rows are not this graph's prefix shape.
             if self.width == 1 and verify_rows:
                 return False
-            if R == 0 and (decodes or getattr(input_data, "max_query_len", 0) <= 1):
+            if R == 0 and (decodes or input_data.max_query_len <= 1):
                 return False
             if R and int(qsl[R]) != R * self.width:
                 return False
@@ -441,11 +441,11 @@ class MixedGraphLayout:
 
         per_row("seq_slots", input_data.recurrent_state_slot_per_seq_cpu.numpy()[:n], 0)
         per_row("seq_has_init", input_data.has_initial_state_per_seq_cpu.numpy()[:n], 0)
-        targets = getattr(input_data, "ssm_snapshot_write_slot_per_seq_cpu", None)
+        targets = input_data.ssm_snapshot_write_slot_per_seq_cpu
         per_row("seq_snap_dst", -1 if targets is None else targets.numpy()[:n], -1)
         checkpoints = field("seq_ckpt")[: 2 * S].reshape(S, 2)
         checkpoints[:] = -1
-        chunk = getattr(input_data, "ssm_chunk_checkpoints", None)
+        chunk = input_data.ssm_chunk_checkpoints
         if chunk is not None:
             checkpoints[rows] = chunk._cpu_view.numpy()[:n]
 
@@ -491,7 +491,7 @@ class MixedGraphLayout:
         np.cumsum(lengths // self.interval, out=checkpoint_starts[1: P + 1])
         checkpoint_starts[0] = 0
         checkpoint_starts[P + 1:] = checkpoint_starts[P]
-        checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
+        checkpoints = input_data.ssm_chunk_checkpoints
         if checkpoints is not None:
             if not self.use_checkpoints:
                 return False
@@ -508,7 +508,7 @@ class MixedGraphLayout:
         dst = field("snap_dst")[:P_bound]
         src[:] = -1
         dst[:] = -1
-        targets = getattr(input_data, "ssm_snapshot_write_slot_per_seq_cpu", None)
+        targets = input_data.ssm_snapshot_write_slot_per_seq_cpu
         if targets is not None:
             targets = targets.numpy()[R:n]
             rows = np.nonzero(targets >= 0)[0]

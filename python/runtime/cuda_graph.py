@@ -65,8 +65,7 @@ class CudaGraphMixin:
         # remove the opt-out once capture *and real-data replay* are verified.
         # ``--disable-cuda-graph`` remains the user-facing global override.
         self._full_cuda_graph_on = bool(
-            self.speculative_backend.capabilities.cuda_graph
-            and not self.disable_cuda_graph
+            not self.disable_cuda_graph
             and getattr(self.model, "supports_full_cuda_graph", True)
         )
         if not self.disable_cuda_graph and not self._full_cuda_graph_on:
@@ -279,7 +278,7 @@ class CudaGraphMixin:
             bool(gdn_layers)
             and all(m.supports_gdn_graph for m in gdn_layers)
             and getattr(data, "recurrent_state_slot_per_seq", None) is not None
-            and (not self.mtp_enabled or getattr(data, "ssm_windows", None) is not None)
+            and (not self.mtp_enabled or data.ssm_windows is not None)
         )
         attention_layers = find_qkv_attention_layers(self.model)
         attention = bool(attention_layers) and all(

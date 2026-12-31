@@ -420,7 +420,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         # ``_fuse_input`` is whether the tensor arriving at ``input_layernorm``
         # is still a per-rank partial. That depends on the *predecessor*, not on
         # this layer, so the model sets it after building the stack (see
-        # ``_link_fused_reduces``): layer 0 of any stage always receives a
+        # ``link_fused_reduces``): layer 0 of any stage always receives a
         # reduced tensor -- an embedding, or a value the previous PP stage
         # reduced before sending -- and the default here keeps a standalone
         # layer (the MTP block) safe.

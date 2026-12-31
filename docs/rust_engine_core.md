@@ -379,7 +379,7 @@ It skips a checkpoint larger than 80% of the available memory.
 ## Running the core
 
 The worker loop is Rust (`rust/worker/src`): `FirstStage` on every PP-0 TP
-rank and `LaterStage` on the other stages. `gllm.workers.core_worker.CoreWorker`
+rank and `LaterStage` on the other stages. `gllm.workers.worker.Worker`
 is its runner, which it calls back for everything that touches the model.
 Each iteration of `FirstStage`:
 

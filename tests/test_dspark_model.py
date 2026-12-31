@@ -944,23 +944,6 @@ def test_target_taps_packed_batch_matches_independent_hybrid_states(batch):
         _release(manager, seq)
 
 
-@pytest.mark.parametrize("decodes,width", [(1, 8), (4, 8), (0, 1)])
-def test_dspark_backend_reserves_the_shared_verify_window(decodes, width):
-    """DSpark drives the MTP pipeline: decode rows reserve 1 + k like MTP."""
-    from types import SimpleNamespace
-
-    from gllm.speculative.backend import select_speculative_backend
-
-    runner = SimpleNamespace(
-        speculative_num_draft_tokens=7, model=SimpleNamespace(mtp=None),
-        _drafter=object(), mtp_max_batch=0, max_num_batched_tokens=2048,
-    )
-    backend = select_speculative_backend(dspark_enabled=True, mtp_enabled=True)
-    assert backend.name == "dspark"
-    assert backend.capabilities.cuda_graph and backend.capabilities.overlap
-    assert backend.reservation_width(runner, decodes) == width
-
-
 # --- fixed runtime proposal count (checkpoint tensors stay unchanged) -------
 
 

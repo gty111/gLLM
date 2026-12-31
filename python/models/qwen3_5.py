@@ -406,7 +406,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         indices, avoiding a synchronizing ``nonzero`` and repeated index/cast
         kernels for identical metadata in every layer.
         """
-        if getattr(input_data, "max_query_len", 0) == 1:
+        if input_data.max_query_len == 1:
             from gllm.layers.ops.state_snapshot import copy_slot_snapshots
 
             sources = input_data.get_recurrent_state_slot_per_seq()[row_start:]
@@ -432,7 +432,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _is_decode_batch(self, input_data: InputData) -> bool:
         """All-decode batches have exactly one query token per row."""
-        return getattr(input_data, "max_query_len", 1) == 1
+        return input_data.max_query_len == 1
 
     def _forward_verify_rows(
         self,
@@ -626,7 +626,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return qkvz[:, :qkv_width], a, b, z
 
     def forward(self, input_data: InputData, hidden_states: torch.Tensor):
-        if getattr(input_data.memory_manager, "ssm_segment", None) is None:
+        if input_data.memory_manager.ssm_segment is None:
             return torch.zeros_like(hidden_states)
         mixed_qkv, a, b, z = self._project(hidden_states)
         core = self._forward_core(input_data, mixed_qkv, a, b)
@@ -637,7 +637,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if graph_metadata is not None and graph_metadata.gdn:
             # The core is captured with the bucket's fixed-shape metadata: no
             # eager break, so the projections need no boundary either.
-            if getattr(input_data.memory_manager, "ssm_segment", None) is None:
+            if input_data.memory_manager.ssm_segment is None:
                 return torch.zeros_like(hidden_states), *passthrough
             mixed_qkv, a, b, z = self._project(hidden_states)
             core = self._forward_core_graph(graph_metadata, input_data, mixed_qkv, a, b)
@@ -658,12 +658,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         def core_into(out, qkvz_, ba_):
             # The SSM segment is built only after the memory-profile forward.
-            if getattr(input_data.memory_manager, "ssm_segment", None) is None:
+            if input_data.memory_manager.ssm_segment is None:
                 return out.zero_()
             return self._forward_core(input_data, *split(qkvz_, ba_), out=out)
 
         def core(qkvz_, ba_):
-            if getattr(input_data.memory_manager, "ssm_segment", None) is None:
+            if input_data.memory_manager.ssm_segment is None:
                 return qkvz_.new_zeros(
                     (qkvz_.shape[0], self.tp_num_v_heads, self.head_v_dim)
                 )
@@ -776,10 +776,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         cache_indices = input_data.get_recurrent_state_slot_per_seq()
         has_initial_state = input_data.get_has_initial_state_per_seq()
         query_start_loc = input_data.get_query_start_loc()
-        checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
+        checkpoints = input_data.ssm_chunk_checkpoints
         if checkpoints is not None:
-            start = int(getattr(input_data, "num_mtp_verify_rows", 0)
-                        or getattr(input_data, "num_decodes", 0))
+            start = input_data.num_mtp_verify_rows or input_data.num_decodes
             if start:
                 partition = getattr(checkpoints, "_prefill_partition", None)
                 if partition is None:
@@ -791,20 +790,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # consumes it as a 2-D ``(C_in, kernel)`` view (no copy).
         conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), -1)
 
-        num_mtp_rows = int(getattr(input_data, "num_mtp_verify_rows", 0))
+        num_mtp_rows = input_data.num_mtp_verify_rows
         if num_mtp_rows:
             # MTP verify rows form a contiguous token prefix. In a pure verify
             # graph that prefix is the whole batch; in a mixed target forward
             # it is followed by ordinary ragged prefill rows. Attention handles
             # both as cached-context prefill, while GDN partitions them here so
             # only the speculative rows write their windows.
-            if getattr(input_data, "is_mtp_verify", False):
+            if input_data.is_mtp_verify:
                 num_mtp_tokens = seq_len
             else:
-                qsl_cpu = getattr(input_data, "query_start_loc_cpu", None)
-                if qsl_cpu is None:
-                    raise RuntimeError("mixed MTP forward needs CPU query boundaries")
-                num_mtp_tokens = int(qsl_cpu[num_mtp_rows])
+                num_mtp_tokens = int(input_data.query_start_loc_cpu[num_mtp_rows])
             if not 0 < num_mtp_tokens <= seq_len:
                 raise RuntimeError(
                     f"invalid mixed MTP token prefix {num_mtp_tokens}/{seq_len}"
@@ -819,12 +815,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if num_mtp_tokens < seq_len:
                 prefill_qsl = _partition_query_start_loc(
                     query_start_loc,
-                    getattr(input_data, "query_start_loc_cpu", None),
+                    input_data.query_start_loc_cpu,
                     num_mtp_rows,
                 )
-                seq_lens_cpu = getattr(input_data, "seq_lens_cpu", None)
-                if seq_lens_cpu is not None:
-                    seq_lens_cpu = seq_lens_cpu[num_mtp_rows:]
+                seq_lens_cpu = input_data.seq_lens_cpu[num_mtp_rows:]
                 core_prefill = self._forward_prefill_rows(
                     mixed_qkv[num_mtp_tokens:],
                     a[num_mtp_tokens:],
@@ -853,15 +847,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 core_attn_out = out if out is not None else core_mtp
         elif (
-            int(getattr(input_data, "num_decodes", 0)) > 0
-            and int(getattr(input_data, "num_prefills", 0)) > 0
+            input_data.num_decodes > 0
+            and input_data.num_prefills > 0
         ):
             # Ordinary mixed batch: the scheduler orders one-token decode rows
             # first and ragged prefill rows last. Keep the exact decode state
             # transition for the prefix, then run only the suffix through the
             # bulk varlen kernels. This mirrors the partition already used by
             # FlashInfer and by the mixed MTP target path above.
-            num_decode_rows = int(input_data.num_decodes)
+            num_decode_rows = input_data.num_decodes
             num_decode_tokens = num_decode_rows
             core_decode, _ = self._forward_decode_rows(
                 mixed_qkv[:num_decode_tokens],
@@ -875,12 +869,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             prefill_qsl = _partition_query_start_loc(
                 query_start_loc,
-                getattr(input_data, "query_start_loc_cpu", None),
+                input_data.query_start_loc_cpu,
                 num_decode_rows,
             )
-            seq_lens_cpu = getattr(input_data, "seq_lens_cpu", None)
-            if seq_lens_cpu is not None:
-                seq_lens_cpu = seq_lens_cpu[num_decode_rows:]
+            seq_lens_cpu = input_data.seq_lens_cpu[num_decode_rows:]
             core_prefill = self._forward_prefill_rows(
                 mixed_qkv[num_decode_tokens:],
                 a[num_decode_tokens:],
@@ -935,7 +927,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 cache_indices,
                 has_initial_state,
                 query_start_loc,
-                getattr(input_data, "seq_lens_cpu", None),
+                input_data.seq_lens_cpu,
                 checkpoints=checkpoints,
                 out=out,
             )
@@ -1188,7 +1180,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         # ``_fuse_input`` is whether the tensor arriving at ``input_layernorm``
         # is still a per-rank partial. That depends on the *predecessor*, not on
         # this layer, so the model sets it after building the stack (see
-        # ``_link_fused_reduces``): layer 0 of any stage always receives a
+        # ``link_fused_reduces``): layer 0 of any stage always receives a
         # reduced tensor -- an embedding, or a value the previous PP stage
         # reduced before sending -- and the default here keeps a standalone
         # layer (the MTP block) safe.
