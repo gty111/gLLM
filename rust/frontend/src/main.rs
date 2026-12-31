@@ -1,6 +1,6 @@
 //! gLLM's HTTP front end.
 //!
-//! Starts the engine's worker processes (`gllm.entrypoints.worker`, one per
+//! Starts the engine's worker processes (`gllm.workers`, one per
 //! local rank) and supervises them, then serves the OpenAI API and talks to the
 //! workers directly over ZMQ.
 

@@ -1,4 +1,4 @@
-"""One engine worker, started by the Rust front end (``gllm-frontend``, or the
+"""One engine worker (``python -m gllm.workers``), started by the Rust front end (``gllm-frontend``, or the
 offline ``gllm.LLM`` in-process).
 
 The front end parses and checks the engine arguments and starts one process
