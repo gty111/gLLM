@@ -115,7 +115,10 @@ def _count_kernel(bits, stride, hists, sums, VOCAB, ONE: tl.constexpr, BF16: tl.
         total += _from_bits(word, BF16)
         x = word.to(tl.int32)
         here = (x > 0) & (x <= ONE) & (x > ONE - BINS)
-        hist += tl.histogram(tl.where(here, ONE - x, 0), BINS, mask=here)
+        if BINS == 4096:
+            hist += tl.histogram((ONE - x) & (BINS - 1), BINS, mask=here)
+        else:
+            hist += tl.histogram(tl.where(here, ONE - x, 0), BINS, mask=here)
     at = row * tl.num_programs(1) + part
     tl.store(hists + at * BINS + tl.arange(0, BINS), hist)
     tl.store(sums + at, tl.sum(total, 0))
