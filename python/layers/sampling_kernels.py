@@ -114,7 +114,11 @@ def _count_kernel(bits, stride, hists, sums, VOCAB, ONE: tl.constexpr, BF16: tl.
         word = tl.load(base + offs, offs < VOCAB, other=0)
         total += _from_bits(word, BF16)
         x = word.to(tl.int32)
-        hist += tl.histogram(ONE - x, BINS, mask=x > 0)
+        here = (x > 0) & (x <= ONE) & (x > ONE - BINS)
+        if BINS == 4096:
+            hist += tl.histogram((ONE - x) & (BINS - 1), BINS, mask=here)
+        else:
+            hist += tl.histogram(tl.where(here, ONE - x, 0), BINS, mask=here)
     at = row * tl.num_programs(1) + part
     tl.store(hists + at * BINS + tl.arange(0, BINS), hist)
     tl.store(sums + at, tl.sum(total, 0))
@@ -160,7 +164,8 @@ def _cutoff_kernel(bits, stride, hists, sums, PARTS, top_ks, top_ps, cutoff, mas
                     for start in range(0, VOCAB, BLOCK):
                         offs = start + tl.arange(0, BLOCK)
                         x = tl.load(base + offs, offs < VOCAB, other=0).to(tl.int32)
-                        hist += tl.histogram(top - x, BINS, mask=x > 0)
+                        here = (x > 0) & (x <= top) & (x > top - BINS)
+                        hist += tl.histogram(tl.where(here, top - x, 0), BINS, mask=here)
                 values = _from_bits(tl.maximum(top - bins, 0), BF16)
                 masses = hist.to(tl.float32) * values
                 counts = count + tl.cumsum(hist, 0)

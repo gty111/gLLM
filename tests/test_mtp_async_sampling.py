@@ -629,6 +629,28 @@ def test_scaled_softmax_rounds_only_the_probabilities(monkeypatch, library, dtyp
 
 
 @cuda
+@pytest.mark.parametrize("dtype, depth", [(torch.bfloat16, 32), (torch.float16, 4)])
+@pytest.mark.parametrize("rows", [1, kernels._SPLIT_ROWS + 1])
+@pytest.mark.parametrize("draw_token", [False, True])
+def test_histogram_pass_excludes_smaller_probabilities(dtype, depth, rows, draw_token):
+    # The two smallest probabilities are 4096 bit patterns below 1.0. Counting
+    # them in bin zero invents a probability of 1.0 instead of selecting token 1.
+    tail = 2.0 ** -depth
+    row = [tail] + [2.0 ** -i for i in range(1, depth + 1)]
+    probs = torch.tensor(row, dtype=dtype, device="cuda").repeat(rows, 1)
+    ks = torch.ones(rows, dtype=torch.int32, device="cuda")
+    ps = torch.ones(rows, device="cuda")
+    if draw_token:
+        seeds = torch.arange(rows, dtype=torch.int64, device="cuda")
+        cutoff, mass, tokens = cutoff_mass_draw(probs, ks, ps, seeds)
+        assert torch.equal(tokens, torch.ones_like(tokens))
+    else:
+        cutoff, mass = cutoff_mass(probs, ks, ps)
+    assert torch.equal(cutoff, torch.full_like(cutoff, .5))
+    assert torch.equal(mass, torch.full_like(mass, .5))
+
+
+@cuda
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("shape", ["flat", "peaked", "one", "equal"])
 def test_cutoff_and_mass_match_sorting(dtype, shape):
