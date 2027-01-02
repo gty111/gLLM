@@ -19,7 +19,7 @@ from gllm.runtime.cache_segments import Segment
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.memory_manager import MemoryManager
 from gllm.workers import worker as worker_module
-from gllm.workers.pd_worker import PDWorker, build_pd_worker, compatibility_id
+from gllm.workers.pd_worker import PDWorker, _build_pd_worker, build_pd_worker, compatibility_id
 from pd_process import FakeAgent, decode_peer, fake_nixl
 from staged_steps import arena_for
 
@@ -373,3 +373,44 @@ def test_offline_config_guard(invalid):
     options.update(invalid)
     with pytest.raises(ValueError, match="offline PD"):
         build_pd_worker(EngineConfig("checkpoint", **options), lambda data: None)
+
+
+def test_fixed_kv_rejects_sleep_mode():
+    config = EngineConfig("checkpoint", enable_prefix_caching=False, speculative_backend="none", sleep_mode=True)
+    with pytest.raises(ValueError, match="sleep_mode"):
+        _build_pd_worker(config, lambda data: None, fixed_kv_cache=True)
+
+
+@pytest.mark.parametrize("sleep,devices,env,fixed", [
+    (None, [], {}, False),
+    (True, [], {"UCX_TLS": "tcp,sm,cuda_copy,cuda_ipc"}, False),
+    (False, [], {}, True),
+    (False, ["mlx5_0"], {}, False),
+    (False, FileNotFoundError(), {}, False),
+    (False, PermissionError(), {}, False),
+    (False, PermissionError(), {"UCX_TLS": "tcp,sm,cuda_copy,cuda_ipc"}, False),
+    (False, [], {"UCX_TLS": ""}, False),
+    (False, [], {"UCX_TLS": "tcp,sm,cuda_copy"}, False),
+    (False, [], {"UCX_TLS": "sm,tcp,cuda_ipc,cuda_copy"}, True),
+    (False, ["mlx5_0"], {"UCX_TLS": "tcp,sm,cuda_copy,cuda_ipc"}, False),
+    (False, [], {"UCX_TLS": "rc,cuda_copy,cuda_ipc"}, False),
+    (False, [], {"UCX_TLS": "^rc"}, False),
+    (False, [], {"UCX_NET_DEVICES": "all"}, False),
+    (False, [], {"PYTORCH_ALLOC_CONF": "expandable_segments:True"}, False),
+    (False, [], {"PYTORCH_CUDA_ALLOC_CONF": "backend:cudaMallocAsync"}, False),
+    (False, [], {"PYTORCH_NO_CUDA_MEMORY_CACHING": "1"}, False),
+])
+def test_pd_cache_selection(monkeypatch, sleep, devices, env, fixed):
+    from gllm.workers import pd_worker
+
+    def listdir(path):
+        assert path == "/sys/class/infiniband"
+        if isinstance(devices, OSError):
+            raise devices
+        return devices
+
+    options = {} if sleep is None else {"sleep_mode": sleep}
+    config = EngineConfig("checkpoint", enable_prefix_caching=False, speculative_backend="none", **options)
+    monkeypatch.setattr(pd_worker, "os", SimpleNamespace(environ=env, listdir=listdir))
+    monkeypatch.setattr(pd_worker, "_build_pd_worker", lambda config, emit, *, fixed_kv_cache: fixed_kv_cache)
+    assert build_pd_worker(config, lambda data: None) is fixed

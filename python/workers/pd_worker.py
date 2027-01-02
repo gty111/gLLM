@@ -13,6 +13,7 @@ from typing import Callable, Optional
 from uuid import uuid4
 
 import torch
+from logger import logger
 
 from gllm._worker import Handoff, KvTransfer, Links
 from gllm.distributed.parallel_state import get_world_size, is_dp_attn
@@ -136,12 +137,41 @@ class PDWorker(Worker):
         return committed
 
 
+def _choose_fixed_cache(config) -> tuple[bool, str]:
+    """Prefer CUDA IPC only when no RDMA device is visible before graph capture."""
+    if config.sleep_mode:
+        return False, "sleep mode enabled"
+    if any(key in os.environ for key in (
+        "UCX_NET_DEVICES", "PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF",
+        "PYTORCH_NO_CUDA_MEMORY_CACHING",
+    )):
+        return False, "custom device or allocator settings"
+    tls = os.environ.get("UCX_TLS")
+    if tls is not None and sorted(tls.split(",")) != ["cuda_copy", "cuda_ipc", "sm", "tcp"]:
+        return False, "custom UCX transports"
+    # A missing or inaccessible sysfs directory gives no evidence about RDMA.
+    try:
+        if os.listdir("/sys/class/infiniband"):
+            return False, "RDMA device visible"
+    except OSError:
+        return False, "RDMA visibility unknown"
+    return True, "no visible RDMA device"
+
+
 def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
     """Initialize one offline worker in a process with one visible GPU.
 
     Call on each side before starting the handoff timeout. The caller owns
     process lifetime and collects the encoded output messages via ``emit``.
     """
+    fixed, reason = _choose_fixed_cache(config)
+    logger.info("Offline PD KV cache: %s (%s)", "fixed CUDA" if fixed else "VMM", reason)
+    return _build_pd_worker(config, emit, fixed_kv_cache=fixed)
+
+
+def _build_pd_worker(config, emit: Callable[[bytes], None], *, fixed_kv_cache: bool) -> PDWorker:
+    if fixed_kv_cache and config.sleep_mode:
+        raise ValueError("A fixed KV cache requires sleep_mode=False")
     if config.load_format != "auto":
         raise ValueError("offline PD requires checkpoint weights, not dummy loading")
     if (config.tp_size, config.pp_size, config.dp_size) != (1, 1, 1) or (
@@ -155,6 +185,9 @@ def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
 
     from gllm.runtime.overlap_runner import OverlapModelRunner
 
-    worker = PDWorker(config, OverlapModelRunner(config), emit)
+    runner = OverlapModelRunner(config, fixed_kv_cache=fixed_kv_cache)
+    if fixed_kv_cache and runner.use_mm:
+        raise ValueError("A fixed KV cache requires a text-only model")
+    worker = PDWorker(config, runner, emit)
     worker.init()
     return worker
