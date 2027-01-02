@@ -25,7 +25,7 @@ class RowField(IntEnum):
     PAGES = 4         # valid entries of that row (the block table is zero past it)
     X1 = 5            # speculative rows: first query token (verify column 0 / draft input)
     DELTA = 6         # speculative rows: mrope position delta
-    NUM_ACCEPTED = 7  # speculative rows: SSM resume column
+    NUM_ACCEPTED = 7  # verify rows: tokens kept of the request's last window
 
 
 ROW_W = len(RowField)

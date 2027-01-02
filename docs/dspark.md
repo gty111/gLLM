@@ -13,13 +13,10 @@ handling as MTP.
 gllm-frontend --model-path Qwen/Qwen3.8-27B -- \
     --speculative-backend dspark \
     --dspark-model-path /path/to/Qwen3.8-27B-DSpark \
-    [--speculative-num-draft-tokens K]   # 1..7, default 7
+    [--speculative-num-draft-tokens K]   # at most the checkpoint's block, the default
 ```
 
-* One GPU per replica for now (TP = PP = 1): the draft reads the target's
-  hidden taps on the same device. `--dp` replicas speculate independently.
-* Attention backend `fa3`, `flashinfer` (default) or `fa4`, chosen
-  explicitly; a startup fallback to another backend is an error.
+* Works with `--tp`, `--pp` and `--dp`; `--pp` needs CUDA graphs, as MTP does.
 * Greedy and sampled requests both speculate. Sampled requests draw each
   draft from the request's temperature/top-k/top-p distribution and are
   verified with lossless rejection sampling, as with MTP. Batches with
@@ -34,7 +31,8 @@ gllm-frontend --model-path Qwen/Qwen3.8-27B -- \
   batches, plain decode and verify; inside the verify CUDA graph too). The target backbone writes the hidden states of the draft's tap
   layers to a persistent buffer during every forward
   (`Qwen3_5Model.set_hidden_tap_sink`); the draft projects them into K/V for
-  the same positions and slots. Verify windows are written whole: rows past
+  the same slots, at positions that count tokens (its rotary embedding is
+  one-dimensional). Verify windows are written whole: rows past
   the accepted prefix are overwritten by the next window before any draft
   attention can read them.
 * **`propose`** produces `k` drafts after each request's uncached last token
@@ -45,6 +43,12 @@ gllm-frontend --model-path Qwen/Qwen3.8-27B -- \
   step fills from the predecessor's device state, so drafting never touches
   the host. One CUDA graph is captured per verify bucket for greedy drafts
   and one for sampled drafts, whatever their sampling settings.
+
+The projection of the taps is linear, so each rank projects what it holds and
+the results are added up. Under TP the ranks reduce one hidden-sized tensor
+per token instead of every tap. Across pipeline stages each stage adds its own
+taps' projection to the sum it received and passes it on with the activations;
+the draft model itself is on the last stage, which drafts ahead as with MTP.
 
 The draft's K/V are extra layers of the target KV segment (the draft's
 8 x 128 heads have the target's 4 x 256 bytes per token per layer), sharing
@@ -86,9 +90,19 @@ speedup keeps growing while concurrency-16 throughput holds, whereas MTP's
 speedup flattens at `k = 5` and its concurrency-16 throughput drops at
 `k = 7` (the verify window grows with `k`).
 
+## Checkpoints
+
+`models/dspark.py` covers draft models made of Qwen3-style layers and a
+vanilla Markov head, in the config layouts of SpecForge
+(`RadixArk/Qwen3.8-27B-DSpark`) and speculators
+(`RedHatAI/Qwen3.8-27B-speculator.dspark-preview`), with full or sliding-window
+attention. Nothing in it depends on the target.
+
 ## Limitations
 
-* TP = PP = 1.
-* Only the Qwen3.8 DSpark checkpoint layout is supported
-  (`models/qwen38_dspark.py`). `models/deepseek_v4_dspark.py` is modeled but
-  not wired to the runtime.
+* The target is a Qwen3.5-architecture model (Qwen3.5, Qwen3.8), the only one
+  that exports its hidden states, and its K/V must take as many bytes per token
+  and layer as the draft's.
+* The draft shares the target's vocabulary, embedding and LM head, and proposes
+  from the anchor (`sample_from_anchor`).
+* Batches with logprobs requests decode without speculation, as with MTP.

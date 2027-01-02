@@ -10,7 +10,8 @@ it does not raise throughput.
 
 ## Requirements
 
-- NIXL, and two GPUs. `UCX_TLS=rc,cuda_copy,cuda_ipc` is the tested transport.
+- NIXL and two GPUs. Leave `UCX_TLS` unset for default UCX transport selection.
+  On RDMA systems, the tested `UCX_TLS=rc,cuda_copy,cuda_ipc` keeps VMM.
 - One GPU visible to each process (`tp_size = pp_size = dp_size = 1`).
 - `enable_prefix_caching=False`, `speculative_backend="none"`, and real weights
   (`load_format="auto"`).
@@ -52,27 +53,29 @@ result = worker.decode(Handoff(target, timeout=30))
 `tests/test_pd_handoff_cuda.py` is a complete example, including process
 supervision.
 
-## Fixed decode cache
+## Cache allocation
 
-To receive KV directly into a regular CUDA allocation on D, replace the
-worker construction in the decode process with:
+The example above keeps the growable VMM arena because sleep mode defaults
+to on. For offline workers that do not need sleep, pass `sleep_mode=False`
+to `EngineConfig` on both sides to allow a fixed CUDA cache for CUDA IPC.
 
-```python
-config = EngineConfig(model_path=path, enable_prefix_caching=False,
-                      speculative_backend="none", model_max_length=8192,
-                      sleep_mode=False, disable_cuda_graph=True)
-worker = build_pd_worker(config, emit, fixed_decode_cache=True)
-```
+Each worker independently selects fixed CUDA only when all of these hold:
 
-Use it only when UCX is slow at writing into the default VMM allocation, which
-it cannot always map over CUDA IPC. Where those writes are already fast, the
-fixed cache can be slower, so measure both on your machines.
+- Sleep mode is off and `/sys/class/infiniband` is readable and empty.
+- `UCX_TLS` is unset or lists exactly `tcp,sm,cuda_copy,cuda_ipc` in any order.
+- `UCX_NET_DEVICES`, `PYTORCH_ALLOC_CONF`, `PYTORCH_CUDA_ALLOC_CONF` and
+  `PYTORCH_NO_CUDA_MEMORY_CACHING` are unset.
 
-The worker reserves space for one full context plus the dummy page, or more
-if warmup needs it. The allocation stays fixed and must leave enough memory
-for the measured forward peak. KV pages are still allocated and released per
-request. This mode requires eager execution and cannot run prefill or sleep.
-Leave P unchanged. Both workers use automatic sizing by default.
+Otherwise the worker keeps VMM. Device visibility is a heuristic for RDMA
+availability. Check the startup log for the chosen allocation and reason.
+Workers may use different allocations and page counts with compatible layouts.
+
+For fixed CUDA, the worker profiles a temporary cache, releases it and
+allocates the final cache before graph capture. It reserves runtime headroom
+plus an estimate for startup and graph recording per layer and bucket.
+Piecewise graphs also reserve workspace based on the largest prefill bucket.
+Startup fails if a full context cannot fit or measured runtime headroom is
+insufficient after capture. The worker does not switch allocations on failure.
 
 ## Outcomes
 

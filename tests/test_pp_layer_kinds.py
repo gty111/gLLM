@@ -6,6 +6,7 @@ import pytest
 from torch import nn
 
 from gllm.distributed import parallel_state
+from gllm.models.settings import ModelSettings
 from gllm.models import deepseek_v2, qwen2, qwen2_moe, qwen3_moe
 
 pytestmark = pytest.mark.core
@@ -33,7 +34,7 @@ def _stages(monkeypatch, model_type, config, pp_size):
     kinds = []
     for rank in range(pp_size):
         monkeypatch.setattr(parallel_state, "_PP_RANK", rank)
-        layers = model_type(config).layers
+        layers = model_type(config, ModelSettings()).layers
         kinds.append([(type(l.mlp) is _Sparse, parallel_state.get_cache_id(l.self_attn.args[0], LAYERS)) for l in layers])
     return kinds
 

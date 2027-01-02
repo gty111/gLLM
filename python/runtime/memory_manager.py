@@ -1,3 +1,4 @@
+import gc
 from math import lcm
 from typing import Dict, Optional
 
@@ -22,6 +23,18 @@ from gllm.utils import get_dtype_bytes
 _DSA_FP8_TILE = 128
 
 
+def fixed_cache_reserve(peak: int, growth: int, layers: int, decode_buckets: int,
+                        piecewise_sizes: list[int], max_tokens: int) -> int:
+    """Estimate startup and graph memory beyond the eager runtime headroom."""
+    buckets = decode_buckets + len(piecewise_sizes)
+    # Runtime headroom already covers peak prefill. Only piecewise graphs
+    # capture prefill shapes in the shared graph pool.
+    workspace = 64 << 20
+    if piecewise_sizes:
+        workspace = max(workspace, growth, 2 * peak * max(piecewise_sizes) // max_tokens)
+    return workspace + (256 << 10) * layers * buckets
+
+
 class MemoryManager:
     # Set per instance in ``__init__``; the class default keeps managers built
     # without it (tests use ``__new__``) on the unpadded layout.
@@ -29,6 +42,8 @@ class MemoryManager:
     # The page every padding row reads and writes; reserved by :meth:`init`.
     # Forwards before it (the startup memory profile) have no KV cache.
     dummy_page: Optional[int] = None
+    # The padding recurrent-state slots: block 0, and a window if any.
+    dummy_state: tuple = ()
     # Bytes of device memory the engine leaves to others: the share of the
     # free memory before the weights loaded beyond ``gpu_memory_util``.
     keep_free: int = 0
@@ -106,8 +121,8 @@ class MemoryManager:
         self.ssm_cache_config = ssm_cache_config
         self.dsv4_state_cache_config = dsv4_state_cache_config
         self.dsv4_kv_cache_config = dsv4_kv_cache_config
-        # Draft-chain length (speculative_num_draft_tokens); a running seq borrows up to this many
-        # transient checkpoint blocks during an MTP verify step (0 = MTP off).
+        # Draft-chain length (0 = no speculation). With recurrent state, a
+        # running request then holds a window slot beside its state block.
         self.speculative_num_draft_tokens = speculative_num_draft_tokens
         # Recurrent-state prefix-cache granularity, in TOKENS; the engine
         # core takes it in whole pages (``ssm_snapshot_stride``).
@@ -135,32 +150,31 @@ class MemoryManager:
             or self.dsv4_state_cache_config is not None
         )
 
-    def init(self, *, warmup_kv_pages: int = 1, fixed_context: Optional[int] = None):
-        """Bind cache views before warmup. Only offline decode fixes the capacity up front."""
+    def init(self, *, warmup_kv_pages: int = 1, fixed_slots: Optional[int] = None):
+        """Bind the cache views. Only the VMM arena can grow after capture."""
+        if fixed_slots is not None and (
+            self.use_recurrent_state or self.use_mla or self.index_head_dim
+            or self.dsv4_kv_cache_config is not None
+        ):
+            raise ValueError("A fixed KV cache requires plain GQA")
         layouts = self._cache_layouts()
         grid = self._page_grid(layouts)
         kv_slot_bytes = grid.slot_bytes("kv_cache")
-        warmup_slots = grid.warmup_slots(warmup_kv_pages, self.states_per_request)
-        self.fixed_cache = fixed_context is not None
-        if fixed_context is not None:
-            if (fixed_context <= 0 or self.use_recurrent_state or self.use_mla or self.index_head_dim
-                    or self.dsv4_kv_cache_config is not None):
-                raise ValueError("A fixed KV cache requires a positive context and plain GQA")
-            # One request plus the dummy page. Warmup already counts the dummy.
-            slots = max(warmup_slots, 1 + (fixed_context + self.page_size - 1) // self.page_size)
-            committed_bytes = slots * kv_slot_bytes
-            # Even a zero-growth profile needs at least 1 GiB of runtime headroom.
-            if committed_bytes + (1 << 30) > self.usable_free():
-                raise RuntimeError(
-                    f"Not enough GPU memory for {slots} fixed KV pages ({committed_bytes} bytes) "
-                    "and runtime headroom. Reduce --model-max-length or raise --gpu-memory-util."
-                )
+        self.fixed_cache = fixed_slots is not None
+        if fixed_slots is not None:
+            committed_bytes = fixed_slots * kv_slot_bytes
+            if (fixed_slots < grid.warmup_slots(warmup_kv_pages)
+                    or committed_bytes + (1 << 30) > self.usable_free()):
+                raise RuntimeError("Insufficient memory for fixed KV warmup and runtime headroom")
             backing = torch.empty(committed_bytes, dtype=torch.uint8, device="cuda")
         else:
             allocator = SleepAllocator.get()
             budget = self.usable_free() // allocator.granularity * allocator.granularity
             num_kv_slots = self._common_slots(budget // kv_slot_bytes)
-            warmup_slots = self._common_slots(warmup_slots, reduce=max)
+            # Piecewise capture borrows one request's states and releases them.
+            warmup_slots = self._common_slots(
+                grid.warmup_slots(warmup_kv_pages), reduce=max
+            )
             if warmup_slots > num_kv_slots:
                 raise RuntimeError("Not enough GPU memory to warm up the cache arena")
             committed_bytes = warmup_slots * kv_slot_bytes
@@ -191,25 +205,12 @@ class MemoryManager:
             cfg = self.ssm_cache_config
             state_cache = caches["ssm_state"]
             snapshot_cache = caches["ssm_snapshot"]
-            per_seq_blocks = self.states_per_request
-            # Slot 0 is the graph-padding state and is never allocatable. This
-            # checks viability only; it does not reserve a separate SSM pool.
-            usable_ssm_slots = max(0, state_cache.num_slots - 1)
-            if usable_ssm_slots < per_seq_blocks:
-                need = (per_seq_blocks + 1) * state_cache.slot_bytes
-                raise RuntimeError(
-                    f"cache arena needs >= {need / (1 << 30):.1f} GB to run "
-                    f"one request with MTP k={self.speculative_num_draft_tokens}, but its total budget "
-                    f"is {committed_bytes / (1 << 30):.1f} GB. Raise "
-                    "--gpu-memory-util or --tp."
-                )
             self.ssm_segment = SSMSegment(
                 cfg,
                 state_cache=state_cache,
                 snapshot_cache=snapshot_cache,
+                window_cache=caches.get("ssm_window"),
             )
-        else:
-            usable_ssm_slots = None
 
         if self.dsv4_state_cache_config is not None:
             state_cache = caches["dsv4_state"]
@@ -229,9 +230,10 @@ class MemoryManager:
         else:
             usable_dsv4_slots = None
 
-        # The engine core allocates every other page; this one backs rows no
+        # The engine core allocates every other slot; these back rows no
         # request owns (warmup, graph capture, padding).
         self.dummy_page = grid.dummy_page
+        self.dummy_state = tuple(grid.dummy_state)
 
         logger.info(
             "%s cache arena: %.2f GiB, physical page %.2f KB; registered caches: "
@@ -245,11 +247,12 @@ class MemoryManager:
             kv_slot_bytes / (1024 * self.page_size),
             self.kv_bank_summary(layouts["kv_cache"]),
         )
-        if usable_ssm_slots is not None:
+        if self.ssm_segment is not None:
             logger.info(
-                "Shared SSM capacity: %d slots, MTP state demand=%d slots/request",
-                usable_ssm_slots,
-                self.states_per_request,
+                "Recurrent state of a running request: %.1f MB (%s)",
+                self.state_bytes_per_request / 1e6,
+                ", ".join(f"{name} {layouts[name].entry_bytes / 1e6:.1f} MB"
+                          for name in ("ssm_state", "ssm_window") if name in layouts),
             )
         if usable_dsv4_slots is not None:
             logger.info(
@@ -307,28 +310,59 @@ class MemoryManager:
         dist.all_gather_object(gathered, local)
         return reduce(gathered)
 
-    def finalize_auto_capacity(self, transient_peak: int, reserve_growth: int) -> None:
-        """Check runtime headroom and grow only the automatically sized arena."""
-        arena = self.cache_arena
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        free_mem = self.usable_free()
-        initial_bytes = arena.mapped.numel()
-        kv_slot_bytes = arena.grid.slot_bytes("kv_cache")
-        # ``reserve_growth`` is the allocator's footprint for the peak forward,
-        # fragmentation included; the margin on the live peak covers the
-        # fragmentation other batch shapes may add.
-        headroom = max(
+    @staticmethod
+    def _runtime_headroom(transient_peak: int, reserve_growth: int) -> int:
+        # Allocator growth includes fragmentation. Leave a margin on the live
+        # peak for the fragmentation other batch shapes may add.
+        return max(
             reserve_growth + (1 << 30),
             transient_peak + max(1 << 30, 3 * transient_peak // 4),
         )
+
+    def size_fixed_cache(self, max_length: int, transient_peak: int, reserve_growth: int,
+                         *, decode_buckets: int, piecewise_sizes: list[int], max_tokens: int) -> None:
+        """Replace the temporary GQA cache before any graph records its address."""
+        if not self.fixed_cache:
+            raise RuntimeError("Cannot replace a VMM arena with a fixed KV cache")
+        slot_bytes = self.cache_arena.grid.slot_bytes("kv_cache")
+        minimum = max(self.num_pages, 1 + (max_length + self.page_size - 1) // self.page_size)
+        torch.cuda.synchronize()
+        self.segment = None
+        self.cache_arena = None
+        gc.collect()  # RegisteredCache points back to its arena.
+        torch.cuda.empty_cache()
+
+        headroom = self._runtime_headroom(transient_peak, reserve_growth)
+        extra = fixed_cache_reserve(transient_peak, reserve_growth, self.num_layers,
+                                    decode_buckets, piecewise_sizes, max_tokens)
+        # Allow for rounding of the single CUDA allocation.
+        budget = self.usable_free() - headroom - extra - (32 << 20)
+        slots = budget // slot_bytes
+        if slots < minimum:
+            raise RuntimeError(
+                f"Fixed KV cache needs {minimum} slots ({minimum * slot_bytes} bytes), "
+                f"budget after reserves is {budget} bytes. Raise --gpu-memory-util "
+                "or reduce --model-max-length."
+            )
+        self.init(fixed_slots=slots)
+        if self.usable_free() < headroom + extra:
+            raise RuntimeError("Fixed KV allocation left insufficient memory for warmup")
+
+    def finalize_auto_capacity(self, transient_peak: int, reserve_growth: int) -> None:
+        """Verify runtime headroom and grow only the VMM arena."""
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        free_mem = self.usable_free()
+        headroom = self._runtime_headroom(transient_peak, reserve_growth)
         if self.fixed_cache:
-            # The entire fixed allocation is already excluded from free_mem.
             if free_mem < headroom:
                 raise RuntimeError("Not enough GPU memory to retain the measured runtime headroom")
             return
 
+        arena = self.cache_arena
         allocator = SleepAllocator.get()
+        initial_bytes = arena.mapped.numel()
+        kv_slot_bytes = arena.grid.slot_bytes("kv_cache")
         # Allow for driver allocation granularity at the end of the mapping.
         candidate_slots = 0
         if free_mem >= headroom:
@@ -357,13 +391,12 @@ class MemoryManager:
         """Check the final single-request capacity before admitting requests.
 
         The shared arena's advertised KV and recurrent capacities overlap, so
-        this counts the pages left beside one request's working states and
+        this counts the pages left beside one request's recurrent state and
         the padding slots. Prefix snapshots are evictable and need no
         permanent reservation.
         """
         lookahead = mtp_lookahead
-        state_count = self.states_per_request
-        kv_pages = self.cache_arena.grid.request_kv_pages(state_count)
+        kv_pages = self.cache_arena.grid.request_kv_pages()
         if kv_pages is None:
             raise RuntimeError(
                 "Cache arena cannot hold the recurrent working states "
@@ -374,8 +407,8 @@ class MemoryManager:
 
         logger.info(
             "Single-request cache capacity: %d tokens (%d KV pages after "
-            "%d working states and dummy reservations, lookahead=%d)",
-            max_length, kv_pages, state_count, lookahead,
+            "recurrent state and dummy reservations, lookahead=%d)",
+            max_length, kv_pages, lookahead,
         )
         if model_max_length > max_length:
             raise RuntimeError(
@@ -387,12 +420,13 @@ class MemoryManager:
         return max_length
 
     @property
-    def states_per_request(self) -> int:
-        """Working recurrent states of a running request: the rolling one and
-        a checkpoint per draft token; 0 for a model without any."""
-        if self.ssm_cache_config is not None:
-            return 1 + self.speculative_num_draft_tokens
-        return 1 if self.dsv4_state_cache_config is not None else 0
+    def state_bytes_per_request(self) -> int:
+        """Recurrent state of a running request: its state block, and its
+        window with speculative decoding."""
+        layouts = [self._ssm_cache_layout("ssm_state")]
+        if self.speculative_num_draft_tokens:
+            layouts.append(self._ssm_window_layout())
+        return sum(layout.entry_bytes for layout in layouts)
 
     def usable_free(self) -> int:
         """Free device memory the engine may still take."""
@@ -401,14 +435,13 @@ class MemoryManager:
     def max_recurrent_requests(self, budget_bytes: int) -> Optional[int]:
         """Most running requests whose recurrent state fits in ``budget_bytes``.
 
-        Each running request holds ``1 + k`` state slots of the shared arena,
-        so this bounds concurrency before the arena is sized. ``None`` when the
+        They share the arena with the KV cache, so this bounds concurrency
+        before the arena is sized. ``None`` when the
         model keeps no recurrent state.
         """
         if self.ssm_cache_config is None:
             return None
-        slot = self._ssm_cache_layout("ssm_state").entry_bytes
-        return budget_bytes // (self.states_per_request * slot)
+        return budget_bytes // self.state_bytes_per_request
 
     def _cache_layouts(self) -> Dict[str, CacheLayout]:
         """Declare all arena groups before choosing a physical page size."""
@@ -418,6 +451,8 @@ class MemoryManager:
                 self._ssm_cache_layout("ssm_state"),
                 self._ssm_cache_layout("ssm_snapshot"),
             ))
+            if self.speculative_num_draft_tokens:
+                layouts.append(self._ssm_window_layout())
         if self.dsv4_state_cache_config is not None:
             layouts.append(self._dsv4_state_cache_layout())
         return {layout.name: layout for layout in layouts}
@@ -571,6 +606,11 @@ class MemoryManager:
                 CacheTensorLayout(auxiliary_name, cfg.auxiliary_dtypes.get(auxiliary_name, cfg.conv_state_dtype), shape)
             )
         return CacheLayout(name, tuple(tensors))
+
+    def _ssm_window_layout(self) -> CacheLayout:
+        tensors = self.ssm_cache_config.window_tensors(1 + self.speculative_num_draft_tokens)
+        return CacheLayout("ssm_window", tuple(
+            CacheTensorLayout(name, dtype, shape) for name, (dtype, shape) in tensors.items()))
 
     def _dsv4_state_cache_layout(self) -> CacheLayout:
         cfg = self.dsv4_state_cache_config

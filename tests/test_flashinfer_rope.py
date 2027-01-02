@@ -1,5 +1,6 @@
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 
 pytestmark = pytest.mark.skipif(
@@ -71,112 +72,76 @@ def test_partial_neox_rope_single_cat_is_bitwise_exact():
     assert torch.equal(actual, reference)
 
 
+def _axes(section, interleaved):
+    if not interleaved:
+        return [axis for axis, size in enumerate(section) for _ in range(size)]
+    return [i % 3 if i < 3 * section[i % 3] else 0 for i in range(sum(section))]
+
+
+class _Ops(TorchDispatchMode):
+    """Names of the PyTorch operators run inside the block."""
+
+    def __init__(self):
+        super().__init__()
+        self.names = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.names.append(func.overloadpacket.__name__)
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("text", [False, True])
+@pytest.mark.parametrize(
+    "dim, rotary_dim, section, interleaved",
+    [(256, 64, [11, 11, 10], True), (128, 128, [24, 20, 20], True),
+     (128, 128, [16, 24, 24], False), (96, 96, [12, 18, 18], False)],
+)
+@pytest.mark.parametrize("rows", [1, 128])
 @torch.inference_mode()
-def _build_interleaved_rope():
-    from gllm.layers.rotary_embedding import MRotaryEmbedding
-
-    return MRotaryEmbedding(
-        head_size=256,
-        rotary_dim=64,
-        max_position_embeddings=512,
-        base=10_000,
-        is_neox_style=True,
-        mrope_section=[11, 11, 10],
-        mrope_interleaved=True,
-    )
-
-
-def apply_interleaved_rope(x: torch.Tensor, mrope_section: list[int]) -> torch.Tensor:
-    """Interleave the per-axis (T/H/W) cos/sin halves into the layout expected
-    by interleaved MRoPE.
-
-    Input  ``x``: ``(3, num_tokens, half_rotary_dim)`` — dim 0 is T/H/W.
-    Output      ``(num_tokens, half_rotary_dim)`` where pair ``3*k`` comes
-                from T, ``3*k+1`` from H, ``3*k+2`` from W, padded with T
-                once a section is exhausted.
-    """
-    x_t = x[0].clone()
-    x_t[..., 1 : mrope_section[1] * 3 : 3] = x[1, ..., 1 : mrope_section[1] * 3 : 3]
-    x_t[..., 2 : mrope_section[2] * 3 : 3] = x[2, ..., 2 : mrope_section[2] * 3 : 3]
-    return x_t
-
-
-@torch.inference_mode()
-def test_interleaved_mrope_combined_gather_is_bitwise_exact():
-    """The one-shot axis gather must equal the clone-and-patch reference."""
-    torch.manual_seed(43)
-    rope = _build_interleaved_rope()
-    positions = torch.randint(0, 512, (3, 128), device="cuda")
-
-    cache = rope.cos_sin_cache[positions]
-    cos, sin = cache.chunk(2, dim=-1)
-    expected_cos = apply_interleaved_rope(cos, rope.mrope_section)
-    expected_sin = apply_interleaved_rope(sin, rope.mrope_section)
-
-    axis = rope.interleaved_axis.view(1, -1, 1).expand(128, -1, 1)
-    combined = cache.permute(1, 2, 0).gather(2, axis).squeeze(2)
-    actual_cos, actual_sin = combined.chunk(2, dim=-1)
-
-    assert torch.equal(actual_cos, expected_cos)
-    assert torch.equal(actual_sin, expected_sin)
-
-
-@torch.inference_mode()
-def test_interleaved_mrope_rotates_in_place_without_losing_accuracy():
-    """The in-place kernel replaced a gather + elementwise + ``cat`` tail.
-
-    It is NOT bitwise-equal to that tail: the kernel keeps the fp32 cosine and
-    sine from the cache and rounds once, while the PyTorch path rounded them to
-    bf16 first.  So assert what actually matters -- the result stays within one
-    bf16 ULP of an fp32 reference, and is no further from it than the path it
-    replaced -- plus that the untouched dims and the input buffers are handled
-    as the in-place contract requires.
-    """
-    from gllm.layers.rotary_embedding import apply_rotary_emb_dispatch
+def test_mrope_rotates_in_place_with_one_kernel(rows, dim, rotary_dim, section, interleaved, text):
+    from gllm.layers.rotary_embedding import MRotaryEmbedding, apply_rotary_emb
 
     torch.manual_seed(43)
-    rope = _build_interleaved_rope()
-    positions = torch.randint(0, 512, (3, 128), device="cuda")
-    query = torch.randn(128, 24 * 256, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(128, 4 * 256, device="cuda", dtype=torch.bfloat16)
-    query_in, key_in = query.clone(), key.clone()
+    rope = MRotaryEmbedding(dim, rotary_dim, 512, 10_000, True, section, interleaved)
+    # The runner passes a slice of a wider buffer.
+    buffer = torch.randint(0, 2048, (3, 200), device="cuda")
+    positions = buffer[0, :rows] if text else buffer[:, :rows]
+    axes = torch.tensor(_axes(section, interleaved), device="cuda")
+    assert torch.equal(rope.pair_axes.long(), axes)
 
-    cache = rope.cos_sin_cache[positions]
-    cos, sin = cache.chunk(2, dim=-1)
-    cos = apply_interleaved_rope(cos, rope.mrope_section)
-    sin = apply_interleaved_rope(sin, rope.mrope_section)
+    per_axis = positions.expand(3, -1) if text else positions
+    row = per_axis[axes].T  # [rows, pairs]
+    pair = torch.arange(rotary_dim // 2, device="cuda")
+    cos = rope.cos_sin_cache[row, pair][:, None]
+    sin = rope.cos_sin_cache[row, pair + rotary_dim // 2][:, None]
 
-    # fp32 reference, rounded once at the end.
-    ref_q = apply_rotary_emb_dispatch(
-        query_in.float().view(128, 24, 256), cos, sin, True
-    ).reshape_as(query)
-    ref_k = apply_rotary_emb_dispatch(
-        key_in.float().view(128, 4, 256), cos, sin, True
-    ).reshape_as(key)
-    # The bf16 path this change replaced.
-    old_q = apply_rotary_emb_dispatch(
-        query_in.view(128, 24, 256), cos, sin, True
-    ).reshape_as(query)
-    old_k = apply_rotary_emb_dispatch(
-        key_in.view(128, 4, 256), cos, sin, True
-    ).reshape_as(key)
+    inputs = [torch.randn(rows, h * dim, device="cuda", dtype=torch.bfloat16) for h in (24, 3)]
+    outputs = [x.clone() for x in inputs]
+    with _Ops() as ops:
+        results = rope(positions, *outputs)
+    # No lookup, gather or copy is launched ahead of the kernel.
+    assert not {"index", "gather", "clone", "copy_", "cat"} & set(ops.names), ops.names
+    for x, y, result in zip(inputs, outputs, results):
+        assert result.data_ptr() == y.data_ptr()
+        heads = x.view(rows, -1, dim)
+        # FP32 products rounded once; the last FP32 bit may move a tie.
+        expected = apply_rotary_emb(heads.float(), cos, sin).to(x.dtype)
+        actual = y.view_as(heads)
+        assert torch.equal(actual[..., rotary_dim:], heads[..., rotary_dim:])
+        assert (actual == expected).float().mean() > 0.999
+        torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-6)
 
-    actual_query, actual_key = rope(positions, query, key)
 
-    # ``triton_mrope`` rotates in place and hands back the same storage.
-    assert actual_query.data_ptr() == query.data_ptr()
-    assert actual_key.data_ptr() == key.data_ptr()
+@pytest.mark.parametrize("scaling, interleaved", [
+    ({"mrope_section": [24, 20, 20], "mrope_interleaved": True}, True),  # Qwen3-VL
+    ({"mrope_section": [16, 24, 24]}, False),  # Qwen2.5-VL
+])
+def test_attention_takes_the_mrope_layout_from_the_config(scaling, interleaved):
+    from types import SimpleNamespace
 
-    bf16_ulp = 2.0**-8
-    for actual, old, ref, x_in in (
-        (actual_query, old_q, ref_q, query_in),
-        (actual_key, old_k, ref_k, key_in),
-    ):
-        new_err = (actual.float() - ref.float()).abs()
-        old_err = (old.float() - ref.float()).abs()
-        assert new_err.max() <= 4 * bf16_ulp * ref.float().abs().max()
-        assert new_err.mean() <= old_err.mean()
-        # Dims past ``rotary_dim`` must come through untouched.
-        heads = actual.shape[-1] // 256
-        untouched = actual.view(128, heads, 256)[..., 64:]
-        assert torch.equal(untouched, x_in.view(128, heads, 256)[..., 64:])
+    from gllm.models.qwen2 import Qwen2Attention
+
+    layer = SimpleNamespace(head_dim=128, rope_theta=10_000)
+    rope = Qwen2Attention._make_rotary_emb(
+        layer, SimpleNamespace(max_position_embeddings=512), None, scaling)
+    assert rope.pair_axes.tolist() == _axes(scaling["mrope_section"], interleaved)

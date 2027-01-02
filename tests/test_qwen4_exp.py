@@ -18,7 +18,8 @@ from gllm.layers.position_learning import (
     ngram_multipliers,
     ngram_vocab_layout,
 )
-from gllm.models.qwen4_exp import _ple_verify_checkpoints, parse_text_config, validate_tp_config
+from gllm.runtime.checkpoint import open_checkpoint
+from gllm.models.qwen4_exp import _ple_store_windows, parse_text_config, validate_tp_config
 from gllm.models.weight_utils import ShardedEmbeddingLookup
 
 
@@ -89,7 +90,7 @@ def test_qwen4_moe_config_shares_the_flash_next_geometry(raw_config):
         assert getattr(released, name) == getattr(exp, name), name
     model, capabilities = MODEL_ARCH_REGISTRY["Qwen4MoeForConditionalGeneration"]
     assert model is MODEL_ARCH_REGISTRY["Qwen4ExpForConditionalGeneration"][0]
-    assert capabilities["remote_processor"] and capabilities["hybrid"] and capabilities["mm"]
+    assert capabilities["remote_processor"] and capabilities["mtp"] and capabilities["mm"]
 
 
 def test_config_rejects_other_text_models(raw_config):
@@ -312,7 +313,7 @@ def test_ple_chunk_and_decode_state_match_full_prefill(config, device, dtype):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("active_verify_rows", [0, 1, 2])
 @torch.inference_mode()
-def test_ple_verify_checkpoints_exclude_mixed_prefill(active_verify_rows):
+def test_ple_windows_exclude_mixed_prefill(active_verify_rows):
     device = torch.device("cuda")
     width, history_len, channels = 4, 6, 256
     verify_rows, prefill_tokens = 2, 8192
@@ -321,26 +322,28 @@ def test_ple_verify_checkpoints_exclude_mixed_prefill(active_verify_rows):
     history = torch.randn(3, history_len, channels, device=device, dtype=inputs.dtype)
     verify_starts = [min(row, active_verify_rows) * width for row in range(verify_rows + 1)]
     starts = torch.tensor([*verify_starts, inputs.shape[0]], device=device)
-    table = torch.tensor([[2, 4, 6, 8], [1, 3, 5, 7], [0, 0, 0, 0]], device=device)
-    state = history.new_full((9, history_len, channels), -1)
+    slots = [2, 1]
+    windows = history.new_full((3, width, history_len, channels), -1)
     input_data = SimpleNamespace(
         num_mtp_verify_rows=verify_rows,
         get_query_start_loc=lambda: starts,
-        get_ssm_block_table_2d=lambda: table,
+        get_window_rows=lambda n: SimpleNamespace(
+            num_rows=n, window=torch.tensor(slots, dtype=torch.int32, device=device)),
     )
 
     torch.cuda.synchronize(device)
     torch.cuda.reset_peak_memory_stats(device)
     baseline = torch.cuda.memory_allocated(device)
-    _ple_verify_checkpoints(input_data, state, inputs, history)
+    _ple_store_windows(input_data, windows, inputs, history)
     peak = torch.cuda.max_memory_allocated(device) - baseline
-    assert peak < 4 * 1024**2, f"verify checkpoint allocated {peak / 1024**2:.2f} MiB"
+    assert peak < 4 * 1024**2, f"verify windows allocated {peak / 1024**2:.2f} MiB"
 
-    for token, slot in enumerate(table[:verify_rows].flatten().tolist()):
+    for token in range(verify_tokens):
         row = token // width if token < active_verify_rows * width else verify_rows
         expected = torch.cat((history[row], inputs[verify_starts[row]:token + 1]))[-history_len:]
-        torch.testing.assert_close(state[slot], expected, rtol=0, atol=0)
-    assert (state[0] == -1).all()
+        torch.testing.assert_close(
+            windows[slots[token // width], token % width], expected, rtol=0, atol=0)
+    assert (windows[0] == -1).all()
 
 
 def test_ple_convolution_is_dilated_and_retains_only_its_history():
@@ -426,7 +429,7 @@ def checkpoint(tmp_path, raw_config, config):
 
 def test_ple_row_lookup_crosses_shards_and_preserves_repeated_ids(checkpoint, config):
     table = ShardedEmbeddingLookup(
-        checkpoint,
+        open_checkpoint(str(checkpoint)).files,
         [
             f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight"
             for i in range(config.split_ngram_parts)
@@ -460,7 +463,7 @@ def test_parallel_table_partition(tmp_path, monkeypatch, fp8, rank):
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(tensors, "parts.safetensors")})
     )
-    source = ShardedEmbeddingLookup(tmp_path, keys)
+    source = ShardedEmbeddingLookup(open_checkpoint(str(tmp_path)).files, keys)
     resident = source.load_parallel(device="cpu")
     ids = torch.tensor([[6, 0, 3], [4, 2, 6]])
     expected = source(ids)

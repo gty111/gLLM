@@ -17,28 +17,42 @@ from gllm.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
     parse_text_config,
 )
-from gllm.runtime.cache_segments import Segment, SSMSegment
+from gllm.runtime.cache_segments import Segment
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.runtime.model_loader import LazySafetensors
+from gllm.models.settings import ModelSettings
+from gllm.runtime.checkpoint import LazySafetensors
 from gllm._worker import Request
-from staged_steps import arena_for, commit, return_blocks, take_blocks, take_pages
+from staged_steps import (
+    arena_for, commit, install_ssm, return_state, take_blocks, take_pages, take_state,
+)
 
 
 def stage(data, seqs, *, num_mtp_verify_rows=0, snapshots=None, snapshot_ends=None,
           num_accepted=None):
     """Stage ``seqs`` on the host as the engine core would plan them: with
     the given snapshot blocks per row (capturing ``snapshot_ends``, by
-    default each row's end), and verify rows resuming from the given columns
-    (a chained step's device state)."""
+    default each row's end), and rows keeping the given numbers of tokens of
+    their windows."""
     if snapshots is not None:
         ends = ([c + len(ids) for c, ids in zip(*recorded_rows(seqs))]
                 if snapshot_ends is None else list(snapshot_ends))
         snapshots = (list(snapshots), ends)
-    data.stage_sequences(seqs, num_mtp_verify_rows=num_mtp_verify_rows, snapshots=snapshots)
-    data.copy_to_input_buffer()
     if num_accepted is not None:
-        data.ssm_num_accepted[:len(num_accepted)].copy_(
-            torch.tensor(num_accepted, dtype=torch.int32))
+        num_accepted = [*num_accepted, *[0] * (len(seqs) - len(num_accepted))]
+    data.stage_sequences(seqs, num_mtp_verify_rows=num_mtp_verify_rows, snapshots=snapshots,
+                         accepted=num_accepted)
+    data.copy_to_input_buffer()
+
+
+def state_views(segment):
+    """``(tensor, slot axis, index of its slot in a request's)`` of all of a
+    request's recurrent state."""
+    views = [(segment.conv_state, 1, 0), (segment.temporal_state, 1, 0),
+             *((t, 0, 0) for t in segment.auxiliary_states.values())]
+    if segment.window_cache is not None:
+        views += [*((t, 1, 1) for t in (segment.delta, segment.key, segment.decay, segment.conv_windows)),
+                  (segment.cursor, 0, 1), *((t, 0, 1) for t in segment.auxiliary_windows.values())]
+    return views
 
 
 def tiny_config():
@@ -131,12 +145,10 @@ def tiny_model(tmp_path, request):
     raw["text_config"].update(getattr(request, "param", {}))
     weights = write_checkpoint(tmp_path, raw)
     config = AutoConfig.from_pretrained(str(tmp_path))
-    config.checkpoint_path = str(tmp_path)
-    config.mtp_enabled = False
     original_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        model = Qwen4ExpForCausalLM(config)
+        model = Qwen4ExpForCausalLM(config, ModelSettings())
         index = {key: (str(tmp_path / "weights.safetensors"), key) for key in weights}
         lazy = LazySafetensors(index)
         with torch.no_grad():
@@ -166,10 +178,10 @@ def make_inputs(model, speculative_num_draft_tokens=0):
     manager.dsv4_kv_cache_config = manager.dsv4_state_cache_config = None
     manager.ssm_cache_config = model.ssm_cache_config
     manager.speculative_num_draft_tokens = speculative_num_draft_tokens
-    manager.requires_mrope_buffer = model.requires_mrope_buffer
+    manager.uses_mrope = model.requires_mrope_buffer
     kv_layout = manager._kv_cache_layout()
-    _, caches = arena_for(
-        [kv_layout, *map(manager._ssm_cache_layout, ("ssm_state", "ssm_snapshot"))],
+    arena, caches = arena_for(
+        list(manager._cache_layouts().values()),
         kv_layout.entry_bytes * 512, device="cuda", fill=torch.empty,
     )
     manager.segment = Segment(
@@ -181,11 +193,7 @@ def make_inputs(model, speculative_num_draft_tokens=0):
         caches["kv_cache"],
         index_head_dim=model.index_head_dim,
     )
-    manager.ssm_segment = SSMSegment(
-        model.ssm_cache_config,
-        state_cache=caches["ssm_state"],
-        snapshot_cache=caches["ssm_snapshot"],
-    )
+    install_ssm(manager, arena, caches)
     return manager, RecordedInputData(manager, max_seq_length=128, max_running_seqs=4)
 
 
@@ -194,8 +202,7 @@ def make_request(manager, seq_id, tokens):
     # The span this test stages next (the engine core keeps it in serving).
     seq.computed_token_num = 0
     seq.page_table = take_pages(manager, 4)
-    seq.state_blocks = take_blocks(manager.ssm_segment, 1)
-    seq.state_slot = seq.state_blocks[0]
+    seq.state_slots = take_state(manager.ssm_segment)
     return seq
 
 
@@ -242,7 +249,7 @@ def test_decode_graph_replays_changing_tokens_and_positions(tiny_model):
             model.logits_from_hidden(expected).argmax(-1),
         )
         for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
-            slot = seq.state_slot
+            slot = seq.state_slots[0]
             actual_state = tensor[:, slot] if index < 2 else tensor[slot]
             expected_state = saved[:, slot] if index < 2 else saved[slot]
             torch.testing.assert_close(
@@ -284,13 +291,13 @@ def test_prefix_state_restore_resumes_decoder_at_chunk_boundary(tiny_model):
     run_chunk(model, data, original, 16)
     snapshot = take_blocks(manager.ssm_segment, 1, snapshot=True)[0]
     manager.ssm_segment.copy_state(
-        "working", original.state_slot, "snapshot", snapshot
+        "working", original.state_slots[0], "snapshot", snapshot
     )
     clone = make_request(manager, 2, tokens)
     clone.page_table[0] = original.page_table[0]
     clone.computed_token_num = 16
     manager.ssm_segment.copy_state(
-        "snapshot", snapshot, "working", clone.state_slot
+        "snapshot", snapshot, "working", clone.state_slots[0]
     )
     first = run_chunk(model, data, original, len(tokens))
     second = run_chunk(model, data, clone, len(tokens))
@@ -306,7 +313,7 @@ def test_decoder_packed_requests_keep_independent_history(tiny_model):
     for index, tokens in enumerate(requests):
         seq = make_request(manager, index + 1, tokens)
         expected.append(run_chunk(model, data, seq, len(tokens)))
-        return_blocks(manager.ssm_segment, seq.state_blocks)
+        return_state(manager.ssm_segment, seq.state_slots)
     seqs = [
         make_request(manager, index + 3, tokens)
         for index, tokens in enumerate(requests)
@@ -403,7 +410,7 @@ def test_piecewise_prefill_replays_ragged_requests(tiny_model):
         assert actual is not None
         torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.04)
         for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
-            slots = [seq.state_slot for seq in batch]
+            slots = [seq.state_slots[0] for seq in batch]
             actual_state = tensor[:, slots] if index < 2 else tensor[slots]
             expected_state = saved[:, slots] if index < 2 else saved[slots]
             torch.testing.assert_close(
@@ -446,7 +453,7 @@ def test_piecewise_mixed_decode_and_prefill_preserves_live_states(tiny_model):
             tensor.copy_(saved)
         actual = runner.run(data, embedded)
         torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.04)
-        slots = [decode.state_slot, prefill.state_slot]
+        slots = [decode.state_slots[0], prefill.state_slots[0]]
         for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
             torch.testing.assert_close(
                 tensor[:, slots] if index < 2 else tensor[slots],
@@ -481,12 +488,10 @@ def mtp_model(tmp_path):
         json.dumps({"weight_map": dict.fromkeys(weights, "weights.safetensors")})
     )
     config = AutoConfig.from_pretrained(tmp_path)
-    config.checkpoint_path = str(tmp_path)
-    config.mtp_enabled = True
     original_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        model = Qwen4ExpForCausalLM(config).eval()
+        model = Qwen4ExpForCausalLM(config, ModelSettings(mtp=True)).eval()
         lazy = LazySafetensors(
             {key: (str(tmp_path / "weights.safetensors"), key) for key in weights}
         )
@@ -506,9 +511,6 @@ def test_mtp_kv_graph_reproduces_full_head_cache_and_next_logits(mtp_model):
     model = mtp_model
     manager, data = make_inputs(model, speculative_num_draft_tokens=3)
     seq = make_request(manager, 0, list(range(1, 49)))
-    return_blocks(manager.ssm_segment, seq.state_blocks)
-    seq.state_blocks = take_blocks(manager.ssm_segment, 4)
-    seq.state_slot = seq.state_blocks[0]
 
     head = model.mtp
     layer = head.mtp_block.self_attn.kv_layer_id
@@ -587,13 +589,10 @@ def test_verify_ple_state_matches_accepted_prefix(mtp_model, accepted):
     run_chunk(model, baseline_data, baseline_seq, 8)
     for end in range(9, 10 + accepted):
         expected_logits = run_chunk(model, baseline_data, baseline_seq, end)
-    baseline_slot = baseline_seq.state_slot
+    baseline_slot = baseline_seq.state_slots[0]
 
     manager, data = make_inputs(model, speculative_num_draft_tokens=2)
     seq = make_request(manager, 0, tokens)
-    return_blocks(manager.ssm_segment, seq.state_blocks)
-    seq.state_blocks = take_blocks(manager.ssm_segment, 3)
-    seq.state_slot = seq.state_blocks[0]
     run_chunk(model, data, seq, 8)
     seq.to_compute_token_num = 3
     seq.to_compute_tokens = tokens[8:11]
@@ -603,21 +602,18 @@ def test_verify_ple_state_matches_accepted_prefix(mtp_model, accepted):
     torch.testing.assert_close(
         actual_logits[accepted], expected_logits[0], rtol=0.04, atol=0.04
     )
-    accepted_slot = seq.state_blocks[accepted]
+    # Leaving speculation puts the accepted prefix into the state block.
+    block, window = seq.state_slots
+    manager.ssm_segment.commit_windows([(block, window, 1 + accepted)])
     for name in ("ple_history", "ple_tokens"):
-        actual = manager.ssm_segment.auxiliary_states[name][accepted_slot]
+        actual = manager.ssm_segment.auxiliary_states[name][block]
         expected = baseline_manager.ssm_segment.auxiliary_states[name][baseline_slot]
         torch.testing.assert_close(actual, expected, rtol=0.04, atol=0.02)
     for name in ("conv_state", "temporal_state"):
-        actual = getattr(manager.ssm_segment, name)[:, accepted_slot]
+        actual = getattr(manager.ssm_segment, name)[:, block]
         expected = getattr(baseline_manager.ssm_segment, name)[:, baseline_slot]
         torch.testing.assert_close(actual, expected, rtol=0.04, atol=0.02)
-    # Exercise the runtime's accepted-column swap, then overwrite rejected KV.
-    seq.state_blocks[0], seq.state_blocks[accepted] = (
-        seq.state_blocks[accepted],
-        seq.state_blocks[0],
-    )
-    seq.state_slot = seq.state_blocks[0]
+    # Overwrite rejected KV.
     seq.computed_token_num = 9 + accepted
     seq.to_compute_tokens = None
     actual = run_chunk(model, data, seq, 10 + accepted)
@@ -631,15 +627,12 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model, direct_pr
     model = mtp_model
     manager, data = make_inputs(model, speculative_num_draft_tokens=2)
     seq = make_request(manager, 0, list(range(1, 33)))
-    return_blocks(manager.ssm_segment, seq.state_blocks)
-    seq.state_blocks = take_blocks(manager.ssm_segment, 3)
-    seq.state_slot = seq.state_blocks[0]
     run_chunk(model, data, seq, 8)
     seq.to_compute_token_num = 3
     seq.to_compute_tokens = [9, 10, 11]
     data.stage_and_set_input([seq], num_mtp_verify_rows=1)
-    state = manager.ssm_segment
-    tensors = [state.conv_state, state.temporal_state, *state.auxiliary_states.values()]
+    views = state_views(manager.ssm_segment)
+    tensors = [tensor for tensor, _, _ in views]
     baseline = [tensor.clone() for tensor in tensors]
 
     def restore():
@@ -660,6 +653,8 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model, direct_pr
         actual = model(data)
     data.qsa_verify_direct_prefix = False
     restore()
+    # The window the first replay keeps a part of.
+    model(data)
     for accepted in (1, 2, 3):
         seq.to_compute_tokens = [12 + accepted, 17, 19]
         stage(data, [seq], num_mtp_verify_rows=1, num_accepted=[accepted])
@@ -669,13 +664,10 @@ def test_verify_graph_replays_candidates_and_resume_columns(mtp_model, direct_pr
         restore()
         graph.replay()
         torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.04)
-        for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
-            slots = seq.state_blocks
-            actual_state = tensor[:, slots] if index < 2 else tensor[slots]
-            expected_state = saved[:, slots] if index < 2 else saved[slots]
+        for (tensor, axis, kind), saved in zip(views, expected_states):
+            slot = seq.state_slots[kind]
             torch.testing.assert_close(
-                actual_state, expected_state, atol=0.02, rtol=0.04
-            )
+                tensor.select(axis, slot), saved.select(axis, slot), atol=0.02, rtol=0.04)
         seq.computed_token_num += accepted
 
 
@@ -693,9 +685,6 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
     model = mtp_model
     manager, data = make_inputs(model, speculative_num_draft_tokens=2)
     seq = make_request(manager, 0, list(range(1, 33)))
-    return_blocks(manager.ssm_segment, seq.state_blocks)
-    seq.state_blocks = take_blocks(manager.ssm_segment, 3)
-    seq.state_slot = seq.state_blocks[0]
     run_chunk(model, data, seq, 8)
     prefill = make_request(manager, 1, list(range(1, 49)) * 2)
     prefill.page_table.extend(take_pages(manager, 2))
@@ -711,7 +700,11 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
         runner.capture_bucket(data, model.model.embed_tokens(data.get_tokens()))
     torch.cuda.current_stream().wait_stream(stream)
     state = manager.ssm_segment
-    tensors = [state.conv_state, state.temporal_state, *state.auxiliary_states.values()]
+    views = state_views(state)
+    tensors = [tensor for tensor, _, _ in views]
+    seq.to_compute_token_num, seq.to_compute_tokens = 3, [9, 12, 13]
+    stage(data, [seq], num_mtp_verify_rows=1)
+    model(data)
     for accepted, length in ((1, 69), (2, 7)):
         seq.to_compute_token_num = 3
         seq.to_compute_tokens = [9 + accepted, 12, 13]
@@ -733,13 +726,11 @@ def test_piecewise_mixed_verify_and_prefill_updates_live_metadata(mtp_model):
         if length > 64:
             tokens = state.auxiliary_states["ple_tokens"][snapshot]
             assert tokens.tolist() == prefill.token_ids[64 - tokens.numel():64]
-        slots = seq.state_blocks + [prefill.state_slot, snapshot]
-        for index, (tensor, saved) in enumerate(zip(tensors, expected_states)):
-            actual_state = tensor[:, slots] if index < 2 else tensor[slots]
-            expected_state = saved[:, slots] if index < 2 else saved[slots]
+        slots = [seq.state_slots[0], prefill.state_slots[0], snapshot], [seq.state_slots[1]]
+        for (tensor, axis, kind), saved in zip(views, expected_states):
+            index = torch.tensor(slots[kind], device="cuda")
             torch.testing.assert_close(
-                actual_state, expected_state, atol=0.02, rtol=0.04
-            )
+                tensor.index_select(axis, index), saved.index_select(axis, index), atol=0.02, rtol=0.04)
         seq.computed_token_num += accepted
         prefill.computed_token_num += length
 
@@ -766,10 +757,6 @@ def test_native_vision_outputs(tmp_path, grid):
     }
     weights = write_checkpoint(tmp_path, raw)
     config = AutoConfig.from_pretrained(tmp_path)
-    config.checkpoint_path = str(tmp_path)
-    config.max_num_batched_tokens = 128
-    config.mtp_enabled = False
-    config.attention_backend = "flashinfer"
     config.vision_config._attn_implementation = "eager"
     torch.manual_seed(319)
     reference = (
@@ -790,7 +777,8 @@ def test_native_vision_outputs(tmp_path, grid):
     original_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        model = Qwen4ExpForConditionalGeneration(config).eval()
+        model = Qwen4ExpForConditionalGeneration(
+            config, ModelSettings(max_num_batched_tokens=128)).eval()
         lazy = LazySafetensors(
             {key: (str(tmp_path / "weights.safetensors"), key) for key in weights}
         )

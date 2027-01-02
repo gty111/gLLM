@@ -28,7 +28,7 @@ token per seq for a draft step, a uniform ``1+k`` query over a cached context
 for a verify step).
 """
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -39,7 +39,7 @@ from gllm._worker import Request
 
 # Per-row facts use the ordinary input row layout (``input_kernels.ROW_*``):
 # context length, page-table row and page count, plus the speculative anchor
-# token (``RowField.X1``), mrope delta and SSM resume column. A draft or verify
+# token (``RowField.X1``), mrope delta and accepted count. A draft or verify
 # batch is uniform, so its query length and token offsets are passed to the
 # derivation kernel instead of staged. The engine core stages these rows and
 # uploads them with its plan; preparing a batch copies them on the device.
@@ -52,13 +52,13 @@ from gllm._worker import Request
 MTP_DRAFT_POS_OFFSET = -1
 
 # A CUDA-graph padding row holds what ``InputData.stage_padding``'s
-# decode row holds -- one cached token, token id 1, SSM resume
-# column 1 -- and reads one page from the page table's dummy-page row, so its
+# decode row holds -- one cached token, token id 1, no window
+# before this one -- and reads one page from the page table's dummy-page row, so its
 # writes land in the reserved dummy page.
 PAD_ROW = {
     RowField.CTX: 1,
     RowField.X1: 1,
-    RowField.NUM_ACCEPTED: 1,
+    RowField.NUM_ACCEPTED: 0,
     RowField.PAGES: 1,
 }
 
@@ -76,14 +76,13 @@ class MtpGpuPrep:
         *,
         max_bs: int,
         page_tables: DevicePageTables,
-        bt_width: int,
+        state_width: int,
         page_size: int,
         uses_mrope: bool,
         device: torch.device,
     ):
         self.max_bs = max_bs
         self.page_tables = page_tables
-        self.bt_width = bt_width
         self.page_size = page_size
         self.uses_mrope = uses_mrope
         self.device = device
@@ -92,9 +91,11 @@ class MtpGpuPrep:
         self._d_rows = torch.zeros((max_bs, ROW_W), dtype=torch.int64, device=device)
         # Padding rows (:meth:`pad_row`) for rows past a step's batch.
         self._d_pad = torch.from_numpy(self.pad_row()).to(device).expand(max_bs, ROW_W).contiguous()
-        self._d_bt = torch.zeros(
-            (max_bs, max(bt_width, 1)), dtype=torch.int32, device=device
-        )
+        # Each row's recurrent-state slots (``state_width`` of them, 0 for a
+        # model without), and the padding ones.
+        self._d_state = torch.zeros((max_bs, state_width), dtype=torch.int32, device=device)
+        self._d_state_pad = torch.zeros_like(self._d_state)
+        self._dummy_state = (0,) * state_width
         # Per-row block table for consumers that read one directly (DSpark
         # drafting); allocated by ``enable_block_table``.
         self._d_pt: Optional[torch.Tensor] = None
@@ -139,6 +140,7 @@ class MtpGpuPrep:
         row_meta: np.ndarray,
         device_meta: torch.Tensor,
         dummy_page: int,
+        dummy_state: Tuple[int, ...] = (),
         row_state: Optional[torch.Tensor] = None,
         ctx_lens_gpu: Optional[torch.Tensor] = None,
         x1_gpu: Optional[torch.Tensor] = None,
@@ -150,11 +152,13 @@ class MtpGpuPrep:
         (``[nd, ROW_W]``), already on the device: each row's cached tokens
         (where its first new token lands), device page-table row and page
         count, anchor token, mrope delta and accepted count; ``row_meta`` is
-        its host copy. ``row_state`` the staged rows' recurrent-state blocks
-        on the device (``[nd, width]``, the committed state first), for a
-        hybrid model. Rows ``[len(seqs), bucket)`` are the CUDA-graph padding:
+        its host copy. ``row_state`` the staged rows' recurrent-state slots
+        on the device (``[nd, 2]``: state block, window), for a hybrid
+        model. Rows ``[len(seqs), bucket)`` are the CUDA-graph padding:
         they get context length 1 and the page table's dummy-page row, so
         every derived index lands in the reserved dummy page.
+
+        ``dummy_state`` are their recurrent-state slots.
 
         ``epoch`` identifies the MTP step; re-staging the same (epoch, bucket) is
         a no-op so the draft and verify phases only pay for it once.
@@ -173,12 +177,11 @@ class MtpGpuPrep:
         self._d_rows[:nd].copy_(device_meta[:nd])
         if bucket > nd:
             self._d_rows[nd:bucket].copy_(self._d_pad[nd:bucket])
-        w = self.bt_width
-        if w:
-            if row_state is None or row_state.shape[1] != w:
-                raise RuntimeError("an MTP step of a hybrid model needs its rows' state blocks")
-            self._d_bt[:nd, :w].copy_(row_state[:nd])
-            self._d_bt[nd:bucket].zero_()
+        if self._d_state.shape[1]:
+            if row_state is None or row_state.shape[1] != self._d_state.shape[1]:
+                raise RuntimeError("an MTP step of a hybrid model needs its rows' state slots")
+            self._d_state[:nd].copy_(row_state[:nd])
+            self._pad_state(nd, bucket, dummy_state)
 
         # A chained overlap-MTP step is launched before the predecessor's CPU
         # completion is finalized, so the core's context, anchor and accepted
@@ -202,14 +205,21 @@ class MtpGpuPrep:
         """Whether the rows of MTP step ``epoch`` are laid out."""
         return self._staged[0] == epoch
 
-    def push_padding(self, bucket: int, dummy_page: int) -> None:
+    def _pad_state(self, first: int, last: int, dummy_state: Tuple[int, ...]) -> None:
+        if dummy_state != self._dummy_state:
+            self._d_state_pad.copy_(torch.tensor([dummy_state], dtype=torch.int32))
+            self._dummy_state = dummy_state
+        self._d_state[first:last].copy_(self._d_state_pad[first:last])
+
+    def push_padding(self, bucket: int, dummy_page: int, dummy_state: Tuple[int, ...]) -> None:
         """Lay out ``bucket`` padding rows and no request's."""
         self._staged = (-1, -1)
         self.nd, self.bucket, self.pt_cols = 0, bucket, 1
         self.page_tables.set_dummy_page(dummy_page)
         rows = self._d_rows[:bucket]
         rows.copy_(self._d_pad[:bucket])
-        self._d_bt[:bucket].zero_()
+        if self._d_state.shape[1]:
+            self._pad_state(0, bucket, dummy_state)
         if self._d_pt is not None:
             self.page_tables.gather_block_table(
                 rows[:, RowField.TABLE], rows[:, RowField.PAGES], self._d_pt[:bucket])
@@ -273,21 +283,16 @@ class MtpGpuPrep:
             self._arange(bucket + 1, torch.int32) * qlen
         )
 
-    def _fill_ssm(self, input_data):
-        """SSM (hybrid GDN) per-row metadata: block table + resume column."""
+    def _fill_ssm(self, input_data, rows: int):
+        """Recurrent-state metadata of the leading ``rows`` rows."""
         if not input_data.use_ssm_cache:
             return
-        bucket = self.bucket
-        bt = self._d_bt[:bucket]
-        input_data.recurrent_state_slot_per_seq[:bucket].copy_(bt[:, 0])
-        input_data.has_initial_state_per_seq[:bucket].fill_(True)
-        input_data.ssm_snapshot_write_slot_per_seq[:bucket].fill_(-1)
-        if self.bt_width and hasattr(input_data, "ssm_block_table_2d"):
-            w = self.bt_width
-            input_data.ssm_block_table_2d[:bucket, :w].copy_(bt[:, :w])
-            input_data.ssm_num_accepted[:bucket].copy_(
-                self._d_rows[:bucket, RowField.NUM_ACCEPTED].to(torch.int32)
-            )
+        state = self._d_state[:rows]
+        input_data.recurrent_state_slot_per_seq[:rows].copy_(state[:, 0])
+        input_data.has_initial_state_per_seq[:rows].fill_(True)
+        input_data.ssm_snapshot_write_slot_per_seq[:rows].fill_(-1)
+        input_data.ssm_windows[:rows].copy_(state[:, 1])
+        input_data.ssm_accepted[:rows].copy_(self._d_rows[:rows, RowField.NUM_ACCEPTED])
 
     def prepare_draft(self, input_data, seqs: List[Request]) -> None:
         """Prepare a draft-chain step: one query token per row.
@@ -316,7 +321,7 @@ class MtpGpuPrep:
         bucket, nd = self.bucket, self.nd
         ntok = bucket * qlen
         self._fill_common(input_data, qlen)
-        self._fill_ssm(input_data)
+        self._fill_ssm(input_data, bucket)
 
         tok = input_data.tokens[:ntok].view(bucket, qlen)
         tok[:nd, 0] = self._d_rows[:nd, RowField.X1]
@@ -333,7 +338,7 @@ class MtpGpuPrep:
         The staged step deliberately carries the successor's optimistic
         fixed-width placeholders.  Query widths and
         page reservations are already valid, but the predecessor's *accepted*
-        context length, relay x1, GDN resume column and derived per-token
+        context length, relay x1, accepted count and derived per-token
         metadata only become authoritative on the GPU.  Rewrite just the
         leading uniform verify rows after the ordinary mixed H2D preparation;
         the following ragged prefill rows remain untouched.
@@ -355,14 +360,4 @@ class MtpGpuPrep:
         if qlen > 1:
             tok[:, 1:].copy_(drafts_gpu[:nd, : qlen - 1])
 
-        if input_data.use_ssm_cache:
-            input_data.recurrent_state_slot_per_seq[:nd].copy_(self._d_bt[:nd, 0])
-            input_data.has_initial_state_per_seq[:nd].fill_(True)
-            input_data.ssm_snapshot_write_slot_per_seq[:nd].fill_(-1)
-            if self.bt_width and hasattr(input_data, "ssm_block_table_2d"):
-                input_data.ssm_block_table_2d[:nd, : self.bt_width].copy_(
-                    self._d_bt[:nd, : self.bt_width]
-                )
-                input_data.ssm_num_accepted[:nd].copy_(
-                    self._d_rows[:nd, RowField.NUM_ACCEPTED].to(torch.int32)
-                )
+        self._fill_ssm(input_data, nd)

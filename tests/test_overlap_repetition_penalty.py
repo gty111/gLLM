@@ -28,20 +28,16 @@ def test_resolved_tokens_update_pool_and_mask_without_host_sync():
     mask = pool.gather(
         seqs, [s.seq_id for s in seqs], rows, penalties)
     # The CPU view holds placeholders; the real tokens live on GPU.
-    input_data = SimpleNamespace(
-        repetition_penalty=mask,
-        rep_rows=rows,
-        rep_penalties=penalties,
-        num_decodes=len(seqs),
-        seqs=seqs,
-        tokens=torch.tensor([13, 17, 19], device="cuda"),
+    tokens = torch.tensor([13, 17, 19], device="cuda")
+    sampled = SimpleNamespace(
+        penalty_mask=mask, pool_rows=rows, penalties=penalties,
     )
     torch.cuda.synchronize()
     # This runs right after the forward is enqueued; any blocking copy here
     # stalls the host for the whole forward and serializes the overlap pipeline.
     torch.cuda.set_sync_debug_mode("error")
     try:
-        pool.apply_resolved_tokens(input_data)
+        pool.apply_resolved_tokens(sampled, tokens, len(seqs))
     finally:
         torch.cuda.set_sync_debug_mode("default")
 

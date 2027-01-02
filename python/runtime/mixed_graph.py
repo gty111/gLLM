@@ -46,6 +46,7 @@ import torch
 import triton
 import triton.language as tl
 
+from gllm.layers.ops.fla.gdn_window import WindowRows
 from gllm.layers.ops.fla.prefill import (
     FLASHINFER_CHECKPOINT_ALIGNMENT, supports_flashinfer_checkpoints,
 )
@@ -70,12 +71,12 @@ def _gather_rows_kernel(
     seq_lens, block_table, table_stride, table_cols,
     # per-sequence rows
     out_lens, out_table, out_table_stride, has_init_src, out_has_init,
-    verify_src, verify_stride, accepted_src, verify_out, accepted_out,
+    windows_src, accepted_src, windows_out, accepted_out, dummy_window,
     # attention rows
     decode_lens, context_lens, context_table, context_table_stride,
     context_pages, page_size,
-    SEQUENCES: tl.constexpr, VERIFY: tl.constexpr, WIDTH: tl.constexpr, BLOCK_W: tl.constexpr,
-    ATTENTION: tl.constexpr, BLOCK_COLS: tl.constexpr, BLOCK_P: tl.constexpr,
+    SEQUENCES: tl.constexpr, VERIFY: tl.constexpr, ATTENTION: tl.constexpr,
+    BLOCK_COLS: tl.constexpr, BLOCK_P: tl.constexpr,
 ):
     """One program per padded row ``i`` of ``R_bound + P_bound + 1``: the
     prefix rows, the prefill rows, then the tail row. ``src`` is the step's
@@ -101,11 +102,9 @@ def _gather_rows_kernel(
                 tl.store(out_table + i * out_table_stride + c + cols, row, mask=m)
         if VERIFY:
             if is_prefix:
-                w = tl.arange(0, BLOCK_W)
-                v = tl.load(verify_src + tl.maximum(src, 0) * verify_stride + w,
-                            mask=live & (w < WIDTH), other=0)
-                tl.store(verify_out + i * WIDTH + w, v, mask=w < WIDTH)
-                a = tl.load(accepted_src + tl.maximum(src, 0), mask=live, other=1)
+                w = tl.load(windows_src + tl.maximum(src, 0))
+                tl.store(windows_out + i, tl.where(live, w, dummy_window))
+                a = tl.load(accepted_src + tl.maximum(src, 0), mask=live, other=0)
                 tl.store(accepted_out + i, a)
     if ATTENTION:
         if is_prefix:
@@ -202,10 +201,8 @@ class MixedGraphLayout:
             )
             self.seq_has_init = torch.zeros(S, dtype=torch.bool, device=device)
             if self.width > 1:
-                self.verify_table = torch.zeros(
-                    (self.max_rows, self.width), dtype=torch.int32, device=device
-                )
-                self.verify_accepted = torch.ones(self.max_rows, dtype=torch.int32, device=device)
+                self.verify_windows, self.verify_accepted = torch.zeros(
+                    (2, self.max_rows), dtype=torch.int32, device=device).unbind(0)
         if self.attention:
             self.decode_seq_lens = torch.zeros(self.max_rows, dtype=torch.int32, device=device)
             self.context_seq_lens = torch.zeros(P, dtype=torch.int32, device=device)
@@ -296,7 +293,7 @@ class MixedGraphLayout:
                     routes=f("routes", routes + 1),
                     seq_lens=self.seq_lens[:S],
                     block_table=self.seq_table[:S],
-                    verify_table=self.verify_table[:rows] if self.width > 1 else None,
+                    verify_windows=self.verify_windows[:rows] if self.width > 1 else None,
                     verify_accepted=self.verify_accepted[:rows] if self.width > 1 else None,
                 )
             if self.attention:
@@ -321,7 +318,7 @@ class MixedGraphLayout:
         ``capture`` accepts the synthetic capture request, which the eager
         path would classify by its length alone.
         """
-        plan = getattr(input_data, "forward_metadata_plan", None)
+        plan = input_data.forward_metadata_plan
         prepared, self._prepared = self._prepared, None
         if (
             not capture and plan is not None and prepared is not None
@@ -331,8 +328,8 @@ class MixedGraphLayout:
             return True
         qsl = input_data.query_start_loc_cpu.numpy()
         n = qsl.shape[0] - 1
-        verify_rows = int(getattr(input_data, "num_mtp_verify_rows", 0) or 0)
-        decodes = int(getattr(input_data, "num_decodes", 0) or 0)
+        verify_rows = input_data.num_mtp_verify_rows
+        decodes = input_data.num_decodes
         R = verify_rows if self.width > 1 else decodes
         R_bound, P_bound = self.bounds(bucket)
         if not capture:
@@ -340,7 +337,7 @@ class MixedGraphLayout:
             # decode rows are not this graph's prefix shape.
             if self.width == 1 and verify_rows:
                 return False
-            if R == 0 and (decodes or getattr(input_data, "max_query_len", 0) <= 1):
+            if R == 0 and (decodes or input_data.max_query_len <= 1):
                 return False
             if R and int(qsl[R]) != R * self.width:
                 return False
@@ -383,7 +380,7 @@ class MixedGraphLayout:
         verify = seq and self.width > 1
         sources = (input_data.seq_lens,)
         if verify:
-            sources += (input_data.ssm_block_table_2d, input_data.ssm_num_accepted)
+            sources += (input_data.ssm_windows, input_data.ssm_accepted)
         key = (R_bound, P_bound) + tuple(t.data_ptr() for t in sources)
         launch = self._gathers.get(key)
         if launch is not None:
@@ -397,7 +394,7 @@ class MixedGraphLayout:
             has_init = self._field(self.buffer, "seq_has_init", S)
         dummy = self.buffer
         if verify:
-            verify_src, accepted_src = sources[1:]
+            windows_src, accepted_src = sources[1:]
         self._gathers[key] = _gather_rows.bound(
             (S,),
             self._field(self.buffer, "count"), R_bound, P_bound,
@@ -407,20 +404,18 @@ class MixedGraphLayout:
             self.seq_table.stride(0) if seq else 0,
             has_init if seq else dummy,
             self.seq_has_init if seq else dummy,
-            verify_src if verify else dummy,
-            verify_src.stride(0) if verify else 0,
+            windows_src if verify else dummy,
             accepted_src if verify else dummy,
-            self.verify_table if verify else dummy,
+            self.verify_windows if verify else dummy,
             self.verify_accepted if verify else dummy,
+            input_data.memory_manager.dummy_state[1] if verify else 0,
             self.decode_seq_lens if attn else dummy,
             self.context_seq_lens if attn else dummy,
             self.context_block_table if attn else dummy,
             self.context_block_table.stride(0) if attn else 0,
             self.context_pages if attn else dummy,
             self.page_size if attn else 1,
-            SEQUENCES=seq, VERIFY=verify, WIDTH=self.width if verify else 1,
-            BLOCK_W=triton.next_power_of_2(self.width) if verify else 1,
-            ATTENTION=attn, BLOCK_COLS=256,
+            SEQUENCES=seq, VERIFY=verify, ATTENTION=attn, BLOCK_COLS=256,
             BLOCK_P=triton.next_power_of_2(self.max_prefills),
         )
 
@@ -446,11 +441,11 @@ class MixedGraphLayout:
 
         per_row("seq_slots", input_data.recurrent_state_slot_per_seq_cpu.numpy()[:n], 0)
         per_row("seq_has_init", input_data.has_initial_state_per_seq_cpu.numpy()[:n], 0)
-        targets = getattr(input_data, "ssm_snapshot_write_slot_per_seq_cpu", None)
+        targets = input_data.ssm_snapshot_write_slot_per_seq_cpu
         per_row("seq_snap_dst", -1 if targets is None else targets.numpy()[:n], -1)
         checkpoints = field("seq_ckpt")[: 2 * S].reshape(S, 2)
         checkpoints[:] = -1
-        chunk = getattr(input_data, "ssm_chunk_checkpoints", None)
+        chunk = input_data.ssm_chunk_checkpoints
         if chunk is not None:
             checkpoints[rows] = chunk._cpu_view.numpy()[:n]
 
@@ -496,7 +491,7 @@ class MixedGraphLayout:
         np.cumsum(lengths // self.interval, out=checkpoint_starts[1: P + 1])
         checkpoint_starts[0] = 0
         checkpoint_starts[P + 1:] = checkpoint_starts[P]
-        checkpoints = getattr(input_data, "ssm_chunk_checkpoints", None)
+        checkpoints = input_data.ssm_chunk_checkpoints
         if checkpoints is not None:
             if not self.use_checkpoints:
                 return False
@@ -513,7 +508,7 @@ class MixedGraphLayout:
         dst = field("snap_dst")[:P_bound]
         src[:] = -1
         dst[:] = -1
-        targets = getattr(input_data, "ssm_snapshot_write_slot_per_seq_cpu", None)
+        targets = input_data.ssm_snapshot_write_slot_per_seq_cpu
         if targets is not None:
             targets = targets.numpy()[R:n]
             rows = np.nonzero(targets >= 0)[0]
@@ -572,11 +567,11 @@ class SequenceInput:
     def get_has_initial_state_per_seq(self):
         return self._view.has_init
 
-    def get_ssm_block_table_2d(self):
-        return self._view.verify_table
-
-    def get_ssm_num_accepted(self):
-        return self._view.verify_accepted
+    def get_window_rows(self, num_rows: int, row_count=None) -> WindowRows:
+        view, data = self._view, self._data
+        n = num_rows
+        return WindowRows(view.slots[:n], view.verify_windows[:n], view.verify_accepted[:n],
+                          data.ssm_ring_start[:n], data.ssm_ring_live[:n], row_count)
 
     def get_ssm_snapshot_write_slot_per_seq(self):
         return self._view.snapshot_targets

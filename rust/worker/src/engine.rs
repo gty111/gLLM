@@ -330,7 +330,7 @@ impl EngineCore {
     #[pyo3(signature = (*, page_size, num_pages, prefix_cache, maxd, maxp,
         max_num_batched_tokens, minp, iterp, init_new_token_ratio,
         min_new_token_ratio, schedule_method, pp_size=1, world_size=1, spec_k=0,
-        spec_max_batch=0, max_len=0, collect_lag=1, kv_span=1, state_span=0, snapshot_stride=1,
+        spec_max_batch=0, max_len=0, collect_lag=1, kv_span=1, state_span=0, window_span=0, snapshot_stride=1,
         state_kind="ssm", reserved_pages=Vec::new(), table_rows=0, snapshot_alignment=0,
         vocab_size=0))]
     #[allow(clippy::too_many_arguments)]
@@ -354,6 +354,7 @@ impl EngineCore {
         collect_lag: usize,
         kv_span: usize,
         state_span: usize,
+        window_span: usize,
         snapshot_stride: usize,
         state_kind: &str,
         reserved_pages: Vec<u32>,
@@ -374,7 +375,7 @@ impl EngineCore {
             kv_span,
             // A hybrid model passes the arena span of one state block.
             state: (state_span > 0).then_some(StateConfig {
-                kind, span: state_span, snapshot_stride, snapshot_alignment,
+                kind, span: state_span, window_span, snapshot_stride, snapshot_alignment,
             }),
             reserved_pages,
             prefix_cache,
@@ -489,7 +490,7 @@ impl EngineCore {
         idx: u32,
         key: u64,
         count: usize,
-    ) -> PyResult<Option<(bool, Vec<u32>, Vec<u32>, Vec<(i64, u32)>)>> {
+    ) -> PyResult<Option<(bool, Vec<u32>, Vec<u32>, Vec<(i64, i64)>)>> {
         self.core.claim_media(seq_id, idx, key, count).map_err(err)
     }
 

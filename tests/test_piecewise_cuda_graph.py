@@ -1,18 +1,18 @@
 import gc
+import sys
 from itertools import product
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-import gllm.runtime.model_runner as model_runner_module
-from gllm.runtime.dp_step import DraftGraph, ReplicaStep
+import gllm.runtime.attention_backends as backends_module
+from gllm.runtime.dp_step import DpSteps, DraftGraph, ReplicaStep
 from gllm.runtime.graph_capture import GraphBuckets, GraphRecording, PausedGC
 from gllm.runtime.mixed_graph import MixedGraphLayout
-from gllm.runtime.model_runner import ModelRunner
-from gllm.runtime.overlap_runner import OverlapModelRunner
 from gllm.runtime.piecewise_cuda_graph import PiecewiseGraphRunner, piecewise_dynamic_tensor
 from gllm.speculative.drafter import Drafter
+from gllm.speculative.speculator import Speculator
 
 
 def test_capture_sizes_preserve_dense_padding_policy():
@@ -234,14 +234,12 @@ def test_dp_replicas_choose_one_graph_from_the_same_rows():
     layout = object.__new__(MixedGraphLayout)
     layout.width, layout.bounds = 1, lambda bucket: (bucket, 2)
     runner.mixed_graph = layout
-    mr = object.__new__(OverlapModelRunner)
-    vars(mr).update(
-        decode_graphs=GraphBuckets({4: object()}), verify_graphs=GraphBuckets(),
-        _piecewise_generic_on=True, _piecewise_runner=runner, mtp_enabled=False,
-    )
+    graphs = SimpleNamespace(
+        decode=GraphBuckets({4: object()}), piecewise_generic=True, piecewise=runner)
+    dp = DpSteps(SimpleNamespace(graphs=graphs, speculator=Speculator(None)))
 
     def plan(*rows):
-        planned = mr.plan_dp_step([(tokens, decodes, 0, prefills) for tokens, decodes, prefills in rows])
+        planned = dp.plan([(tokens, decodes, 0, prefills) for tokens, decodes, prefills in rows])
         assert planned.drafts == ()
         return planned.target and planned.target[:2]
 
@@ -252,7 +250,7 @@ def test_dp_replicas_choose_one_graph_from_the_same_rows():
     assert plan((20, 0, 3), idle) is None  # too many prefill rows for one replica
     assert plan((1, 0, 1), idle) is None  # a lone one-token prompt
     assert plan((33, 0, 1), idle) is None
-    mr._piecewise_generic_on = False
+    graphs.piecewise_generic = False
     assert plan((20, 0, 1), idle) is None
 
 
@@ -267,13 +265,11 @@ def test_dp_replicas_speculate_on_graphs_they_all_hold():
     drafter.runs_experts = True
     for mode in product((False, True), repeat=2):
         drafter.graphs(sampled=mode[0], penalized=mode[1]).update({4: object(), 8: object()})
-    mr = object.__new__(OverlapModelRunner)
-    vars(mr).update(
-        decode_graphs=GraphBuckets({4: object(), 8: object()}),
-        verify_graphs=GraphBuckets({4: object()}), _drafter=drafter,
-        _piecewise_generic_on=False, _piecewise_runner=runner, mtp_enabled=True,
-        speculative_num_draft_tokens=k,
-    )
+    graphs = SimpleNamespace(
+        decode=GraphBuckets({4: object(), 8: object()}), piecewise_generic=False, piecewise=runner)
+    speculator = SimpleNamespace(
+        verify_graphs=GraphBuckets({4: object()}), drafter=drafter, verify_width=1 + k)
+    dp = DpSteps(SimpleNamespace(graphs=graphs, speculator=speculator))
     verify = lambda n, mode=0: ReplicaStep(n * (1 + k), verifies=n, drafts=n, mode=mode)
     decode = lambda n: ReplicaStep(n, decodes=n)
     prompt = ReplicaStep(20, prefills=1)
@@ -283,8 +279,8 @@ def test_dp_replicas_speculate_on_graphs_they_all_hold():
         # rust/worker/src/first_stage.rs).
         verifies = any(s.verifies or s.prefills for s in steps if s)
         steps = [step or (ReplicaStep(1 + k, verifies=1) if verifies else decode(1)) for step in steps]
-        planned = mr.plan_dp_step(steps)
-        assert planned == mr.plan_dp_step(steps[::-1])._replace(steps=planned.steps)
+        planned = dp.plan(steps)
+        assert planned == dp.plan(steps[::-1])._replace(steps=planned.steps)
         return planned.drafts, planned.target
 
     greedy, none = (DraftGraph(4, False, False),), ()
@@ -299,31 +295,23 @@ def test_dp_replicas_speculate_on_graphs_they_all_hold():
     assert plan(decode(3), None) == (none, ("decode", 4, 4))
     # Only steps that verify use the piecewise graphs unless asked to.
     assert plan(prompt, None) == (none, None)
-    mr._piecewise_generic_on = True
+    graphs.piecewise_generic = True
     assert plan(prompt, None) == (none, ("piecewise", 32, 32))
     # A pipeline's last stage drafts for more rows than its graphs hold in
     # several chains; the masks count each replica's rows of every one.
-    mr._dp_padding = SimpleNamespace(set=lambda counts, bucket: marked.append((counts, bucket)))
+    graphs.dp_padding = SimpleNamespace(set=lambda counts, bucket: marked.append((counts, bucket)))
     many = decode(8)._replace(drafts=11), decode(2)._replace(drafts=2, mode=sampled)
-    planned, marked = mr.plan_dp_step(many), []
+    planned, marked = dp.plan(many), []
     assert planned.drafts == (DraftGraph(8, True, False), DraftGraph(4, True, False))
-    assert [mr._enter_dp_draft(planned, i) for i in range(2)] == list(planned.drafts)
+    assert [dp.enter_draft(planned, i) for i in range(2)] == list(planned.drafts)
     assert marked == [([8, 2], 8), ([3, 0], 4)]
     # A drafter without experts needs no replica but its own.
     drafter.runs_experts = False
     assert plan(verify(3), verify(1)) == (none, ("verify", 4, 16))
 
 
-def _backend_validation_runner(requested):
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.attention_backend = requested
-    runner.model_max_length = 128
-    runner.max_running_seqs = 8
-    runner.page_size = 16
-    runner.use_mla = False
-    runner.use_mm = False
-    runner.model_loader = SimpleNamespace(config=SimpleNamespace())
-    return runner
+def _select(requested):
+    return backends_module.select_qkv_backend(requested, 128, 8, 16)
 
 
 def test_flashinfer_kernel_probe_failure_falls_back_to_fa4(monkeypatch):
@@ -341,41 +329,18 @@ def test_flashinfer_kernel_probe_failure_falls_back_to_fa4(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(
-        model_runner_module,
-        "create_qkv_attention_backend",
-        lambda name, *_: _Backend(name),
-    )
-    monkeypatch.setattr(
-        model_runner_module, "propagate_serving_config", lambda config: None
-    )
-
-    runner = _backend_validation_runner("flashinfer")
-    runner.verify_config()
-    assert runner.attention_backend == "fa4"
-    assert runner._validated_qkv_attention_backend.name == "fa4"
+        backends_module, "create_qkv_attention_backend", lambda name, *_: _Backend(name))
+    assert _select("flashinfer").name == "fa4"
     assert attempts == [("flashinfer", 16)]
 
 
 def test_auto_backend_keeps_fa4_without_allocating_flashinfer(monkeypatch):
     created = []
-
-    class _Backend:
-        def __init__(self, name):
-            self.name = name
-
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     monkeypatch.setattr(
-        model_runner_module,
-        "create_qkv_attention_backend",
-        lambda name, *_: created.append(name) or _Backend(name),
-    )
-    monkeypatch.setattr(
-        model_runner_module, "propagate_serving_config", lambda config: None
-    )
-
-    runner = _backend_validation_runner("auto")
-    runner.verify_config()
-    assert runner.attention_backend == "fa4"
+        backends_module, "create_qkv_attention_backend",
+        lambda name, *_: created.append(name) or SimpleNamespace(name=name))
+    assert _select("auto").name == "fa4"
     assert created == ["fa4"]
 
 
@@ -384,21 +349,13 @@ def test_sm8x_selects_and_probes_fa3(monkeypatch, capability, requested):
     attempts = []
     backend = SimpleNamespace(name="fa3", smoke_test=lambda page: attempts.append(page))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
-    monkeypatch.setattr(model_runner_module, "propagate_serving_config", lambda _: None)
 
     def create(name, *_):
         assert name == "fa3"
         return backend
 
-    monkeypatch.setattr(model_runner_module, "create_qkv_attention_backend", create)
-    runner = _backend_validation_runner(requested)
-    runner.verify_config()
-    assert (
-        runner.attention_backend
-        == runner.model_loader.config.attention_backend
-        == "fa3"
-    )
-    assert runner._validated_qkv_attention_backend is backend
+    monkeypatch.setattr(backends_module, "create_qkv_attention_backend", create)
+    assert _select(requested) is backend
     assert attempts == [16]
 
 
@@ -409,13 +366,21 @@ def test_sm8x_failed_fa3_probe_reports_all_backends(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(
-        model_runner_module,
-        "create_qkv_attention_backend",
-        lambda *_: SimpleNamespace(smoke_test=fail),
-    )
-    runner = _backend_validation_runner("auto")
+        backends_module, "create_qkv_attention_backend",
+        lambda *_: SimpleNamespace(smoke_test=fail))
     with pytest.raises(RuntimeError, match="No runnable paged-QKV") as exc:
-        runner.verify_config()
+        _select("auto")
     assert "wheel missing SM80 kernel" in str(exc.value)
     assert "fa4:" in str(exc.value)
-    assert "flashinfer:" in str(exc.value)
+
+
+def test_mla_decode_backend_and_its_page_size(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    assert backends_module.select_mla_decode_backend("fa4", 16) == ("triton", 16)
+    monkeypatch.setitem(sys.modules, "sgl_kernel.flash_mla", None)
+    assert backends_module.select_mla_decode_backend("flashmla", 16) == ("triton", 16)
+    monkeypatch.setitem(sys.modules, "sgl_kernel.flash_mla", SimpleNamespace(
+        flash_mla_with_kvcache=None, get_mla_metadata=None))
+    assert backends_module.select_mla_decode_backend("flashmla", 16) == ("flashmla", 64)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    assert backends_module.select_mla_decode_backend("flashmla", 16) == ("triton", 16)

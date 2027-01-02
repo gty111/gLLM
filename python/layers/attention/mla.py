@@ -892,7 +892,7 @@ class MLAAttention:
 
         # profile run (see QKVAttention.forward): guard on ``is None`` so the
         # check survives ``segment`` being a declared ``None`` attribute.
-        if getattr(input_data.memory_manager, "segment", None) is None:
+        if input_data.memory_manager.segment is None:
             return output
 
         kv_cache = input_data.memory_manager.segment.kv_cache[self.cache_id]
@@ -930,7 +930,7 @@ class MLAAttention:
         prefill_k_c_normed = k_c_normed[num_decode_tokens:]
 
         if kv_cache.numel() > 0:
-            if getattr(input_data.memory_manager, "mla_cache_fp8", False):
+            if input_data.memory_manager.mla_cache_fp8:
                 # DeepSeek Sparse Attention: native FP8-packed MLA latent cache
                 # (nope FP8 + per-tile scales + rope bf16). Written directly so
                 # the FP8 sparse decode kernel can read it without any runtime

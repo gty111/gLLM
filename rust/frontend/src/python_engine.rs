@@ -39,7 +39,7 @@ enum Route {
 async fn run_one(state: &AppState, route: Route, body: &str) -> Value {
     let result = match route {
         Route::Generate => match serde_json::from_str(body) {
-            Ok(b) => generate::run(state, b).await,
+            Ok(b) => generate::run(state, None, b).await,
             Err(e) => Err(ApiError::invalid(e.to_string(), None, "invalid_request")),
         },
         Route::Chat => match serde_json::from_str(body) {

@@ -47,7 +47,7 @@ vision-light workloads.
 |-----------|-------------|------|
 | **Discovery registry** | `gllm-discovery` (Rust) | A tiny ZMQ rendezvous service, a Rust executable installed with gLLM. The LM and encoders register with it and discover each other (TTL leases, heartbeats, ADD/REMOVE events). |
 | **LM node** | `gllm-frontend ... -- --skip-visual` | Front end + scheduler + PP0 worker + KV/SSM cache, **without the vision tower**. Serves the OpenAI-compatible API. Its encoder control plane (discovery, job dispatch, metadata intake, page claims, re-dispatch watchdog) runs in Rust inside the TP0 worker; the worker keeps the NIXL endpoint. |
-| **Encoder node** | `gllm-encoder` | **Vision tower only**. A Rust control-plane process (discovery, job intake, media decoding and preprocessing, per-item metadata) driving one Python GPU worker (`gllm.entrypoints.encoder_worker`, started by it) that runs the ViT and writes embeddings back to the LM over NIXL. One encoder per GPU; run several replicas. |
+| **Encoder node** | `gllm-encoder` | **Vision tower only**. A Rust control-plane process (discovery, job intake, media decoding and preprocessing, per-item metadata) driving one Python GPU worker (`gllm.workers.encoder_main`, started by it) that runs the ViT and writes embeddings back to the LM over NIXL. One encoder per GPU; run several replicas. |
 
 Two planes:
 
@@ -300,8 +300,9 @@ one goes away, the LM watchdog re-dispatches its in-flight items to the others.
 Qwen3.5-family models have hybrid linear attention. KV pages, live recurrent
 state, MTP checkpoints and prefix-state snapshots all borrow physical bytes
 from one cache arena. There is no fixed SSM sub-pool or snapshot-count limit:
-the active workload determines the mix, and prefix snapshots are reclaimed in
-LRU order when KV or live recurrent state needs space.
+the active workload determines the mix. When space runs out, a conversation
+keeps its two newest prefix snapshots and its next one replaces the third; then
+snapshots are reclaimed in LRU order.
 
 - `--gpu-memory-util` bounds everything the engine allocates (weights, activations, graphs, cache arena) as a share of the memory free before the weights load.
 - `--maxd` remains the scheduling concurrency bound, but does not preallocate
@@ -425,7 +426,7 @@ Expect identical outputs (`disagg == monolith`) for images and videos.
 
 ```bash
 # Kill the stack (LM / encoder / discovery / monolith) and clean up stray workers
-ps -eo pid,cmd | grep -E "gllm-frontend|gllm.entrypoints.worker|gllm-encoder|encoder_worker|gllm-discovery" \
+ps -eo pid,cmd | grep -E "gllm-frontend|gllm.workers|gllm-encoder|gllm-discovery" \
   | grep -v grep | awk '{print $1}' | xargs -r kill -9
 for w in $(ps -eo pid,ppid,cmd | grep multiprocessing | grep -v grep | awk '$2==1{print $1}'); do
   kill -9 $w

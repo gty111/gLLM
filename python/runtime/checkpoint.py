@@ -59,6 +59,7 @@ class LazySafetensors:
         shards = sorted({path for path, _ in index.values()})
         number = {path: i for i, path in enumerate(shards)}
         self._keys = {name: key for name, (_, key) in index.items()}
+        self._files = {name: path for name, (path, _) in index.items()}
         self._open(shards, [(key, number[path]) for path, key in index.values()],
                    layers, experts, device)
 
@@ -69,9 +70,23 @@ class LazySafetensors:
         self._open(list(shards), None, kwargs.get("layers"), kwargs.get("experts"),
                    kwargs.get("device"))
         self._keys = {name: name for name in self._checkpoint.names()}
+        self._files = None
         return self
 
+    @property
+    def files(self) -> Dict[str, str]:
+        """The file each tensor is in, for a reader of slices of one."""
+        if self._files is None:
+            from safetensors import safe_open
+
+            self._files = {}
+            for shard in self._shards:
+                with safe_open(shard, framework="pt") as handle:
+                    self._files.update(dict.fromkeys(handle.keys(), shard))
+        return self._files
+
     def _open(self, shards, names, layers, experts, device) -> None:
+        self._shards = shards
         self._checkpoint = Checkpoint(shards, _WINDOW_BYTES, names, layers, experts)
         self._device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self._windows: "OrderedDict[int, torch.Tensor]" = OrderedDict()

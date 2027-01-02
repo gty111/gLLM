@@ -5,7 +5,7 @@ import torch
 
 from gllm.layers.sampler import _joint_top_k_top_p_probs
 from gllm.layers.sampling_kernels import scaled_softmax
-from gllm.speculative.mtp import MtpMixin
+from gllm.speculative.acceptance import target_stats
 
 
 def _dense(probs, cutoff, mass):
@@ -20,7 +20,7 @@ def proposal_probs(q):
 
 def target_probs(logits, temps, top_ks, top_ps, **routing):
     """The runner's own target p of each row."""
-    probs, cutoff, mass, greedy = MtpMixin._mtp_target_stats(
+    probs, cutoff, mass, greedy = target_stats(
         logits, temps, top_ks, top_ps, **routing)
     p = _dense(probs, cutoff, mass)
     if greedy is None:

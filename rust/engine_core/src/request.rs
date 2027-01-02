@@ -1,5 +1,6 @@
 //! One request's progress. Only the core mutates it.
 
+use crate::arena::SnapshotRef;
 use crate::mm_rows::MediaLayout;
 
 /// Tokens compared on a prefix-cache hit, guarding against hash collisions.
@@ -107,6 +108,11 @@ pub struct Request {
     /// End of matched KV pages before falling back to a recurrent snapshot.
     /// Only a prefill split hint, never a count of computed tokens.
     pub shared_prefix_end: usize,
+    /// Whether the prefix index counted where the request leaves the chain
+    /// it found.
+    pub branched: bool,
+    /// The newest snapshot of the request's chain.
+    pub last_snapshot: Option<SnapshotRef>,
     pub page_table: Vec<u32>,
     /// Bumped whenever the page table restarts.
     pub epoch: u64,
@@ -127,12 +133,13 @@ pub struct Request {
     /// A committed token that closes a page but is not in the KV cache yet;
     /// the page is indexed once a launched step writes it.
     pub pending_boundary: Option<usize>,
-    /// Working recurrent-state blocks: the running state, then the verify
-    /// checkpoints of a speculative step. Empty without recurrent state.
+    /// The request's recurrent-state slots: its state block, then its
+    /// speculative window when the runner speculates. Empty without
+    /// recurrent state.
     pub state: Vec<u32>,
-    /// The same blocks in allocation order, which freeing follows: a
-    /// verify reorders `state`.
-    pub state_alloc: Vec<u32>,
+    /// Tokens kept of the last speculative step, which the window holds and
+    /// the state block does not; 0 when the block is up to date.
+    pub window_tokens: u32,
     pub extras: Extras,
     /// Row of the runner's repetition-penalty pool the request holds from
     /// its first launch until it retires (0: none, or no penalty).
@@ -246,6 +253,8 @@ impl Request {
             computed: 0,
             to_compute: 0,
             shared_prefix_end: 0,
+            branched: false,
+            last_snapshot: None,
             page_table: Vec::new(),
             epoch: 0,
             hashes: Vec::new(),
@@ -257,7 +266,7 @@ impl Request {
             launches: 0,
             pending_boundary: None,
             state: Vec::new(),
-            state_alloc: Vec::new(),
+            window_tokens: 0,
             extras,
             penalty_row: 0,
             prompt_logprobs_sent: false,
@@ -354,6 +363,7 @@ impl Request {
         self.prompt_len = self.len();
         self.page_table.clear();
         self.shared_prefix_end = 0;
+        self.last_snapshot = None;
         self.spec_pending = false;
         self.pending_boundary = None;
         self.drafts.clear();

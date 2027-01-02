@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 HEADER = 22
-VERSION = 18
+VERSION = 19
 ROW_W = 8
 
 # Header word of each count.
@@ -81,10 +81,14 @@ class Plan:
     (``[rows, ROW_W]``), ``ids``, ``query_start``, ``sampling``
     (``int32``: temperature and top-p bits, top-k, the repetition penalty
     bits and its penalty-pool row, each ``rows`` long)
-    and ``state`` (``[rows, state_width]`` recurrent-state blocks, the
-    first holding the committed state) have fixed offsets within it
+    and ``state`` (``[rows, state_width]`` recurrent-state slots: the
+    state block, then the speculative window if any) have fixed offsets within it
     (``*_at`` attributes).
     """
+
+    # The media items the step encodes: per encoder call, its items as
+    # ``(request, item, rows, slots)``. The loop hands them over beside the plan.
+    encodes = ()
 
     def __init__(self, data, words: Optional[np.ndarray] = None):
         w = np.frombuffer(data, dtype=np.int64) if words is None else words

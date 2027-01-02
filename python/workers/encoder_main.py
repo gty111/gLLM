@@ -1,6 +1,6 @@
 """GPU worker of the encoder service, started by the Rust ``gllm-encoder``
 process (one per encoder replica, one GPU). It loads the vision tower and
-serves the commands of its encoder; see :mod:`gllm.engine.encoder_worker`.
+serves the commands of its encoder; see :mod:`gllm.workers.encoder`.
 """
 
 import argparse
@@ -44,7 +44,7 @@ def main():
     import mmap
 
     from gllm._worker import init_logging
-    from gllm.engine.encoder_worker import EncoderWorker
+    from gllm.workers.encoder import EncoderWorker
     from gllm.multimodal.common import processor_config_hash
     from gllm.runtime.vision_encoder_runner import VisionEncoderRunner
     from gllm.transfer.nixl_transfer import NixlEndpoint

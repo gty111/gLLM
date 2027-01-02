@@ -7,6 +7,21 @@ here.
 """
 
 import json
+from typing import NamedTuple
+
+from logger import logger
+
+
+class Speculation(NamedTuple):
+    """How steps speculate: ``none``, by the target's own ``mtp`` head, or by
+    a ``dspark`` draft model."""
+
+    backend: str = "none"
+    # Tokens drafted per step.
+    drafts: int = 0
+    # The last of several pipeline stages drafts right after it samples (see
+    # ``gllm.speculative.ahead``).
+    ahead: bool = False
 
 
 class EngineConfig:
@@ -37,31 +52,50 @@ class EngineConfig:
     def supports_full_sleep(self) -> bool:
         return self.nnodes == 1 and not self.skip_visual
 
-    def resolve_num_draft_tokens(self, backend: str) -> int:
-        """Draft tokens per step of the backend in use (``none``: 0)."""
-        if backend == "none":
-            return 0
-        return self.speculative_num_draft_tokens or {"mtp": 3, "dspark": 7}[backend]
+    @property
+    def step_token_budget(self) -> int:
+        """Most tokens the options allow one forward."""
+        if self.schedule_method in ("chunked_prefill", "split_pd"):
+            return self.maxp
+        return self.maxp + self.maxd
 
-    def validate_speculative_token_budget(self, token_budget: int, backend: str) -> None:
+    def speculation(self, has_mtp_head: bool) -> Speculation:
+        """How a checkpoint with or without an MTP head speculates."""
+        backend = self.speculative_backend
+        if backend is None:
+            # Unless told otherwise, a checkpoint's MTP head is used.
+            backend = "mtp" if has_mtp_head and self.mtp_enabled is not False else "none"
+            if backend == "none" and self.speculative_num_draft_tokens is not None:
+                raise ValueError("speculative_num_draft_tokens requires a compatible MTP head")
+            if self.mtp_enabled and not has_mtp_head:
+                logger.warning("The checkpoint has no compatible MTP head: decoding without it.")
+        elif backend == "mtp" and not has_mtp_head:
+            raise ValueError("mtp requires a checkpoint with a compatible MTP head")
+        if backend == "none":
+            return Speculation()
+        if self.disable_cuda_graph and (self.pp_size > 1 or (self.dp_size > 1 and self.use_ep)):
+            logger.warning("Speculation across pipeline stages or DP replicas that share experts "
+                           "needs CUDA graphs: decoding without it.")
+            return Speculation()
+        return Speculation(backend, self._draft_tokens(backend), ahead=self.pp_size > 1)
+
+    def _draft_tokens(self, backend: str) -> int:
+        """Draft tokens per step. A DSpark checkpoint proposes a block of its
+        own size at most."""
+        if backend == "mtp":
+            return self.speculative_num_draft_tokens or 3
+        from gllm.models.dspark import DSparkConfig
+
+        block = DSparkConfig.load(self.dspark_model_path).block_size
+        count = self.speculative_num_draft_tokens or block
+        if count > block:
+            raise ValueError(f"the DSpark checkpoint proposes at most {block} tokens, not {count}")
+        return count
+
+    def validate_speculative_token_budget(self, token_budget: int, drafts: int) -> None:
         """Speculation runs only when the decode batch's verify windows fit the
         step budget, so the budget the runner settled on must cover one."""
-        width = self.resolve_num_draft_tokens(backend) + 1
-        if token_budget < width:
+        width = drafts + 1
+        if drafts and token_budget < width:
             raise ValueError(f"the step's token budget ({token_budget}) must cover one {width}-row "
-                             f"{backend} verify window")
-
-    def resolve_mtp_enabled(self, architecture: str, nextn_layers: int) -> bool:
-        """Whether to build the checkpoint's MTP head."""
-        if self.speculative_backend in ("none", "dspark"):
-            return False
-        # V4's joint DSpark stages are not a sequential NextN head.
-        compatible = nextn_layers >= 1 and architecture != "DeepseekV4ForCausalLM"
-        if self.speculative_backend == "mtp":
-            if not compatible:
-                raise ValueError("mtp requires a compatible MTP head")
-            return True
-        enabled = compatible if self.mtp_enabled is None else self.mtp_enabled
-        if self.speculative_num_draft_tokens is not None and not (enabled and compatible):
-            raise ValueError("speculative_num_draft_tokens requires a compatible enabled MTP head")
-        return enabled
+                             "verify window")

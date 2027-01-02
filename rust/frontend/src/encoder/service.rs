@@ -1,6 +1,6 @@
 //! The encoder's control plane: discovery, the LM job channel, media
 //! preprocessing, and the item bookkeeping. The GPU worker it drives
-//! (`gllm.entrypoints.encoder_worker`) runs the vision tower and writes the
+//! (`gllm.workers.encoder_main`) runs the vision tower and writes the
 //! embeddings into the LM's pages over NIXL.
 //!
 //! Media are preprocessed by the server's own chat stack (see [`super::prep`]),

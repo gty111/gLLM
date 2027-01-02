@@ -182,6 +182,8 @@ enum Cmd {
 
 pub struct GllmLlm {
     info: LlmInfo,
+    /// DP replicas, each with its own cache.
+    pub dp_size: usize,
     cmd: mpsc::UnboundedSender<Cmd>,
     handle: Arc<dyn MemoryCommand>,
     pub sleep: Arc<SleepCtl>,
@@ -275,6 +277,7 @@ impl GllmLlm {
                 vllm_version: format!("gllm-frontend {}", env!("CARGO_PKG_VERSION")),
                 fingerprint: None,
             },
+            dp_size: ready.dp_size,
             cmd: cmd_tx,
             handle,
             sleep,

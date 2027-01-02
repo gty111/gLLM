@@ -13,12 +13,13 @@ from typing import Callable, Optional
 from uuid import uuid4
 
 import torch
+from logger import logger
 
 from gllm._worker import Handoff, KvTransfer, Links
 from gllm.distributed.parallel_state import get_world_size, is_dp_attn
 from gllm.transfer.nixl_transfer import NixlEndpoint
-from gllm.workers.core_worker import CoreWorker
-from gllm.workers.worker import Launch
+from gllm.workers.launch import Launch
+from gllm.workers.worker import Worker
 
 
 def compatibility_id(runner) -> str:
@@ -61,7 +62,7 @@ def kv_transfer(runner) -> KvTransfer:
     )
 
 
-class PDWorker(CoreWorker):
+class PDWorker(Worker):
     """A single-rank worker driven by its caller, one handoff at a time."""
 
     def __init__(self, config, model_runner, emit: Callable[[bytes], None]):
@@ -76,9 +77,9 @@ class PDWorker(CoreWorker):
         off fails here and the first request does not wait for it."""
         mr = self.model_runner
         mm = mr.memory_manager
-        if (is_dp_attn() or self._pipelined or get_world_size() != 1 or mr.mtp_enabled
-                or mr.enable_prefix_caching or mr.use_mm or self._state_segment is not None
-                or mm.use_mla or mm.segment.index_head_dim or getattr(mr, "dspark_enabled", False)):
+        if (is_dp_attn() or self._pipelined or get_world_size() != 1 or mr.speculator.enabled
+                or self.config.enable_prefix_caching or mr.use_mm or self._state_segment is not None
+                or mm.use_mla or mm.segment.index_head_dim):
             raise ValueError("PD handoff requires a dedicated plain GQA worker")
         if mr.model_loader.load_format != "auto":
             raise ValueError("PD requires checkpoint weights, not dummy loading")
@@ -105,8 +106,6 @@ class PDWorker(CoreWorker):
         refused (see ``handoff.reason``) and ``True`` when D took over. An
         unknown outcome raises and leaves the core pinned.
         """
-        if self.model_runner.fixed_decode_cache:
-            raise RuntimeError("A fixed decode worker cannot run prefill")
         if req is not None:
             # The budget is already resolved.
             if req.output_len <= 0 or len(req) + req.output_len > self.model_runner.model_max_length:
@@ -138,17 +137,41 @@ class PDWorker(CoreWorker):
         return committed
 
 
-def build_pd_worker(
-    config, emit: Callable[[bytes], None], *, fixed_decode_cache: bool = False,
-) -> PDWorker:
-    """Initialize one offline worker in a process with one visible GPU.
+def _choose_fixed_cache(config) -> tuple[bool, str]:
+    """Prefer CUDA IPC only when no RDMA device is visible before graph capture."""
+    if config.sleep_mode:
+        return False, "sleep mode enabled"
+    if any(key in os.environ for key in (
+        "UCX_NET_DEVICES", "PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF",
+        "PYTORCH_NO_CUDA_MEMORY_CACHING",
+    )):
+        return False, "custom device or allocator settings"
+    tls = os.environ.get("UCX_TLS")
+    if tls is not None and sorted(tls.split(",")) != ["cuda_copy", "cuda_ipc", "sm", "tcp"]:
+        return False, "custom UCX transports"
+    # A missing or inaccessible sysfs directory gives no evidence about RDMA.
+    try:
+        if os.listdir("/sys/class/infiniband"):
+            return False, "RDMA device visible"
+    except OSError:
+        return False, "RDMA visibility unknown"
+    return True, "no visible RDMA device"
 
-    Set fixed_decode_cache only on D to allocate ordinary CUDA memory for
-    one full context instead of growing a VMM arena after warmup.
+
+def build_pd_worker(config, emit: Callable[[bytes], None]) -> PDWorker:
+    """Initialize one offline worker in a process with one visible GPU.
 
     Call on each side before starting the handoff timeout. The caller owns
     process lifetime and collects the encoded output messages via ``emit``.
     """
+    fixed, reason = _choose_fixed_cache(config)
+    logger.info("Offline PD KV cache: %s (%s)", "fixed CUDA" if fixed else "VMM", reason)
+    return _build_pd_worker(config, emit, fixed_kv_cache=fixed)
+
+
+def _build_pd_worker(config, emit: Callable[[bytes], None], *, fixed_kv_cache: bool) -> PDWorker:
+    if fixed_kv_cache and config.sleep_mode:
+        raise ValueError("A fixed KV cache requires sleep_mode=False")
     if config.load_format != "auto":
         raise ValueError("offline PD requires checkpoint weights, not dummy loading")
     if (config.tp_size, config.pp_size, config.dp_size) != (1, 1, 1) or (
@@ -157,16 +180,14 @@ def build_pd_worker(
     ):
         raise ValueError("offline PD requires single rank, no prefix cache or speculation")
 
-    if fixed_decode_cache and (config.sleep_mode or not config.disable_cuda_graph):
-        raise ValueError("A fixed decode cache requires sleep_mode=False and disable_cuda_graph=True")
     if torch.cuda.device_count() != 1:
         raise ValueError("expose exactly one CUDA device per offline PD worker")
 
     from gllm.runtime.overlap_runner import OverlapModelRunner
 
-    runner = OverlapModelRunner(config, fixed_decode_cache=fixed_decode_cache)
-    if fixed_decode_cache and runner.use_mm:
-        raise ValueError("A fixed decode cache requires a text-only model")
+    runner = OverlapModelRunner(config, fixed_kv_cache=fixed_kv_cache)
+    if fixed_kv_cache and runner.use_mm:
+        raise ValueError("A fixed KV cache requires a text-only model")
     worker = PDWorker(config, runner, emit)
     worker.init()
     return worker

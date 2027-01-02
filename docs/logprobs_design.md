@@ -324,7 +324,7 @@ curl -s localhost:8200/v1/chat/completions -H 'Content-Type: application/json' -
 | `python/runtime/model_runner.py` | `_build_logprob_rows`, `_compute_prompt_logprobs`, overlap staging |
 | `python/models/*.py` | `logits_from_hidden` (LM-head projection) |
 | `python/scheduling/scheduler.py` | queue logprobs with tokens, `_attach_prompt_logprobs` |
-| `python/workers/core_worker.py` | hand a step's logprobs to the worker loop |
+| `python/workers/worker.py` | hand a step's logprobs to the worker loop |
 | `rust/worker/src/{first,later}_stage.rs` | carry logprobs alongside tokens (incl. PP>1) |
 | `rust/protocol/src/stage.rs` | `Register` / `StageLogprobs` between pipeline stages (PP>1) |
 | `python/runtime/sequence.py` | per-seq logprob flags + `prompt_logprobs_data` |

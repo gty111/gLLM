@@ -15,6 +15,7 @@ use vllm_text::{DecodedTextEvent, Prompt, TextRequest};
 
 use super::chat::{finish_error, finish_reason_str, submit_error};
 use super::types::{Sampling, Usage};
+use super::replica::Replica;
 use super::{ApiError, AppState, convert, unix_now};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -59,8 +60,9 @@ impl OutputMode {
     }
 }
 
-/// Run one request to completion and return the response body.
-pub async fn run(state: &AppState, body: GenerateRequest) -> Result<Value, ApiError> {
+/// Run one request to completion, on DP replica `rank` if given, and return
+/// the response body.
+pub async fn run(state: &AppState, rank: Option<u32>, body: GenerateRequest) -> Result<Value, ApiError> {
     if body.model.is_some() {
         state.check_model(body.model.as_deref())?;
     }
@@ -87,6 +89,7 @@ pub async fn run(state: &AppState, body: GenerateRequest) -> Result<Value, ApiEr
     request.decode_options = decode;
     request.intermediate = false;
     request.add_special_tokens = false;
+    request.data_parallel_rank = rank;
     let mut events = Box::pin(state.chat.text().generate(request).await.map_err(submit_error)?);
 
     let mut prompt = None;
@@ -129,12 +132,12 @@ pub async fn run(state: &AppState, body: GenerateRequest) -> Result<Value, ApiEr
     Err(ApiError::server("generate stream ended without a result"))
 }
 
-pub async fn generate(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn generate(State(state): State<Arc<AppState>>, Replica(rank): Replica, body: Bytes) -> Response {
     let body: GenerateRequest = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => return ApiError::invalid(e.to_string(), None, "invalid_request").into_response(),
     };
-    match run(&state, body).await {
+    match run(&state, rank, body).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => e.into_response(),
     }

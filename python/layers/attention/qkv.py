@@ -55,7 +55,7 @@ class QKVAttention:
         """Write ``k``/``v`` rows to their cache slots; rows whose slot is
         negative are skipped, so a padded graph bucket may store all rows."""
         # The KV segment is built only after the memory-profile forward.
-        if getattr(input_data.memory_manager, "segment", None) is None:
+        if input_data.memory_manager.segment is None:
             return
         input_data.memory_manager.batch_store(
             self.cache_id,
@@ -71,7 +71,7 @@ class QKVAttention:
         out: Optional[torch.Tensor] = None,
     ):
         """Attention over the cache for this step's (already stored) rows."""
-        if getattr(input_data.memory_manager, "segment", None) is None:
+        if input_data.memory_manager.segment is None:
             return q
         q = q.view(-1, self.num_heads, self.head_dim)
         k_cache = input_data.memory_manager.segment.k_cache[self.cache_id]

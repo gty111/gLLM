@@ -42,6 +42,19 @@ def resolve_future_inplace(input_ids: torch.Tensor, token_ids_buf: torch.Tensor)
     )
 
 
+class StepOutput(NamedTuple):
+    """Where a launched step's output will be."""
+
+    # A plain step, or one of a pipeline: the event after which host slot
+    # ``buf_idx`` holds it, and how many top alternatives its logprobs have
+    # (``None`` without any).
+    done: Optional[torch.cuda.Event] = None
+    buf_idx: Optional[int] = None
+    lp_k: Optional[int] = None
+    # A speculative step within one stage: its ``MtpAsyncCompletion``.
+    completion: Optional[object] = None
+
+
 class StepRows(NamedTuple):
     """The entries of :class:`LastTokens` a step's rows sample into."""
 

@@ -150,6 +150,12 @@ class RotaryEmbedding(nn.Module):
         # sine values even when the query/key tensors use a lower precision.
         cache = cache.to(dtype=torch.float32)
         self.register_buffer("cos_sin_cache", cache, persistent=False)
+        # The position axis (T/H/W) each frequency pair follows.
+        self.register_buffer(
+            "pair_axes",
+            torch.zeros(rotary_dim // 2, dtype=torch.int32, device=cache.device),
+            persistent=False,
+        )
 
     def _compute_inv_freq(self, base):
         """Compute the inverse frequency."""
@@ -465,208 +471,60 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
 
 
 @triton.jit
-def _triton_qwen2vl_mrope_forward(
+def _mrope_kernel(
     q_ptr,
     k_ptr,
-    cos,
-    sin,
-    num_tokens,
-    n_qh: tl.constexpr,
-    n_kh: tl.constexpr,
-    hd: tl.constexpr,
-    rd: tl.constexpr,
-    pad_n_qh: tl.constexpr,
-    pad_n_kh: tl.constexpr,
-    pad_hd: tl.constexpr,
-    mrope_section_t: tl.constexpr,
-    mrope_section_h: tl.constexpr,
-    NUM_AXES: tl.constexpr,
+    position_ptr,
+    axis_ptr,
+    cache_ptr,
+    AXIS_STRIDE,
+    Q_HEADS: tl.constexpr,
+    K_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    Q_PAD: tl.constexpr,
+    K_PAD: tl.constexpr,
+    HALF_PAD: tl.constexpr,
 ):
-    # Adapted from
-    # https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/qwen2vl_mrope.py
-    # Support flattened input tensors used by the batched model runner.
-    # and supports cos and sin cache with shape (3, num_tokens, head_dim // 2)
-    # instead of (3, bsz, seq_len, head_dim)
-    pid = tl.program_id(0)
-    q_ptr = q_ptr + pid * (n_qh * hd)
-    k_ptr = k_ptr + pid * (n_kh * hd)
+    token = tl.program_id(0)
+    pair = tl.arange(0, HALF_PAD)
+    pair_mask = pair < HALF
 
-    # Note: cos and sin now have shape (3, num_tokens, head_dim // 2)
+    # Each frequency pair reads the cache row of its own T/H/W position.
+    axis = tl.load(axis_ptr + pair, mask=pair_mask, other=0)
+    position_ptr += token
+    t = tl.load(position_ptr)
+    h = tl.load(position_ptr + AXIS_STRIDE)
+    w = tl.load(position_ptr + 2 * AXIS_STRIDE)
+    row = tl.where(axis == 0, t, tl.where(axis == 1, h, w)).to(tl.int64)
+    entry = cache_ptr + row * (2 * HALF) + pair
+    cos = tl.load(entry, mask=pair_mask, other=0)
+    sin = tl.load(entry + HALF, mask=pair_mask, other=0)
 
-    half_rd = rd // 2
-    cos_offsets = tl.arange(0, pad_hd // 2)
+    q_head = tl.arange(0, Q_PAD)[:, None]
+    q_mask = (q_head < Q_HEADS) & pair_mask[None, :]
+    q_low = q_ptr + token * (Q_HEADS * HEAD_DIM) + q_head * HEAD_DIM + pair[None, :]
+    q1 = tl.load(q_low, mask=q_mask, other=0).to(cos.dtype)
+    q2 = tl.load(q_low + HALF, mask=q_mask, other=0).to(cos.dtype)
+    tl.store(q_low, q1 * cos - q2 * sin, mask=q_mask)
+    tl.store(q_low + HALF, q2 * cos + q1 * sin, mask=q_mask)
 
-    if NUM_AXES == 1:
-        # Interleaved MRoPE (and plain 1-D RoPE) resolve the frequency axis
-        # per pair BEFORE the kernel, so ``cos``/``sin`` arrive as a single
-        # ``[num_tokens, rd // 2]`` row and there is no section to select.
-        rd_mask = cos_offsets < half_rd
-        cos_row = tl.load(cos + pid * half_rd + cos_offsets, mask=rd_mask, other=0)
-        sin_row = tl.load(sin + pid * half_rd + cos_offsets, mask=rd_mask, other=0)
-    else:
-        t_end = mrope_section_t
-        h_end = t_end + mrope_section_h
-
-        t_cos = cos + pid * half_rd
-        h_cos = t_cos + num_tokens * half_rd
-        w_cos = h_cos + num_tokens * half_rd
-        t_sin = sin + pid * half_rd
-        h_sin = t_sin + num_tokens * half_rd
-        w_sin = h_sin + num_tokens * half_rd
-
-        t_mask = cos_offsets < t_end
-        h_mask = (t_end <= cos_offsets) & (cos_offsets < h_end)
-        w_mask = (h_end <= cos_offsets) & (cos_offsets < half_rd)
-
-        t_cos_row = tl.load(t_cos + cos_offsets, mask=t_mask, other=0)
-        h_cos_row = tl.load(h_cos + cos_offsets, mask=h_mask, other=0)
-        w_cos_row = tl.load(w_cos + cos_offsets, mask=w_mask, other=0)
-        t_sin_row = tl.load(t_sin + cos_offsets, mask=t_mask, other=0)
-        h_sin_row = tl.load(h_sin + cos_offsets, mask=h_mask, other=0)
-        w_sin_row = tl.load(w_sin + cos_offsets, mask=w_mask, other=0)
-
-        cos_row = t_cos_row + h_cos_row + w_cos_row
-        sin_row = t_sin_row + h_sin_row + w_sin_row
-
-    first_half_q_offsets = (
-        tl.arange(0, pad_n_qh)[:, None] * hd
-        + tl.arange(0, pad_hd // 2)[None, :]
-    )
-    first_half_k_offsets = (
-        tl.arange(0, pad_n_kh)[:, None] * hd + tl.arange(0, pad_hd // 2)[None, :]
-    )
-    first_q_mask = (tl.arange(0, pad_n_qh)[:, None] < n_qh) & (
-        tl.arange(0, pad_hd // 2)[None, :] < rd // 2
-    )
-    first_k_mask = (tl.arange(0, pad_n_kh)[:, None] < n_kh) & (
-        tl.arange(0, pad_hd // 2)[None, :] < rd // 2
-    )
-
-    q_tile_1 = tl.load(q_ptr + first_half_q_offsets, mask=first_q_mask, other=0).to(
-        sin_row.dtype
-    )
-    k_tile_1 = tl.load(k_ptr + first_half_k_offsets, mask=first_k_mask, other=0).to(
-        sin_row.dtype
-    )
-
-    second_half_q_offsets = first_half_q_offsets + (rd // 2)
-    second_half_k_offsets = first_half_k_offsets + (rd // 2)
-    second_q_mask = first_q_mask
-    second_k_mask = first_k_mask
-
-    q_tile_2 = tl.load(q_ptr + second_half_q_offsets, mask=second_q_mask, other=0).to(
-        sin_row.dtype
-    )
-    k_tile_2 = tl.load(k_ptr + second_half_k_offsets, mask=second_k_mask, other=0).to(
-        sin_row.dtype
-    )
-
-    # y = [x1, x2] * [cos, cos] + [-x2, x1] * [sin, sin]
-    # Since cos and sin are now half-size,
-    # we use the same cos_row and sin_row for both halves
-    new_q_tile_1 = q_tile_1 * cos_row - q_tile_2 * sin_row
-    tl.store(q_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
-    new_q_tile_2 = q_tile_2 * cos_row + q_tile_1 * sin_row
-    tl.store(q_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
-
-    new_k_tile_1 = k_tile_1 * cos_row - k_tile_2 * sin_row
-    tl.store(k_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
-    new_k_tile_2 = k_tile_2 * cos_row + k_tile_1 * sin_row
-    tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
-
-
-def triton_mrope(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    mrope_section: Optional[list[int]],
-    head_size: int,
-    rotary_dim: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Qwen2VL mrope kernel. Rotates ``q``/``k`` IN PLACE and returns them.
-
-    Args:
-        query: [num_tokens, num_heads * head_size]
-        key: [num_tokens, num_kv_heads * head_size]
-        cos: [3, num_tokens, rotary_dim // 2] when ``mrope_section`` selects a
-            T/H/W split, else [num_tokens, rotary_dim // 2] with the axis
-            already resolved per pair (interleaved MRoPE, plain 1-D RoPE).
-        sin: same shape as ``cos``
-        mrope_section: [t, h, w], or ``None`` for pre-resolved cos/sin
-        head_size: int
-    """
-    n_row, n_q_head_head_dim = q.shape
-    n_q_head = n_q_head_head_dim // head_size
-    n_kv_head = k.shape[1] // head_size
-    pad_hd = triton.next_power_of_2(head_size)
-    pad_n_q_head = triton.next_power_of_2(n_q_head)
-    pad_n_kv_head = triton.next_power_of_2(n_kv_head)
-
-    # ensure tensors passed into the kernel are contiguous.
-    # It will be no-op if they are already contiguous
-    q = q.contiguous()
-    k = k.contiguous()
-    cos = cos.contiguous()
-    sin = sin.contiguous()
-
-    _triton_qwen2vl_mrope_forward[(n_row,)](
-        q,
-        k,
-        cos,
-        sin,
-        n_row,
-        n_q_head,
-        n_kv_head,
-        head_size,
-        rotary_dim,
-        pad_n_q_head,
-        pad_n_kv_head,
-        pad_hd,
-        mrope_section[0] if mrope_section else 0,
-        mrope_section[1] if mrope_section else 0,
-        3 if mrope_section else 1,
-    )
-    return q, k
-
-
-def apply_rotary_emb_dispatch(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, is_neox_style: bool
-) -> torch.Tensor:
-    """
-    Args:
-        x: [num_tokens, num_heads, head_size]
-        cos: [num_tokens, head_size // 2]
-        sin: [num_tokens, head_size // 2]
-        is_neox_style: Whether to use the Neox-style or GPT-J-style rotary
-            positional embeddings.
-    """
-    # Unsqueeze cos/sin to broadcast over heads dim: [num_tokens, 1, head_size//2]
-    cos = cos.unsqueeze(-2).to(x.dtype)
-    sin = sin.unsqueeze(-2).to(x.dtype)
-    return apply_rotary_emb(x, cos, sin, interleaved=not is_neox_style)
+    k_head = tl.arange(0, K_PAD)[:, None]
+    k_mask = (k_head < K_HEADS) & pair_mask[None, :]
+    k_low = k_ptr + token * (K_HEADS * HEAD_DIM) + k_head * HEAD_DIM + pair[None, :]
+    k1 = tl.load(k_low, mask=k_mask, other=0).to(cos.dtype)
+    k2 = tl.load(k_low + HALF, mask=k_mask, other=0).to(cos.dtype)
+    tl.store(k_low, k1 * cos - k2 * sin, mask=k_mask)
+    tl.store(k_low + HALF, k2 * cos + k1 * sin, mask=k_mask)
 
 
 class MRotaryEmbedding(RotaryEmbedding):
-    """Rotary Embedding with Multimodal Sections.
+    """Rotary embedding whose frequency pairs follow T, H or W positions.
 
-    Supports two MRoPE layouts in addition to the standard non-interleaved
-    one used by Qwen2.5-VL / Qwen3-VL:
-
-    * ``mrope_interleaved=False`` (default) — sglang's ``apply_interleaved=False``
-      path. The cos/sin cache is laid out as ``[T-section | H-section | W-section]``
-      contiguously along the half-rotary-dim axis, and the Triton kernel
-      :func:`triton_mrope` masks per section.
-    * ``mrope_interleaved=True`` — Qwen3.5's layout. The per-axis cos/sin
-      arrays are interleaved every 3rd position
-      so that pair ``k`` reads from ``T`` if ``k % 3 == 0``, ``H`` if
-      ``k % 3 == 1``, ``W`` if ``k % 3 == 2``. After that
-      we fall through to the vanilla 2-D RoPE kernel — exactly the same code
-      path sglang takes.
-
-    Partial rotary is handled via ``rotary_dim < head_size`` (the trailing
-    ``head_size - rotary_dim`` dims are left as-is), which is the standard
-    encoding for ``partial_rotary_factor < 1.0``.
+    ``mrope_section`` gives the number of pairs per axis. They are laid out as
+    ``[T | H | W]`` sections (Qwen2.5-VL), or with ``mrope_interleaved`` as
+    ``T H W T H W ...`` with T taking the pairs left once a section is used up
+    (Qwen3-VL, Qwen3.5). Dims past ``rotary_dim`` of a head are not rotated.
     """
 
     def __init__(
@@ -676,9 +534,10 @@ class MRotaryEmbedding(RotaryEmbedding):
         max_position_embeddings: int,
         base: float,
         is_neox_style: bool,
-        mrope_section: Optional[list[int]] = None,
+        mrope_section: list[int],
         mrope_interleaved: bool = False,
     ) -> None:
+        assert is_neox_style and sum(mrope_section) == rotary_dim // 2
         # In Qwen2.5-VL, the maximum index value is related to the duration of
         # the input video. We enlarge max_position_embeddings to 4 times to get
         # a larger the cos and sin cache.
@@ -686,105 +545,43 @@ class MRotaryEmbedding(RotaryEmbedding):
         super().__init__(
             head_size, rotary_dim, self.cache_max_position_num, base, is_neox_style
         )
-
         self.mrope_section = mrope_section
         self.mrope_interleaved = mrope_interleaved
-        if self.mrope_section:
-            assert sum(self.mrope_section) == rotary_dim // 2
-        if self.mrope_section and self.mrope_interleaved:
-            # Axis selector for Qwen3.5's interleaved T/H/W frequency layout.
-            # Build it once and gather the combined cosine+sine cache in one
-            # kernel in ``forward``. The previous path cloned T and applied two
-            # strided assignments separately for cosine and sine (six kernels).
-            half_axis = torch.zeros(rotary_dim // 2, dtype=torch.int64)
-            half_axis[1 : self.mrope_section[1] * 3 : 3] = 1
-            half_axis[2 : self.mrope_section[2] * 3 : 3] = 2
-            interleaved_axis = torch.cat((half_axis, half_axis)).to(
-                self.cos_sin_cache.device
-            )
+        if mrope_interleaved:
+            self.pair_axes[1 : mrope_section[1] * 3 : 3] = 1
+            self.pair_axes[2 : mrope_section[2] * 3 : 3] = 2
         else:
-            interleaved_axis = None
-        self.register_buffer(
-            "interleaved_axis", interleaved_axis, persistent=False
-        )
+            t, h, _ = mrope_section
+            self.pair_axes[t:] = 1
+            self.pair_axes[t + h :] = 2
 
     def forward(
-        self,
-        positions: torch.Tensor,
-        query: torch.Tensor,
-        key: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """MRope forward.
+        self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rotate ``query`` and ``key`` ``[tokens, heads * head_size]`` in place.
 
-        Args:
-            positions:
-                [num_tokens,] (text only) or
-                [3, num_tokens] (T/H/W positions with multimodal inputs)
-            query: [num_tokens, num_heads * head_size]
-            key: [num_tokens, num_kv_heads * head_size]
+        ``positions`` is ``[3, tokens]``, or ``[tokens]`` for text, whose three
+        axes are equal.
         """
-        assert positions.ndim == 1 or positions.ndim == 2
-        assert key is not None
-
-        num_tokens = positions.shape[-1]
-        cos_sin = self.cos_sin_cache[positions]
-        query_shape = query.shape
-        key_shape = key.shape
-        if positions.ndim == 2:
-            assert self.mrope_section
-
-            if self.mrope_interleaved:
-                # Select T/H/W for the combined cosine+sine cache in one
-                # gather. This is byte-identical to cloning T and patching the
-                # H/W strided columns independently for cosine and sine.
-                axis = self.interleaved_axis.view(1, -1, 1).expand(
-                    num_tokens, -1, 1
-                )
-                cos_sin = cos_sin.permute(1, 2, 0).gather(2, axis).squeeze(2)
-                cos, sin = cos_sin.chunk(2, dim=-1)
-                if self.is_neox_style:
-                    # The gather already resolved the per-pair frequency axis,
-                    # so what is left is plain partial RoPE -- which the mrope
-                    # kernel does IN PLACE.  The PyTorch tail below instead has
-                    # to ``cat`` the untouched dims back on: at
-                    # ``partial_rotary_factor=0.25`` that copies all of q and k
-                    # to rewrite a quarter of them.
-                    q, k = triton_mrope(
-                        query, key, cos, sin, None,
-                        self.head_size, self.rotary_dim,
-                    )
-                    return q.reshape(query_shape), k.reshape(key_shape)
-            else:
-                cos, sin = cos_sin.chunk(2, dim=-1)
-                q, k = triton_mrope(
-                    query,
-                    key,
-                    cos,
-                    sin,
-                    self.mrope_section,
-                    self.head_size,
-                    self.rotary_dim,
-                )
-                return q.reshape(query_shape), k.reshape(key_shape)
-        else:
-            cos, sin = cos_sin.chunk(2, dim=-1)
-            if self.is_neox_style:
-                # Same in-place path; 1-D positions need no axis selection at
-                # all.
-                q, k = triton_mrope(
-                    query, key, cos, sin, None, self.head_size, self.rotary_dim
-                )
-                return q.reshape(query_shape), k.reshape(key_shape)
-
-        query = query.view(num_tokens, -1, self.head_size)
-        query_rot = query[..., : self.rotary_dim]
-        query_pass = query[..., self.rotary_dim :]
-        query_rot = apply_rotary_emb_dispatch(query_rot, cos, sin, self.is_neox_style)
-        query = torch.cat((query_rot, query_pass), dim=-1).reshape(query_shape)
-
-        key = key.view(num_tokens, -1, self.head_size)
-        key_rot = key[..., : self.rotary_dim]
-        key_pass = key[..., self.rotary_dim :]
-        key_rot = apply_rotary_emb_dispatch(key_rot, cos, sin, self.is_neox_style)
-        key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
+        # Contiguous operands are returned as they are. ``positions`` is a slice
+        # of a wider buffer, so the kernel takes its stride instead of a copy.
+        query, key = query.contiguous(), key.contiguous()
+        q_heads = query.shape[1] // self.head_size
+        k_heads = key.shape[1] // self.head_size
+        half = self.rotary_dim // 2
+        _mrope_kernel[(query.shape[0],)](
+            query,
+            key,
+            positions,
+            self.pair_axes,
+            self.cos_sin_cache,
+            positions.stride(0) if positions.ndim == 2 else 0,
+            q_heads,
+            k_heads,
+            self.head_size,
+            half,
+            triton.next_power_of_2(q_heads),
+            triton.next_power_of_2(k_heads),
+            triton.next_power_of_2(half),
+        )
         return query, key

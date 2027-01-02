@@ -153,7 +153,7 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
     ks = torch.tensor([s.top_k for s in seqs])
     ps = torch.ones(len(seqs))
     ps[0] = logits[0].softmax(-1)[0]
-    data = SimpleNamespace(seqs=seqs, temperature=temps, top_k=ks, top_p=ps,
+    data = SimpleNamespace(temperature=temps, top_k=ks, top_p=ps,
                            **sample_rows(seqs))
     captured = []
     def sample(weights, count):
@@ -174,15 +174,13 @@ def test_target_temperature_boundary_matches_ordinary_entry(monkeypatch, context
 
 @pytest.mark.parametrize("chunk_requests", [1, 3])
 @pytest.mark.parametrize("width", [1, 3])
-def test_target_chunking_preserves_each_temperature(chunk_requests, width):
-    from gllm.speculative.mtp import MtpMixin
+def test_target_chunking_preserves_each_temperature(monkeypatch, chunk_requests, width):
+    from gllm.speculative import acceptance
     from gllm.layers.sampling_kernels import ProposalDist
 
-    runner = MtpMixin()
     vocab = 4
-    runner._TARGET_P_CHUNK_BYTES = (
-        runner._TARGET_P_BYTES_PER_ELEMENT * vocab * width * chunk_requests
-    )
+    monkeypatch.setattr(acceptance, "_TARGET_P_CHUNK_BYTES",
+                        acceptance._TARGET_P_BYTES_PER_ELEMENT * vocab * width * chunk_requests)
     logits = torch.tensor([[0., -1., -2., -3.]] * 3)
     temps = torch.tensor([1.+5e-6, 1., .6])
     ks, ps = torch.full((3,), 4), torch.ones(3)
@@ -193,7 +191,7 @@ def test_target_chunking_preserves_each_temperature(chunk_requests, width):
     q = ProposalDist(torch.tensor([0., 1., 0., 0.]).expand(k, 3, vocab),
                      torch.zeros(3, k), torch.ones(3, k))
     for uniform, count in ((torch.nextafter(p, torch.zeros(())), k), (p, 0)):
-        accepted, _ = runner._mtp_target_accept(
+        accepted, _ = acceptance.target_accept(
             logits.repeat_interleave(width, dim=0), temps.repeat_interleave(width),
             ks.repeat_interleave(width), ps.repeat_interleave(width),
             torch.ones((3, k), dtype=torch.int64), q if k else None, uniform.expand(3, k),
@@ -208,7 +206,7 @@ def test_greedy_token_does_not_depend_on_sampled_peers(sampled_peer):
     seqs = [SimpleNamespace(temperature=.6, top_k=1, top_p=1.),
             SimpleNamespace(temperature=1., top_k=2 if sampled_peer else 1, top_p=1.)]
     logits = torch.tensor([[1.21875, 1.2265625], [0., -1.]], dtype=torch.bfloat16)
-    data = SimpleNamespace(seqs=seqs, **sample_rows(seqs),
+    data = SimpleNamespace(**sample_rows(seqs),
                            temperature=torch.tensor([.6, 1.]),
                            top_k=torch.tensor([s.top_k for s in seqs]),
                            top_p=torch.ones(2))
@@ -239,17 +237,13 @@ def test_target_matches_reference_and_independent_groups(device, dtype, top_k, t
 
 def test_target_routing_reads_staged_parameters():
     from types import SimpleNamespace
-    from gllm.speculative.mtp import MtpMixin
     from staged_steps import staged_verify_step
-
-    runner = MtpMixin()
-    runner.memory_manager = SimpleNamespace(vocab_size=129, dtype=torch.float32)
 
     def routing(*settings):
         seqs = [SimpleNamespace(temperature=t, top_k=k, top_p=1.) for t, k in settings]
-        runner._mtp_staged_step = staged_verify_step(seqs, 129, 2, ctx=[1] * len(seqs),
-                                                     device="cpu")
-        temps, _, top_ps, has_greedy = runner._mtp_target_sampling(len(seqs))
+        step = staged_verify_step(seqs, 129, 2, ctx=[1] * len(seqs), device="cpu")
+        temps, _, top_ps = step.sampling()
+        has_greedy = step.greedy_rows().any()
         assert temps.dtype == top_ps.dtype == torch.float32
         return temps.tolist(), has_greedy
 
@@ -261,11 +255,10 @@ def test_target_routing_reads_staged_parameters():
 
 
 @pytest.mark.parametrize("k,chunk_requests", [(0, 1), (1, 1), (3, 3)])
-def test_target_accept_draws_from_the_residual_in_every_chunk(k, chunk_requests):
-    from gllm.speculative.mtp import MtpMixin
+def test_target_accept_draws_from_the_residual_in_every_chunk(monkeypatch, k, chunk_requests):
+    from gllm.speculative import acceptance
     from gllm.layers.sampling_kernels import ProposalDist
 
-    runner = MtpMixin()
     n, width, vocab = 3, k+1, 4
     logits = torch.tensor([[2., 1., 0., -1.], [0.]*4, [0., -1., -2., -3.]])
     logits = logits.repeat_interleave(width, 0)
@@ -275,10 +268,11 @@ def test_target_accept_draws_from_the_residual_in_every_chunk(k, chunk_requests)
     q = ProposalDist(torch.tensor([.8, .2, 0., 0.]).expand(k, n, vocab),
                      torch.zeros(n, k), torch.ones(n, k)) if k else None
     uniforms = torch.full((n, k), .99)
-    runner._TARGET_P_CHUNK_BYTES = runner._TARGET_P_BYTES_PER_ELEMENT * vocab * width * chunk_requests
+    monkeypatch.setattr(acceptance, "_TARGET_P_CHUNK_BYTES",
+                        acceptance._TARGET_P_BYTES_PER_ELEMENT * vocab * width * chunk_requests)
     expected_na, weights = reference_accept(logits, temps, ks, ps, drafts, q, uniforms)
     for _ in range(20):
-        accepted, tokens = runner._mtp_target_accept(logits, temps, ks, ps, drafts, q, uniforms)
+        accepted, tokens = acceptance.target_accept(logits, temps, ks, ps, drafts, q, uniforms)
         assert torch.equal(accepted, expected_na)
         assert (weights.gather(1, tokens[:, None]) > 0).all()
 
@@ -286,7 +280,7 @@ def test_target_accept_draws_from_the_residual_in_every_chunk(k, chunk_requests)
 def test_certain_drafts_accept_as_a_one_hot_proposal():
     """A row without a stored q had certain drafts: accepted with the target's own
     probability of it, and never drawn again after its rejection."""
-    from gllm.speculative.mtp import MtpMixin
+    from gllm.speculative import acceptance
     from gllm.layers.sampling_kernels import ProposalDist
 
     n, k, vocab = 64, 3, 5
@@ -302,7 +296,7 @@ def test_certain_drafts_accept_as_a_one_hot_proposal():
     store = ProposalDist(torch.zeros(k, 1, vocab), torch.zeros(1, k), torch.zeros(1, k),
                          torch.full((n,), -1))
     for _ in range(10):
-        accepted, tokens = MtpMixin()._mtp_target_accept(logits, temps, ks, ps, drafts, store, u)
+        accepted, tokens = acceptance.target_accept(logits, temps, ks, ps, drafts, store, u)
         assert torch.equal(accepted, expected_na)
         assert (weights.gather(1, tokens[:, None]) > 0).all()
         rejected = accepted < k
@@ -326,7 +320,7 @@ def test_target_preserves_top_p_boundary_and_scaled_greedy(dtype, direction):
 
 
 def test_draft_store_hands_rows_from_draft_to_verify():
-    from gllm.speculative.pipeline import DraftStore
+    from gllm.speculative.ahead import DraftStore
     from gllm.layers.sampling_kernels import ProposalDist
 
     k, vocab = 2, 5

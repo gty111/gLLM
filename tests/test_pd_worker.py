@@ -18,15 +18,15 @@ from gllm._worker import Links
 from gllm.runtime.cache_segments import Segment
 from gllm.runtime.config import EngineConfig
 from gllm.runtime.memory_manager import MemoryManager
-from gllm.workers import core_worker
-from gllm.workers.pd_worker import PDWorker, build_pd_worker, compatibility_id
+from gllm.workers import worker as worker_module
+from gllm.workers.pd_worker import PDWorker, _build_pd_worker, build_pd_worker, compatibility_id
 from pd_process import FakeAgent, decode_peer, fake_nixl
 from staged_steps import arena_for
 
 
 def _patch(patch):
     fake_nixl(patch)
-    patch.setattr(core_worker, "PlanStaging", sim._CpuStaging)
+    patch.setattr(worker_module, "PlanStaging", sim._CpuStaging)
     patch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
 
 
@@ -66,10 +66,8 @@ def _segment(pages, page_size=PAGE_SIZE):
 
 def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_len=None):
     runner = sim._Runner(pages)
-    runner.fixed_decode_cache = False
     if max_len is not None:
         runner.model_max_length = max_len
-    runner.enable_prefix_caching = False
     runner.model_path = model_path
     runner.model_loader = SimpleNamespace(load_format=load_format)
     runner.dummy = dummy
@@ -79,7 +77,8 @@ def _worker(pages, *, model_path="checkpoint", dummy=0, load_format="auto", max_
     mm.segment = _segment(pages)
     runner.kv = _TensorKV(mm.segment)
     w = PDWorker.__new__(PDWorker)
-    w.model_runner, w.schedule_method = runner, "chunked_prefill"
+    w.model_runner = runner
+    w.config = sim.worker_config(enable_prefix_caching=False)
     w.links, w.sent = Links(), []
     w.emit = lambda data: w.sent.append(decode_output(data))
     w._init_role_state()
@@ -145,7 +144,7 @@ def _decode_child(end, prompt, mode):
         elif mode == "commit":
             assert accepted is True
             assert _outputs(worker) == (oracle(prompt, 3), [7])
-            assert worker.model_runner.freed == [7]
+            assert worker.model_runner.freed == [0]
             record = worker.model_runner.input_data.seqs[0]
             assert record.token_ids == prompt and record.top_k == 1 and record.output_len == 3
             assert worker.model_runner._pages(record)[0] == 0
@@ -202,7 +201,7 @@ def test_retry_and_decode(monkeypatch):
     assert worker.core.pd_ready() == 7 and worker.core.num_records() == 1
     assert _attempt(worker, None, prompt, "commit")
     assert not worker.sent and len(worker.model_runner.forwards) == 1
-    assert worker.model_runner.freed == [7] and req.slot is None
+    assert worker.model_runner.freed == [0] and req.slot is None
     _drained(worker)
 
 
@@ -376,22 +375,42 @@ def test_offline_config_guard(invalid):
         build_pd_worker(EngineConfig("checkpoint", **options), lambda data: None)
 
 
-@pytest.mark.parametrize("sleep,graphs", [(True, False), (False, True)])
-def test_fixed_decode_requires_eager_awake_worker(sleep, graphs):
-    config = EngineConfig("checkpoint", enable_prefix_caching=False, speculative_backend="none",
-                          sleep_mode=sleep, disable_cuda_graph=not graphs)
-    with pytest.raises(ValueError, match="fixed decode cache"):
-        build_pd_worker(config, lambda data: None, fixed_decode_cache=True)
+def test_fixed_kv_rejects_sleep_mode():
+    config = EngineConfig("checkpoint", enable_prefix_caching=False, speculative_backend="none", sleep_mode=True)
+    with pytest.raises(ValueError, match="sleep_mode"):
+        _build_pd_worker(config, lambda data: None, fixed_kv_cache=True)
 
 
-def test_fixed_decode_rejects_prefill_before_using_socket():
-    worker = _worker(4)
-    worker.model_runner.fixed_decode_cache = True
-    source, target = socket.socketpair()
-    with source, target:
-        handoff = Handoff(source)
-        for req in (_greedy([1], 2), None):
-            with pytest.raises(RuntimeError, match="cannot run prefill"):
-                worker.prefill(handoff, req)
-            assert not handoff.used
-    _drained(worker)
+@pytest.mark.parametrize("sleep,devices,env,fixed", [
+    (None, [], {}, False),
+    (True, [], {"UCX_TLS": "tcp,sm,cuda_copy,cuda_ipc"}, False),
+    (False, [], {}, True),
+    (False, ["mlx5_0"], {}, False),
+    (False, FileNotFoundError(), {}, False),
+    (False, PermissionError(), {}, False),
+    (False, PermissionError(), {"UCX_TLS": "tcp,sm,cuda_copy,cuda_ipc"}, False),
+    (False, [], {"UCX_TLS": ""}, False),
+    (False, [], {"UCX_TLS": "tcp,sm,cuda_copy"}, False),
+    (False, [], {"UCX_TLS": "sm,tcp,cuda_ipc,cuda_copy"}, True),
+    (False, ["mlx5_0"], {"UCX_TLS": "tcp,sm,cuda_copy,cuda_ipc"}, False),
+    (False, [], {"UCX_TLS": "rc,cuda_copy,cuda_ipc"}, False),
+    (False, [], {"UCX_TLS": "^rc"}, False),
+    (False, [], {"UCX_NET_DEVICES": "all"}, False),
+    (False, [], {"PYTORCH_ALLOC_CONF": "expandable_segments:True"}, False),
+    (False, [], {"PYTORCH_CUDA_ALLOC_CONF": "backend:cudaMallocAsync"}, False),
+    (False, [], {"PYTORCH_NO_CUDA_MEMORY_CACHING": "1"}, False),
+])
+def test_pd_cache_selection(monkeypatch, sleep, devices, env, fixed):
+    from gllm.workers import pd_worker
+
+    def listdir(path):
+        assert path == "/sys/class/infiniband"
+        if isinstance(devices, OSError):
+            raise devices
+        return devices
+
+    options = {} if sleep is None else {"sleep_mode": sleep}
+    config = EngineConfig("checkpoint", enable_prefix_caching=False, speculative_backend="none", **options)
+    monkeypatch.setattr(pd_worker, "os", SimpleNamespace(environ=env, listdir=listdir))
+    monkeypatch.setattr(pd_worker, "_build_pd_worker", lambda config, emit, *, fixed_kv_cache: fixed_kv_cache)
+    assert build_pd_worker(config, lambda data: None) is fixed

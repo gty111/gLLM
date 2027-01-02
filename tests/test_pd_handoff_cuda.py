@@ -18,25 +18,36 @@ CASES = [(32, 8), (33, 8), (32, 1), (32, 8), (240, 16)]
 TIMEOUT = 900
 
 
-def _build(fixed_decode_cache):
+def _build(mode):
     import torch
 
     from frontend_wire import decode_output
     from gllm.runtime.config import EngineConfig
-    from gllm.workers.pd_worker import build_pd_worker
+    from gllm.workers.pd_worker import _build_pd_worker, _choose_fixed_cache, build_pd_worker
 
+    graphs = mode == "graphs"
     config = EngineConfig(
         model_path=os.environ["PD_MODEL"], maxd=4, maxp=128, model_max_length=256,
         gpu_memory_util=0.20, page_size=16,
         enable_prefix_caching=False, speculative_backend="none",
-        disable_cuda_graph=True, piecewise_cuda_graph=False, sleep_mode=False,
+        disable_cuda_graph=not graphs, piecewise_cuda_graph=graphs, sleep_mode=False,
     )
     events = []
-    worker = build_pd_worker(config, lambda data: events.append(decode_output(data)),
-                             fixed_decode_cache=fixed_decode_cache)
-    if fixed_decode_cache:
-        assert worker.core.num_free_pages() == 16
+
+    def emit(data):
+        events.append(decode_output(data))
+
+    if mode == "auto":
+        fixed, _ = _choose_fixed_cache(config)
+        worker = build_pd_worker(config, emit)
+    else:
+        fixed = mode != "vmm"
+        worker = _build_pd_worker(config, emit, fixed_kv_cache=fixed)
     mm = worker.model_runner.memory_manager
+    assert mm.fixed_cache == fixed
+    assert worker.core.num_free_pages() >= 16
+    if graphs:
+        assert worker.model_runner.graphs.decode and worker.model_runner.graphs.piecewise.size_to_graph
     assert mm.dtype == mm.kv_dtype == torch.bfloat16 and mm.page_size == 16
     return worker, events
 
@@ -70,13 +81,13 @@ def _collect(worker, events, free, sid, *, owner):
     return tokens
 
 
-def _run_worker(role, gpu, ends, output, fixed):
+def _run_worker(role, gpu, ends, output, mode):
     # Spawn a fresh interpreter and select the device before importing the engine.
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     os.environ["HF_HUB_OFFLINE"] = "1"
     from gllm._worker import Handoff
 
-    worker, events = _build(fixed and role == "D")
+    worker, events = _build(mode)
     free = worker.core.num_free_pages()
     baseline, actual = [], []
     if role == "P":
@@ -107,12 +118,12 @@ def _run_worker(role, gpu, ends, output, fixed):
     output.write_text(json.dumps((baseline, actual)))
 
 
-def _run_pair(tmp_path, devices, fixed):
+def _run_pair(tmp_path, devices, mode):
     ctx = mp.get_context("spawn")
     pairs = [socket.socketpair() for _ in CASES]
     children = []
     for role, gpu, ends in zip(("P", "D"), devices, zip(*pairs), strict=True):
-        children.append(ctx.Process(name=role, target=_run_worker, args=(role, gpu, ends, tmp_path / role, fixed)))
+        children.append(ctx.Process(name=role, target=_run_worker, args=(role, gpu, ends, tmp_path / role, mode)))
     deadline = monotonic() + TIMEOUT
     with workers(*children, close=chain.from_iterable(pairs)):
         wait_workers(children, deadline)
@@ -136,11 +147,11 @@ def _dual_available():
 
 
 @pytest.mark.skipif("not _dual_available()", reason="requires NIXL, PD_MODEL and two explicitly visible GPUs")
-@pytest.mark.parametrize("fixed", [False, True])
-def test_pd_handoff_dual_cuda(tmp_path, fixed):
+@pytest.mark.parametrize("mode", ["auto", "vmm", "eager", "graphs"])
+def test_pd_handoff_dual_cuda(tmp_path, mode):
     model = Path(os.environ["PD_MODEL"])
     config = json.loads((model / "config.json").read_text())
     assert config["architectures"] == ["Qwen3ForCausalLM"]
     assert config["num_attention_heads"] > config["num_key_value_heads"] > 0
     assert not config.get("quantization_config") and not config.get("auto_map")
-    _run_pair(tmp_path, os.environ["CUDA_VISIBLE_DEVICES"].split(","), fixed)
+    _run_pair(tmp_path, os.environ["CUDA_VISIBLE_DEVICES"].split(","), mode)

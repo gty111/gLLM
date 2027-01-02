@@ -21,18 +21,8 @@ def indexer_rotary_cache(positions, rotary):
         return cache
     if positions.ndim != 2 or positions.shape[0] != 3:
         raise ValueError("Expected text positions or three MRoPE axes")
-    if rotary.mrope_interleaved:
-        axis = rotary.interleaved_axis.view(1, -1, 1).expand(positions.shape[-1], -1, 1)
-        return cache.permute(1, 2, 0).gather(2, axis).squeeze(2)
-    cos, sin = cache.chunk(2, -1)
-    sections = rotary.mrope_section
-    return torch.cat(
-        [
-            torch.cat([part[i] for i, part in enumerate(value.split(sections, -1))], -1)
-            for value in (cos, sin)
-        ],
-        -1,
-    )
+    axis = rotary.pair_axes.long().repeat(2).view(1, -1, 1).expand(positions.shape[-1], -1, 1)
+    return cache.permute(1, 2, 0).gather(2, axis).squeeze(2)
 
 
 def apply_indexer_rope(tensor, positions, rotary, *, cos_sin=None):
@@ -406,12 +396,7 @@ def test_fused_qsa_norm_rope_paged_publication_and_replay(rows, mode):
             dim, rot, 512, 10000, True, [16, 8, 8], mode == "interleaved"
         )
     )
-    if mode == "interleaved":
-        axes = rope.interleaved_axis[: rot // 2]
-    else:
-        axes = torch.tensor(
-            [0] * 16 + [1] * 8 + [2] * 8, device="cuda", dtype=torch.int32
-        )
+    axes = rope.pair_axes
     norms = [GemmaRMSNorm(d, 1e-6).to(dtype) for d in (dim, dim, idim)]
     for norm in norms:
         norm.weight.normal_(std=0.2)
@@ -748,6 +733,7 @@ def test_qsa_backend_plans_the_selection_width_of_short_batches():
     input_data = SimpleNamespace(
         memory_manager=SimpleNamespace(segment=SimpleNamespace(page_size=page)),
         block_table_cols=cols, block_table=table, seq_lens=case["lengths"],
+        qsa_verify_direct_prefix=False, full_width_selection=False,
     )
     metadata = backend.prepare_metadata(
         input_data, SimpleNamespace(query_lens=[q for _, q in reqs])
@@ -786,7 +772,7 @@ def test_qsa_backend_profiles_full_width_selection():
     input_data = SimpleNamespace(
         memory_manager=SimpleNamespace(segment=SimpleNamespace(page_size=page)),
         block_table_cols=table.shape[1], block_table=table, seq_lens=case["lengths"],
-        full_width_selection=True,
+        qsa_verify_direct_prefix=False, full_width_selection=True,
     )
     metadata = backend.prepare_metadata(
         input_data, SimpleNamespace(query_lens=[q for _, q in reqs])

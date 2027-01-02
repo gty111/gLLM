@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import gllm.structured_output as so
-from staged_rows import commit, staged, structured_mask, structured_rows
+from staged_rows import commit, structured_mask, structured_rows
 from frontend_wire import records
 from gllm.layers.sampler import Sampler
 from gllm._worker import Request
@@ -157,8 +157,7 @@ def test_sampler_greedy_cannot_bypass_mask(backend):
     logits = torch.zeros(1, 131)
     logits[0, ord('x')] = 100
     logits[0, ord('{')] = 10
-    data = SimpleNamespace(seqs=[a], **sample_rows([a], 131),
-                           staged_rows=lambda: staged([a])["rows"])
+    data = SimpleNamespace(**sample_rows([a], 131))
     tokens, lp = sampler.forward_gpu(logits, data, True, 20)
     assert tokens.tolist() == [ord('{')]
     assert torch.isfinite(lp[0]).all()
@@ -228,7 +227,7 @@ def test_no_grammar_gpu_work_for_ordinary_requests(monkeypatch):
     monkeypatch.setattr(so.StructuredSampler, "__init__", lambda *a: pytest.fail("ordinary request initialized grammar"))
     sampler.bind(0, a)
     result = sampler.forward_gpu(torch.tensor([[0., 1.]]),
-                                 SimpleNamespace(seqs=[a], **sample_rows([a], 2)))
+                                 SimpleNamespace(**sample_rows([a], 2)))
     assert result.tolist() == [1]
 
 
@@ -440,3 +439,40 @@ def test_supported_schema_combinations_still_enforced(backend, value):
     s = seq(so.StructuredOutput(json.dumps(schema)))
     for token in [*map(ord, '{"x":1}'), 128]:
         emit(backend, [s], [token])
+
+
+def test_threads_fill_the_masks_one_would(backend, monkeypatch):
+    """Threads fill the same masks, whatever else a row's state adds to them:
+    finished and thinking rows, unconstrained ones, and drafts that end at an
+    illegal token."""
+    thinking = so.StructuredOutput(json.dumps(SCHEMA), think_start=129, think_end=130, thinking=True)
+    may_think = so.StructuredOutput(json.dumps(SCHEMA), think_start=129, think_end=130, allow_think_start=True)
+    text = [ord(c) for c in '{"answer": 12}'] + [128]
+
+    def masks(thread_rows):
+        monkeypatch.setattr(so, "_THREAD_ROWS", thread_rows)
+        seqs, positions, candidates = [], [], []
+        for i in range(48):
+            done = i % len(text)
+            s = seq((None, thinking, may_think)[i % 3], seq_id=i) if i % 7 else Request(i, [1], [128], 128)
+            if i % 7 and i % 3 != 1:
+                state = backend._state(s)
+                for token in text[:done]:
+                    state.accept(token)
+                    state.history.append(token)
+            else:
+                done = 0
+            seqs.append(s)
+            positions.append(1 + done)
+            draft = (text + [128] * 3)[done:done + 4]
+            candidates.append(draft if i % 5 else [draft[0], ord("~"), *draft[2:]])
+        ends = positions
+        _, plain = backend.prepare(seqs, ends, [True] * 48, 131, torch.device("cpu"))
+        active, verify = backend.speculative_mask(seqs, positions, candidates, 48 * 4, 131, False)
+        return plain, verify, [row for row, _ in active]
+
+    alone, batched = masks(10 ** 9), masks(1)
+    assert torch.equal(alone[0], batched[0])
+    assert torch.equal(alone[1], batched[1])
+    assert alone[2] == batched[2] and len(alone[2]) == 41
+    assert (alone[0] != -1).any(1).sum() == 41 and (alone[1] == 0).any()
