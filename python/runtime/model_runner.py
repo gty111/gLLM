@@ -46,7 +46,8 @@ class ModelRunner:
     together, ``speculator`` for drafts, ``prompt_logprobs``. They reach each
     other through the runner's public names."""
 
-    def __init__(self, config: EngineConfig):
+    def __init__(self, config: EngineConfig, *, fixed_kv_cache: bool = False):
+        self.fixed_kv_cache = fixed_kv_cache
         self.config = config
         self.model_path = config.model_path
         self.model_loader = loader = ModelLoader(config.load_format, config.model_path)
@@ -308,26 +309,47 @@ class ModelRunner:
         )
 
     def _warm_up(self) -> None:
-        """Run and capture every kind of forward on a small part of the arena."""
-        # The arena reserves its whole address range but maps only the pages
-        # the warmup forwards touch; the rest is mapped once their peak is
-        # known (``finalize_auto_capacity``).
+        """Warm up the runner and record graphs on the final cache addresses."""
         warmup_pages = 1 + sum(-(-n // self.page_size) for n in self._peak_prefills())
         if self.graphs.decode_on:
             warmup_pages = max(warmup_pages, max(self.graphs.sizes, default=0))
-        self.memory_manager.init(warmup_kv_pages=warmup_pages)
+        mm = self.memory_manager
+        if self.fixed_kv_cache:
+            # Avoid splitting large cached blocks from model loading for the temporary KV.
+            torch.cuda.empty_cache()
+        mm.init(warmup_kv_pages=warmup_pages,
+                fixed_slots=warmup_pages if self.fixed_kv_cache else None)
         if self.speculator.drafter is not None:
-            self.speculator.drafter.bind_kv(self.memory_manager.segment)
+            self.speculator.drafter.bind_kv(mm.segment)
 
         # Graph capture cannot create the fused all-reduce workspace.
         prepare_fused_allreduce_norm(
             self.hidden_size, self.output_hidden_states.dtype
         )
+        if self.fixed_kv_cache:
+            # Pay lazy kernel and sampler initialization before reading free memory.
+            with self.flashinfer_autotune():
+                self.profile_run(stream=self.forward_stream)
+            self._warm_up_sampler()
+            torch.cuda.synchronize()
+            peak, growth = self._measure_peak(self.profile_run)
+            mm.size_fixed_cache(
+                self.model_max_length, peak, growth,
+                decode_buckets=len(self.graphs.sizes) if self.graphs.decode_on else 0,
+                piecewise_sizes=self.graphs.piecewise.capture_sizes if self.graphs.piecewise else [],
+                max_tokens=self.max_num_batched_tokens,
+            )
         if self.graphs.any:
             self.graphs.capture(self.forward_stream)
+        elif self.fixed_kv_cache:
+            self.profile_run(stream=self.forward_stream)
         else:
             with self.flashinfer_autotune():
                 self.profile_run()
+        if not self.fixed_kv_cache:
+            self._warm_up_sampler()
+
+    def _warm_up_sampler(self) -> None:
         if is_last_pp_rank():
             self.sampler.warm_up(self.memory_manager.vocab_size, self.model_loader.dtype,
                                  self.output_hidden_states.device)

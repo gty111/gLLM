@@ -1,3 +1,4 @@
+import gc
 from math import lcm
 from typing import Dict, Optional
 
@@ -20,6 +21,18 @@ from gllm.utils import get_dtype_bytes
 # DeepSeek Sparse Attention FP8 MLA cache: the nope latent is quantized in
 # 128-wide tiles (one fp32 scale per tile), matching FlashMLA's packed layout.
 _DSA_FP8_TILE = 128
+
+
+def fixed_cache_reserve(peak: int, growth: int, layers: int, decode_buckets: int,
+                        piecewise_sizes: list[int], max_tokens: int) -> int:
+    """Estimate startup and graph memory beyond the eager runtime headroom."""
+    buckets = decode_buckets + len(piecewise_sizes)
+    # Runtime headroom already covers peak prefill. Only piecewise graphs
+    # capture prefill shapes in the shared graph pool.
+    workspace = 64 << 20
+    if piecewise_sizes:
+        workspace = max(workspace, growth, 2 * peak * max(piecewise_sizes) // max_tokens)
+    return workspace + (256 << 10) * layers * buckets
 
 
 class MemoryManager:
@@ -137,27 +150,35 @@ class MemoryManager:
             or self.dsv4_state_cache_config is not None
         )
 
-    def init(self, *, warmup_kv_pages: int = 1):
-        """Reserve one arena and register every persistent model cache.
-
-        The arena's address range covers the memory budget, but only the
-        pages warmup touches are mapped; :meth:`finalize_auto_capacity` maps
-        the rest once the runtime headroom is measured.
-        """
+    def init(self, *, warmup_kv_pages: int = 1, fixed_slots: Optional[int] = None):
+        """Bind the cache views. Only the VMM arena can grow after capture."""
+        if fixed_slots is not None and (
+            self.use_recurrent_state or self.use_mla or self.index_head_dim
+            or self.dsv4_kv_cache_config is not None
+        ):
+            raise ValueError("A fixed KV cache requires plain GQA")
         layouts = self._cache_layouts()
         grid = self._page_grid(layouts)
         kv_slot_bytes = grid.slot_bytes("kv_cache")
-        allocator = SleepAllocator.get()
-        budget = self.usable_free() // allocator.granularity * allocator.granularity
-        num_kv_slots = self._common_slots(budget // kv_slot_bytes)
-        # Piecewise capture borrows one request's states and releases them.
-        warmup_slots = self._common_slots(
-            grid.warmup_slots(warmup_kv_pages), reduce=max
-        )
-        if warmup_slots > num_kv_slots:
-            raise RuntimeError("Not enough GPU memory to warm up the cache arena")
-        committed_bytes = warmup_slots * kv_slot_bytes
-        backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
+        self.fixed_cache = fixed_slots is not None
+        if fixed_slots is not None:
+            committed_bytes = fixed_slots * kv_slot_bytes
+            if (fixed_slots < grid.warmup_slots(warmup_kv_pages)
+                    or committed_bytes + (1 << 30) > self.usable_free()):
+                raise RuntimeError("Insufficient memory for fixed KV warmup and runtime headroom")
+            backing = torch.empty(committed_bytes, dtype=torch.uint8, device="cuda")
+        else:
+            allocator = SleepAllocator.get()
+            budget = self.usable_free() // allocator.granularity * allocator.granularity
+            num_kv_slots = self._common_slots(budget // kv_slot_bytes)
+            # Piecewise capture borrows one request's states and releases them.
+            warmup_slots = self._common_slots(
+                grid.warmup_slots(warmup_kv_pages), reduce=max
+            )
+            if warmup_slots > num_kv_slots:
+                raise RuntimeError("Not enough GPU memory to warm up the cache arena")
+            committed_bytes = warmup_slots * kv_slot_bytes
+            backing = allocator.reserve_cache(num_kv_slots * kv_slot_bytes, committed_bytes)
         arena = CacheArena(backing, grid)
         arena.commit(committed_bytes)
         # The same immutable layouts drive grain selection and registration.
@@ -289,22 +310,59 @@ class MemoryManager:
         dist.all_gather_object(gathered, local)
         return reduce(gathered)
 
-    def finalize_auto_capacity(self, transient_peak: int, reserve_growth: int) -> None:
-        """Commit remaining cache pages once graphs and warmup are resident."""
-        arena = self.cache_arena
-        allocator = SleepAllocator.get()
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        free_mem = self.usable_free()
-        initial_bytes = arena.mapped.numel()
-        kv_slot_bytes = arena.grid.slot_bytes("kv_cache")
-        # ``reserve_growth`` is the allocator's footprint for the peak forward,
-        # fragmentation included; the margin on the live peak covers the
-        # fragmentation other batch shapes may add.
-        headroom = max(
+    @staticmethod
+    def _runtime_headroom(transient_peak: int, reserve_growth: int) -> int:
+        # Allocator growth includes fragmentation. Leave a margin on the live
+        # peak for the fragmentation other batch shapes may add.
+        return max(
             reserve_growth + (1 << 30),
             transient_peak + max(1 << 30, 3 * transient_peak // 4),
         )
+
+    def size_fixed_cache(self, max_length: int, transient_peak: int, reserve_growth: int,
+                         *, decode_buckets: int, piecewise_sizes: list[int], max_tokens: int) -> None:
+        """Replace the temporary GQA cache before any graph records its address."""
+        if not self.fixed_cache:
+            raise RuntimeError("Cannot replace a VMM arena with a fixed KV cache")
+        slot_bytes = self.cache_arena.grid.slot_bytes("kv_cache")
+        minimum = max(self.num_pages, 1 + (max_length + self.page_size - 1) // self.page_size)
+        torch.cuda.synchronize()
+        self.segment = None
+        self.cache_arena = None
+        gc.collect()  # RegisteredCache points back to its arena.
+        torch.cuda.empty_cache()
+
+        headroom = self._runtime_headroom(transient_peak, reserve_growth)
+        extra = fixed_cache_reserve(transient_peak, reserve_growth, self.num_layers,
+                                    decode_buckets, piecewise_sizes, max_tokens)
+        # Allow for rounding of the single CUDA allocation.
+        budget = self.usable_free() - headroom - extra - (32 << 20)
+        slots = budget // slot_bytes
+        if slots < minimum:
+            raise RuntimeError(
+                f"Fixed KV cache needs {minimum} slots ({minimum * slot_bytes} bytes), "
+                f"budget after reserves is {budget} bytes. Raise --gpu-memory-util "
+                "or reduce --model-max-length."
+            )
+        self.init(fixed_slots=slots)
+        if self.usable_free() < headroom + extra:
+            raise RuntimeError("Fixed KV allocation left insufficient memory for warmup")
+
+    def finalize_auto_capacity(self, transient_peak: int, reserve_growth: int) -> None:
+        """Verify runtime headroom and grow only the VMM arena."""
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        free_mem = self.usable_free()
+        headroom = self._runtime_headroom(transient_peak, reserve_growth)
+        if self.fixed_cache:
+            if free_mem < headroom:
+                raise RuntimeError("Not enough GPU memory to retain the measured runtime headroom")
+            return
+
+        arena = self.cache_arena
+        allocator = SleepAllocator.get()
+        initial_bytes = arena.mapped.numel()
+        kv_slot_bytes = arena.grid.slot_bytes("kv_cache")
         # Allow for driver allocation granularity at the end of the mapping.
         candidate_slots = 0
         if free_mem >= headroom:

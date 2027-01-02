@@ -10,7 +10,8 @@ it does not raise throughput.
 
 ## Requirements
 
-- NIXL, and two GPUs. `UCX_TLS=rc,cuda_copy,cuda_ipc` is the tested transport.
+- NIXL and two GPUs. Leave `UCX_TLS` unset for default UCX transport selection.
+  On RDMA systems, the tested `UCX_TLS=rc,cuda_copy,cuda_ipc` keeps VMM.
 - One GPU visible to each process (`tp_size = pp_size = dp_size = 1`).
 - `enable_prefix_caching=False`, `speculative_backend="none"`, and real weights
   (`load_format="auto"`).
@@ -51,6 +52,30 @@ result = worker.decode(Handoff(target, timeout=30))
 
 `tests/test_pd_handoff_cuda.py` is a complete example, including process
 supervision.
+
+## Cache allocation
+
+The example above keeps the growable VMM arena because sleep mode defaults
+to on. For offline workers that do not need sleep, pass `sleep_mode=False`
+to `EngineConfig` on both sides to allow a fixed CUDA cache for CUDA IPC.
+
+Each worker independently selects fixed CUDA only when all of these hold:
+
+- Sleep mode is off and `/sys/class/infiniband` is readable and empty.
+- `UCX_TLS` is unset or lists exactly `tcp,sm,cuda_copy,cuda_ipc` in any order.
+- `UCX_NET_DEVICES`, `PYTORCH_ALLOC_CONF`, `PYTORCH_CUDA_ALLOC_CONF` and
+  `PYTORCH_NO_CUDA_MEMORY_CACHING` are unset.
+
+Otherwise the worker keeps VMM. Device visibility is a heuristic for RDMA
+availability. Check the startup log for the chosen allocation and reason.
+Workers may use different allocations and page counts with compatible layouts.
+
+For fixed CUDA, the worker profiles a temporary cache, releases it and
+allocates the final cache before graph capture. It reserves runtime headroom
+plus an estimate for startup and graph recording per layer and bucket.
+Piecewise graphs also reserve workspace based on the largest prefill bucket.
+Startup fails if a full context cannot fit or measured runtime headroom is
+insufficient after capture. The worker does not switch allocations on failure.
 
 ## Outcomes
 
